@@ -290,6 +290,14 @@ def _inherited_claim(source, original, claim, bundle, lineage):
     return original == base and lineage.get(_json(source)) == claim
 
 
+def _revised_modules(publication):
+    change = (publication or {}).get("amendment") or {}
+    source = change.get("source") if isinstance(change, Mapping) else None
+    if isinstance(source, Mapping) and source.get("kind") in {"human", "file"}:
+        return change.get("modules", {})
+    return {}
+
+
 def select_history(session: Mapping, *, actor: str, policy: HistoryPolicy | Mapping | None = None) -> HistorySelection:
     """Select published interpretation plus every gap and the newest full Steps.
 
@@ -348,8 +356,21 @@ already-published bundle and frozen fork payload, without external I/O here.
         payload["published_memory"] = memory
     if inherited_view is not None:
         payload["inherited_context"] = inherited_view
-    if visible_bundles:
-        payload["inherited_publications"] = [inherited_bundles[index][1] for index in sorted(visible_bundles)]
+    revised = set(_revised_modules(memory))
+    for index in sorted(used_bundles):
+        bundle, view = inherited_bundles[index]
+        edits = _revised_modules(bundle)
+        authored = bool(edits or (bundle.get("authored_revision") and bundle.get("authored_ref")))
+        if not authored and index not in visible_bundles:
+            continue
+        if authored and revised:
+            for layer in ("dense", "sparse"):
+                if isinstance(view.get(layer), Mapping):
+                    for name in revised:
+                        view[layer].pop(name, None)
+        revised.update(edits)
+        if view.get("dense") or view.get("sparse"):
+            payload.setdefault("inherited_publications", []).append(view)
     if kept:
         payload["steps"] = kept
     checkpoint = {"schema": "research-history-selection.v1", "session_id": session["id"],
