@@ -186,20 +186,31 @@ pub(crate) fn admission_pressure(
 }
 
 pub(crate) fn wait_error(pressure: Vec<Value>, input: Option<u64>) -> ErrorInfo {
-    wait_decision(pressure, input).1
+    wait_decision(pressure, input, true).1
 }
 
-pub(crate) fn wait_decision(pressure: Vec<Value>, input: Option<u64>) -> (&'static str, ErrorInfo) {
-    // A live hold in the group cannot fix a shortfall in the Run itself.
-    let blocked = input.and_then(|tokens| pressure.iter().find_map(|item| {
-        let left = item["remaining_before_reservations"].as_u64()?;
-        (tokens > left).then_some((tokens, left, item["scope"] == "budget_group"))
-    }));
+pub(crate) fn wait_decision(
+    pressure: Vec<Value>, request: Option<u64>, input_only: bool,
+) -> (&'static str, ErrorInfo) {
+    // A later forecast includes the answer. Only a retained estimate keeps
+    // that forecast binding after peers finish and release their reservations.
+    let blocked = request.and_then(|tokens| {
+        ["budget_group", "run"].into_iter().find_map(|scope| {
+            let row = pressure.iter().find(|item| item["scope"] == scope)?;
+            if !input_only && row["retained_estimate_tokens"].as_u64().unwrap_or(0) == 0 {
+                return None;
+            }
+            let left = row["remaining_before_reservations"].as_u64()?;
+            (tokens > left).then_some((scope, tokens, left))
+        })
+    });
     let (shared, code, message) = match blocked {
-        Some((tokens, left, shared)) => {
-            let scope = if shared { "shared" } else { "Run" };
+        Some((scope, tokens, left)) => {
+            let shared = scope == "budget_group";
+            let owner = if shared { "shared" } else { "Run" };
+            let basis = if input_only { "input" } else { "request including output" };
             (shared, "budget_input_too_large",
-             format!("The estimated input needs {tokens} tokens. The {scope} allowance has {left} left after reported and estimated usage. Reduce the input or increase the limit."))
+             format!("The estimated {basis} needs {tokens} tokens. The {owner} allowance has {left} left after reported and estimated usage. Reduce the input or raise the limit."))
         }
         None => (
             pressure.iter().any(|row| row["scope"] == "budget_group"),
@@ -396,6 +407,35 @@ mod tests {
     fn forecast(request: u64, remaining: u64, closing: u64) -> RequestForecast {
         RequestForecast { request_tokens: Some(request), input_only: false, remaining_closing_tokens: Some(remaining), closing_tokens: Some(closing),
             last_work_and_answer_tokens: Some(closing) }
+    }
+
+    #[test]
+    fn finished_estimates_do_not_leave_later_turns_waiting_for_a_peer() {
+        let fixture = Fixture::new(Some(1_000));
+        for id in ["reported", "unreported", "next", "peer", "temporary"] {
+            fixture.run(id);
+        }
+        let (turn, attempt) = fixture.admit("reported", None, &forecast(100, 0, 0)).unwrap();
+        fixture.settle("reported", &turn, &attempt, Some(100));
+        let (turn, attempt) = fixture.admit("unreported", None, &forecast(700, 0, 0)).unwrap();
+        fixture.settle("unreported", &turn, &attempt, None);
+
+        assert!(fixture.admit("next", None, &forecast(201, 0, 0)).is_none());
+        let waiting = fixture.harness.get_run("next").unwrap();
+        let error = waiting.error.unwrap();
+        assert_eq!(waiting.waiting_reason.as_deref(), Some("budget_group"));
+        assert_eq!(error.code, "budget_input_too_large");
+        assert!(error.message.contains("200"));
+        assert_eq!(error.details["token_budgets"][0]["in_flight_attempts"], 0);
+        assert_eq!(error.details["token_budgets"][0]["unknown_attempts"], 1);
+
+        let (turn, attempt) = fixture.admit("peer", None, &forecast(50, 0, 0)).unwrap();
+        assert!(fixture.admit("temporary", None, &forecast(200, 0, 0)).is_none());
+        let temporary = fixture.harness.get_run("temporary").unwrap();
+        assert_eq!(temporary.error.unwrap().code, "budget_headroom_reserved");
+        fixture.settle("peer", &turn, &attempt, Some(0));
+        assert_eq!(fixture.harness.get_run("temporary").unwrap().status, RunStatus::Ready);
+        assert_eq!(fixture.harness.get_run("next").unwrap().status, RunStatus::Waiting);
     }
 
     #[test]
@@ -818,7 +858,7 @@ mod tests {
     fn report_the_limit_that_would_still_block_after_live_calls_end() {
         let run = json!({"scope":"run", "remaining_before_reservations":80});
         let group = json!({"scope":"budget_group", "remaining_before_reservations":200});
-        let (reason, error) = wait_decision(vec![run, group], Some(100));
+        let (reason, error) = wait_decision(vec![run, group], Some(100), true);
         assert_eq!(reason, "budget");
         assert_eq!(error.code, "budget_input_too_large");
         assert!(error.message.contains("Run allowance"));
