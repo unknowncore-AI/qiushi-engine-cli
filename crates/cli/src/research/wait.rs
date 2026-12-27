@@ -267,6 +267,16 @@ fn answer(api: &ResearchApi, session: &Value, step: &Value) -> Result<Answer> {
     Ok(cited_message(&page["items"], step).unwrap_or_default())
 }
 
+fn budget_shortfall(session: &Value) -> Option<&Value> {
+    let run = &session["main_run"];
+    (session["status"] == "budget_exhausted"
+        && run["status"] == "waiting"
+        && run["delivery_error"].is_null()
+        && matches!(field(run, "waiting_reason"), "budget" | "budget_group")
+        && run["error"]["code"] == "budget_input_too_large")
+        .then_some(&run["error"])
+}
+
 fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
     let decisions = session["decisions"]
         .as_array()
@@ -297,7 +307,7 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         Answer::default()
     };
     let active = !main["step_number"].is_null();
-    Ok(json!({
+    let mut data = json!({
         "id": session["id"], "outcome": result,
         "session_status": session["status"], "loop_status": session["loop_status"],
         "loop_id": session["current_loop"], "budget": session["budget"],
@@ -308,7 +318,13 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         "last_event_seq": session["last_event_seq"], "last_message_seq": super::last_message_seq(session),
         "results_directory": display::results_directory(session),
         "pending_decisions": decisions, "open_inquiries": inquiries, "answer": answer.text, "outputs": answer.outputs
-    }))
+    });
+    if result == "budget_exhausted" {
+        if let Some(error) = budget_shortfall(session) {
+            data["error"] = json!({"code":error["code"],"message":error["message"]});
+        }
+    }
+    Ok(data)
 }
 
 fn line(value: &Value) -> Result<()> {
@@ -421,6 +437,15 @@ pub(super) fn finish(
     }
     if result != "completed" {
         let action = match result {
+            "budget_exhausted" if budget_shortfall(&session).is_some() => {
+                let run = &session["main_run"];
+                let message = display::plain(field(&run["error"], "message"));
+                if run["waiting_reason"] == "budget" {
+                    format!("{message}\nInspect Run {} with {command} session show {id}", display::plain(field(run, "id")))
+                } else {
+                    format!("{message}\nView limits with {command} session budget {id}")
+                }
+            }
             "budget_exhausted" => format!("View limits with {command} session budget {id}"),
             "paused" => format!("Resume with {command} session control {id} resume"),
             "needs_input" => format!("Answer in {command} chat --session {id}"),
@@ -568,6 +593,21 @@ mod tests {
         }
         step["meta_trace"]["published_message_id"] = json!("8");
         assert_eq!(cited_message(&messages, &step), None);
+    }
+
+    #[test]
+    fn shortfall_message_applies_only_to_the_current_budget_stop() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://127.0.0.1/".parse().unwrap(),
+        );
+        let mut session = json!({"status":"budget_exhausted","main_run":{
+            "status":"waiting","waiting_reason":"budget_group",
+            "error":{"code":"budget_input_too_large","message":"Request needs 201 tokens, 200 available."}
+        }});
+        assert_eq!(summary(&api, &session).unwrap()["error"], session["main_run"]["error"]);
+        session["status"] = json!("waiting_for_condition");
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
     }
 
     #[test]
