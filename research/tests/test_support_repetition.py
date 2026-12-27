@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -47,3 +48,18 @@ class SupportRepetitionTests(TestCase):
         notices = observe(fourth + read(5))
         self.assertEqual([row["result"]["tool"] for row in notices], ["read"])
         self.assertEqual(observe(fourth + read(5) + read(6)), notices)
+
+        missing = json.dumps({"error": "No such document\nsource details"})
+        timeout = json.dumps({"error": "timeout", "message": "Source read timed out.", "body": "tool details"})
+        self.assertEqual(observe(read(4, text=missing)), notices)
+        observe(read(4, text=missing, failed=True))
+        retry = read(4, text=timeout, failed=True) + read(5, text=timeout, failed=True)
+        notices = observe(retry)
+        self.assertEqual(observe(retry), notices)
+        self.assertCountEqual([row["result"].get("reason") for row in notices],
+                              [None, "No such document", "Source read timed out."])
+        for row in notices:
+            self.assertNotIn("details", json.dumps(row))
+        by_reason = {row["result"].get("reason"): row["result"] for row in notices}
+        self.assertFalse(support_results._tool_result_matches(
+            "ttcs", by_reason["Source read timed out."], by_reason[None], None))

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from hashlib import sha256
 import json
 
 from .core.store import encode, identity, now
@@ -72,6 +73,24 @@ def _current_repeat(snapshot):
         last = current
 
 
+def _repeat_reason(reply):
+    if (reply.get("provider_extensions") or {}).get("is_error") is not True:
+        return
+    content = reply.get("content")
+    if not content or content[0].get("type") != "text":
+        return
+    try:
+        detail = json.loads(content[0]["text"])
+    except (ValueError, RecursionError):
+        return
+    if not isinstance(detail, dict) or not isinstance(detail.get("error"), str):
+        return
+    message = detail.get("message", detail["error"])
+    if isinstance(message, str) and message:
+        line = message[:201].splitlines()[0].strip()
+        return line if len(line) <= 200 else line[:199] + "…"
+
+
 def report_repetition(app, service, snapshot, actor):
     """Forward a Harness observation to the Main that owns this delegation."""
     tool = _current_repeat(snapshot)
@@ -79,12 +98,18 @@ def report_repetition(app, service, snapshot, actor):
         return
     spec = snapshot["spec"]
     session, run = spec["domain"]["session_id"], spec["run_id"]
-    version = REPETITION + encode([run, tool])
+    reason = _repeat_reason(snapshot["messages"][-1])
+    key = [run, tool]
+    if reason:
+        key.append(sha256(reason.encode()).hexdigest())
+    version = REPETITION + encode(key)
     if service.store.one("""SELECT r.id FROM research_support_work w
             JOIN research_support_results r ON r.work_id=w.id
             WHERE w.session_id=:session AND r.source_version=:v LIMIT 1""", {"session": session, "v": version}):
         return
     result = {"run_id": run, "terminal": False, "tool": tool, "unchanged_calls": 4}
+    if reason:
+        result["reason"] = reason
     if actor.startswith("TTCS/"):
         from .ttcs.results import report_origin
         kind = "ttcs"
@@ -423,7 +448,8 @@ def _tool_result_matches(kind, value, expected, directory, *, original=None, spe
     if not isinstance(value, dict):
         return False
     if expected.get("unchanged_calls") and expected.get("terminal") is False:
-        return all(value.get(key) == item for key, item in expected.items())
+        return value.get("reason") == expected.get("reason") and all(
+            value.get(key) == item for key, item in expected.items())
     if kind == "knowledge":
         if any(value.get(key) != expected.get(key) for key in ("task_id", "run_id", "result_ref")):
             return False
