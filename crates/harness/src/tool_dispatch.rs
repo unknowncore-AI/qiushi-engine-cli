@@ -9,14 +9,60 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::Ordering,
 };
-use tokio::task::JoinSet;
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    task::JoinSet,
+};
 
 #[cfg(test)]
 #[path = "tool_dispatch/failure_tests.rs"]
 mod failure_tests;
 
-const MAX_IN_FLIGHT: usize = 8;
+const BASE_IN_FLIGHT: usize = 8;
 const MAX_LONG_WAITERS: usize = 4;
+
+// Spare capacity for bounded workspace reads is shared across all Runs in the
+// process. A busy reader cannot consume another Run's ordinary dispatch slots.
+fn read_capacity() -> &'static Semaphore {
+    static READS: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
+    READS.get_or_init(|| Semaphore::new(std::thread::available_parallelism().map_or(1, usize::from)))
+}
+
+fn light_read(context: &super::ToolContext, call: &ToolCall) -> bool {
+    if context.external_tools.contains(&call.name)
+        || !context.tools.iter().any(|tool| tool.name == call.name)
+        || context.allowed_tools.as_ref().is_some_and(|names| !names.contains(&call.name))
+    {
+        return false;
+    }
+    match super::builtin_name(&call.name) {
+        "list_files" | "glob" | "grep" | "search" => call.arguments.get("ref").is_none(),
+        "read_file" => {
+            call.arguments.get("ref").is_none()
+                && call.arguments.get("pages").is_none()
+                && call.arguments["path"].as_str().is_some_and(|path| {
+                    call.arguments["format"].as_str().is_none_or(|format| format == "text")
+                        && !matches!(
+                            Path::new(path)
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .map(str::to_ascii_lowercase)
+                                .as_deref(),
+                            Some("pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "docx" | "pptx" | "xlsx" | "epub")
+                        )
+                })
+        }
+        "files" => call.arguments["action"].as_str() == Some("find"),
+        "job" => {
+            matches!(
+                call.arguments["action"].as_str(),
+                Some("help" | "software" | "backends" | "resources" | "status" | "output" | "collect")
+            ) || (call.arguments["action"].as_str() == Some("environments")
+                && call.arguments["refresh"].as_bool() != Some(true))
+        }
+        _ => false,
+    }
+}
 
 #[derive(Clone)]
 enum Resource {
@@ -50,7 +96,7 @@ impl Claim {
 }
 enum State {
     Queued,
-    Active,
+    Active(Option<SemaphorePermit<'static>>),
     Done,
     Suspended(ToolProgress),
 }
@@ -65,15 +111,32 @@ struct Entry {
 
 /// Resolve aliases without creating paths. Pending claims are recomputed after
 /// earlier mutations, so a shell that changes a symlink cannot leave stale locks.
+/// Also follow dangling symlinks (bounded to 40 hops) so a read through an
+/// existing symlink cannot overtake an earlier write creating its target.
 fn canonical_prefix(path: &Path) -> (PathBuf, bool) {
+    canonical_prefix_bounded(path, 0)
+}
+
+fn canonical_prefix_bounded(path: &Path, depth: usize) -> (PathBuf, bool) {
     if let Ok(resolved) = path.canonicalize() {
-        let direct = resolved == path;
+        let direct = depth == 0 && resolved == path;
         return (resolved, direct);
     }
-    let prefix = match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => canonical_prefix(parent).0.join(name),
-        _ => path.to_owned(),
+    let Some(parent) = path.parent() else {
+        return (path.to_owned(), false);
     };
+    if depth < 40 {
+        if let Ok(target) = std::fs::read_link(path) {
+            // Resolve links before parent traversals in their targets.
+            return canonical_prefix_bounded(&parent.join(target), depth + 1);
+        }
+    }
+    let mut prefix = canonical_prefix_bounded(parent, depth).0;
+    match path.components().next_back() {
+        Some(std::path::Component::Normal(name)) => prefix.push(name),
+        Some(std::path::Component::ParentDir) => { prefix.pop(); }
+        _ => {}
+    }
     (prefix, false)
 }
 
@@ -161,7 +224,7 @@ fn claims(
         }]
     };
     Ok(match super::builtin_name(&call.name) {
-        "read_file" | "read_image" | "list_files" | "search" => file("path", false),
+        "read_file" | "read_image" | "list_files" | "glob" | "grep" | "search" => file("path", false),
         "write_file" | "edit_file" => file("path", true),
         "git" => vec![Claim {
             resource: Resource::File(claim_path(root)),
@@ -180,7 +243,7 @@ fn claims(
             .map(|id| {
                 vec![Claim {
                     resource: Resource::Job(id.into()),
-                    write: args["action"] == "cancel",
+                    write: matches!(args["action"].as_str(), Some("cancel" | "extend")),
                 }]
             })
             .unwrap_or_default(),
@@ -498,7 +561,7 @@ pub(super) async fn process(harness: &Harness, id: &str) -> Result<bool> {
     }
     let context = harness.blocking_run(id, Harness::tool_context).await?;
     let directory = crate::scope_paths::directory(&context.working_directory)?;
-    let shell_roots = context.write_scope.map(|scope| {
+    let shell_roots = context.write_scope.as_ref().map(|scope| {
         let root = harness.inner.executor.workspace().root();
         scope.roots.iter().map(|path| path_key(root.join(path))).collect::<std::sync::Arc<[_]>>()
     });
@@ -550,20 +613,23 @@ pub(super) async fn process(harness: &Harness, id: &str) -> Result<bool> {
             }
         }
         if !stopped && fatal.is_none() {
+            let mut ordinary = entries
+                .iter()
+                .filter(|e| matches!(e.state, State::Active(None)))
+                .count();
+            let mut waiting = entries
+                .iter()
+                .filter(|e| matches!(e.state, State::Active(_)) && e.long_wait)
+                .count();
             for index in 0..entries.len() {
-                if workers.len() >= MAX_IN_FLIGHT {
-                    break;
-                }
                 if !matches!(entries[index].state, State::Queued) {
                     continue;
                 }
-                if entries[index].long_wait
-                    && entries
-                        .iter()
-                        .filter(|e| matches!(e.state, State::Active) && e.long_wait)
-                        .count()
-                        >= MAX_LONG_WAITERS
-                {
+                let is_light_read = light_read(&context, &entries[index].call);
+                if !is_light_read && ordinary >= BASE_IN_FLIGHT {
+                    continue;
+                }
+                if entries[index].long_wait && waiting >= MAX_LONG_WAITERS {
                     continue;
                 }
                 if entries[..index].iter().any(|earlier| {
@@ -575,6 +641,15 @@ pub(super) async fn process(harness: &Harness, id: &str) -> Result<bool> {
                 }) {
                     continue;
                 }
+                let extra = if is_light_read {
+                    match read_capacity().try_acquire() {
+                        Ok(permit) => Some(permit),
+                        Err(_) if ordinary < BASE_IN_FLIGHT => None,
+                        Err(_) => break,
+                    }
+                } else {
+                    None
+                };
                 let call = entries[index].call.clone();
                 let turn = entries[index].turn.clone();
                 let position = entries[index].position;
@@ -615,7 +690,9 @@ pub(super) async fn process(harness: &Harness, id: &str) -> Result<bool> {
                     .is_none_or(|names| names.contains(&call.name));
                 let owner = harness.clone();
                 let run_id = id.to_owned();
-                entries[index].state = State::Active;
+                ordinary += usize::from(extra.is_none());
+                waiting += usize::from(entries[index].long_wait);
+                entries[index].state = State::Active(extra);
                 workers.spawn(async move {
                     let progress = if !offered {
                         Ok(ToolProgress::Finished(tool_error(
