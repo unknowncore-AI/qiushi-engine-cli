@@ -524,11 +524,11 @@ def _memory_files(service, memory_revision, target_session_id, *, directory=None
         "run_ref": "/v1/runs/" + quote(memory["run_id"], safe="") if memory["run_id"] else None})
 
 
-def file_lock(service, session_id, *, blocking=True):
+def file_lock(service, session_id, *, blocking=True, database=None):
     from .storage.locks import operation_lock
     target = service.db.target
     path = target.local_path.with_suffix(".trace-files") / session_id
-    return operation_lock(target, path, "research-trace-files", session_id, blocking=blocking)
+    return operation_lock(target, path, "research-trace-files", session_id, blocking=blocking, database=database)
 
 
 def advance(service, command_id, *, blocking=True):

@@ -36,7 +36,7 @@ def check(service, session_id):
 
 
 @contextmanager
-def coordinate(service, session_id):
+def coordinate(service, session_id, *, database=None):
     """Serialize changes to one Loop's work graph with its final commit."""
     from .storage.locks import operation_lock
     target = service.db.target
@@ -48,7 +48,7 @@ def coordinate(service, session_id):
     path = Path(target.local_path).with_suffix(".loop-work") / session_id
     entered = False
     try:
-        with operation_lock(target, path, "loop-work", session_id, blocking=_blocking.get()) as guard:
+        with operation_lock(target, path, "loop-work", session_id, blocking=_blocking.get(), database=database) as guard:
             entered = True
             token = _held.set({**held, key: guard})
             try:

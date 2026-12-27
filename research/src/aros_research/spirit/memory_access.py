@@ -2,12 +2,12 @@
 from .memory import SpiritMemory
 
 
-def file_lock(service, session_id):
+def file_lock(service, session_id, *, database=None):
     from hashlib import sha256
     from ..storage.locks import operation_lock
     target = service.db.target
     lock = target.local_path.with_name(target.local_path.name + ".memory-files") / sha256(session_id.encode()).hexdigest()
-    return operation_lock(target, lock, "spirit-memory-files", session_id)
+    return operation_lock(target, lock, "spirit-memory-files", session_id, database=database)
 
 
 def owner(application, service):

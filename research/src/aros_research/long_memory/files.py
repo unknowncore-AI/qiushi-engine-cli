@@ -59,10 +59,10 @@ def synchronize(gateway, path, base, current, *, adopt, acknowledge, check):
     return {**result, "status": "published"}
 
 
-def file_lock(target, session_id):
+def file_lock(target, session_id, *, database=None):
     local = target.local_path if hasattr(target, "local_path") else Path(target)
     lock = local.with_name(local.name + ".memory-files") / digest(session_id)
-    return operation_lock(target, lock, "memory-files", session_id)
+    return operation_lock(target, lock, "memory-files", session_id, database=database)
 
 
 def sync(memory, session_id):

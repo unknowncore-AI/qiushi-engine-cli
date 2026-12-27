@@ -5,7 +5,7 @@ returned plan, and complete Native purge before cleanup. Native is the authority
 for terminal Runs and executions; a missing Run or a stale local snapshot is not
 proof. No function here refunds budgets, removes files, or writes Research state.
 """
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing
 from copy import deepcopy
 import json
 
@@ -309,14 +309,6 @@ def _current(application, saved, *, only=None):
     return current
 
 
-@contextmanager
-def _command_lock(application, domain, owner):
-    target = application.db_target(domain)
-    path = local_path(target).with_suffix(".auxiliary-commands") / digest(owner)
-    with operation_lock(target, path, "auxiliary-commands", owner) as check:
-        yield check
-
-
 def _stop_pipelines(knowledge, tasks):
     for item in tasks:
         if item["kind"] not in {"knowledge_overviews", "knowledge_syntheses"}:
@@ -421,33 +413,34 @@ def _delete_raw(db, ids):
                            {"rowid": row["rowid"], "version": version, "text": row["record"]})
 
 
-def _owner_locks(application, domain, data, stack):
+def _owner_locks(db, domain, data, stack):
     """Match producer lock identities and order before taking command locks."""
-    target = application.db_target(domain)
+    target = db.target
     path = local_path(target)
     checks, locks = [], set()
     if domain == "knowledge":
         from .knowledge._storage import identity
         from .knowledge.overview import OverviewService
-        with closing(connect(target)) as db:
-            for item in data["tasks"]:
-                if item["kind"] in {"knowledge_overviews", "knowledge_syntheses"}:
-                    table = item["kind"]
-                    row = db.execute(f"SELECT request_json FROM {table} WHERE key=:key", {"key": item["id"]}).fetchone()
-                    if row is None:
-                        continue
-                    overview = table == "knowledge_overviews"
-                    key = OverviewService._keys(_json(row[0]), item["scope"])[2] if overview else item["id"]
-                    kind = "knowledge-overview" if overview else "knowledge-synthesis"
-                    directory = "knowledge-overviews" if overview else "knowledge-syntheses"
-                    locks.add((0, kind, key, path.parent / directory / (key + ".lock")))
-                elif item["kind"] == "knowledge_native":
-                    locks.add((1, "knowledge-submission", item["id"],
-                               path.with_name(path.name + ".submissions") / (identity(item["id"]) + ".lock")))
+        for item in data["tasks"]:
+            if item["kind"] in {"knowledge_overviews", "knowledge_syntheses"}:
+                table = item["kind"]
+                row = db.execute(f"SELECT request_json FROM {table} WHERE key=:key", {"key": item["id"]}).fetchone()
+                if row is None:
+                    continue
+                overview = table == "knowledge_overviews"
+                key = OverviewService._keys(_json(row[0]), item["scope"])[2] if overview else item["id"]
+                kind = "knowledge-overview" if overview else "knowledge-synthesis"
+                directory = "knowledge-overviews" if overview else "knowledge-syntheses"
+                locks.add((0, kind, key, path.parent / directory / (key + ".lock")))
+            elif item["kind"] == "knowledge_native":
+                locks.add((1, "knowledge-submission", item["id"],
+                           path.with_name(path.name + ".submissions") / (identity(item["id"]) + ".lock")))
     for _, kind, key, lock_path in sorted(locks):
-        checks.append(stack.enter_context(operation_lock(target, lock_path, kind, key)))
+        checks.append(stack.enter_context(operation_lock(target, lock_path, kind, key, database=db)))
     for owner in sorted({item["owner"] for item in data["bindings"]}):
-        checks.append(stack.enter_context(_command_lock(application, domain, owner)))
+        lock_path = path.with_suffix(".auxiliary-commands") / digest(owner)
+        lock = operation_lock(target, lock_path, "auxiliary-commands", owner, database=db)
+        checks.append(stack.enter_context(lock))
     return checks
 
 
@@ -513,10 +506,9 @@ def cleanup(application, saved):
     for domain, data in current["domains"].items():
         if not data["objects"] and not data["bindings"]:
             continue
-        with ExitStack() as stack:
-            checks = _owner_locks(application, domain, data, stack)
+        with closing(connect(application.db_target(domain))) as db, ExitStack() as stack:
+            checks = _owner_locks(db, domain, data, stack)
             data = _current(application, saved, only=domain)["domains"][domain]
-            db = stack.enter_context(closing(connect(application.db_target(domain))))
             owners = []
             for item in data["tasks"]:
                 kind = item["kind"]

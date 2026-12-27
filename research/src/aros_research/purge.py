@@ -1,10 +1,11 @@
 """Permanent research deletion, continued by the existing control worker."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import json
 from pathlib import Path
 from urllib.parse import quote
 
 from .core.store import encode, now
+from .database import connect
 from .loop_work import coordinate
 from .storage.locks import operation_lock
 from .ttcs import Conflict
@@ -157,15 +158,20 @@ class ResearchPurge:
             from .spirit.memory_access import file_lock as spirit_files
             from .long_memory.files import file_lock as memory_files
             from .trace_files import file_lock as trace_files
-            # File edits may publish through Loop coordination; preserve that
-            # same lock order when waiting for their last in-flight write.
-            for sid in sorted(plan["session_ids"]):
-                stack.enter_context(trace_files(self.service, sid))
-                stack.enter_context(spirit_files(self.service, sid))
-                if self.app.has_domain("long_memory"):
-                    stack.enter_context(memory_files(self.app.db_target("long_memory"), sid))
-            for sid in sorted(plan["session_ids"]):
-                stack.enter_context(coordinate(self.service, sid))
+            ids = sorted(plan["session_ids"])
+            memory_target = memory_db = None
+            if ids and self.app.has_domain("long_memory"):
+                memory_target = self.app.db_target("long_memory")
+                if self.db.dialect == "postgresql":
+                    memory_db = stack.enter_context(closing(connect(memory_target)))
+            # Hold file locks before Loop locks, sharing one session per domain.
+            for sid in ids:
+                stack.enter_context(trace_files(self.service, sid, database=self.db))
+                stack.enter_context(spirit_files(self.service, sid, database=self.db))
+                if memory_target is not None:
+                    stack.enter_context(memory_files(memory_target, sid, database=memory_db))
+            for sid in ids:
+                stack.enter_context(coordinate(self.service, sid, database=self.db))
             if not progress.get("prepared"):
                 plan = build(self.app, self.service, plan["session_ids"],
                              row["id"] if row["kind"] == "project" else None)
