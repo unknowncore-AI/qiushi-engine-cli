@@ -13,7 +13,7 @@ mod reservations;
 mod settlements;
 pub(crate) use settlements::{Owner as BudgetOwner, Settlements};
 pub(crate) use reservations::{group_pressure as group_reservation_pressure, group_released as group_reservation_released,
-    admission_pressure, release_rejected, wait_decision, wait_error, operation_estimate, pressure as reservation_pressure, provisional as provisional_usage,
+    admission_pressure, admission_wait, release_rejected, wait_error, operation_estimate, pressure as reservation_pressure, provisional as provisional_usage,
     released as reservation_released, request_forecast, retain as retain_reservation,
     terminal as terminal_reservation, RequestForecast};
 
@@ -228,6 +228,35 @@ pub(crate) fn admission(db: &Transaction, run: &str) -> Result<Option<String>> {
         return Ok(Some("shared model token budget reached".into()));
     }
     Ok(None)
+}
+
+/// Recheck a saved Run wait against current usage. Older waits without a
+/// forecast can resume, and group waits still need a driver for peer releases.
+pub(crate) fn can_resume_after_restart(db: &Transaction, run: &RunSnapshot) -> Result<bool> {
+    let id = &run.spec.run_id;
+    let error = run.error.as_ref();
+    if error.is_some_and(|error| error.code == "budget_input_too_large") {
+        return Ok(false);
+    }
+    if run.spec.budget.max_turns.is_some_and(|limit| run.turn_count >= limit)
+        && !db.query_row(crate::store::queries::HAS_RETRYABLE_TURN, [id], |row| row.get::<_, bool>(0))?
+    {
+        return Ok(false);
+    }
+    if let Some(limit) = run.spec.budget.max_total_tokens {
+        let required = error
+            .filter(|error| error.code == "budget_headroom_reserved" && run.waiting_reason.as_deref() == Some("budget"))
+            .and_then(|error| error.details.get("token_budgets")?.as_array())
+            .and_then(|items| items.iter().find(|item| item["scope"] == "run"))
+            .and_then(|item| item["requested_tokens"].as_u64());
+        if required.is_some() && !admission_pressure(db, run, None, required, false)?.is_empty() {
+            return Ok(false);
+        }
+        if run_usage(db, id)?.known_total_tokens >= limit {
+            return Ok(false);
+        }
+    }
+    Ok(admission(db, id)?.is_none())
 }
 
 fn replay(db: &Connection, id: &str, request: &Value) -> Result<Option<BudgetGroupSnapshot>> {

@@ -253,13 +253,11 @@ pub(super) fn finish(
         "UPDATE model_attempts SET status=$2,finished_at=$3,response=$4,error=$5 WHERE attempt_id=$1"),
         params![attempt,if error.is_some() { "failed" } else { "completed" },now(),
             raw.map(serde_json::to_string).transpose()?,error.map(serde_json::to_string).transpose()?])?;
-    let reported = crate::budgets::recover_attempt_usage(&tx, attempt)?;
-    let released = if let Some(error) = error {
-        crate::budgets::release_rejected(&tx, attempt, error)?
-    } else { false };
-    let ready = if released || reported.is_some_and(|usage| usage.total_tokens.is_some()) {
-        crate::budgets::group_reservation_released(&tx, &request.budget_group_id, None)?
-    } else { Vec::new() };
+    crate::budgets::recover_attempt_usage(&tx, attempt)?;
+    if let Some(error) = error {
+        crate::budgets::release_rejected(&tx, attempt, error)?;
+    }
+    let ready = crate::budgets::group_reservation_released(&tx, &request.budget_group_id, None)?;
     crate::costs::record(&tx, attempt)?;
     let response =
         result(&tx, key, request)?.ok_or_else(|| HarnessError::NotFound(attempt.into()))?;

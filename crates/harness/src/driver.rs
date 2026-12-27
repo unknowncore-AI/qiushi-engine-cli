@@ -449,10 +449,8 @@ impl Harness {
                 if let Some(usage) = usage {
                     emit(transaction, snapshot, RunEventKind::UsageRecorded,
                         json!({"turn_id":turn,"attempt_id":attempt,"usage":usage,"source":"terminal_response"}))?;
-                    if usage.total_tokens.is_some() {
-                        ready.extend(budgets::reservation_released(transaction, snapshot)?);
-                    }
                 }
+                ready.extend(budgets::reservation_released(transaction, snapshot)?);
             }
             domain_control::enforce(transaction, snapshot)?;
             if matches!(snapshot.status, RunStatus::Ready | RunStatus::Running) {
@@ -677,9 +675,7 @@ impl Harness {
                 }
                 emit(transaction, snapshot, RunEventKind::UsageRecorded,
                     json!({"turn_id":turn_id,"attempt_id":attempt_id,"usage":reply.usage}))?;
-                let ready = if reply.usage.total_tokens.is_some() {
-                    budgets::reservation_released(transaction, snapshot)?
-                } else { Vec::new() };
+                let ready = budgets::reservation_released(transaction, snapshot)?;
                 Ok((progressed, ready))
             })?;
             self.inner.store.notify_states(&ready)?;
@@ -746,14 +742,9 @@ impl Harness {
             if let Some(usage) = reported {
                 emit(transaction, snapshot, RunEventKind::UsageRecorded,
                     json!({"turn_id":turn_id,"attempt_id":attempt_id,"usage":usage,"source":"terminal_response"}))?;
-                if usage.total_tokens.is_some() {
-                    return budgets::reservation_released(transaction, snapshot);
-                }
             }
-            if budgets::release_rejected(transaction, attempt_id, &info)? {
-                return budgets::reservation_released(transaction, snapshot);
-            }
-            Ok(Vec::new())
+            budgets::release_rejected(transaction, attempt_id, &info)?;
+            budgets::reservation_released(transaction, snapshot)
         }).and_then(|ready| self.inner.store.notify_states(&ready))
     }
 
@@ -763,14 +754,11 @@ impl Harness {
             transaction.execute(crate::store::queries::COMPLETE_ATTEMPT, params![attempt_id, now(), response])?;
             let usage = budgets::recover_attempt_usage(transaction, attempt_id)?;
             costs::record(transaction, attempt_id)?;
-            let mut ready = Vec::new();
             if let Some(usage) = usage {
                 emit(transaction, snapshot, RunEventKind::UsageRecorded,
                     json!({"turn_id":turn_id,"attempt_id":attempt_id,"usage":usage,"source":"terminal_response"}))?;
-                if usage.total_tokens.is_some() {
-                    ready = budgets::reservation_released(transaction, snapshot)?;
-                }
             }
+            let ready = budgets::reservation_released(transaction, snapshot)?;
             domain_control::enforce(transaction, snapshot)?;
             if matches!(snapshot.status, RunStatus::Ready | RunStatus::Running)
                 || (snapshot.status == RunStatus::Waiting && snapshot.waiting_reason.as_deref() == Some("host_shutdown"))
@@ -930,15 +918,7 @@ impl Harness {
                     snapshot.error=Some(ErrorInfo {code:reason.into(),message:if uncertain {"tool execution may have completed without a known result; it will not be replayed"} else {"model request was interrupted; continuation resumes the recorded request as a new physical attempt"}.into(),retryable:!uncertain,details:Default::default()});
                     emit(transaction,snapshot,RunEventKind::StatusChanged,json!({"status":snapshot.status,"waiting_reason":snapshot.waiting_reason,"error":snapshot.error}))?;
                 } else if snapshot.status==RunStatus::Waiting && matches!(snapshot.waiting_reason.as_deref(),Some("budget"|"budget_group")) {
-                    // Reconcile waits saved by older versions which treated
-                    // missing usage as a permanent budget veto. Real caps and
-                    // explicit pauses retain their existing meaning.
-                    let pending:bool=transaction.query_row(crate::store::queries::HAS_RETRYABLE_TURN,[&id],|row|row.get(0))?;
-                    let usage=budgets::run_usage(transaction,&id)?;
-                    let run_ready=(pending || snapshot.spec.budget.max_turns.is_none_or(|limit| snapshot.turn_count<limit))
-                        && snapshot.spec.budget.max_total_tokens.is_none_or(|limit|usage.known_total_tokens<limit);
-                    let input_blocked = snapshot.error.as_ref().is_some_and(|error| error.code == "budget_input_too_large");
-                    if run_ready && !input_blocked && budgets::admission(transaction,&id)?.is_none() {
+                    if budgets::can_resume_after_restart(transaction, snapshot)? {
                         snapshot.status=RunStatus::Ready;snapshot.waiting_reason=None;snapshot.error=None;
                         emit(transaction,snapshot,RunEventKind::StatusChanged,json!({"status":"ready","reason":"budget_usage_reconciled"}))?;
                     }

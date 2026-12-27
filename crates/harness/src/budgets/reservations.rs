@@ -223,16 +223,48 @@ pub(crate) fn wait_decision(
         details: [("token_budgets".into(), Value::Array(pressure))].into() })
 }
 
+pub(crate) fn admission_wait(
+    db: &Connection, snapshot: &RunSnapshot, forecast: &RequestForecast, pressure: Vec<Value>,
+) -> Result<(&'static str, ErrorInfo)> {
+    let (reason, mut error) = wait_decision(pressure, forecast.request_tokens, forecast.input_only);
+    let (Some(group), Some(session), Some(request), Some([budget])) = (
+        snapshot.spec.budget_group_id.as_deref(), snapshot.spec.domain.session_id.as_deref(),
+        forecast.request_tokens, error.details["token_budgets"].as_array().map(Vec::as_slice),
+    ) else { return Ok((reason, error)) };
+    let Some(held) = budget["other_closing_tokens"].as_u64() else { return Ok((reason, error)) };
+    if error.code != "budget_headroom_reserved" || held == 0 || budget["scope"] != "budget_group"
+        || budget["provisional_attempt_tokens"] != budget["retained_estimate_tokens"]
+        || budget["in_flight_attempts"] != 0
+        || budget["unknown_closing_reservations"] != 0
+        || !budget["remaining_tokens_upper_bound"].as_u64().is_some_and(|left| request > left)
+    {
+        return Ok((reason, error));
+    }
+    let owner: Option<String> = db.query_row(Sql::new("sole waiting holder of closing allowance",
+        "SELECT c.run_id FROM run_closing_reservations c JOIN run_budget_groups b USING(run_id) JOIN runs r USING(run_id)
+         WHERE b.group_id=?1 AND c.run_id!=?2 AND c.remaining_tokens=?3 AND json_extract(r.snapshot,'$.spec.domain.session_id')=?4
+           AND json_extract(r.snapshot,'$.status')='waiting' AND json_extract(r.snapshot,'$.waiting_reason')='external_tools'",
+        "SELECT c.run_id FROM run_closing_reservations c JOIN run_budget_groups b USING(run_id) JOIN runs r USING(run_id)
+         WHERE b.group_id=$1 AND c.run_id!=$2 AND c.remaining_tokens=$3 AND r.snapshot::jsonb#>>'{spec,domain,session_id}'=$4
+           AND r.snapshot::jsonb->>'status'='waiting' AND r.snapshot::jsonb->>'waiting_reason'='external_tools'"),
+        params![group, snapshot.spec.run_id, held, session], |row| row.get(0)).optional()?;
+    if let Some(owner) = owner {
+        error.details.insert("closing_reservation_run_id".into(), Value::String(owner));
+    }
+    Ok((reason, error))
+}
+
 // Refused before generation. Keep the unknown usage and original forecast
 // visible, but release its hold. A disconnect or an incomplete stream is ambiguous.
-pub(crate) fn release_rejected(db: &Transaction, attempt: &str, error: &ErrorInfo) -> Result<bool> {
+pub(crate) fn release_rejected(db: &Transaction, attempt: &str, error: &ErrorInfo) -> Result<()> {
     if error.details.get("generation_rejected") != Some(&Value::Bool(true)) {
-        return Ok(false);
+        return Ok(());
     }
-    Ok(db.execute(Sql::new("release rejected request",
+    db.execute(Sql::new("release rejected request",
         "UPDATE attempt_usage SET estimated_total_tokens=NULL WHERE attempt_id=?1 AND total_tokens IS NULL AND estimated_total_tokens IS NOT NULL",
         "UPDATE attempt_usage SET estimated_total_tokens=NULL WHERE attempt_id=$1 AND total_tokens IS NULL AND estimated_total_tokens IS NOT NULL"),
-        [attempt])? > 0)
+        [attempt])?;
+    Ok(())
 }
 
 pub(crate) fn pressure(db: &Connection, snapshot: &RunSnapshot, required: u64) -> Result<Vec<Value>> {
@@ -376,8 +408,11 @@ mod tests {
             Self { root, executor, harness }
         }
 
-        fn run(&self, id: &str) {
+        fn run(&self, id: &str) { self.run_in(id, None); }
+
+        fn run_in(&self, id: &str, session: Option<&str>) {
             self.harness.submit_run(RunSpec { run_id: id.into(),
+                domain: DomainRef { session_id: session.map(str::to_owned), ..Default::default() },
                 scope: Scope { user_id: "owner".into(), workspace_id: "workspace".into(), ..Default::default() },
                 budget_group_id: Some("group".into()),
                 workspace_root: self.executor.workspace().root().to_string_lossy().into(),
@@ -729,6 +764,8 @@ mod tests {
             connection_ref: reference.into(), tls_mode: TlsMode::VerifyFull,
             tls_ca_file: Some(pg.directory.path().join("server.crt")), connect_timeout_ms: 3000, operation_timeout_ms: 10000,
         }) };
+        assert_unreported_settlement(storage.domain("missing"));
+        assert_historical_usage(storage.domain("history"));
         let fixture = Fixture::with_storage(Some(10_000), storage);
         let retained = prepare_release_waiters(&fixture);
         assert_released_waiters(&fixture, &retained);
@@ -900,6 +937,90 @@ mod tests {
         assert!(fixture.admit("known-route", None, &RequestForecast::default()).is_some());
         let db = fixture.harness.inner.store.reader().unwrap();
         assert_eq!(other_closing(&db, "group", "").unwrap(), (1_500, 0));
+    }
+
+    #[test]
+    fn unreported_settlement_wakes_reserved_waiters_into_lasting_shortfall() {
+        assert_unreported_settlement(Default::default());
+    }
+
+    fn assert_unreported_settlement(storage: aros_storage::StoreConfig) {
+        let fixture = Fixture::with_storage(Some(1_000), storage);
+        for id in ["holder", "waiter", "error_holder", "error_waiter"] {
+            fixture.run(id);
+        }
+        let first_input = |tokens| RequestForecast {
+            request_tokens: Some(tokens),
+            input_only: true,
+            ..Default::default()
+        };
+        let (turn, attempt) = fixture.admit("holder", None, &first_input(700)).unwrap();
+        assert!(fixture.admit("waiter", None, &first_input(400)).is_none());
+        let parked = fixture.harness.get_run("waiter").unwrap();
+        assert_eq!(parked.status, RunStatus::Waiting);
+        assert_eq!(parked.waiting_reason.as_deref(), Some("budget_group"));
+        assert_eq!(parked.error.as_ref().unwrap().code, "budget_headroom_reserved");
+
+        fixture.settle("holder", &turn, &attempt, None);
+        let woken = fixture.harness.get_run("waiter").unwrap();
+        assert_eq!(woken.status, RunStatus::Ready);
+        assert!(!fixture.harness.should_stop("waiter").unwrap());
+        assert!(fixture.admit("waiter", None, &first_input(400)).is_none());
+        let reclassified = fixture.harness.get_run("waiter").unwrap();
+        assert_eq!(reclassified.waiting_reason.as_deref(), Some("budget_group"));
+        assert_eq!(reclassified.error.as_ref().unwrap().code, "budget_input_too_large");
+
+        fixture.harness.write_budget_group("group", BudgetGroupWrite {
+            command_id: "raise-for-error-case".into(),
+            scope: Scope { user_id: "owner".into(), workspace_id: "workspace".into(), ..Default::default() },
+            max_total_tokens: Some(1_700),
+            ..Default::default()
+        }).unwrap();
+        let (eturn, eattempt) = fixture.admit("error_holder", None, &first_input(700)).unwrap();
+        assert!(fixture.admit("error_waiter", None, &first_input(400)).is_none());
+        assert_eq!(
+            fixture.harness.get_run("error_waiter").unwrap().error.unwrap().code,
+            "budget_headroom_reserved"
+        );
+        fixture.harness.record_attempt_error(
+            "error_holder",
+            &eturn,
+            &eattempt,
+            &HarnessError::Provider("stream cut without usage".into()),
+            "failed",
+        ).unwrap();
+        assert_eq!(fixture.harness.get_run("error_waiter").unwrap().status, RunStatus::Ready);
+    }
+
+    #[test]
+    fn historical_unreported_attempt_does_not_hide_sole_closing_holder() {
+        assert_historical_usage(Default::default());
+    }
+
+    fn assert_historical_usage(storage: aros_storage::StoreConfig) {
+        let fixture = Fixture::with_storage(Some(2_000), storage);
+        for id in ["earlier", "parent", "child"] {
+            fixture.run_in(id, Some("session-1"));
+        }
+        let (turn, attempt) = fixture.admit("earlier", None, &forecast(200, 0, 0)).unwrap();
+        fixture.settle("earlier", &turn, &attempt, None);
+
+        let (pturn, pattempt) = fixture.admit("parent", None, &forecast(300, 900, 900)).unwrap();
+        fixture.settle("parent", &pturn, &pattempt, Some(300));
+        fixture.harness.inner.store.mutate_state("parent", |_, state| {
+            state.status = RunStatus::Waiting;
+            state.waiting_reason = Some("external_tools".into());
+            Ok(())
+        }).unwrap();
+
+        assert!(fixture.admit("child", None, &forecast(700, 0, 0)).is_none());
+        let child = fixture.harness.get_run("child").unwrap();
+        let error = child.error.unwrap();
+        assert_eq!(error.code, "budget_headroom_reserved");
+        assert_eq!(
+            error.details.get("closing_reservation_run_id").and_then(Value::as_str),
+            Some("parent")
+        );
     }
 
     #[cfg(unix)]
