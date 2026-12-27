@@ -34,47 +34,75 @@ def report_ttcs(service, task_id, branch_id, run_id, call_id, text):
     return row
 
 
+def _current_repeat(snapshot):
+    if snapshot["status"] not in {"ready", "running"}:
+        return
+    messages = snapshot.get("messages", ())
+    last = None
+    for end in range(len(messages) - 1, -1, -2):
+        reply = messages[end]
+        if reply["role"] != "tool":
+            return
+        extensions = reply.get("provider_extensions") or {}
+        usage = extensions.get("_aros_runtime_usage") or {}
+        facts = usage.get("facts", {})
+        tool = facts.get("tool") if facts.get("unchanged_calls") == 4 else None
+        if tool:
+            if any(m["message_id"] == reply["message_id"] for m in snapshot["spec"].get("messages", ())):
+                return
+            if last is None:
+                return tool
+        if not end or messages[end - 1]["role"] != "assistant":
+            return
+        calls = messages[end - 1].get("tool_calls", ())
+        if len(calls) != 1 or calls[0]["tool_call_id"] != reply.get("tool_call_id"):
+            return
+        call = calls[0]
+        content = reply.get("content", [])
+        if usage:
+            index = usage.get("content_index")
+            if type(index) is not int or not 0 <= index <= len(content):
+                return
+            content = content[:index]
+        current = (call["name"], encode(call["arguments"]), content, extensions.get("is_error") is True)
+        if last is not None and current != last:
+            return
+        if tool:
+            return tool if tool == call["name"] else None
+        last = current
+
+
 def report_repetition(app, service, snapshot, actor):
     """Forward a Harness observation to the Main that owns this delegation."""
-    if snapshot.get("status") in TERMINAL:
+    tool = _current_repeat(snapshot)
+    if not tool:
         return
     spec = snapshot["spec"]
     session, run = spec["domain"]["session_id"], spec["run_id"]
-    for message in reversed(snapshot.get("messages", ())):
-        if message["role"] != "tool":
-            continue
-        facts = (message.get("provider_extensions") or {}).get("_aros_runtime_usage", {}).get("facts", {})
-        if facts.get("unchanged_calls") != 4 or not facts.get("tool"):
-            continue
-        if any(m["message_id"] == message["message_id"] for m in spec.get("messages", ())):
-            continue
-        # Re-reading a snapshot, or repeating the same tool later in this Run,
-        # should not keep calling Main back for an identical observation.
-        version = REPETITION + encode([run, facts["tool"]])
-        if service.store.one("""SELECT r.id FROM research_support_work w
-                JOIN research_support_results r ON r.work_id=w.id
-                WHERE w.session_id=:session AND r.source_version=:v LIMIT 1""", {"session": session, "v": version}):
-            return
-        result = {"run_id": run, "terminal": False, "tool": facts["tool"], "unchanged_calls": facts["unchanged_calls"]}
-        if actor.startswith("TTCS/"):
-            from .ttcs.results import report_origin
-            kind = "ttcs"
-            task, result["branch_id"] = report_origin(app.db_target(kind), spec)
-        else:
-            from .database import transaction
-            kind = "knowledge"
-            with transaction(app.db_target(kind)) as db:
-                owner = db.execute("""SELECT t.task_id FROM knowledge_agent_tasks t
-                    JOIN knowledge_tasks n ON n.task_id=t.current_task_id
-                    WHERE n.run_id=:run AND t.session_id=:session""", {"run": run, "session": session}).fetchone()
-            if not owner:
-                return
-            task = owner["task_id"]
-        if service.store.one(f"""SELECT w.id FROM research_support_work w WHERE w.session_id=:session
-                AND w.kind=:kind AND w.task_id=:task AND {MAIN_WORK}""",
-                {"session": session, "kind": kind, "task": task}):
-            publish(service, kind, task, {"task_id": task, **result}, source_version=version)
+    version = REPETITION + encode([run, tool])
+    if service.store.one("""SELECT r.id FROM research_support_work w
+            JOIN research_support_results r ON r.work_id=w.id
+            WHERE w.session_id=:session AND r.source_version=:v LIMIT 1""", {"session": session, "v": version}):
         return
+    result = {"run_id": run, "terminal": False, "tool": tool, "unchanged_calls": 4}
+    if actor.startswith("TTCS/"):
+        from .ttcs.results import report_origin
+        kind = "ttcs"
+        task, result["branch_id"] = report_origin(app.db_target(kind), spec)
+    else:
+        from .database import transaction
+        kind = "knowledge"
+        with transaction(app.db_target(kind)) as db:
+            owner = db.execute("""SELECT t.task_id FROM knowledge_agent_tasks t
+                JOIN knowledge_tasks n ON n.task_id=t.current_task_id
+                WHERE n.run_id=:run AND t.session_id=:session""", {"run": run, "session": session}).fetchone()
+        if not owner:
+            return
+        task = owner["task_id"]
+    if service.store.one(f"""SELECT w.id FROM research_support_work w WHERE w.session_id=:session
+            AND w.kind=:kind AND w.task_id=:task AND {MAIN_WORK}""",
+            {"session": session, "kind": kind, "task": task}):
+        publish(service, kind, task, {"task_id": task, **result}, source_version=version)
 
 
 def wait_notice(service, spec, kind, task):
