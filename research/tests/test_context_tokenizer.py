@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from aros_research.context import measurement
 from aros_research.support_api import summary_counter
@@ -14,6 +14,26 @@ class ContextTokenizerTests(unittest.TestCase):
     def setUp(self):
         measurement._encoding.cache_clear()
         self.addCleanup(measurement._encoding.cache_clear)
+
+    def test_offline_history_estimate_does_not_relax_other_limits(self):
+        self.addCleanup(measurement._encoding.cache_clear)
+        measurement._encoding.cache_clear()
+        tokenizer = Mock()
+        tokenizer.get_encoding.side_effect = OSError("offline")
+        with patch.dict(sys.modules, tiktoken=tokenizer), self.assertWarnsRegex(RuntimeWarning, "vocabulary"):
+            prose = "Measure the rate at steady state. " * 100
+            values = {"messages": [{"content": [{"type": "text", "text": prose}]}]}
+            planned = measurement.measure(values, for_history=True)
+            raw = measurement.measure(values)
+            self.assertEqual(planned["measure"], "history_estimate")
+            self.assertLess(planned["tokens"], raw["tokens"])
+            self.assertEqual(planned["text_bytes"], raw["tokens"])
+            self.assertEqual(raw["measure"], "utf8_byte_estimate")
+            self.assertIsNone(summary_counter())
+            self.assertGreater(measurement.history_size("0.002, -8.75"), len("0.002, -8.75") // 2)
+            self.assertGreater(measurement.history_size("qAzBkCdP"), measurement.history_size("sentence"))
+            self.assertGreater(measurement.history_size("温度"), len("温度"))
+            self.assertLess(measurement.history_size("温度"), len("温度".encode()))
 
     def test_direct_installed_python_uses_its_vocabulary_and_preserves_cache_choices(self):
         key = sha1(b"https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken").hexdigest()

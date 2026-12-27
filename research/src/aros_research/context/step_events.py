@@ -12,7 +12,7 @@ from aros_research.human_identity import message_author
 from aros_research.loop_compat import start_fields
 from aros_research.spirit.observations import SCHEMA as OBSERVATIONS_SCHEMA, model_messages, project
 from .history_selection import history_step_is_complete
-from .measurement import measure, text_size
+from .measurement import history_size, measure
 from .meta_trace import output_object, result_source, result_text
 from .native_source import inherited_steps, reference, snapshots as native_snapshots
 
@@ -304,7 +304,7 @@ def select_events(session, messages, history, source, *, actor):
     model = session["model"]
     window = model.get("context_window")
     limit, reserve = input_limit(model, session.get("context_policy"))
-    measurement = measure({"messages": messages, "tools": session["tools"]})
+    measurement = measure({"messages": messages, "tools": session["tools"]}, for_history=True)
     base = measurement["tokens"]
     initial, closing = initial_input_limit(model, session.get("context_policy"), actor=actor)
     # Required goals, memory and handoff are already in the base. Select old
@@ -335,10 +335,10 @@ def select_events(session, messages, history, source, *, actor):
     reserved = intro + _json(footer) + "\n"
     # Include the transport's JSON string escaping and the extra message, not
     # just the unescaped reading text, when planning against native capacity.
-    wrapper = text_size(_json({"message_id": "context-step-events", "role": "user",
-                               "content": [{"type": "text", "text": ""}]})) + 1
+    wrapper = history_size(_json({"message_id": "context-step-events", "role": "user",
+                                  "content": [{"type": "text", "text": ""}]})) + 1
     def wire_size(text):
-        return text_size(_json(text)) - 2
+        return history_size(_json(text)) - 2
 
     def line(value):
         text = _json(value) + "\n"

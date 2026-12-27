@@ -3,6 +3,7 @@ from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import warnings
 
@@ -20,6 +21,15 @@ def _encoding():
         warnings.warn("Install the Research dependencies in this interpreter. Without tiktoken, "
                       "UTF-8 byte estimates can exclude recent history.", RuntimeWarning)
         return None
+    try:
+        return _load_vocabulary(tiktoken)
+    except OSError:
+        warnings.warn("The o200k vocabulary is unavailable. Check the tokenizer cache. "
+                      "History will use a rough estimate until restart.", RuntimeWarning)
+        return None
+
+
+def _load_vocabulary(tiktoken):
     prefix = Path(sys.prefix)
     cache = prefix.parent / "python" / "tokenizer-cache"
     if prefix.name != "venv" or not cache.is_dir() or not any(
@@ -41,7 +51,6 @@ def _encoding():
         else:
             os.environ["TIKTOKEN_CACHE_DIR"] = configured
 
-
 def text_size(text):
     encoding = _encoding()
     return len(encoding.encode_ordinary(text)) if encoding else len(text.encode("utf-8"))
@@ -51,7 +60,25 @@ def summary_counter():
     return text_size if _encoding() is not None else None
 
 
-def measure(value):
+def history_size(text):
+    """Estimate optional history only. Byte limits and summary counts stay independent."""
+    if _encoding() is not None:
+        return text_size(text)
+    # Estimate ordinary prose in runs. Count capitals and punctuation separately
+    # so mixed-case IDs and formulae do not receive the prose discount. Digits
+    # group in threes. Keep extra space for multibyte scripts.
+    size = len(text.encode("utf-8"))
+    for match in re.finditer(r"[a-z ]+|[0-9]+|[^\x00-\x7f]+", text):
+        width = match.end() - match.start()
+        first = text[match.start()]
+        size -= width
+        if first.isascii():
+            group = 3 if first.isdigit() else 4
+            size += (width + group - 1) // group
+    return size
+
+
+def measure(value, *, for_history=False):
     native = False
 
     def content_view(block):
@@ -68,7 +95,11 @@ def measure(value):
          "content": [content_view(block) for block in message.get("content", [])]}
         for message in value.get("messages", [])]}
     text = json.dumps(view, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return {"tokens": text_size(text), "measure": "estimated" if _encoding() else "utf8_byte_estimate",
+    if for_history and _encoding() is None:
+        tokens, method = history_size(text), "history_estimate"
+    else:
+        tokens, method = text_size(text), "estimated" if _encoding() else "utf8_byte_estimate"
+    return {"tokens": tokens, "measure": method,
             "text_bytes": len(text.encode("utf-8")), "native_tokens": None if native else 0}
 
 
