@@ -440,6 +440,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn unrelated_or_unlimited_settlements_do_not_requeue_the_model_slot() {
+        use crate::budgets::BudgetOwner;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for limit in [None, Some(1_000)] {
+            let fixture = Fixture::new(limit);
+            fixture.run("reader");
+            let h = &fixture.harness;
+            let _other = h.inner.settlements.begin(BudgetOwner::Group("other".into()));
+            let _own = limit.is_none().then(|| h.inner.settlements.begin(BudgetOwner::Group("group".into())));
+            let requests = AtomicUsize::new(0);
+            let ticket = tokio::time::timeout(std::time::Duration::from_secs(2),
+                h.acquire_model(BudgetOwner::Run("reader".into()), || {
+                    std::future::ready(Ok(requests.fetch_add(1, Ordering::SeqCst)))
+                })).await.unwrap().unwrap();
+            assert_eq!(ticket, 0);
+        }
+    }
+
     fn forecast(request: u64, remaining: u64, closing: u64) -> RequestForecast {
         RequestForecast { request_tokens: Some(request), estimated_input: None, input_only: false, remaining_closing_tokens: Some(remaining), closing_tokens: Some(closing),
             last_work_and_answer_tokens: Some(closing) }
