@@ -253,6 +253,39 @@ pub(super) fn progress(session: &Value) -> String {
     line
 }
 
+pub(super) fn step_limit(session: &Value) -> Option<(&'static str, &'static str)> {
+    // A token stop can occur part-way through the last allowed step. Only
+    // count the caps at a loop boundary, when every step is accounted for.
+    if session["status"] != "budget_exhausted" {
+        return None;
+    }
+    let budget = &session["budget"];
+    let steps = session["steps"].as_array()?;
+    if budget["steps_used"].as_u64()? != steps.len() as u64
+        || steps.iter().any(|step| !matches!(field(step, "status"), "committed" | "cancelled"))
+        || budget["max_total_tokens"].as_u64().is_some_and(|limit| {
+            budget["known_tokens_used"].as_u64().is_some_and(|used| used >= limit)
+        })
+    {
+        return None;
+    }
+    let id = session["current_loop"].as_str()?;
+    let current = session["loops"].as_array()?.iter().find(|item| item["id"] == id)?;
+    if current["status"] != "budget_exhausted" {
+        return None;
+    }
+    let session_full = budget["steps_remaining"].as_u64() == Some(0);
+    let loop_full = current["max_steps"].as_u64().is_some_and(|limit| {
+        steps.iter().filter(|step| step["loop_id"] == id).count() as u64 >= limit
+    });
+    match (session_full, loop_full) {
+        (true, true) => Some(("Session and current loop step limits reached", "--max-steps N --loop-max-steps M")),
+        (true, false) => Some(("Session step limit reached", "--max-steps N")),
+        (false, true) => Some(("Current loop step limit reached", "--loop-max-steps N")),
+        _ => None,
+    }
+}
+
 fn status_label(session: &Value) -> &str {
     let control = &session["control"];
     if field(control, "status") == "pending" {
@@ -422,7 +455,7 @@ fn status_label(session: &Value) -> &str {
         "waiting_for_model" => "Waiting for the model",
         "waiting_for_human" | "waiting_human" | "awaiting_decision" => "Waiting for your answer",
         "waiting_for_condition" => "Waiting to continue",
-        "budget_exhausted" => "Research budget reached",
+        "budget_exhausted" => step_limit(session).map_or("Research budget reached", |(label, _)| label),
         "completed" => "Research complete",
         "cancelled" => "Research stopped",
         "cancelling" => "Stopping research",
@@ -847,6 +880,28 @@ pub(super) fn sessions(sessions: &Value, start_hint: &str) -> String {
 mod status_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_token_top_up_does_not_replace_the_step_limits() {
+        let mut session = json!({
+            "status":"budget_exhausted", "current_loop":"b",
+            "budget":{"steps_remaining":0,"steps_used":2,"max_total_tokens":300,"known_tokens_used":17},
+            "loops":[{"id":"a","status":"completed"},{"id":"b","status":"budget_exhausted","max_steps":1}],
+            "steps":[{"loop_id":"a","status":"committed"},{"loop_id":"b","status":"committed"}]
+        });
+        assert_eq!(step_limit(&session).unwrap().1, "--max-steps N --loop-max-steps M");
+        session["budget"]["steps_remaining"] = json!(2);
+        assert_eq!(step_limit(&session).unwrap().1, "--loop-max-steps N");
+        session["loops"][1]["max_steps"] = json!(2);
+        assert!(step_limit(&session).is_none());
+        session["budget"]["steps_remaining"] = json!(0);
+        assert_eq!(step_limit(&session).unwrap().1, "--max-steps N");
+        session["steps"][1]["status"] = json!("continuation_ready");
+        assert!(step_limit(&session).is_none());
+        session["steps"][1]["status"] = json!("committed");
+        session["budget"]["known_tokens_used"] = json!(300);
+        assert!(step_limit(&session).is_none());
+    }
 
     #[test]
     fn reply_only_pages_keep_selected_values_separate_from_the_original_text() {

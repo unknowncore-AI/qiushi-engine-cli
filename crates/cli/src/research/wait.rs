@@ -468,7 +468,10 @@ pub(super) fn finish(
             "needs_attention" if closing_conflict(&session).is_some() => {
                 format!("To raise the total limit, use {command} session budget {id} --max-total-tokens N")
             }
-            "budget_exhausted" => format!("View limits with {command} session budget {id}"),
+            "budget_exhausted" => match display::step_limit(&session) {
+                Some((_, options)) => format!("To raise the step limits, set new totals with {command} session budget {id} {options}"),
+                None => format!("View limits with {command} session budget {id}"),
+            },
             "paused" => format!("Resume with {command} session control {id} resume"),
             "needs_input" => format!("Answer in {command} chat --session {id}"),
             _ => format!("Inspect with {command} session show {id}"),
