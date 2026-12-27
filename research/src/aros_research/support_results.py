@@ -6,13 +6,17 @@ from hashlib import sha256
 import json
 
 from .core.store import encode, identity, now
+from .database import transaction
+from .storage.sql import json_int, json_text
 from .support_parent import MAIN_WORK, MEMORY_ACTORS
 from .preparatory_work import includes, loop_filter
 
 TERMINAL = {"completed", "failed", "cancelled"}
 TTCS_REPORT = "ttcs-report:"
 REPETITION = "repeated-tool:"
-FINAL_RECEIPT = f"r.source_version NOT LIKE '{TTCS_REPORT}%' AND r.source_version NOT LIKE '{REPETITION}%'"
+NO_RESULT = "context-without-result"
+FINAL_RECEIPT = (f"r.source_version NOT LIKE '{TTCS_REPORT}%' AND r.source_version NOT LIKE '{REPETITION}%' "
+                 f"AND r.source_version <> '{NO_RESULT}'")
 
 
 def record_closing_wait(service, session_id, parent, revision, closing):
@@ -72,7 +76,7 @@ def report_ttcs(service, task_id, branch_id, run_id, call_id, text):
 
 
 def _current_repeat(snapshot):
-    if snapshot["status"] not in {"ready", "running"}:
+    if snapshot.get("status") not in {"ready", "running"}:
         return
     messages = snapshot.get("messages", ())
     last = None
@@ -127,6 +131,19 @@ def _repeat_reason(reply):
         return line if len(line) <= 200 else line[:199] + "…"
 
 
+def _delegation(app, spec, actor):
+    if actor.startswith("TTCS/"):
+        from .ttcs.results import report_origin
+        return "ttcs", *report_origin(app.db_target("ttcs"), spec)
+    with transaction(app.db_target("knowledge")) as db:
+        owner = db.execute("""SELECT t.task_id FROM knowledge_agent_tasks t
+            JOIN knowledge_tasks n ON n.task_id=t.current_task_id
+            WHERE n.run_id=:run AND t.session_id=:session""",
+            {"run": spec["run_id"], "session": spec["domain"]["session_id"]}).fetchone()
+    if owner:
+        return "knowledge", owner["task_id"], None
+
+
 def report_repetition(app, service, snapshot, actor):
     """Forward a Harness observation to the Main that owns this delegation."""
     tool = _current_repeat(snapshot)
@@ -146,24 +163,56 @@ def report_repetition(app, service, snapshot, actor):
     result = {"run_id": run, "terminal": False, "tool": tool, "unchanged_calls": 4}
     if reason:
         result["reason"] = reason
-    if actor.startswith("TTCS/"):
-        from .ttcs.results import report_origin
-        kind = "ttcs"
-        task, result["branch_id"] = report_origin(app.db_target(kind), spec)
-    else:
-        from .database import transaction
-        kind = "knowledge"
-        with transaction(app.db_target(kind)) as db:
-            owner = db.execute("""SELECT t.task_id FROM knowledge_agent_tasks t
-                JOIN knowledge_tasks n ON n.task_id=t.current_task_id
-                WHERE n.run_id=:run AND t.session_id=:session""", {"run": run, "session": session}).fetchone()
-        if not owner:
-            return
-        task = owner["task_id"]
+    owner = _delegation(app, spec, actor)
+    if not owner:
+        return
+    kind, task, branch = owner
+    if branch:
+        result["branch_id"] = branch
     if service.store.one(f"""SELECT w.id FROM research_support_work w WHERE w.session_id=:session
             AND w.kind=:kind AND w.task_id=:task AND {MAIN_WORK}""",
             {"session": session, "kind": kind, "task": task}):
         publish(service, kind, task, {"task_id": task, **result}, source_version=version)
+
+
+def report_resumption(app, service, request, spec):
+    if request["kind"] != "auxiliary" or spec["domain"].get("kind") != "research_task":
+        return
+    receipt = json.loads(request["job"]).get("receipt") if request["job"] else None
+    if not receipt or not receipt.get("turn_count"):
+        return
+    owner = _delegation(app, spec, request["actor"])
+    if not owner:
+        return
+    kind, task, branch = owner
+    session = request["session_id"]
+    if not service.store.one(f"""SELECT w.id FROM research_support_work w
+            WHERE w.kind=:kind AND w.task_id=:task AND w.session_id=:session AND {MAIN_WORK}
+              AND NOT EXISTS (SELECT 1 FROM research_support_results r WHERE r.work_id=w.id
+                              AND r.source_version NOT LIKE '{REPETITION}%')""",
+            {"kind": kind, "task": task, "session": session}):
+        return
+    with transaction(app.db_target(kind)) as db:
+        if kind == "ttcs":
+            runs = db.execute("SELECT run_id FROM auxiliary_runs WHERE owner=:owner", {"owner": "ttcs:" + task})
+        else:
+            run_id = json_text(db.dialect, "payload_json", "run_id")
+            runs = db.execute(f"""SELECT {run_id} FROM knowledge_task_events WHERE task_id=:task
+                AND kind IN ('prepared','continuation_requested')""", {"task": task})
+        ids = encode([row[0] for row in runs])
+    dialect = service.db.dialect
+    members = ("SELECT jsonb_array_elements_text(CAST(:ids AS jsonb))"
+               if dialect == "postgresql" else "SELECT value FROM json_each(:ids)")
+    turns = json_int(dialect, "job", "receipt", "turn_count")
+    windows = service.store.all(f"""SELECT DISTINCT run_id,{turns} AS turns FROM research_context_requests
+        WHERE session_id=:session AND state='resumed' AND run_id IN ({members}) AND {turns}>0 LIMIT 2""",
+        {"session": session, "ids": ids})
+    if len(windows) == 2:
+        result = {"task_id": task, "run_id": request["run_id"], "terminal": False,
+                  "notice": "Two context refreshes with new model turns completed without an interim result."}
+        if branch:
+            result["branch_id"] = branch
+        publish(service, kind, task, result, source_version=NO_RESULT)
 
 
 def wait_notice(service, spec, kind, task):
@@ -483,7 +532,7 @@ def _knowledge_contribution(value):
 def _tool_result_matches(kind, value, expected, directory, *, original=None, spec=None, service=None):
     if not isinstance(value, dict):
         return False
-    if expected.get("unchanged_calls") and expected.get("terminal") is False:
+    if expected.get("terminal") is False and (expected.get("unchanged_calls") or expected.get("notice")):
         return value.get("reason") == expected.get("reason") and all(
             value.get(key) == item for key, item in expected.items())
     if kind == "knowledge":
@@ -517,6 +566,8 @@ def _message(service, row, run_id, working_directory=None, *, catalog=True, spec
              "these operations already occurred and are not commands to repeat.\n")
     if row["source_version"].startswith(REPETITION):
         intro = "The same tool call returned the same result four times in a row during this delegation.\n"
+    elif row["source_version"] == NO_RESULT:
+        intro = "Delegated work is still in progress.\n"
     elif row.get("kind") == "ttcs" and result.get("terminal") and spec:
         from .ttcs.results import changes_since, has_run_reader
         if has_run_reader(spec):

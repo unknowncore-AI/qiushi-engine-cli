@@ -616,5 +616,8 @@ class ContextRecovery:
             self.service.db.execute("UPDATE research_context_requests SET state=:state,error=NULL,updated_at=:updated WHERE id=:id",
                 {"state": "held" if held else "resumed", "updated": now(), "id": row["id"]})
             self._changed(previous, "held" if held else "resumed", None)
+            if not held and previous["state"] == "resume_pending" and previous["actor"] in ACTORS:
+                from .support_results import report_resumption
+                report_resumption(self.app, self.service, previous, actual["spec"])
         if held:
             self._apply_latest_control(row, row["run_id"], parent=True)

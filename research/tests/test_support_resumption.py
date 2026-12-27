@@ -1,0 +1,107 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+
+from aros_research import support_results
+from aros_research.context_recovery import ContextRecovery
+from aros_research.core.dispatch import register_related_run
+from aros_research.core.service import ResearchService
+from aros_research.database import connect, transaction
+from aros_research.knowledge import KnowledgeService
+from aros_research.knowledge.request_tool import contribution
+from aros_research.tools import tool_result
+from aros_research.ttcs import TTCSService
+
+
+class ResumptionTests(TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.app = SimpleNamespace(db_target=lambda kind: root / (kind + ".sqlite"))
+        self.ttcs = TTCSService(self.app.db_target("ttcs"), None)
+        self.scope = {"user_id": "u", "workspace_id": "lab"}
+        self.reopen()
+        self.sid = self.service.create_session("Check calibration", scope=self.scope, workspace_root=str(root),
+            model={"model": "fixture"}, sync_instruction_files=False)["id"]
+
+    def reopen(self):
+        db = connect(self.app.db_target("research"))
+        self.addCleanup(db.close)
+        self.service = ResearchService(db, None)
+
+    def branch(self, task, name):
+        owner = "ttcs:" + task
+        spec = {"run_id": task + "/" + name, "scope": self.scope, "model": {"model": "fixture"},
+                "domain": {"kind": "research_task", "session_id": self.sid, "id": owner + ":" + name}}
+        with transaction(self.ttcs.path, write=True, owner=("ttcs", task)) as db:
+            self.ttcs.runs.attach(db, owner, name, spec)
+        register_related_run(self.service, spec, "TTCS/Reviewer")
+        support_results.register(self.service, "ttcs", task, session_id=self.sid)
+        return spec
+
+    def resume(self, spec, revision, turns):
+        recovery = ContextRecovery(self.app, self.service)
+        run = spec["run_id"]
+        request = f"{run}/{revision}"
+        with self.service.store.transaction(self.sid):
+            self.service.db.execute("""INSERT INTO research_context_requests
+                (id,session_id,run_id,submission,control_epoch,state,job,created_at,updated_at)
+                VALUES(:request,:session,:run,'{}',0,'resume_pending',:job,'now','now')""",
+                dict(request=request, session=self.sid, run=run,
+                     job=json.dumps({"receipt": {"turn_count": turns, "context_version": revision}})))
+        recovery._finish_resume(recovery._row(request), {"spec": spec, "revision": revision, "status": "ready"})
+
+    def test_distinct_work_across_branches_notifies_once_without_completing(self):
+        a = self.branch("review", "baseline")
+        b = self.branch("review", "adjusted")
+        separate = self.branch("review:other", "adjusted")
+        self.resume(a, 1, 4)
+        self.resume(a, 2, 4)
+        self.resume(separate, 1, 4)
+        self.resume(b, 1, 0)
+        self.assertEqual(support_results.list_results(self.service, self.sid)["items"], [])
+        self.reopen()
+        self.resume(b, 2, 4)
+        self.resume(a, 3, 8)
+        notice = support_results.wait_notice(self.service, a, "ttcs", "review")
+        self.assertIsNotNone(notice)
+        self.assertEqual(notice["run_id"], b["run_id"])
+        self.assertEqual(notice["branch_id"], "adjusted")
+        self.assertFalse(notice["terminal"])
+        self.assertIn("without an interim result", notice["notice"])
+        support_results.report_ttcs(self.service, "review:other", "adjusted", separate["run_id"], "posted", "6.3 V")
+        self.resume(separate, 2, 8)
+        self.assertEqual(len(support_results.list_results(self.service, self.sid)["items"]), 2)
+        self.assertEqual([w["state"] for w in support_results.outstanding(self.service, self.sid, None)],
+                         ["working", "working"])
+
+    def test_knowledge_wait_acknowledges_both_notices_with_reader_links(self):
+        service = KnowledgeService(None, state_path=self.app.db_target("knowledge"))
+        self.addCleanup(service.close)
+        spec = {"run_id": "source", "scope": self.scope, "model": {"model": "fixture"}, "messages": [],
+                "domain": {"kind": "research_task", "session_id": self.sid, "id": "source"}}
+        service.tasks().prepare("calibration", spec, operation_id="prepare", own_workspace=False)
+        register_related_run(self.service, spec, "Knowledge")
+        support_results.register(self.service, "knowledge", "calibration", session_id=self.sid)
+        facts = {"tool": "read", "unchanged_calls": 4}
+        tool = {"role": "tool", "message_id": "fourth", "provider_extensions": {"_aros_runtime_usage": {"facts": facts}}}
+        snapshot = {"spec": spec, "messages": [tool]}
+        support_results.report_repetition(self.app, self.service, snapshot, "Knowledge")
+        self.assertEqual(support_results.list_results(self.service, self.sid)["items"], [])
+        support_results.report_repetition(self.app, self.service, {**snapshot, "status": "running"}, "Knowledge")
+        self.resume(spec, 1, 3)
+        self.resume(spec, 2, 6)
+        main = {"run_id": "reader", "domain": {"session_id": self.sid}}
+        for field in ("unchanged_calls", "notice"):
+            item = support_results.wait_notice(self.service, main, "knowledge", "calibration")
+            self.assertIn(field, item)
+            reply = contribution(tool_result({"tool_call_id": field}, item), main)
+            self.assertIn("read", json.loads(reply["content"][0]["text"]))
+            seen = support_results.observe(self.service, {"spec": main, "messages": [
+                {"role": "tool", "message_id": field, **reply},
+                {"role": "assistant", "message_id": "ack", "content": []}]})
+            self.assertEqual(len(seen), 1)
+        self.resume(spec, 3, 9)
+        self.assertIsNone(support_results.wait_notice(self.service, main, "knowledge", "calibration"))
+        self.assertFalse(support_results.ready(self.service, self.sid, None))
