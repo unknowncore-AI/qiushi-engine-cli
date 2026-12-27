@@ -116,11 +116,6 @@ fn preserves_head(
     if need.gpu_count > 0 && !candidate.gpus.is_empty() {
         return false;
     }
-    let reserve = Need {
-        gpu_count: 0,
-        gpu_memory_bytes: None,
-        ..need.clone()
-    };
     let mut after = active.to_vec();
     after.push(candidate);
     if after.len() < settings.capacity.max_processes as usize
@@ -128,7 +123,9 @@ fn preserves_head(
     {
         return true;
     }
-    allocate(settings, &reserve, &after, user_id).is_some()
+    // A different account can consume common capacity but cannot delay
+    // the release of the head account's own allowance.
+    fits_capacity(settings, need, &after, (candidate.user_id == user_id).then_some(user_id))
 }
 
 fn share(settings: &Settings, bindings: &[&ExecutionResourceBinding]) -> f64 {
@@ -171,29 +168,39 @@ pub(super) fn cpu_memory_usage(settings: &Settings, active: &[&ExecutionResource
     (cpu, memory)
 }
 
+fn fits_capacity(
+    settings: &Settings,
+    need: &Need,
+    active: &[&ExecutionResourceBinding],
+    user_id: Option<&str>,
+) -> bool {
+    let capacity = &settings.capacity;
+    let (used_cpu, used_memory) = cpu_memory_usage(settings, active);
+    if active.len() >= capacity.max_processes as usize
+        || need.cpu_millis > capacity.cpu_millis.saturating_sub(used_cpu)
+        || need.memory_bytes > capacity.memory_bytes.saturating_sub(used_memory)
+    {
+        return false;
+    }
+    if let (Some(user), Some(id)) = (&settings.user_environment, user_id) {
+        let own: Vec<_> = active.iter().copied().filter(|binding| binding.user_id == id).collect();
+        let (own_cpu, own_memory) = cpu_memory_usage(settings, &own);
+        return need.cpu_millis <= user.cpu_millis.saturating_sub(own_cpu)
+            && need.memory_bytes <= user.memory_bytes.saturating_sub(own_memory);
+    }
+    true
+}
+
 pub(super) fn allocate(
     settings: &Settings,
     need: &Need,
     active: &[&ExecutionResourceBinding],
     user_id: &str,
 ) -> Option<ExecutionResourceBinding> {
-    let capacity = &settings.capacity;
-    let (used_cpu, used_memory) = cpu_memory_usage(settings, active);
-    if let Some(user) = &settings.user_environment {
-        let own: Vec<_> = active.iter().copied().filter(|binding| binding.user_id == user_id).collect();
-        let (own_cpu, own_memory) = cpu_memory_usage(settings, &own);
-        if need.cpu_millis > user.cpu_millis.saturating_sub(own_cpu)
-            || need.memory_bytes > user.memory_bytes.saturating_sub(own_memory)
-        {
-            return None;
-        }
-    }
-    if active.len() >= capacity.max_processes as usize
-        || need.cpu_millis > capacity.cpu_millis.saturating_sub(used_cpu)
-        || need.memory_bytes > capacity.memory_bytes.saturating_sub(used_memory)
-    {
+    if !fits_capacity(settings, need, active, Some(user_id)) {
         return None;
     }
+    let capacity = &settings.capacity;
     let mut devices = Vec::new();
     for gpu in &capacity.gpus {
         let allocations: Vec<_> = active
@@ -296,6 +303,32 @@ mod tests {
             allocation: None,
             uncertain: false,
         }
+    }
+
+    #[test]
+    fn an_account_at_its_limit_only_holds_the_needed_pool_capacity() {
+        let mut pool = settings();
+        let mut running = request("full", "alpha", 1);
+        running.allocation = allocate(&pool, &running.need, &[], "alpha");
+        let mut head = request("waiting", "alpha", 2);
+        head.need.cpu_millis = 1000;
+        head.need.memory_bytes = 1 << 30;
+        let mut other = request("free", "beta", 3);
+        other.need = head.need.clone();
+        let rows = [running, head, other];
+        let next = |pool: &Settings| {
+            choose(pool, &rows, &HashMap::new(), 100_000).map(|(id, _)| id)
+        };
+        assert_eq!(next(&pool).as_deref(), Some("free"));
+        pool.capacity.max_processes = 2;
+        assert!(next(&pool).is_none());
+        pool.capacity.max_processes = 3;
+        pool.capacity.cpu_millis = 5999;
+        assert!(next(&pool).is_none());
+        pool.capacity.cpu_millis = 6000;
+        pool.capacity.memory_bytes = (18 << 30) - 1;
+        assert!(next(&pool).is_none());
+        assert_eq!(choose(&pool, &rows[1..], &HashMap::new(), 100_000).unwrap().0, "waiting");
     }
 
     fn full_pool(settings: &Settings) -> Vec<Record> {
