@@ -113,6 +113,7 @@ fn referenced(message: &Value, step: &Value) -> bool {
 struct Answer {
     text: Option<String>,
     outputs: Value,
+    last_communication: Option<Value>,
 }
 
 fn has_outputs(message: &Value) -> bool {
@@ -133,13 +134,14 @@ fn message_answer(message: &Value) -> Option<Answer> {
     (text.is_some() || has_outputs(message)).then(|| Answer {
         text,
         outputs: message["outputs"].clone(),
+        last_communication: None,
     })
 }
 
 fn attached_publication(message: &Value, step: &Value) -> bool {
     message["step_id"] == step["id"]
         && message["kind"] == "communication"
-        && message["actor"] == "SessionSpirit"
+        && (message["actor"] == "SessionSpirit" || publication(message, step))
         && has_outputs(message)
 }
 
@@ -151,6 +153,9 @@ fn closing_message(messages: &Value, step: &Value) -> Option<Answer> {
         .rev()
         .filter(|m| {
             if attached_publication(m, step) {
+                if m["actor"] != "SessionSpirit" && !core_source(m, step) {
+                    return false;
+                }
                 return step["trace"]["runs"].as_array().is_some_and(|runs| {
                     runs.iter().any(|run| {
                         run["kind"] == "spirit"
@@ -184,12 +189,19 @@ fn answer(api: &ResearchApi, session: &Value, step: &Value) -> Result<Answer> {
     };
     let session_id = field(session, "id");
     let route = &["sessions", session_id, "messages"];
-    let read_record = || {
-        api.request(
+    let read_record = || -> Result<Value> {
+        let record = api.request(
             &["sessions", session_id, "steps", id],
             &[("view", "record".into())],
             None,
-        )
+        )?;
+        if record["id"] != id
+            || record["session_id"] != session_id
+            || record["run_id"] != step["run_id"]
+        {
+            return Err("The closing Step changed while reading its publication.".into());
+        }
+        Ok(record)
     };
     let mut before = session["conversation_before"].as_u64();
     let mut more = session["conversation_has_more"]
@@ -249,6 +261,7 @@ fn answer(api: &ResearchApi, session: &Value, step: &Value) -> Result<Answer> {
         return Ok(Answer {
             text: None,
             outputs: step["outputs"].clone(),
+            last_communication: step["trace"].get("last_communication").cloned(),
         });
     }
     let Some(run) = step["run_id"].as_str() else {
@@ -356,6 +369,9 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         "results_directory": display::results_directory(session),
         "pending_decisions": decisions, "open_inquiries": inquiries, "answer": answer.text, "outputs": answer.outputs
     });
+    if let Some(note) = answer.last_communication {
+        data["last_communication"] = note;
+    }
     if result == "budget_exhausted" {
         if let Some(error) = budget_shortfall(session) {
             data["error"] = json!({"code":error["code"],"message":error["message"]});
@@ -480,7 +496,14 @@ pub(super) fn finish(
         if result == "completed" {
             let data = summary(api, &session).map_err(resume)?;
             let text = data["answer"].as_str().ok_or_else(|| {
-                format!("No closing text was recorded. Inspect {command} session history {id}.")
+                if has_outputs(&data) {
+                    format!(
+                        "No closing text was recorded. Inspect the published outputs with {command} session wait {id} --json \
+                         or read the conversation with {command} session history {id}."
+                    )
+                } else {
+                    format!("No closing text was recorded. Inspect {command} session history {id}.")
+                }
             })?;
             writeln!(io::stdout().lock(), "{}", display::plain(text))?;
         }
@@ -800,6 +823,12 @@ mod tests {
         let reused = closing_message(&items, &step).unwrap();
         assert_eq!(reused.text.as_deref(), Some("Published comparison"));
         assert_eq!(reused.outputs, files.outputs);
+        items[0]["actor"] = json!("Agent1");
+        items[0]["source_run_id"] = json!("core");
+        assert_eq!(closing_message(&items, &step), Some(reused));
+        items[0]["source_run_id"] = json!("side");
+        assert_eq!(closing_message(&items, &step), None);
+        items[0]["source_run_id"] = json!("core");
         items[0]["outputs"]["source_run_id"] = json!("side");
         assert_eq!(closing_message(&items, &step), None);
     }

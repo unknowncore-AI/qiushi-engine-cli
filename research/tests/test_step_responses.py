@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -6,11 +7,11 @@ from aros_research import outputs
 from aros_research.core.dispatch import admit_step, prepare_run
 from aros_research.core.service import ResearchService
 from aros_research.database import connect
-from aros_research.views import conversation
+from aros_research.views import conversation, step_view
 
 
 class StepResponseTests(unittest.TestCase):
-    def test_selected_responses_keep_their_own_outputs_and_cursor(self):
+    def setUp(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         db = connect(Path(root.name) / "research.sqlite")
@@ -22,6 +23,38 @@ class StepResponseTests(unittest.TestCase):
         service.start_loop(sid, include_snapshot=False)
         run = admit_step(service, sid, execution_allowed=True)
         step = service.store.require("research_runs", run)["step_id"]
+
+        self.service, self.sid, self.run, self.step = service, sid, run, step
+
+    def test_files_and_an_uncited_update_are_distinct_until_a_handoff_attaches_them(self):
+        service, sid, run, step = self.service, self.sid, self.run, self.step
+        files = {"source_run_id": run, "artifacts": [{"path": "curve.csv"}], "files": []}
+        with service.store.transaction(sid):
+            review = prepare_run(service, service.context_state(sid), actor="SessionSpirit", kind="spirit",
+                                 messages=[], step=service.store.require("research_steps", step), step_handoff=True)
+            service.db.execute("""UPDATE research_steps SET status='committed',meta_trace=:record,trace_record=:trace
+                WHERE id=:step""", {"step": step, "record": json.dumps({"artifacts": files["artifacts"]}),
+                                     "trace": json.dumps({"outputs": files})})
+
+            def send(text, source=run, recipient=None):
+                return service.store.message(sid, "Agent1", [{"type": "text", "text": text}], step_id=step,
+                                             recipient=recipient, source_run_id=source, source_tool_call_id="send")
+            send("Starting")
+            chosen = send("Fit β")
+            send("Discussion", source="parallel")
+            send("Private", recipient="Agent2")
+
+        note = step_view(service, sid, step, view="record")["trace"]["last_communication"]
+        self.assertEqual((note["id"], note["text"], note["source_run_id"]), (chosen, "Fit β", run))
+        self.assertEqual(conversation(service, sid, response_step_id=step)["items"], [])
+        with service.store.transaction(sid):
+            outputs.associate(service, chosen, {**files, "source_run_id": review["id"]})
+        reply, = conversation(service, sid, response_step_id=step)["items"]
+        self.assertEqual((reply["id"], reply["actor"], reply["source_run_id"]), (chosen, "Agent1", run))
+        self.assertEqual(reply["outputs"]["source_run_id"], review["id"])
+
+    def test_selected_responses_keep_their_own_outputs_and_cursor(self):
+        service, sid, run, step = self.service, self.sid, self.run, self.step
 
         def post(text, source, kind="response"):
             return service.store.message(sid, "Agent1", [{"type": "text", "text": text}],

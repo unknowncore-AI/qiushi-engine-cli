@@ -69,13 +69,19 @@ def conversation(service, session_id, *, before=None, after=None, limit=80, mess
     params = {"session": session_id, "limit": limit + 1}
     condition = "m.session_id=:session"
     if response_step_id is not None:
-        condition += """ AND m.step_id=:response_step
-            AND (m.kind='response' OR (m.actor='SessionSpirit' AND m.kind='communication' AND EXISTS (
-                SELECT 1 FROM research_commands o WHERE o.id=:output_prefix || m.id AND o.operation=:operation)))
-            AND m.actor IN (s.role,'SessionSpirit')
-            AND (m.source_run_id IS NULL OR m.source_run_id=s.run_id OR EXISTS (
-                SELECT 1 FROM research_runs r WHERE r.id=m.source_run_id
-                AND r.session_id=m.session_id AND r.step_id=m.step_id AND r.kind='spirit' AND r.actor=m.actor))"""
+        # An attached handoff keeps the original author's message and records
+        # the publishing Spirit Run on the output association.
+        publisher = json_text(service.db.dialect, "o.request", "source_run_id")
+        condition += f""" AND m.step_id=:response_step AND m.actor IN (s.role,'SessionSpirit')
+            AND ((m.kind='response' AND (m.source_run_id IS NULL
+                OR (m.actor=s.role AND m.source_run_id=s.run_id)
+                OR (m.actor='SessionSpirit' AND EXISTS (
+                    SELECT 1 FROM research_runs r WHERE r.id=m.source_run_id AND r.kind='spirit'
+                    AND r.session_id=m.session_id AND r.step_id=m.step_id AND r.actor=m.actor))))
+              OR (m.kind='communication' AND EXISTS (
+                SELECT 1 FROM research_commands o JOIN research_runs r ON r.id={publisher}
+                WHERE o.id=:output_prefix || m.id AND o.operation=:operation
+                AND r.session_id=m.session_id AND r.step_id=m.step_id AND r.kind='spirit')))"""
         params.update(response_step=response_step_id, output_prefix=outputs.PREFIX, operation=outputs.OPERATION)
     if query:
         readable = _conversation_text(service.db.dialect)
@@ -221,4 +227,21 @@ def step_view(service, session_id, step_id, *, view="full"):
     related = step_runs(service, session_id, step_id)
     from .run_statistics import step_counts
     step_counts([result], related)
-    return {**result, "trace": {"runs": related}}
+    trace = {"runs": related}
+    record = result.get("meta_trace") or {}
+    delivery = result.get("outputs") or {}
+    if (result["status"] == "committed" and result["run_id"] and delivery.get("artifacts")
+            and delivery.get("source_run_id") == result["run_id"]
+            and not record.get("message") and not record.get("published_message_id")):
+        # An unreferenced update provides context for a files-only Step.
+        # It is never evidence of a closing answer.
+        note = service.store.one(f"""SELECT m.id,m.seq,m.actor,m.step_id,m.source_run_id,
+                {_conversation_text(service.db.dialect)} AS text
+            FROM research_messages m WHERE m.session_id=:session AND m.step_id=:step
+            AND m.actor=:actor AND m.source_run_id=:run AND m.kind='communication'
+            AND m.recipient IS NULL AND m.source_tool_call_id IS NOT NULL
+            ORDER BY m.seq DESC LIMIT 1""",
+            {"session": session_id, "step": step_id, "actor": result["role"], "run": result["run_id"]})
+        if note and note["text"]:
+            trace["last_communication"] = note
+    return {**result, "trace": trace}
