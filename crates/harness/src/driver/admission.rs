@@ -102,7 +102,13 @@ impl Harness {
             } else { transaction.execute(crate::store::queries::REQUEST_TURN,[&turn_id])?; }
             crate::store::messages::upsert(transaction, id, prepared)?;
             let attempt_id=Uuid::new_v4().to_string();
-            transaction.execute(crate::store::queries::INSERT_ATTEMPT,params![attempt_id,turn_id,now(),request_body])?;
+            // The first PostgreSQL attempt can read the body just inserted in this
+            // transaction. On retry, the selected provider may require another body.
+            if !exists && transaction.is_postgres() {
+                transaction.execute(crate::store::queries::INSERT_ATTEMPT_FROM_TURN, params![attempt_id, turn_id, now()])?;
+            } else {
+                transaction.execute(crate::store::queries::INSERT_ATTEMPT, params![attempt_id, turn_id, now(), request_body])?;
+            }
             transaction.execute(crate::store::queries::INSERT_ATTEMPT_MODEL,params![attempt_id,serde_json::to_string(model)?])?;
             snapshot.waiting_reason = None;
             transaction.execute(crate::store::queries::INSERT_ATTEMPT_USAGE,params![attempt_id,id])?;
@@ -114,6 +120,10 @@ impl Harness {
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "../../../storage/tests/support/postgres.rs"]
+mod postgres;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,12 +133,39 @@ mod tests {
 
     #[test]
     fn late_human_input_and_model_changes_reprepare_before_creating_an_attempt() {
+        check_admission(Default::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "isolated PostgreSQL fixture; set AROS_TEST_PG_BIN and AROS_TEST_PG_SHARE"]
+    fn postgres_records_the_actual_model_request_on_each_attempt() {
+        use aros_storage::{BackendConfig, PostgresConfig, StoreConfig, TlsMode};
+        let pg = postgres::Pg::launch();
+        let reference = "AROS_TEST_ADMISSION_STORE";
+        std::env::set_var(reference, format!("host=localhost port={} user=aros_fixture dbname=postgres", pg.port));
+        let config = PostgresConfig {
+            connection_ref: reference.into(),
+            tls_mode: TlsMode::VerifyFull,
+            tls_ca_file: Some(pg.directory.path().join("server.crt")),
+            connect_timeout_ms: 3000,
+            operation_timeout_ms: 10000,
+        };
+        check_admission(StoreConfig {
+            namespace: "attempts".into(),
+            backend: BackendConfig::Postgres(config),
+        });
+    }
+
+    fn check_admission(storage: aros_storage::StoreConfig) {
         let root = tempfile::tempdir().unwrap();
         let executor = Arc::new(
             LocalExecutor::open(root.path().join("workspace"), root.path().join("execution"))
                 .unwrap(),
         );
-        let harness = Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap();
+        let harness = Harness::open_with_storage(
+            root.path().join("harness.sqlite"), executor.clone(), Default::default(), storage,
+        ).unwrap();
         harness
             .submit_run(RunSpec {
                 run_id: "admission".into(),
@@ -248,17 +285,18 @@ mod tests {
         let (pending, request) = harness.pending_turn("admission").unwrap().unwrap();
         assert_eq!(pending, turn);
         assert!(!request.to_string().contains("For the next turn"));
-        let (retried, _) = harness
-            .begin_attempt(
-                "admission",
-                retry.revision,
-                Some(pending),
-                &request,
-                &retry.spec.model,
-            )
+        assert_eq!(request, body);
+        let mut route = retry.spec.model.clone();
+        route.model = "fallback".into();
+        let mut rerouted = request;
+        rerouted["model"] = json!(route.model);
+        let (retried, retry_id) = harness
+            .begin_attempt("admission", retry.revision, Some(pending), &rerouted, &route)
             .unwrap()
             .unwrap();
         assert_eq!(retried, turn);
+        assert_eq!(harness.read_model_attempt("admission", &attempt).unwrap().request, body);
+        assert_eq!(harness.read_model_attempt("admission", &retry_id).unwrap().request, rerouted);
         assert_eq!(harness.get_run("admission").unwrap().turn_count, 1);
     }
 

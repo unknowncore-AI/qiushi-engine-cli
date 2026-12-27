@@ -650,6 +650,14 @@ pub const REQUEST_TURN: Sql<'static> = Sql::new(
     r#"UPDATE turns SET status='requesting' WHERE turn_id=$1"#,
 );
 
+pub const INSERT_ATTEMPT_FROM_TURN: Sql<'static> = Sql::new(
+    "insert_attempt_from_turn",
+    r#"INSERT INTO model_attempts(attempt_id,turn_id,status,started_at,request)
+       SELECT ?1,turn_id,'requesting',?3,request FROM turns WHERE turn_id=?2"#,
+    r#"INSERT INTO model_attempts(attempt_id,turn_id,status,started_at,request)
+       SELECT $1,turn_id,'requesting',$3,request FROM turns WHERE turn_id=$2"#,
+);
+
 pub const INSERT_ATTEMPT: Sql<'static> = Sql::new(
     "insert_attempt",
     r#"INSERT INTO model_attempts(attempt_id,turn_id,status,started_at,request) VALUES (?1,?2,'requesting',?3,?4)"#,
