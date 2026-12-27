@@ -15,6 +15,7 @@ from aros_research.core.dispatch import dispatch, register_related_run
 from aros_research.core.service import decoded
 from aros_research.core.store import encode, identity, now
 from aros_research.human_identity import attributed
+from aros_research.outputs import capture_matches
 from aros_research.storage.sql import json_bool
 from aros_research.support_parent import SPIRIT_MEMORY_ACTORS
 from aros_research.ttcs import Conflict, NotReady
@@ -159,6 +160,9 @@ class SpiritMemory:
             row["record"] = {key: step[key] for key in ("id", "ordinal", "loop_id", "role", "phase", "run_id", "meta_trace", "artifacts")}
             row["record"]["checkpoint"] = {key: step["checkpoint"].get(key) for key in
                 ("goal_revision", "workspace_snapshot", "completed_run_snapshot", "environment_snapshots", "spirit_memory")}
+            command = (step["checkpoint"].get("workspace_capture") or {}).get("command_id")
+            if not capture_matches(command, step["run_id"]):
+                row["record"]["checkpoint"]["workspace_snapshot"] = None
         elif kind == "goal_revised":
             row["record"] = service.store.one("SELECT * FROM research_goals WHERE session_id=:session AND revision=:revision",
                                               {"session": row["session_id"], "revision": data["revision"]})

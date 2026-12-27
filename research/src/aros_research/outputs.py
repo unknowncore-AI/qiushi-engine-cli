@@ -17,10 +17,15 @@ def capture_matches(command, run_id):
             or command == "step-files:" + run_id)
 
 
+def visible_snapshot(snapshot, command, run_id):
+    if not snapshot or capture_matches(command, run_id):
+        return snapshot
+    return {"relative_path": snapshot.get("relative_path")}
+
+
 def visible_files(result, command, run_id):
     if not result or capture_matches(command, run_id):
         return result
-    # Keep the authored citation. Never turn a mismatched archive into a live file.
     return {**result, "files": [f for f in result.get("files", []) if f.get("mode") != "snapshot"]}
 
 

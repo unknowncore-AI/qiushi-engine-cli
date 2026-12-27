@@ -1,5 +1,6 @@
 """Read the latest available Step accounts in one database snapshot."""
 from .core.store import now
+from .outputs import capture_matches
 from .session_metadata import LIST_JOIN, TITLE_SQL
 from .step_explanations import _language
 from .storage.sql import json_text
@@ -26,7 +27,8 @@ def read(service, session_id, *, language="auto"):
         FROM research_step_explanation_jobs j JOIN sources s ON s.version=j.source_version
         WHERE j.session_id=:session AND j.state='available'
     ) SELECT {TITLE_SQL} AS title,g.goal,s.original_goal,owners.*,
-        accounts.language,body.text,accounts.source_version,{snapshot} AS workspace_snapshot_id,
+        accounts.language,body.text,accounts.source_version,retained.source_run_id,{snapshot} AS workspace_snapshot_id,
+        {json_text(service.db.dialect, 'owner.checkpoint', 'workspace_capture', 'command_id')} AS capture_command,
         {snapshot_root} AS workspace_snapshot_root,{capture_root} AS workspace_capture_root,
         current_source.version AS current_source_version
         FROM owners CROSS JOIN research_sessions s
@@ -35,6 +37,8 @@ def read(service, session_id, *, language="auto"):
         LEFT JOIN accounts ON COALESCE(accounts.step_id,'')=COALESCE(owners.step_id,'') AND accounts.position=1
         LEFT JOIN research_step_explanation_jobs body ON body.id=accounts.id
         LEFT JOIN research_step_explanation_sources retained ON retained.version=accounts.source_version
+        LEFT JOIN research_steps owner ON owner.id=retained.step_id AND owner.session_id=retained.session_id
+            AND owner.run_id=retained.source_run_id
         LEFT JOIN sources current_source ON COALESCE(current_source.step_id,'')=COALESCE(owners.step_id,'')
             AND current_source.position=1
         WHERE s.id=:session ORDER BY owners.ordinal""",
@@ -47,7 +51,8 @@ def read(service, session_id, *, language="auto"):
                        "language": row["language"], "text": row["text"] or "",
                        "source_version": row["source_version"],
                        "current": row["source_version"] is not None and row["source_version"] == row["current_source_version"],
-                       "workspace_snapshot_id": row["workspace_snapshot_id"],
+                       "workspace_snapshot_id": row["workspace_snapshot_id"] if capture_matches(
+                           row["capture_command"], row["source_run_id"]) else None,
                        "workspace_snapshot_root": row["workspace_snapshot_root"],
                        **({"workspace_capture_root": row["workspace_capture_root"]} if row["workspace_capture_root"] else {})}
                       for row in rows]}

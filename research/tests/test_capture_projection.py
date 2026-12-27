@@ -4,10 +4,11 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from aros_research import outputs
+from aros_research import outputs, step_explanations, trace_files, trajectory_export
 from aros_research.core.dispatch import admit_step
 from aros_research.core.service import ResearchService
 from aros_research.database import connect
+from aros_research.observers import lineage, tools
 from aros_research.history import fork
 from aros_research.views import conversation, step_view
 
@@ -57,13 +58,23 @@ class CaptureProjectionTests(unittest.TestCase):
             message = service.store.message(sid, "Agent1", [{"type": "text", "text": "Measured temperature"}],
                                              kind="response", step_id=step, source_run_id=run)
             outputs.associate(service, message, archived)
+            checkpoint.update(workspace_snapshot={"snapshot_id": "files", "relative_path": "study"}, outputs=archived)
+            db.execute("""UPDATE research_steps SET status='committed',checkpoint=:checkpoint,
+                meta_trace=:meta,artifacts='[]',trace_record=:record WHERE id=:id""",
+                {"id": step, "checkpoint": json.dumps(checkpoint), "meta": json.dumps({"Deep-Reasoning": "Result"}),
+                 "record": json.dumps({"relay": {}, "outputs": archived})})
+            source = step_explanations._freeze(service, service.store.require("research_sessions", sid),
+                                               service.store.require("research_steps", step))
+            db.execute("""INSERT INTO research_step_explanation_jobs
+                (id,session_id,step_id,language,source_version,config_revision,state,text,created_at)
+                VALUES('saved',:session,:step,'auto',:version,0,'available','Curve',:created)""",
+                {"session": sid, "step": step, "version": source["version"], "created": source["created_at"]})
         for command, expected in [("step-files:previous", []), ("step-files:" + run, archived["files"]),
                                   ("legacy", archived["files"])]:
-            checkpoint.update(workspace_capture={"command_id": command}, workspace_snapshot={"snapshot_id": "files"},
-                              outputs=archived)
+            checkpoint["workspace_capture"] = {"command_id": command}
             with service.store.transaction(sid):
-                db.execute("UPDATE research_steps SET checkpoint=:checkpoint,trace_record=:record WHERE id=:id",
-                           {"id": step, "checkpoint": json.dumps(checkpoint), "record": json.dumps({"outputs": archived})})
+                db.execute("UPDATE research_steps SET checkpoint=:checkpoint WHERE id=:id",
+                           {"id": step, "checkpoint": json.dumps(checkpoint)})
             published = conversation(service, sid, message_ids=[message])["items"][0]["outputs"]
             full = step_view(service, sid, step)
             record = step_view(service, sid, step, view="record")
@@ -72,3 +83,14 @@ class CaptureProjectionTests(unittest.TestCase):
                 self.assertEqual(result["artifacts"], archived["artifacts"])
             self.assertEqual(bool(full["checkpoint"]["workspace_snapshot"]), bool(expected))
             self.assertNotIn("capture_command", record)
+            self.assertEqual(tools.step_record(service, sid, 1)["outputs"], expected)
+            self.assertEqual(bool(lineage.lineage(service, sid)["steps"][0]["outputs"]), bool(expected))
+            retained = step_explanations.read_source(service, sid, step, source["version"])
+            saved = retained["step"]["checkpoint"]["workspace_snapshot"]
+            page = trajectory_export.read(service, sid)["steps"][-1]
+            self.assertEqual(saved.get("snapshot_id"), "files" if expected else None)
+            self.assertEqual(page["workspace_snapshot_id"], saved.get("snapshot_id"))
+            self.assertEqual((page["workspace_snapshot_root"], saved["relative_path"]), ("study", "study"))
+            manifest = next(json.loads(text) for path, text in trace_files._files(service, step, sid)
+                            if path.endswith("/source.json"))
+            self.assertEqual(bool(manifest["workspace_snapshot"]), bool(expected))

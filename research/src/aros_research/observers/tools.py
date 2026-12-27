@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 from aros_research.context.meta_trace import result_text
+from aros_research.outputs import visible_files
 from aros_research.storage.sql import json_text
 from aros_research.tools import tool_result
 from . import lineage as lineage_view
@@ -143,11 +144,13 @@ def lineage_range(service, session_id, from_step=None, to_step=None, *, working_
 
 
 def step_record(service, session_id, ordinal, *, working_directory=None):
-    step = service.store.one("""SELECT id,loop_id,ordinal,role,phase,status,meta_trace,checkpoint,committed_at
+    step = service.store.one("""SELECT id,loop_id,ordinal,role,phase,status,run_id,meta_trace,checkpoint,committed_at
         FROM research_steps WHERE session_id=:session AND ordinal=:ordinal""", {"session": session_id, "ordinal": ordinal})
     if step is None:
         raise KeyError(f"Step {ordinal}")
     checkpoint = json.loads(step["checkpoint"]) if step["checkpoint"] else {}
+    command = (checkpoint.get("workspace_capture") or {}).get("command_id")
+    outputs = visible_files(checkpoint.get("outputs"), command, step["run_id"])
     after_step = json_text(service.db.dialect, "c.checkpoint", "after_step_id")
     guidance = [result_text(json.loads(row["snapshot"])) for row in service.store.all(
         f"""SELECT r.snapshot FROM research_runs r JOIN research_run_contexts c ON c.run_id=r.id
@@ -158,7 +161,7 @@ def step_record(service, session_id, ordinal, *, working_directory=None):
     return {"ordinal": step["ordinal"], "role": step["role"], "phase": step["phase"], "status": step["status"],
             "committed_at": step["committed_at"], "mode": checkpoint.get("mode"),
             "meta_trace": json.loads(step["meta_trace"]) if step["meta_trace"] else None,
-            "outputs": _file_locations((checkpoint.get("outputs") or {}).get("files", []), working_directory),
+            "outputs": _file_locations((outputs or {}).get("files", []), working_directory),
             "spirit_guidance": [text for text in guidance if text.strip()], "explanation": explanation}
 
 

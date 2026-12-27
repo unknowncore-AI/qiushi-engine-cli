@@ -19,6 +19,7 @@ from urllib.parse import quote
 
 from .core.store import encode
 from .support_parent import memory_run
+from .outputs import capture_matches
 from .storage.sql import json_int, json_text
 
 
@@ -411,6 +412,7 @@ def _files(service, step_id, target_session_id):
     step = service.store.one(f"""SELECT id,session_id,ordinal,loop_id,role,phase,run_id,committed_at,meta_trace,
         {json_text(dialect, 'checkpoint', 'completed_run_snapshot')} AS native_ref,
         {json_text(dialect, 'checkpoint', 'workspace_snapshot')} AS workspace_ref,
+        {json_text(dialect, 'checkpoint', 'workspace_capture', 'command_id')} AS capture_command,
         {json_int(dialect, 'checkpoint', 'goal_revision')} AS goal_revision
         FROM research_steps WHERE id=:id""", {"id": step_id})
     record = json.loads(step["meta_trace"])
@@ -422,7 +424,8 @@ def _files(service, step_id, target_session_id):
         "run_id": step["run_id"], "step_ref": step_ref,
         "run_ref": "/v1/runs/" + quote(step["run_id"], safe="") if step["run_id"] else None,
         "completed_run_snapshot": json.loads(step["native_ref"]) if step["native_ref"] else None,
-        "workspace_snapshot": json.loads(step["workspace_ref"]) if step["workspace_ref"] else None}
+        "workspace_snapshot": json.loads(step["workspace_ref"]) if step["workspace_ref"]
+            and capture_matches(step["capture_command"], step["run_id"]) else None}
     yield directory + "/MetaTrace.json", step["meta_trace"]
     yield directory + "/Deep-Reasoning.md", record["Deep-Reasoning"]
     yield from _explanation_files(service, step["session_id"], step_id, target_session_id, directory)

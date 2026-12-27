@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 
 from .core.store import encode, now
+from .outputs import visible_snapshot
 from .context.meta_trace import output_object, result_text
 from .loop_compat import EVENTS
 from .storage.sql import json_text
@@ -173,8 +174,10 @@ def frozen_step(step, checkpoint):
     """Keep the requested root as well as the Host path when a workspace alias was captured."""
     saved = {key: checkpoint.get(key) for key in ("goal_revision", "initial_goal_revision",
              "goal_revision_application", "completed_run_snapshot", "workspace_snapshot", "mode", "execution_environments")}
-    root = (checkpoint.get("workspace_capture") or {}).get("relative_path")
-    snapshot = saved["workspace_snapshot"]
+    capture = checkpoint.get("workspace_capture") or {}
+    root = capture.get("relative_path")
+    snapshot = visible_snapshot(saved["workspace_snapshot"], capture.get("command_id"), step["run_id"])
+    saved["workspace_snapshot"] = snapshot
     if root and snapshot and root != snapshot.get("relative_path"):
         saved["workspace_capture"] = {"relative_path": root}
     return {**{key: step[key] for key in ("id", "loop_id", "ordinal", "role", "phase", "run_id", "committed_at")},

@@ -5,7 +5,6 @@ follow the human research language; explicit Session choices take precedence.
 """
 from __future__ import annotations
 
-from copy import deepcopy
 from hashlib import sha256
 import json
 import re
@@ -16,6 +15,7 @@ from .core import allowance, models
 from .core.dispatch import collect_usage, consume, dispatch, observe, register_related_run
 from .core.service import TERMINAL, decoded
 from .core.store import encode, identity, now
+from .outputs import visible_snapshot
 from .storage.sql import json_text
 from .ttcs import Conflict, NotReady
 from . import spectrum_sources
@@ -464,13 +464,21 @@ def read(service, session_id, step_id, *, language=None, source_version=None):
 def read_source(service, session_id, step_id, source_version):
     """Exact frozen source, with references to retained full native snapshots."""
     service.store.require("research_sessions", session_id)
-    step_id = None if step_id == "initial" else _step(service, session_id, step_id)["id"]
-    row = service.store.one("""SELECT payload FROM research_step_explanation_sources
-        WHERE session_id=:session AND (step_id=:step OR (step_id IS NULL AND :step IS NULL)) AND version=:version""",
-        {"session": session_id, "step": step_id, "version": source_version})
+    row = service.store.one(f"""SELECT a.payload,a.source_run_id,
+        {json_text(service.db.dialect, 's.checkpoint', 'workspace_capture', 'command_id')} AS capture_command
+        FROM research_step_explanation_sources a LEFT JOIN research_steps s
+          ON s.id=a.step_id AND s.session_id=a.session_id AND s.run_id=a.source_run_id
+        WHERE a.session_id=:session AND (a.step_id=:step OR (a.step_id IS NULL AND :step IS NULL))
+          AND a.version=:version""",
+        {"session": session_id, "step": None if step_id == "initial" else step_id, "version": source_version})
     if row is None:
         raise KeyError(source_version)
-    return deepcopy(json.loads(row["payload"]))
+    payload = json.loads(row["payload"])
+    saved = (payload.get("step") or {}).get("checkpoint")
+    if isinstance(saved, dict) and saved.get("workspace_snapshot"):
+        saved["workspace_snapshot"] = visible_snapshot(
+            saved["workspace_snapshot"], row["capture_command"], row["source_run_id"])
+    return payload
 
 
 def _spectrum_eligible(service, sid, step, language):

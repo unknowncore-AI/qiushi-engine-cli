@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 
-from aros_research.storage.sql import json_text
+from aros_research.outputs import visible_files
+from aros_research.storage.sql import json_array_length, json_text
 from aros_research.context.meta_trace import research_relay, relay_state
 from aros_research.run_projection import step_relay_sql
 from aros_research.trace_views import runs as run_relations
@@ -61,6 +62,9 @@ def lineage(service, session_id):
             CASE WHEN trace_record IS NULL THEN {step_relay_sql(service.db.dialect, 'meta_trace')} END AS relay,
             CASE WHEN trace_record IS NULL AND status='committed'
                 THEN {json_text(service.db.dialect, 'checkpoint', 'outputs')} END AS outputs,
+            CASE WHEN status='committed' AND (trace_record IS NULL OR
+                {json_array_length(service.db.dialect, 'trace_record', 'outputs', 'files')} > 0)
+                THEN {json_text(service.db.dialect, 'checkpoint', 'workspace_capture', 'command_id')} END AS capture_command,
             created_at,committed_at FROM research_steps WHERE session_id=:session ORDER BY ordinal""", values):
         if row["trace_record"] is None:
             relay = research_relay({"Research-Relay": json.loads(row["relay"] or "null")})
@@ -68,6 +72,7 @@ def lineage(service, session_id):
         else:
             saved = json.loads(row["trace_record"])
             relay, outputs = saved["relay"], saved["outputs"]
+        outputs = visible_files(outputs, row["capture_command"], row["run_id"])
         step = {"id": row["id"], "loop_id": row["loop_id"], "ordinal": row["ordinal"], "role": row["role"],
                 "phase": row["phase"], "status": row["status"], "created_at": row["created_at"],
                 "committed_at": row["committed_at"], "state": relay_state({"Research-Relay": relay}),
