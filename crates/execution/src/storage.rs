@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 mod target;
-pub(crate) use target::{directory_identity, FileTarget};
+pub(crate) use target::{directory_identity, native_identity, FileTarget};
 
 type PendingDirectory = Arc<Mutex<Weak<Dir>>>;
 const TEMP_PREFIX: &str = ".aros-tmp-";

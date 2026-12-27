@@ -181,7 +181,7 @@ pub(crate) fn directory_identity(directory: &Dir) -> Result<String> {
     native_identity(&directory.try_clone()?.into_std_file())
 }
 
-fn native_identity(file: &File) -> Result<String> {
+pub(crate) fn native_identity(file: &File) -> Result<String> {
     let version = file_version(file)?;
     #[cfg(unix)]
     return Ok(format!("{}:{}", version.identity[0], version.identity[1]));

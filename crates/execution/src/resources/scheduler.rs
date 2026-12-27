@@ -293,6 +293,7 @@ mod tests {
             },
             need: Need {
                 accounting_version: 1,
+                lock_id: None,
                 cpu_millis: 4000,
                 memory_bytes: 16 * 1024 * 1024 * 1024,
                 gpu_count: 0,

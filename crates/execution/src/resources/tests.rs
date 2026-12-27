@@ -226,6 +226,14 @@ fn legacy_accounting_keeps_queue_identity_order_pause_and_native_receipts() {
     assert!(crate::job_control::pause_requested(&after[2].directory).unwrap());
     let again = LocalResourcePool::reopen(&pool_root).unwrap();
     assert_eq!(again.snapshot().unwrap().used.memory_bytes, 16 * GIB);
+    let queued = &after[2];
+    assert!(queued.need.lock_id.is_none());
+    let request = storage::read_json(&queued.directory.join("request.json")).unwrap();
+    let resumed = pool.enqueue(&queued.user_id, &request, &queued.directory, &backend()).unwrap();
+    let saved = rows(&again.db.lock().unwrap()).unwrap().remove(2);
+    assert_eq!(saved.need.lock_id.as_deref(), Some(resumed.lock_id.as_str()));
+    assert_eq!((saved.seq, saved.created_ms, saved.ready), (queued.seq, queued.created_ms, false));
+    assert!(crate::job_control::pause_requested(&queued.directory).unwrap());
 }
 
 #[test]
@@ -276,4 +284,91 @@ fn only_idle_automatic_reservations_follow_the_host() {
     }
     let legacy: Settings = serde_json::from_value(legacy).unwrap();
     assert_eq!(config.resolve(Some(&legacy), true).unwrap(), legacy);
+}
+
+#[test]
+fn a_missing_execution_does_not_free_its_slot_or_block_other_users() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("pool");
+    let pool = Arc::new(LocalResourcePool::open(&root, config()).unwrap());
+    let directory = temp.path().join("active");
+    let original = temp.path().join("unmounted");
+    let backend = BackendConfig::Local { max_concurrent: 2 };
+    let request = ExecutionRequest::default();
+    fs::create_dir(&directory).unwrap();
+    let owner = open_lock(&directory.join("owner.lock")).unwrap();
+    owner.lock_exclusive().unwrap();
+    let lease = pool.enqueue("one", &request, &directory, &backend).unwrap();
+    let mut receipt = crate::process::new_receipt(&request);
+    lease.acquire(&mut receipt, || Ok(Some(()))).unwrap().unwrap();
+
+    fs::rename(&directory, &original).unwrap();
+    let observer = LocalResourcePool::reopen(&root).unwrap();
+    let snapshot = observer.snapshot().unwrap();
+    assert_eq!((snapshot.used.processes, snapshot.uncertain), (1, 1));
+    assert!(!directory.exists());
+    fs::create_dir(&directory).unwrap();
+    LocalResourcePool::observe_lease(&root, &lease.id).unwrap();
+    assert!(!directory.join("owner.lock").exists());
+    let replacement = open_lock(&directory.join("owner.lock")).unwrap();
+    let executor = LocalExecutor::open(temp.path().join("workspace"), temp.path().join("state")).unwrap();
+    executor.bind_local_resources(pool.clone(), "one").unwrap();
+    assert!(executor.release_unstarted_allocation(&directory).is_err());
+    assert!(executor.release_resources_for_purge(&directory).is_err());
+
+    let other = temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let second = open_lock(&other.join("owner.lock")).unwrap();
+    second.lock_exclusive().unwrap();
+    let next = pool.enqueue("two", &request, &other, &backend).unwrap();
+    next.set_ready(true).unwrap();
+    assert!(pool.plan(&next, &mut None).unwrap().is_some());
+    assert_eq!(observer.snapshot().unwrap().used.processes, 1);
+
+    drop(replacement);
+    fs::rename(&directory, temp.path().join("replacement")).unwrap();
+    fs::rename(&original, &directory).unwrap();
+    drop(lease);
+    let snapshot = observer.snapshot().unwrap();
+    assert_eq!((snapshot.used.processes, snapshot.uncertain), (0, 0));
+}
+
+#[test]
+fn a_detached_waiter_keeps_its_place_until_the_original_lock_returns() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("pool");
+    let pool = Arc::new(LocalResourcePool::open(&root, config()).unwrap());
+    let directory = temp.path().join("queued");
+    let original = temp.path().join("offline");
+    let backend = BackendConfig::Local { max_concurrent: 1 };
+    let request = ExecutionRequest::default();
+    fs::create_dir(&directory).unwrap();
+    let owner = open_lock(&directory.join("owner.lock")).unwrap();
+    owner.lock_exclusive().unwrap();
+    let lease = pool.enqueue("first", &request, &directory, &backend).unwrap();
+    lease.set_ready(true).unwrap();
+    let first = || rows(&pool.db.lock().unwrap()).unwrap().remove(0);
+    let before = first();
+    let grant = pool.plan(&lease, &mut None).unwrap().unwrap();
+
+    fs::rename(&directory, &original).unwrap();
+    fs::create_dir(&directory).unwrap();
+    let replacement = open_lock(&directory.join("owner.lock")).unwrap();
+    let snapshot = LocalResourcePool::reopen(&root).unwrap().snapshot().unwrap();
+    assert_eq!((snapshot.queued, snapshot.used.processes), (1, 0));
+    assert!(!first().ready);
+    assert!(!pool.commit(&grant).unwrap());
+    assert!(pool.enqueue("first", &request, &directory, &backend).is_err());
+    let mut revision = None;
+    assert!(pool.plan(&lease, &mut revision).unwrap().is_none());
+    assert!(!first().ready);
+
+    drop(replacement);
+    fs::rename(&directory, temp.path().join("replacement")).unwrap();
+    fs::rename(&original, &directory).unwrap();
+    assert!(pool.plan(&lease, &mut revision).unwrap().is_none());
+    assert!(pool.plan(&lease, &mut revision).unwrap().is_some());
+    let after = first();
+    assert!(after.ready);
+    assert_eq!((after.id, after.seq, after.created_ms), (before.id, before.seq, before.created_ms));
 }

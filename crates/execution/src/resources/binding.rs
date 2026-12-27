@@ -15,6 +15,24 @@ pub(crate) struct PoolBinding {
     pub pool: Arc<LocalResourcePool>,
     pub user_id: String,
 }
+
+impl PoolBinding {
+    fn owned_lease(&self, directory: &Path) -> Result<Option<(String, String)>> {
+        let lease: Option<(String, String, Option<String>)> = self.pool.db.lock().unwrap().query_row(
+            "SELECT id,backend,json_extract(need,'$.lock_id') FROM leases WHERE user_id=?1 AND directory=?2",
+            params![self.user_id, directory.to_string_lossy()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional().map_err(super::sql)?;
+        let Some((id, backend, lock_id)) = lease else {
+            return Ok(None);
+        };
+        if super::existing_owner(directory, lock_id.as_deref())?.is_none() {
+            return Err(invalid("the execution directory no longer owns this resource request"));
+        }
+        Ok(Some((id, backend)))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoredBinding {
     root: PathBuf,
@@ -248,7 +266,9 @@ impl LocalExecutor {
 
     pub(crate) fn release_unstarted_allocation(&self, directory: &Path) -> Result<()> {
         if let Some(binding) = self.local_resources.get() {
-            binding.pool.release_unstarted_allocation(&binding.user_id, directory)?;
+            if let Some((id, _)) = binding.owned_lease(directory)? {
+                binding.pool.release_unstarted_allocation(&id)?;
+            }
         }
         Ok(())
     }
@@ -257,12 +277,7 @@ impl LocalExecutor {
         let Some(binding) = self.local_resources.get() else {
             return Ok(true);
         };
-        let lease: Option<(String, String)> = binding.pool.db.lock().unwrap().query_row(
-            "SELECT id,backend FROM leases WHERE user_id=?1 AND directory=?2",
-            params![binding.user_id, directory.to_string_lossy()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(super::sql)?;
-        let Some((id, backend)) = lease else {
+        let Some((id, backend)) = binding.owned_lease(directory)? else {
             return Ok(true);
         };
         if !super::native::finished(directory, &serde_json::from_str(&backend)?)? {
