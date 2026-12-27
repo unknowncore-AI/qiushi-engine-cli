@@ -67,6 +67,15 @@ def sync(service, session_id):
                     WHEN remote_revision>:revision THEN remote_revision ELSE :revision END WHERE session_id=:session""",
                     {"revision": remote["revision"], "session": session_id})
             return False
+        if group["synced_revision"]:
+            # A limit change can wake members in the same Host transaction. Refresh
+            # their old waits before publishing the new limit as synchronized.
+            from .dispatch import observe
+            reason = json_text(service.db.dialect, "r.control_data", "snapshot", "waiting_reason")
+            for row in service.store.all(f"""SELECT r.id FROM research_runs r
+                    WHERE r.session_id=:session AND r.consumed=0 AND r.status='waiting'
+                    AND {reason}='budget_group'""", parameters):
+                observe(service, service.gateway.get(row["id"]))
         with service.store.transaction(session_id):
             service.db.execute("""UPDATE research_budget_groups SET
                 synced_revision=CASE WHEN synced_revision>:synced THEN synced_revision ELSE :synced END,

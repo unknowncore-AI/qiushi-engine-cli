@@ -147,4 +147,7 @@ def waiting_status_sql(dialect):
         LEFT JOIN research_runs organizer ON organizer.id={organizer_id} AND organizer.session_id=parent.session_id
             AND organizer.kind='auxiliary' AND organizer.actor='ContextOrganizer' AND organizer.consumed=0
             AND organizer.status='waiting' AND {organizer_reason} IN ('budget','budget_group')
-        WHERE parent.session_id=s.id AND parent.kind!='auxiliary' AND parent.consumed=0 AND parent.status='waiting'"""
+        WHERE parent.session_id=s.id AND parent.kind!='auxiliary' AND parent.consumed=0 AND parent.status='waiting'
+            AND NOT EXISTS(
+                SELECT 1 FROM research_budget_groups g WHERE g.session_id=parent.session_id AND {reason}='budget_group'
+                    AND g.synced_revision>0 AND g.synced_revision<g.revision)"""
