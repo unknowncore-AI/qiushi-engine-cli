@@ -10,7 +10,7 @@ pub(super) fn select(
     root: &Path,
     data_dir: &Path,
     old: Option<&super::config::Config>,
-) -> Result<(std::path::PathBuf, Option<String>)> {
+) -> Result<(std::path::PathBuf, Option<String>, bool)> {
     let bound = aros_execution::LocalExecutor::bound_workspace(&data_dir.join("host/execution"))?;
     if old.is_none() && bound.is_none() {
         fs::create_dir_all(root)?;
@@ -34,7 +34,8 @@ pub(super) fn select(
     let identity = saved.and_then(|config| config.workspace_identity.clone());
     // Older installations created the layout lock or, before that migration,
     // the Sessions directory. A nonempty mount point alone proves neither.
-    if (saved.is_some() || bound.is_some())
+    let initial = saved.is_none() && bound.is_none();
+    if !initial
         && identity.is_none()
         && !workspace.join(LAYOUT_LOCK).try_exists()?
         && !workspace.join("Sessions").is_dir()
@@ -45,7 +46,7 @@ pub(super) fn select(
         )
         .into());
     }
-    Ok((workspace, identity))
+    Ok((workspace, identity, initial))
 }
 
 fn claim(files: &Workspace, entry: &WorkspaceEntry) -> Result<fs::File> {
@@ -327,6 +328,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_settings_only_reopen_their_saved_workspace() {
+        let disk = tempfile::tempdir().unwrap();
+        let data = disk.path().join("data");
+        let original = disk.path().join("original");
+        let other = disk.path().join("other");
+        fs::create_dir_all(original.join("Sessions")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let old = serde_json::from_value(serde_json::json!({
+            "instance_id": "old", "data_dir": data, "workspace": fs::canonicalize(&original).unwrap(),
+            "host_binary": "host", "python": "python", "python_paths": [],
+            "host_port": 0, "research_port": 0, "startup_timeout_secs": 60
+        })).unwrap();
+        let (_, _, initial) = select(&original, &data, Some(&old)).unwrap();
+        assert!(!initial);
+
+        let owner = Store::open(&disk.path().join("owner")).unwrap();
+        drop(prepare_start(&other, &mut None, Some(&owner)).unwrap());
+        let store = Store::open(&data).unwrap();
+        let (root, mut id, initial) = select(&other, &data, Some(&old)).unwrap();
+        assert!(prepare_start(&root, &mut id, initial.then_some(&store)).is_err());
+    }
+
+    #[test]
     fn stopped_workspace_requires_its_own_state_even_after_interrupted_setup() {
         let disk = tempfile::tempdir().unwrap();
         let root = disk.path().join("workspace");
@@ -397,7 +421,8 @@ mod tests {
         assert!(!workspace.join("System").exists());
         fs::rename(&volume, root.path().join("spare")).unwrap();
         fs::rename(&detached, &volume).unwrap();
-        let (restored, mut id) = select(&workspace, root.path(), None).unwrap();
+        let (restored, mut id, initial) = select(&workspace, root.path(), None).unwrap();
+        assert!(!initial);
         assert_eq!(restored, fs::canonicalize(&workspace).unwrap());
         drop(prepare_start(&restored, &mut id, None).unwrap());
         assert!(id.is_some());

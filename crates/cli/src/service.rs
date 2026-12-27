@@ -231,11 +231,8 @@ fn up(data_dir: &Path, binding: &Binding, args: &UpArgs) -> Result<ServiceReceip
                 .map_err(|error| format!("Cannot change filesystem access: {error}"))
         })
         .transpose()?;
-    let mut config = config::resolve(data_dir, args, old.as_ref())?;
+    let (mut config, initial) = config::resolve(data_dir, args, old.as_ref())?;
     let _runtime_lease = runtime::lease(config.runtime_root.as_deref())?;
-    let initial = old.is_none()
-        && aros_execution::LocalExecutor::bound_workspace(&data_dir.join("host/execution"))?
-            .is_none();
     let (_workspace_start, workspace_owner) = workspace::prepare_start(
         &config.workspace,
         &mut config.workspace_identity,

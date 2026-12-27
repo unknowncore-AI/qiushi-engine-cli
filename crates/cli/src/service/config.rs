@@ -279,7 +279,7 @@ pub(super) fn software_read_roots(config: &Config) -> Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
-pub(super) fn resolve(data_dir: &Path, args: &UpArgs, old: Option<&Config>) -> Result<Config> {
+pub(super) fn resolve(data_dir: &Path, args: &UpArgs, old: Option<&Config>) -> Result<(Config, bool)> {
     let personal_user_id = args
         .personal_user_id
         .as_ref()
@@ -306,7 +306,7 @@ pub(super) fn resolve(data_dir: &Path, args: &UpArgs, old: Option<&Config>) -> R
         Some(path) => path,
         None => default_workspace(&data_dir)?,
     };
-    let (workspace, workspace_identity) = super::workspace::select(&workspace, &data_dir, old)?;
+    let (workspace, workspace_identity, initial) = super::workspace::select(&workspace, &data_dir, old)?;
     let runtime_root = runtime
         .as_ref()
         .map(|r| r.root.clone())
@@ -415,7 +415,7 @@ pub(super) fn resolve(data_dir: &Path, args: &UpArgs, old: Option<&Config>) -> R
             .or_else(|| old.map(|c| c.research_port))
             .unwrap_or(0),
     ))?;
-    Ok(Config {
+    let config = Config {
         personal_user_id,
         runtime_root,
         instance_id: uuid::Uuid::new_v4().to_string(),
@@ -433,7 +433,8 @@ pub(super) fn resolve(data_dir: &Path, args: &UpArgs, old: Option<&Config>) -> R
         host_port: host_port.local_addr()?.port(),
         research_port: research_port.local_addr()?.port(),
         startup_timeout_secs: args.startup_timeout,
-    })
+    };
+    Ok((config, initial))
 }
 
 pub(super) fn same_requested(args: &UpArgs, config: &Config) -> Result<bool> {
