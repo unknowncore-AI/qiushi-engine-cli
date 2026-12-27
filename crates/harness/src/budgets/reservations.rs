@@ -11,6 +11,7 @@ mod postgres;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RequestForecast {
     pub request_tokens: Option<u64>,
+    pub estimated_input: Option<u64>,
     pub input_only: bool,
     pub remaining_closing_tokens: Option<u64>,
     pub closing_tokens: Option<u64>,
@@ -29,7 +30,7 @@ pub(crate) fn request_forecast(
     let input = estimate.estimated_input;
     let working = input.saturating_add(output);
     let Some(policy) = snapshot.spec.finalization.as_ref() else {
-        return RequestForecast { request_tokens: Some(working), remaining_closing_tokens: Some(0), ..Default::default() };
+        return RequestForecast { request_tokens: Some(working), estimated_input: Some(input), remaining_closing_tokens: Some(0), ..Default::default() };
     };
     let reserve = context_pressure::output_reserve(model, Some(output)).map(|(tokens, _)| tokens);
     let final_output = output.max(reserve.map(|tokens| tokens.min(policy.context_reserve_tokens)).unwrap_or(output));
@@ -48,7 +49,7 @@ pub(crate) fn request_forecast(
         Some(_) => (working, final_cost(input.saturating_add(output), u64::from(policy.final_turns)), full_closing(input)),
         None => (working, full_closing(input.saturating_add(output)), full_closing(input)),
     };
-    RequestForecast { request_tokens: Some(request), input_only: false, remaining_closing_tokens: Some(remaining), closing_tokens: Some(closing),
+    RequestForecast { request_tokens: Some(request), estimated_input: Some(input), input_only: false, remaining_closing_tokens: Some(remaining), closing_tokens: Some(closing),
         last_work_and_answer_tokens: Some(working.saturating_add(final_cost(input.saturating_add(output), 1))) }
 }
 
@@ -440,8 +441,45 @@ mod tests {
     }
 
     fn forecast(request: u64, remaining: u64, closing: u64) -> RequestForecast {
-        RequestForecast { request_tokens: Some(request), input_only: false, remaining_closing_tokens: Some(remaining), closing_tokens: Some(closing),
+        RequestForecast { request_tokens: Some(request), estimated_input: None, input_only: false, remaining_closing_tokens: Some(remaining), closing_tokens: Some(closing),
             last_work_and_answer_tokens: Some(closing) }
+    }
+
+    #[test]
+    fn later_requests_check_the_input_even_after_all_replies_have_settled() {
+        assert_later_input(Default::default());
+    }
+
+    fn assert_later_input(storage: aros_storage::StoreConfig) {
+        for (scope, input) in [("run", 601), ("budget_group", 601), ("budget_group", 600)] {
+            let fixture = Fixture::with_storage(
+                (scope == "budget_group").then_some(1000), storage.domain(&format!("case_{scope}_{input}")));
+            fixture.run("reader");
+            if scope == "run" {
+                fixture.harness.pause("reader").unwrap();
+                fixture.harness.update_budget_command("reader", serde_json::from_value(json!({
+                    "command_id": "set-cap", "budget": {"max_total_tokens": 1000}
+                })).unwrap()).unwrap();
+                fixture.harness.resume("reader").unwrap();
+                assert!(!fixture.harness.should_stop("reader").unwrap());
+            }
+            let (turn, attempt) = fixture.admit("reader", None, &forecast(400, 0, 400)).unwrap();
+            fixture.settle("reader", &turn, &attempt, Some(400));
+            let next = RequestForecast { estimated_input: Some(input), ..forecast(input + 50, 0, input + 50) };
+            let admitted = fixture.admit("reader", None, &next);
+            if input == 600 {
+                assert!(admitted.is_some(), "a previous answer length is not a required output size");
+            } else {
+                assert!(admitted.is_none(), "the input alone exceeds the {scope} balance");
+                let run = fixture.harness.get_run("reader").unwrap();
+                assert_eq!(run.turn_count, 1);
+                assert_eq!(run.waiting_reason.as_deref(), Some(if scope == "run" { "budget" } else { scope }));
+                let error = run.error.unwrap();
+                assert_eq!(error.code, "budget_input_too_large");
+                assert_eq!(error.details["token_budgets"][0]["requested_tokens"], input);
+                assert_eq!(error.details["token_budgets"][0]["remaining_before_reservations"], 600);
+            }
+        }
     }
 
     #[test]
@@ -766,6 +804,7 @@ mod tests {
         }) };
         assert_unreported_settlement(storage.domain("missing"));
         assert_historical_usage(storage.domain("history"));
+        assert_later_input(storage.domain("later"));
         let fixture = Fixture::with_storage(Some(10_000), storage);
         let retained = prepare_release_waiters(&fixture);
         assert_released_waiters(&fixture, &retained);

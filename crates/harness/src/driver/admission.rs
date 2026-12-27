@@ -36,26 +36,33 @@ impl Harness {
             if pending.is_none() && transaction.query_row(crate::store::queries::HAS_INPUTS, [id], |row| row.get::<_,bool>(0))? {
                 return Ok(None);
             }
-            // Every physical attempt, including a retry of an existing Turn,
-            // observes the Run cap. Unknown counters remain visible but cannot
-            // permanently lock out the configured recovery policy.
-            if let Some(limit)=snapshot.spec.budget.max_total_tokens {
-                if budgets::run_usage(transaction,id)?.known_total_tokens>=limit {
-                    snapshot.status=RunStatus::Waiting;snapshot.waiting_reason=Some("budget".into());
-                    snapshot.error=Some(HarnessError::InvalidRequest("total token budget reached".into()).info());
-                    emit(transaction,snapshot,RunEventKind::StatusChanged,json!({"status":snapshot.status,"waiting_reason":snapshot.waiting_reason,"error":snapshot.error}))?;
-                    return Ok(None);
-                }
-            }
-            if let Some(reason)=budgets::admission(transaction,id)? {
-                snapshot.status=RunStatus::Waiting;snapshot.waiting_reason=Some("budget_group".into());
-                snapshot.error=Some(HarnessError::InvalidRequest(reason).info());
-                emit(transaction,snapshot,RunEventKind::StatusChanged,json!({"status":snapshot.status,"waiting_reason":snapshot.waiting_reason,"error":snapshot.error}))?;
+            let run_left = snapshot.spec.budget.max_total_tokens
+                .map(|limit| budgets::run_usage(transaction, id).map(|u| limit.saturating_sub(u.known_total_tokens)))
+                .transpose()?;
+            let group = budgets::group_allowance(transaction, id)?;
+            let group_left = group.map(|(_, left)| left);
+            if run_left == Some(0) || group_left == Some(0) {
+                let (reason, message) = if run_left == Some(0) {
+                    ("budget", "total token budget reached")
+                } else {
+                    ("budget_group", "shared model token budget reached")
+                };
+                snapshot.status = RunStatus::Waiting;
+                snapshot.waiting_reason = Some(reason.into());
+                snapshot.error = Some(HarnessError::InvalidRequest(message.into()).info());
+                emit(transaction, snapshot, RunEventKind::StatusChanged,
+                    json!({"status":snapshot.status,"waiting_reason":reason,"error":snapshot.error}))?;
                 return Ok(None);
             }
-            let group_limit = snapshot.spec.budget_group_id.as_deref()
-                .map(|group| budgets::group_configuration(transaction, group).map(|config| config.max_total_tokens))
-                .transpose()?.flatten();
+            let group_limit = group.map(|(limit, _)| limit);
+            // A shorter answer may fit. The input is already prepared, even when
+            // no peer is holding any allowance and the last reply settled in full.
+            let input = forecast.estimated_input.filter(|&tokens|
+                run_left.is_some_and(|left| tokens > left) || group_left.is_some_and(|left| tokens > left));
+            let input_floor = input.map(|tokens| budgets::RequestForecast {
+                request_tokens: Some(tokens), input_only: true, ..Default::default()
+            });
+            let forecast = input_floor.as_ref().unwrap_or(forecast);
             let working = snapshot.finalization.is_none() && pending.is_none();
             let last_work = pending.is_none() && snapshot.finalization.as_ref().is_some_and(|state|
                 state.stage == RunFinalizationStage::LastWork && snapshot.turn_count < state.last_work_turn)

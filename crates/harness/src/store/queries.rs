@@ -89,7 +89,7 @@ pub const BUDGET_CONFIGURATION: Sql<'static> = Sql::new(
 // input/output lower bound; retired usage already carries that exact projection.
 // Select member/operation attempt IDs through their existing indexes first;
 // an OR across the two owners otherwise scans unrelated attempt history.
-pub const BUDGET_EXHAUSTED: Sql<'static> = Sql::new(
+pub const BUDGET_REMAINING: Sql<'static> = Sql::new(
     "budget_known_consumption",
     r#"WITH meters AS (
         SELECT u.total_tokens,u.input_tokens,u.output_tokens FROM attempt_usage u
@@ -108,7 +108,7 @@ pub const BUDGET_EXHAUSTED: Sql<'static> = Sql::new(
         UNION ALL
         SELECT json_extract(usage,'$.known_total_tokens') FROM retired_run_usage
         WHERE group_id=?1 AND usage IS NOT NULL
-    ) SELECT COALESCE(SUM(tokens),0)>=?2 FROM amounts"#,
+    ) SELECT MAX(0, ?2 - COALESCE(SUM(tokens),0)) FROM amounts"#,
     r#"WITH meters AS (
         SELECT u.total_tokens,u.input_tokens,u.output_tokens FROM attempt_usage u
         JOIN model_attempts a ON a.attempt_id=u.attempt_id
@@ -126,7 +126,7 @@ pub const BUDGET_EXHAUSTED: Sql<'static> = Sql::new(
         UNION ALL
         SELECT (usage::jsonb->>'known_total_tokens')::numeric FROM retired_run_usage
         WHERE group_id=$1 AND usage IS NOT NULL
-    ) SELECT COALESCE(SUM(tokens),0)>=$2::bigint FROM amounts"#,
+    ) SELECT GREATEST(0, $2::bigint - COALESCE(SUM(tokens),0))::bigint FROM amounts"#,
 );
 
 pub const RUN_BUDGET: Sql<'static> = Sql::new(

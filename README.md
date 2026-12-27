@@ -207,7 +207,7 @@ The CLI prints a continuation command if the connection drops. When there are no
 
 `--print` and `--wait --json` follow scheduled report writing through completion. The JSON summary separates required `pending_decisions` from optional `open_inquiries`. Use `qiushi status "$ID" --json` to see why a study paused and `qiushi session budget "$ID" --max-steps N` to change its step limit.
 
-`--max-total-tokens` counts usage across runs in the same budget group. If earlier runs used 80,000 tokens, `qiushi session budget "$ID" --max-total-tokens 100000` leaves 20,000. A first request can exceed this balance when there is no prior usage data. Further requests then wait. The token budget cannot enforce a hard spending cap.
+`--max-total-tokens` counts usage across runs in the same budget group. If earlier runs used 80,000 tokens, `qiushi session budget "$ID" --max-total-tokens 100000` leaves 20,000. Requests wait when their estimated input alone exceeds the remaining balance. Reply length and provider accounting can still take usage over the limit. The token budget cannot enforce a hard spending cap.
 
 For a shared project, pass `--project-owner OWNER --shared-project PROJECT --model-file model.json`. The model configuration belongs to the project owner.
 

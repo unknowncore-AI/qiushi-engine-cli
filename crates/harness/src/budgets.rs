@@ -153,15 +153,14 @@ pub(crate) fn group_configuration(db: &Connection, id: &str) -> Result<GroupConf
     })
 }
 
-/// A decision over the known consumption lower bound, not a complete usage report.
-/// No limit means no usage read; configured limits aggregate inside the database.
-pub(crate) fn exhausted(db: &Connection, id: &str, limit: Option<u64>) -> Result<bool> {
-    let Some(limit) = limit else { return Ok(false) };
-    Ok(db.query_row(
-        crate::store::queries::BUDGET_EXHAUSTED,
-        params![id, limit],
-        |r| r.get(0),
-    )?)
+/// Remaining after reported usage. Pending and retained estimates are handled by reservations.
+fn remaining(db: &Connection, group: &str, limit: u64) -> Result<u64> {
+    Ok(db.query_row(crate::store::queries::BUDGET_REMAINING,
+        params![group, limit], |row| row.get(0))?)
+}
+
+pub(crate) fn exhausted(db: &Connection, group: &str, limit: Option<u64>) -> Result<bool> {
+    Ok(limit.map(|cap| remaining(db, group, cap)).transpose()? == Some(0))
 }
 
 pub(crate) fn group_snapshot(db: &Connection, id: &str) -> Result<BudgetGroupSnapshot> {
@@ -211,23 +210,12 @@ pub(crate) fn bind(db: &Transaction, run: &str, group: &str, scope: &Scope, sess
     Ok(())
 }
 
-/// Called inside the same transaction that creates the physical attempt.
-/// Already admitted calls may still finish after a limit is reached; their
-/// count and final consumption stay visible rather than guessed or discarded.
-pub(crate) fn admission(db: &Transaction, run: &str) -> Result<Option<String>> {
-    let group: Option<String> = db
-        .query_row(
-            crate::store::queries::RUN_BUDGET,
-            [run],
-            |r| r.get(0),
-        )
-        .optional()?;
+/// Read the current binding and balance in the physical attempt's transaction.
+pub(crate) fn group_allowance(db: &Transaction, run: &str) -> Result<Option<(u64, u64)>> {
+    let group: Option<String> = db.query_row(crate::store::queries::RUN_BUDGET, [run], |r| r.get(0)).optional()?;
     let Some(group) = group else { return Ok(None) };
-    let configuration = group_configuration(db, &group)?;
-    if exhausted(db, &group, configuration.max_total_tokens)? {
-        return Ok(Some("shared model token budget reached".into()));
-    }
-    Ok(None)
+    let Some(limit) = group_configuration(db, &group)?.max_total_tokens else { return Ok(None) };
+    Ok(Some((limit, remaining(db, &group, limit)?)))
 }
 
 /// Recheck a saved Run wait against current usage. Older waits without a
@@ -256,7 +244,7 @@ pub(crate) fn can_resume_after_restart(db: &Transaction, run: &RunSnapshot) -> R
             return Ok(false);
         }
     }
-    Ok(admission(db, id)?.is_none())
+    Ok(!matches!(group_allowance(db, id)?, Some((_, 0))))
 }
 
 fn replay(db: &Connection, id: &str, request: &Value) -> Result<Option<BudgetGroupSnapshot>> {
