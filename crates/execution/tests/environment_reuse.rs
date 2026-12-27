@@ -278,3 +278,73 @@ fn repeated_environment_activation_measurement() {
     }
     eprintln!("ACTIVATION_SAMPLE root={} probes={} interpreter_bytes={} lock_bytes={} detached_ms={elapsed:?}", temp.path().display(), probes(&counter), fs::metadata(&f.python).unwrap().len(), fs::metadata(&f.lock).unwrap().len());
 }
+
+#[test]
+fn pausing_a_cold_validation_gives_another_job_the_slot() {
+    use aros_execution::{LocalResourcePool, LocalResourcePoolConfig};
+    use std::{sync::Arc, thread};
+
+    let t = tempfile::tempdir().unwrap();
+    let f = fixture::PythonFixture::create(t.path(), "local");
+    let gate = t.path().join("validating");
+    let site = fs::read_dir(f.extension.join("lib"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("site-packages"))
+        .find(|dir| dir.is_dir())
+        .unwrap();
+    fs::write(site.join("pause_probe.pth"), "import pause_probe\n").unwrap();
+    fs::write(site.join("pause_probe.py"), format!(
+        "import pathlib,time\np=pathlib.Path({})\np.touch()\nfor _ in range(200):\n if not p.exists(): break\n time.sleep(.05)\n",
+        serde_json::to_string(&gate).unwrap(),
+    )).unwrap();
+    let pool = Arc::new(
+        LocalResourcePool::open(
+            t.path().join("pool"),
+            LocalResourcePoolConfig {
+                max_processes: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let exec = LocalExecutor::open_with_options(
+        t.path().join("work"),
+        t.path().join("state"),
+        ExecutorOptions {
+            max_concurrent: 1,
+            background_supervisor: Some(env!("CARGO_BIN_EXE_aros-execution-supervisor").into()),
+            environments: vec![f.definition.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    exec.bind_local_resources(pool.clone(), "test").unwrap();
+    let mut request = ExecutionRequest {
+        execution_id: "first".into(),
+        command: vec!["/bin/true".into()],
+        environment_ref: Some(f.definition.reference().unwrap()),
+        ..Default::default()
+    };
+    exec.start_background(request.clone()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !gate.exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(pool.snapshot().unwrap().used.processes, 1);
+    exec.control_admission("first", true, 1).unwrap();
+    fs::remove_file(&gate).unwrap();
+    request.execution_id = "second".into();
+    request.environment_ref = None;
+    exec.start_background(request).unwrap();
+    let second = exec.wait("second", Duration::from_secs(5)).unwrap();
+    let paused = exec.receipt_snapshot("first").unwrap().unwrap();
+    exec.control_admission("first", false, 2).unwrap();
+    assert_eq!(
+        exec.wait("first", Duration::from_secs(10)).unwrap().status,
+        ExecutionStatus::Completed
+    );
+    assert_eq!(paused.status, ExecutionStatus::Paused);
+    assert!(paused.resources.is_none() && paused.started_at.is_none());
+    assert_eq!(second.status, ExecutionStatus::Completed);
+}

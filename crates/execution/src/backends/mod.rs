@@ -471,7 +471,16 @@ impl LocalExecutor {
         if request.environment_ref.is_some() && !dir.join("cancel").exists() {
             crate::job_control::await_admission(dir, receipt)?;
             if let Some(slot) = self.prepare_python(b, request, dir, receipt)? {
-                return Ok(Some(slot));
+                if !crate::job_control::pause_requested(dir)? {
+                    return Ok(Some(slot));
+                }
+                // The probe finished during a pause. Keep its validation, but
+                // let another job use the slot until this request can launch.
+                drop(slot);
+                receipt.resources = None;
+                receipt.status = ExecutionStatus::Paused;
+                storage::write_json(&dir.join("receipt.json"), receipt)?;
+                crate::job_control::await_admission(dir, receipt)?;
             }
             if receipt.status == ExecutionStatus::Cancelled {
                 return Ok(None);
