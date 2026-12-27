@@ -84,11 +84,19 @@ pub(super) fn choose(
     let head = *pending.first()?;
     let aged = now_ms.saturating_sub(head.created_ms) as u64 >= settings.starvation_guard_ms;
     for record in &pending {
-        if let Some(mut binding) = allocate(settings, &record.need, &active, &record.user_id) {
-            if aged
-                && record.id != head.id
-                && !preserves_head(settings, &head.need, &head.user_id, &active, &binding)
-            {
+        let protect = aged && record.id != head.id;
+        let reserve = (protect && record.need.gpu_count != 0 && head.need.gpu_count != 0)
+            .then_some(&head.need);
+        if reserve.is_some() && backend_key(head) == backend_key(record) {
+            let occupied = backend_usage.get(&backend_key(head)).copied().unwrap_or(0);
+            if occupied + 1 >= head.backend.max_concurrent() {
+                continue;
+            }
+        }
+        if let Some(mut binding) =
+            place(settings, &record.need, &active, &record.user_id, reserve)
+        {
+            if protect && !preserves_head(settings, &head.need, &head.user_id, &active, &binding) {
                 continue;
             }
             binding.lease_id = record.id.clone();
@@ -113,9 +121,6 @@ fn preserves_head(
     active: &[&ExecutionResourceBinding],
     candidate: &ExecutionResourceBinding,
 ) -> bool {
-    if need.gpu_count > 0 && !candidate.gpus.is_empty() {
-        return false;
-    }
     let mut after = active.to_vec();
     after.push(candidate);
     if after.len() < settings.capacity.max_processes as usize
@@ -197,11 +202,23 @@ pub(super) fn allocate(
     active: &[&ExecutionResourceBinding],
     user_id: &str,
 ) -> Option<ExecutionResourceBinding> {
+    place(settings, need, active, user_id, None)
+}
+
+fn place(
+    settings: &Settings,
+    need: &Need,
+    active: &[&ExecutionResourceBinding],
+    user_id: &str,
+    reserve: Option<&Need>,
+) -> Option<ExecutionResourceBinding> {
     if !fits_capacity(settings, need, active, Some(user_id)) {
         return None;
     }
     let capacity = &settings.capacity;
     let mut devices = Vec::new();
+    let mut contested = Vec::new();
+    let mut available = 0usize;
     for gpu in &capacity.gpus {
         let allocations: Vec<_> = active
             .iter()
@@ -212,27 +229,44 @@ pub(super) fn allocate(
         if allocations.iter().any(|b| b.exclusive) {
             continue;
         }
+        let free = gpu.memory_bytes.saturating_sub(used);
+        let demand = reserve
+            .map(|job| job.gpu_memory_bytes.unwrap_or(gpu.memory_bytes))
+            .filter(|&size| size <= gpu.memory_bytes);
+        let ready = demand.is_some_and(|size| size <= free);
+        if ready {
+            available += 1;
+        }
         let amount = match need.gpu_memory_bytes {
             None if !allocations.is_empty() => continue,
             None => gpu.memory_bytes,
             Some(amount) => amount,
         };
-        if amount <= gpu.memory_bytes.saturating_sub(used) {
-            devices.push((
-                gpu.memory_bytes - used - amount,
-                ExecutionGpuAllocation {
-                    device_id: gpu.device_id.clone(),
-                    memory_bytes: amount,
-                    exclusive: need.gpu_memory_bytes.is_none(),
-                },
-            ));
+        if amount > free {
+            continue;
+        }
+        let left = free - amount;
+        let device = ExecutionGpuAllocation {
+            device_id: gpu.device_id.clone(),
+            memory_bytes: amount,
+            exclusive: need.gpu_memory_bytes.is_none(),
+        };
+        if demand.is_some_and(|size| size > left) {
+            contested.push((ready, left, device));
+        } else {
+            devices.push((left, device));
         }
     }
-    // Best fit leaves larger cards available for later large-memory requests.
-    devices.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.device_id.cmp(&b.1.device_id))
-    });
+    // Prefer best fits that leave the queue head unaffected. Until it has
+    // enough devices, give every busy card it could use a chance to drain.
+    devices.sort_by(|a, b| (a.0, &a.1.device_id).cmp(&(b.0, &b.1.device_id)));
+    let reserved = reserve.map_or(0, |job| job.gpu_count as usize);
+    if available >= reserved && devices.len() < need.gpu_count as usize {
+        contested.sort_by(|a, b| (a.0, a.1, &a.2.device_id).cmp(&(b.0, b.1, &b.2.device_id)));
+        let busy = contested.partition_point(|(ready, _, _)| !ready);
+        contested.truncate(busy + (available - reserved));
+        devices.extend(contested.into_iter().map(|(_, left, gpu)| (left, gpu)));
+    }
     if devices.len() < need.gpu_count as usize {
         return None;
     }
@@ -410,5 +444,62 @@ mod tests {
             choose(&settings, &rows, &HashMap::new(), now).unwrap().0,
             "existing-user-work"
         );
+    }
+
+    #[test]
+    fn a_shared_job_can_use_the_devices_left_over_after_reserving_for_the_head() {
+        let mut pool = settings();
+        let mut tasks = full_pool(&pool);
+        tasks[2].need.gpu_count = 2;
+        tasks[3].need.gpu_count = 1;
+        let now = pool.starvation_guard_ms as i64 + 10;
+        let first = |pool: &Settings| choose(pool, &tasks, &HashMap::new(), now);
+        for (id, can_start) in [("a", false), ("b", false), ("c", true)] {
+            pool.capacity.gpus.push(LocalGpuCapacity {
+                device_id: id.into(),
+                memory_bytes: 40 << 30,
+            });
+            assert_eq!(first(&pool).is_some(), can_start);
+        }
+        tasks[3].allocation = Some(first(&pool).unwrap().1);
+        tasks.remove(1);
+        let (name, grant) = choose(&pool, &tasks, &HashMap::new(), now).unwrap();
+        assert_eq!(name, "aged-new-user");
+        assert_eq!(grant.gpus.len(), 2);
+    }
+
+    #[test]
+    fn backfill_uses_a_smaller_device_instead_of_delaying_the_large_job() {
+        let mut pool = settings();
+        let mut batch = [
+            request("in-use", "x", 1),
+            request("next", "y", 2),
+            request("last", "z", 3),
+        ];
+        pool.capacity.gpus.push(LocalGpuCapacity {
+            device_id: "large".into(),
+            memory_bytes: 80 << 30,
+        });
+        for (item, gib) in batch.iter_mut().zip([72u64, 60, 8]) {
+            item.need.gpu_count = 1;
+            item.need.gpu_memory_bytes = Some(gib << 30);
+            item.need.cpu_millis = 500;
+            item.need.memory_bytes = 1 << 30;
+        }
+        batch[0].allocation = allocate(&pool, &batch[0].need, &[], "x");
+        let now = pool.starvation_guard_ms as i64 + 10;
+        assert!(choose(&pool, &batch, &HashMap::new(), now).is_none());
+        pool.capacity.gpus.push(LocalGpuCapacity {
+            device_id: "small".into(),
+            memory_bytes: 24 << 30,
+        });
+        let (name, allocation) = choose(&pool, &batch, &HashMap::new(), now).unwrap();
+        assert_eq!(name, "last");
+        assert_eq!(allocation.gpus[0].device_id, "small");
+        batch[2].directory = batch[1].directory.with_file_name("last");
+        if let BackendConfig::Container { max_concurrent, .. } = &mut batch[1].backend {
+            *max_concurrent = 1;
+        }
+        assert!(choose(&pool, &batch, &HashMap::new(), now).is_none());
     }
 }
