@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import json
 
 from ..ttcs._runs import RunBindings, Conflict
-from ..storage.sql import json_bool, json_text
+from ..storage.sql import json_bool, json_int, json_text
 from ._storage import encoded, identity, normalize_scope
 from .task_results import response, source_contexts
 from .task_title import first_input, title
@@ -136,17 +136,17 @@ class KnowledgeTasks:
         task = self.knowledge.get_task(native_task_id)
         RunBindings.attach(self.db, self._owner(native_task_id), native_task_id, task["spec"])
 
-    def get(self, task_id, *, scope, session_id=None, catalog_limit=None):
+    def get(self, task_id, *, scope, session_id=None, catalog_limit=None, include_revision=False):
         """Read persisted observations without Host calls or private model configuration."""
         if catalog_limit is None:
-            return self._get(task_id, scope, session_id)
+            return self._get(task_id, scope, session_id, include_revision=include_revision)
         if type(catalog_limit) is not int or not 1 <= catalog_limit <= 100:
             raise ValueError("Use a catalog limit between 1 and 100")
         # Keep the current native owner, legacy fallback and result page in one snapshot.
         with self.db.transaction():
-            return self._get(task_id, scope, session_id, catalog_limit)
+            return self._get(task_id, scope, session_id, catalog_limit, include_revision=include_revision)
 
-    def _get(self, task_id, scope, session_id, catalog_limit=None):
+    def _get(self, task_id, scope, session_id, catalog_limit=None, *, include_revision=False):
         row = self._row(task_id, scope, session_id, include_result=catalog_limit is None)
         value = None
         if catalog_limit is not None and row["has_result"]:
@@ -160,6 +160,7 @@ class KnowledgeTasks:
         loop = json_text(self.db.dialect, "n.spec_json", "domain", "loop_id")
         question = first_input(self.db.dialect, "original.spec_json")
         task = self.db.execute(f"""SELECT n.run_id,{status} AS status,{waiting} AS waiting_reason,
+            {json_int(self.db.dialect, 'r.control_data', 'snapshot', 'revision')} AS revision,
             {error} AS error_json,{_tool_projections(self.db.dialect)},{loop} AS loop_id,{question} AS question FROM knowledge_tasks n
             JOIN knowledge_tasks original ON original.task_id=:original
             LEFT JOIN auxiliary_runs r ON r.run_id=n.run_id
@@ -176,6 +177,8 @@ class KnowledgeTasks:
             value = {"task_id": task_id, "run_id": task["run_id"], "status": task["status"] or "pending",
                      "waiting_reason": task["waiting_reason"], "result_ref": None,
                      "error": self._error(task)}
+            if include_revision:
+                value["revision"] = task["revision"]
         previous = self.db.execute("""SELECT payload_json FROM knowledge_task_events WHERE task_id=:task
             AND kind='continuation_requested' ORDER BY sequence DESC LIMIT 1""", {"task": task_id}).fetchone()
         continuation = json.loads(previous[0]) if previous else None
@@ -265,13 +268,14 @@ class KnowledgeTasks:
             {loop} AS loop_id,{field('waiting_reason')} AS waiting_reason,{field('error')} AS error_json,
             {_tool_projections(dialect)},t.result_json IS NOT NULL AS has_result"""
 
-    def status(self, task_id, *, scope, session_id=None):
+    def status(self, task_id, *, scope, session_id=None, include_revision=False):
         dialect = self.db.dialect
         observed = json_bool(dialect, "r.control_data", "observations", "has_usage")
         usage = json_text(dialect, "r.control_data", "observations", "usage")
         final = json_text(dialect, "r.control_data", "snapshot", "result_usage")
         saved = json_text(dialect, "t.result_json", "usage")
         row = self.db.execute(f"""SELECT {self._status_columns()},t.current_task_id,
+            {json_int(dialect, 'r.control_data', 'snapshot', 'revision')} AS revision,
             {json_text(dialect, 't.result_json', 'result_ref')} AS result_ref_json,
             (SELECT c.operation FROM auxiliary_commands c WHERE c.owner=r.owner AND c.branch_id=r.branch_id
              AND c.delivered=0 AND c.operation IN ('pause','resume','cancel')
@@ -285,6 +289,8 @@ class KnowledgeTasks:
             raise KeyError(task_id)
         value = {key: row[key] for key in ("task_id", "run_id", "loop_id", "status", "waiting_reason")}
         value["error"] = self._error(row, published=row["has_result"])
+        if include_revision and not row["has_result"]:
+            value["revision"] = row["revision"]
         value["pending_input_count"] = self._pending_input_count(row["current_task_id"])
         if row["planned_run_id"]:
             value.update(planned_run_id=row["planned_run_id"], native_created=False)

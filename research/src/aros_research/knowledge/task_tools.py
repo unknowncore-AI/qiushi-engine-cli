@@ -28,7 +28,7 @@ def _message(task_id, arguments, command_id):
     return message
 
 
-def handle(service, research, spec, call):
+def handle(service, research, spec, call, *, closing=None):
     arguments = call["arguments"]
     action, task_id = arguments.get("action"), arguments.get("task_id")
     if action not in ACTIONS or not isinstance(task_id, str) or not task_id.strip():
@@ -52,6 +52,8 @@ def handle(service, research, spec, call):
     if action in {"status", "wait"}:
         read = tasks.status if direct else tasks.get
     options = {"catalog_limit": PAGE_SIZE} if action == "status" and not direct and supported(spec) else {}
+    if action == "wait" and closing is not None:
+        options["include_revision"] = True
     try:
         value = read(task_id, **owner, **options)
     except KeyError:
@@ -73,9 +75,13 @@ def handle(service, research, spec, call):
         if action == "wait" and value.get("pending_control"):
             return None
         from .dependencies import model_blockers
-        blocked = model_blockers(service, value, research=research)
+        blocked = model_blockers(service, value, research=research, closing=closing)
+        if options.get("include_revision"):
+            value.pop("revision", None)
         if blocked:
             return {**value, "blocked": blocked}
+        if action == "wait" and closing and (spec["run_id"], value["run_id"]) in closing:
+            return None
         if direct and (value["status"] == "paused" or value.get("waiting_reason") in {"budget", "budget_group"}):
             return value
         return value if action == "status" else None

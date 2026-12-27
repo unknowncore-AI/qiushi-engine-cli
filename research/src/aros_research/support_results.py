@@ -15,12 +15,48 @@ REPETITION = "repeated-tool:"
 FINAL_RECEIPT = f"r.source_version NOT LIKE '{TTCS_REPORT}%' AND r.source_version NOT LIKE '{REPETITION}%'"
 
 
-def model_blocker(snapshot):
+def record_closing_wait(service, session_id, parent, revision, closing):
+    """Remember only dependencies of an actual, still unanswered tool call."""
+    children = {child: rev for (owner, child), rev in closing.items() if owner == parent and child != parent}
+    if not children:
+        return
+    query = """SELECT control_data FROM research_runs WHERE session_id=:session AND id=:id
+               AND revision=:revision AND status='waiting' AND consumed=0 AND kind!='auxiliary'"""
+    params = {"session": session_id, "id": parent, "revision": revision}
+
+    def updated():
+        row = service.store.one(query, params)
+        if row is None:
+            return
+        control = json.loads(row["control_data"])
+        current = control["snapshot"]
+        if current.get("waiting_reason") != "external_tools":
+            return
+        saved = current.setdefault("closing_dependencies", {})
+        additions = {child: rev for child, rev in children.items() if rev > saved.get(child, -1)}
+        if additions:
+            saved.update(additions)
+            return control
+
+    if updated() is not None:
+        with service.store.transaction(session_id):
+            if control := updated():
+                service.db.execute("UPDATE research_runs SET control_data=:data WHERE id=:id",
+                                   {"data": encode(control), "id": parent})
+
+
+def model_blocker(snapshot, *, closing=None):
     from .core.status import MODEL_WAIT_REASONS
 
     error = snapshot.get("error")
-    if (snapshot.get("status") != "waiting" or snapshot.get("waiting_reason") not in MODEL_WAIT_REASONS
-            or not isinstance(error, dict)):
+    if snapshot.get("status") != "waiting" or not isinstance(error, dict):
+        return None
+    if (closing is not None and snapshot.get("waiting_reason") == "budget_group"
+            and error.get("code") == "budget_headroom_reserved"):
+        holder = (error.get("details") or {}).get("closing_reservation_run_id")
+        if holder and snapshot.get("revision") is not None:
+            closing[holder, snapshot.get("run_id") or snapshot["spec"]["run_id"]] = snapshot["revision"]
+    if snapshot.get("waiting_reason") not in MODEL_WAIT_REASONS:
         return None
     return {"run_id": snapshot.get("run_id") or snapshot["spec"]["run_id"],
             "waiting_reason": snapshot["waiting_reason"], "error": deepcopy(error)}

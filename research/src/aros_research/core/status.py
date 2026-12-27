@@ -58,6 +58,31 @@ def control_view(command):
             "requested_at": command["requested_at"], "error": command["control_error"]}
 
 
+def closing_child_sql(dialect, parent):
+    # The parent snapshot is replaced on its next revision. The child must
+    # still be at the same waiting revision, even if it has moved on alone.
+    links = json_text(dialect, parent + ".control_data", "snapshot", "closing_dependencies")
+    pairs = f"jsonb_each_text(CAST({links} AS jsonb))" if dialect == "postgresql" else f"json_each({links})"
+    reason = json_text(dialect, "child.control_data", "snapshot", "waiting_reason")
+    code = json_text(dialect, "child.control_data", "snapshot", "error_code")
+    return f"""CASE WHEN {parent}.status='waiting' THEN
+        (SELECT child.id FROM {pairs} dep JOIN research_runs child ON child.id=dep.key
+         WHERE child.session_id={parent}.session_id AND child.revision=CAST(dep.value AS BIGINT)
+           AND child.status='waiting' AND child.consumed=0 AND {reason}='budget_group'
+           AND {code}='budget_headroom_reserved' ORDER BY child.id LIMIT 1) END"""
+
+
+def activity_error(row):
+    if row["closing_error"]:
+        error = json.loads(row["closing_error"])
+        error.update(code="budget_closing_conflict", retryable=True,
+                     message="The delegated request needs this Run's reserved closing allowance. "
+                             "Increase the shared token budget or cancel the waiting task.")
+        error["details"]["run_id"] = row["closing_child"]
+        return error
+    return json.loads(row["run_error"]) if row["run_error"] is not None else None
+
+
 def activity(service, session_ids):
     if not session_ids:
         return {}
@@ -75,6 +100,7 @@ def activity(service, session_ids):
         r.id AS run_id,r.actor,r.kind,r.status,r.revision,
         {json_text(dialect, 'r.control_data', 'snapshot', 'waiting_reason')} AS waiting_reason,
         {json_text(dialect, 'r.control_data', 'snapshot', 'error')} AS run_error,
+        held.id AS closing_child,{json_text(dialect, 'held.control_data', 'snapshot', 'error')} AS closing_error,
         review.id AS waiting_review_id,review.step_id AS waiting_step_id,
         (SELECT error FROM research_outbox o WHERE o.run_id=r.id AND o.state='pending'
             AND o.error IS NOT NULL ORDER BY o.seq LIMIT 1) AS delivery_error
@@ -82,10 +108,12 @@ def activity(service, session_ids):
         LEFT JOIN research_loops active_loop ON active_loop.id=s.current_loop
         LEFT JOIN research_outbox c ON c.command_id=(SELECT command_id FROM research_outbox
             WHERE session_id=s.id AND operation='domain_control' ORDER BY seq DESC LIMIT 1)
-        LEFT JOIN research_runs r ON r.id=(SELECT id FROM research_runs
+        LEFT JOIN research_runs r ON r.id=(SELECT id FROM research_runs candidate
             WHERE session_id=s.id AND consumed=0 AND kind IN ('core','spirit','dialogue','branch')
-            ORDER BY CASE WHEN status IN ('completed','failed','cancelled') THEN 1 ELSE 0 END,
+            ORDER BY CASE WHEN status IN ('completed','failed','cancelled') THEN 2
+                WHEN {closing_child_sql(dialect, 'candidate')} IS NOT NULL THEN 0 ELSE 1 END,
                 created_at DESC,id DESC LIMIT 1)
+        LEFT JOIN research_runs held ON held.id={closing_child_sql(dialect, 'r')}
         LEFT JOIN research_steps step ON step.id=r.step_id AND step.loop_id=s.current_loop
         LEFT JOIN research_runs review ON r.id IS NULL AND review.id=({waiting_review_sql(dialect)})
         WHERE s.id IN ({placeholders})""", values)
@@ -96,7 +124,7 @@ def activity(service, session_ids):
         "step_number": row["step_number"], "phase": row["step_phase"],
         "id": row["run_id"], "actor": row["actor"], "kind": row["kind"], "status": row["status"],
         "revision": row["revision"], "waiting_reason": row["waiting_reason"],
-        "error": json.loads(row["run_error"]) if row["run_error"] is not None else None,
+        "error": activity_error(row),
         "delivery_error": row["delivery_error"]}, "pending_work": None} for row in rows}
     waiting = {row["id"]: row for row in rows if row["waiting_review_id"] is not None}
     if waiting:
@@ -136,6 +164,7 @@ def waiting_status_sql(dialect):
     code = json_text(dialect, owner, "snapshot", "error_code")
     waits = ",".join(f"'{value}'" for value in MODEL_WAIT_REASONS)
     return f"""SELECT CASE
+        WHEN COUNT({closing_child_sql(dialect, 'parent')})>0 THEN 'needs_attention'
         WHEN COUNT(CASE WHEN {reason}='budget' OR ({reason}='budget_group'
             AND COALESCE({code},'')!='budget_headroom_reserved') THEN 1 END)>0 THEN 'budget_exhausted'
         WHEN COUNT(CASE WHEN {reason} IN ({waits}) THEN 1 END)>0 THEN 'waiting_for_model'

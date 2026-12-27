@@ -100,7 +100,7 @@ def _knowledge(owner, research, work, blocked, publish_results, blockers):
     return receipt["status"], row["id"]
 
 
-def refresh(application, research, session_id, loop_id, *, task_ids=None, publish_results=True, run_snapshots=None):
+def refresh(application, research, session_id, loop_id, *, task_ids=None, publish_results=True, run_snapshots=None, closing=None):
     """Caller coordinates task mutations and End using the Session operation lock.
 
     No Research SQL transaction may surround owner/Harness/Universe reads. This
@@ -136,7 +136,7 @@ def refresh(application, research, session_id, loop_id, *, task_ids=None, publis
                     owner = KnowledgeService(SupportAPI(application).universe(),
                         state_path=application.db_target("knowledge"), gateway=application.gateway)
                     stack.callback(owner.close)
-                for blocker in model_blockers(owner, snapshot, research=research, calls=calls):
+                for blocker in model_blockers(owner, snapshot, research=research, calls=calls, closing=closing):
                     blocked[blocker["run_id"]] = blocker
         return {"pending": [], "current_results": [], "blocked": list(blocked.values())}
     if task_ids is not None:
@@ -150,17 +150,17 @@ def refresh(application, research, session_id, loop_id, *, task_ids=None, publis
                 {"session": session_id, **values}))
         if len(works) != len(identifiers) or {work["task_id"] for work in works} != set(identifiers):
             raise ValueError("Select existing, unambiguous task identifiers in this Session")
-        return refresh_works(application, research, works, publish_results=publish_results)
+        return refresh_works(application, research, works, publish_results=publish_results, closing=closing)
     from .support_parent import MAIN_WORK
     from .preparatory_work import loop_filter
     selected = loop_filter(research, session_id, loop_id)
     works = research.store.all(f"""SELECT w.* FROM research_support_work w
         WHERE w.session_id=:session AND {selected} AND {MAIN_WORK} ORDER BY w.created_at,w.id""",
         {"session": session_id, **({"loop": loop_id} if loop_id is not None else {})})
-    return refresh_works(application, research, works, publish_results=publish_results)
+    return refresh_works(application, research, works, publish_results=publish_results, closing=closing)
 
 
-def refresh_works(application, research, works, *, publish_results=True):
+def refresh_works(application, research, works, *, publish_results=True, closing=None):
     """Read a caller-selected graph using the existing authoritative task owners."""
     if research.db.in_transaction:
         raise RuntimeError("Read support owners outside a Research SQL transaction")
@@ -183,7 +183,7 @@ def refresh_works(application, research, works, *, publish_results=True):
             return owners[kind]
 
         def blockers(state, spec, kind):
-            blocker = model_blocker(state)
+            blocker = model_blocker(state, closing=closing)
             if blocker is not None:
                 return [blocker]
             from .support_tool_errors import ToolFailures
@@ -198,7 +198,7 @@ def refresh_works(application, research, works, *, publish_results=True):
             calls = pending_dependencies(application.gateway, state)
             if not calls:
                 return []
-            return model_blockers(owner("knowledge"), state, spec=spec, research=research, calls=calls)
+            return model_blockers(owner("knowledge"), state, spec=spec, research=research, calls=calls, closing=closing)
 
         for work in works:
             kind = work["kind"]

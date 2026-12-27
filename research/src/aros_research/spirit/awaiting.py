@@ -67,7 +67,7 @@ def _step(service, session_id, step):
     return row
 
 
-def _support_tasks(service, session_id, identifiers):
+def _support_tasks(service, session_id, identifiers, closing):
     from aros_research.loop_work import coordinate
     from aros_research.storage.sql import json_text
 
@@ -84,7 +84,7 @@ def _support_tasks(service, session_id, identifiers):
             return {}
         if service.support_work is None:
             raise ValueError("Registered task observations are unavailable")
-        state = service.support_work(service, session_id, None, task_ids=list(works))
+        state = service.support_work(service, session_id, None, task_ids=list(works), closing=closing)
         pending = {item["id"]: item for item in state["pending"]}
         completed = {}
         status = json_text(service.db.dialect, "result", "status")
@@ -108,7 +108,7 @@ def _support_tasks(service, session_id, identifiers):
         return observed
 
 
-def _observe(service, session_id, condition, run):
+def _observe(service, session_id, condition, run, closing):
     observed = {"time": time.time(), "loop_status": _loop(service, session_id)}
     satisfied = observed["time"] >= condition.get("not_before", 0)
     if "loop_status" in condition:
@@ -133,7 +133,7 @@ def _observe(service, session_id, condition, run):
             raise ValueError("Finish this research handoff before waiting for this or a later Step")
         satisfied &= finished
     scope = json.loads(service.store.require("research_sessions", session_id)["scope"])
-    support = _support_tasks(service, session_id, condition["task_ids"]) if "task_ids" in condition else {}
+    support = _support_tasks(service, session_id, condition["task_ids"], closing) if "task_ids" in condition else {}
     for key in ("run_ids", "task_ids"):
         if key not in condition:
             continue
@@ -164,12 +164,12 @@ def _observe(service, session_id, condition, run):
             observed[key].append({"id": identifier, "status": item["status"]})
             if key == "run_ids":
                 from ..support_results import model_blocker
-                blocker = model_blocker(item)
+                blocker = model_blocker(item, closing=closing)
                 if blocker is not None:
                     observed.setdefault("blocked", []).append(blocker)
                 elif (item["status"] == "waiting" and item.get("waiting_reason") == "external_tools"
                       and service.support_work is not None):
-                    nested = service.support_work(service, session_id, None, run_snapshots=[item])
+                    nested = service.support_work(service, session_id, None, run_snapshots=[item], closing=closing)
                     if nested.get("blocked"):
                         observed.setdefault("blocked", []).extend(nested["blocked"])
             satisfied &= item["status"] in (RUN_TERMINAL if key == "run_ids" else TASK_TERMINAL)
@@ -244,11 +244,12 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id):
         AND kind!='mode_revision' AND (recipient IS NULL OR recipient=:actor)""", {"session": session_id, "actor": actor}).fetchone()[0]
     after = saved["human_seq"] if saved else initial_human_seq
     native = json.loads(run["snapshot"] or "{}").get("messages", [])
+    closing = {}
     if _human_inputs(service, run, tool_call_id, after, native):
         satisfied = False
         observed = {"time": time.time(), "loop_status": _loop(service, session_id)}
     else:
-        satisfied, observed = _observe(service, session_id, condition, run)
+        satisfied, observed = _observe(service, session_id, condition, run, closing)
     with service.store.transaction(session_id):
         saved = service.store.one("SELECT * FROM research_waits WHERE id=:id", {"id": identifier})
         if saved and saved["condition"] != encode(condition):
@@ -272,6 +273,9 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id):
                 and observed["loop_status"] != saved["initial_loop_status"]):
             status = "research_stopped"
         if status is None:
+            if closing:
+                from ..support_results import record_closing_wait
+                record_closing_wait(service, session_id, run_id, run["revision"], closing)
             return {"status": "waiting_for_condition", "wait_id": identifier}
         result = {"status": status, "condition": condition, "observed": observed}
         if status == "human_input":

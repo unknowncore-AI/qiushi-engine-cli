@@ -270,10 +270,20 @@ class ResearchTools:
         if call["arguments"]["action"] in {"submit", "continue"} and domain.get("session_id"):
             with coordinate(self.research, domain["session_id"]):
                 admit_run(self.research, run["spec"])
-                return self._ttcs(run, call)
-        return self._ttcs(run, call)
+                return self._wait_result(self._ttcs, run, call)
+        return self._wait_result(self._ttcs, run, call)
 
-    def _ttcs(self, run, call):
+    def _wait_result(self, handler, run, call):
+        closing = {}
+        result = handler(run, call, closing)
+        if result is None and closing:
+            from .support_results import record_closing_wait
+            spec = run["spec"]
+            record_closing_wait(self.research, spec["domain"].get("session_id"), spec["run_id"],
+                                run.get("revision"), closing)
+        return result
+
+    def _ttcs(self, run, call, closing):
         from .ttcs import BranchSpec, TTCSService
         from .ttcs.results import collection_ready, has_run_reader, material_view, status_view
         from .support_results import model_result, publish_ttcs
@@ -417,7 +427,7 @@ class ResearchTools:
             ExternalTools(self.gateway, self.handlers(),
                 state_path=self.storage.target(self.data_dir / "research.sqlite")).advance(child, observations=failures)
             from .support_results import model_blocker
-            blocker = model_blocker(child)
+            blocker = model_blocker(child, closing=closing)
             if blocker is not None:
                 blocked.append(blocker)
             else:
@@ -437,7 +447,7 @@ class ResearchTools:
                 knowledge = KnowledgeService(universe,
                     state_path=self.storage.target(self.data_dir / "knowledge.sqlite", "knowledge"), gateway=self.gateway)
                 try:
-                    blocked.extend(model_blockers(knowledge, child, research=self.research, calls=nested_calls))
+                    blocked.extend(model_blockers(knowledge, child, research=self.research, calls=nested_calls, closing=closing))
                 finally:
                     knowledge.close()
         if not polling and collection_ready(task):
@@ -470,10 +480,10 @@ class ResearchTools:
             with coordinate(self.research, domain["session_id"]):
                 if action in {"investigate", "interpret", "continue"}:
                     admit_run(self.research, run["spec"])
-                return self._knowledge(run, call)
+                return self._wait_result(self._knowledge, run, call)
         from .knowledge.documents import DocumentConflict
         try:
-            return self._knowledge(run, call)
+            return self._wait_result(self._knowledge, run, call)
         except DocumentConflict as error:
             from .workspace_layout import model_location
             current = error.details["document_conflict"]["current"]
@@ -486,7 +496,7 @@ class ResearchTools:
                 "next": "Read the current version and working file, then save the merged document in text, "
                     f"current_ref as base_ref and the observed file contents as {field}."}, error=True)
 
-    def _knowledge(self, run, call):
+    def _knowledge(self, run, call, closing=None):
         from .knowledge import KnowledgeService, UniverseClient, UniverseError
         args, spec = call["arguments"], run["spec"]
         action = args["action"]
@@ -611,7 +621,7 @@ class ResearchTools:
                                                        cursor=args.get("cursor"), limit=args.get("limit", 50))
                 elif action in KNOWLEDGE_TASK_ACTIONS:
                     from .knowledge.task_tools import handle
-                    value = handle(service, self.research, spec, call)
+                    value = handle(service, self.research, spec, call, closing=closing)
                     if value is None:
                         if action == "wait":
                             from .support_results import wait_notice
@@ -637,7 +647,7 @@ class ResearchTools:
                         value = prepare(service, self.research, spec, args, key, self._model)
                     if not ready(value):
                         from .knowledge.dependencies import operation_blockers
-                        blocked = operation_blockers(service, spec["scope"], key, "overview", research=self.research)
+                        blocked = operation_blockers(service, spec["scope"], key, "overview", research=self.research, closing=closing)
                         if not blocked:
                             return None
                         value = {**value, "blocked": blocked}
@@ -655,7 +665,7 @@ class ResearchTools:
                         value = prepare(service, self.research, spec, args, key, self._model)
                     if not ready(value):
                         from .knowledge.dependencies import operation_blockers
-                        blocked = operation_blockers(service, spec["scope"], key, "synthesis", research=self.research)
+                        blocked = operation_blockers(service, spec["scope"], key, "synthesis", research=self.research, closing=closing)
                         if not blocked:
                             return None
                         value = {**value, "blocked": blocked}
@@ -787,7 +797,7 @@ class ResearchTools:
                         self._observe(value["snapshot"], actor)
                     if value["status"] not in {"completed", "failed", "cancelled"}:
                         from .knowledge.dependencies import model_blockers
-                        blocked = model_blockers(service, value["snapshot"], research=self.research)
+                        blocked = model_blockers(service, value["snapshot"], research=self.research, closing=closing)
                         if args.get("background") or blocked:
                             return tool_result(call, {**{name: value[name] for name in ("task_id", "run_id", "status", "result_ref")},
                                 **({"blocked": blocked} if blocked else {})})
