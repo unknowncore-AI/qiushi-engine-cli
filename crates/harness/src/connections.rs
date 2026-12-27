@@ -1,11 +1,10 @@
 //! Saved model endpoints and named service credentials. Public configuration never
 //! includes the credential value; adapters resolve it only when making a call.
-use crate::{domain_control, recovery::selected_model, store, Harness, HarnessError, Result};
+use crate::{Harness, HarnessError, Result};
 use aros_execution::Workspace;
 use aros_protocol::{
-    ErrorInfo, ModelConfig, ModelConnection, ModelConnectionCredential, ModelConnectionWrite,
-    ModelDiscoveryRequest, ModelMetadataRequest, RunEventKind, RunSnapshot, RunStatus,
-    StoredCredential, StoredCredentialWrite,
+    ModelConfig, ModelConnection, ModelConnectionCredential, ModelConnectionWrite,
+    ModelDiscoveryRequest, ModelMetadataRequest, StoredCredential, StoredCredentialWrite,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -102,53 +101,6 @@ impl Connections {
                 "This saved model connection now uses a different provider or API address. Select its current model for this Run before retrying.".into()));
         }
         saved.key.clone().ok_or_else(|| HarnessError::MissingModelKey(id.into()))
-    }
-
-    pub(crate) fn restored_key<'a>(
-        &self,
-        state: &'a RunSnapshot,
-        error: &ErrorInfo,
-        changed: Option<&str>,
-    ) -> Result<Option<&'a str>> {
-        let active = selected_model(state)?;
-        let id_of = |model: &'a ModelConfig| {
-            model.credential_ref.as_deref().and_then(|name| name.strip_prefix("connection:"))
-        };
-        let Some(id) = id_of(active) else { return Ok(None) };
-        let rejected = error.details.get("rejected_routes").and_then(|routes| routes.as_array());
-        let missing = if rejected.is_some() {
-            error.details.get("source_missing_connection_id").and_then(|v| v.as_str()) == Some(id)
-        } else if error.code != "configuration_incomplete" {
-            false
-        } else if let Some(name) = error.details.get("missing_connection_id") {
-            name.as_str() == Some(id)
-        } else {
-            // Older waits recorded only the exact local error.
-            error.message == HarnessError::MissingModelKey(id.into()).to_string()
-        };
-        if !missing { return Ok(None); }
-
-        let entries = self.entries.lock().map_err(|_| HarnessError::LockPoisoned)?;
-        let usable = |id: &str, model: &ModelConfig| {
-            changed.is_none_or(|name| name == id) && entries.get(id).is_some_and(|saved| {
-                saved.key.as_ref().is_some_and(|k| !k.is_empty()) && same_credential_route(model, &saved.model)
-            })
-        };
-        if usable(id, active) { return Ok(Some(id)); }
-        // An unselected route is relevant only if it actually failed for lack
-        // of its key. Let normal fallback selection validate and prepare it.
-        for failure in rejected.into_iter().flatten() {
-            let Some(index) = failure["model_index"].as_u64() else { continue };
-            if index <= u64::from(state.model_index) { continue; }
-            let Some(model) = state.spec.fallback_models.get(index as usize - 1) else { continue };
-            let Some(id) = id_of(model) else { continue };
-            if failure["error"]["details"]["missing_connection_id"].as_str() == Some(id)
-                && usable(id, model)
-            {
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
     }
 
     fn list(&self) -> Result<Vec<ModelConnection>> {
@@ -410,62 +362,7 @@ impl Harness {
         self.inner.connections.saved_credential(id)
     }
     pub fn save_model_connection(&self, request: ModelConnectionWrite) -> Result<ModelConnection> {
-        self.save_model_connection_with_wakeups(request).map(|(saved, _)| saved)
-    }
-
-    /// Return the runs the host must schedule after the state change commits.
-    pub fn save_model_connection_with_wakeups(
-        &self,
-        request: ModelConnectionWrite,
-    ) -> Result<(ModelConnection, Vec<String>)> {
-        let saved = self.inner.connections.save(request)?;
-        let ready = if saved.model.credential_ref.is_some() {
-            self.wake_configuration_waiters(Some(&saved.connection_id))?
-        } else {
-            Vec::new()
-        };
-        Ok((saved, ready))
-    }
-
-    pub(crate) fn wake_configuration_waiters(&self, changed: Option<&str>) -> Result<Vec<String>> {
-        if changed.is_none() {
-            let saved = self.inner.connections.entries.lock().map_err(|_| HarnessError::LockPoisoned)?;
-            if !saved.values().any(|entry| entry.key.is_some()) {
-                return Ok(Vec::new());
-            }
-        }
-        let store = &self.inner.store;
-        let mut db = store.connection.lock().map_err(|_| HarnessError::LockPoisoned)?;
-        let tx = db.transaction()?;
-        let candidates = {
-            let mut query = tx.prepare(store::queries::CONFIGURATION_WAITS)?;
-            query.query_map([], |row| row.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        let mut ready = Vec::new();
-        let mut updated = Vec::new();
-        for id in candidates {
-            let mut state = store::get_state(&tx, &id)?;
-            let Some(error) = &state.error else { continue };
-            let Some(connection) = self.inner.connections.restored_key(&state, error, changed)? else {
-                continue;
-            };
-            let event = serde_json::json!({"status":"ready","reason":"credential_configured","connection_id":connection});
-            state.status = RunStatus::Ready;
-            state.waiting_reason = None;
-            state.error = None;
-            store::emit(&tx, &mut state, RunEventKind::StatusChanged, event)?;
-            domain_control::enforce(&tx, &mut state)?;
-            store::save_state(&tx, &state)?;
-            if state.status == RunStatus::Ready {
-                ready.push(id.clone());
-            }
-            updated.push(id);
-        }
-        tx.commit()?;
-        drop(db);
-        store.notify_states(&updated)?;
-        Ok(ready)
+        self.inner.connections.save(request)
     }
 
     pub fn delete_model_connection(&self, id: &str) -> Result<()> {
@@ -584,77 +481,5 @@ mod tests {
                 .max_output_tokens,
             Some(4096)
         );
-    }
-
-    #[test]
-    fn configuring_a_saved_connection_wakes_matching_configuration_waits_only() {
-        use aros_execution::LocalExecutor;
-        use aros_protocol::{DomainRef, Message, MessageRole, RunSpec, RunStatus, Scope};
-        use std::sync::Arc;
-
-        let dir = tempfile::tempdir().unwrap();
-        let executor = Arc::new(
-            LocalExecutor::open(dir.path().join("workspace"), dir.path().join("execution")).unwrap(),
-        );
-        let harness = Harness::open(dir.path().join("harness.sqlite"), executor.clone()).unwrap();
-        let spec = |id: &str, base_url: &str, cred: &str| RunSpec {
-            run_id: id.into(),
-            domain: DomainRef { session_id: Some(format!("sess-{id}")), ..Default::default() },
-            scope: Scope { user_id: "owner".into(), workspace_id: "ws".into(), ..Default::default() },
-            workspace_root: executor.workspace().root().to_string_lossy().into(),
-            model: ModelConfig {
-                model: "fixture-model".into(),
-                base_url: base_url.into(),
-                credential_ref: Some(cred.into()),
-                ..Default::default()
-            },
-            messages: vec![Message::text("m1", MessageRole::User, "Compare two estimates.")],
-            ..Default::default()
-        };
-
-        for (id, url, cred) in [
-            ("matching", "https://provider.example/v1", "connection:workload"),
-            ("wrong-url", "https://other.example/v1", "connection:workload"),
-            ("other-conn", "https://provider.example/v1", "connection:another"),
-        ] {
-            harness.submit_run(spec(id, url, cred)).unwrap();
-            assert!(!harness.should_stop(id).unwrap());
-            assert!(!harness.configured_route(id).unwrap());
-            assert_eq!(harness.get_run(id).unwrap().status, RunStatus::Waiting);
-            assert_eq!(harness.get_run(id).unwrap().waiting_reason.as_deref(), Some("configuration"));
-        }
-
-        // Save between the driver's failed lookup and its attempt to commit a wait.
-        let pending = spec("concurrent", "https://provider.example/v1", "connection:workload");
-        let model = pending.model.clone();
-        harness.submit_run(pending).unwrap();
-        assert!(!harness.should_stop("concurrent").unwrap());
-        let lookup = harness.inner.connections.resolve_model("connection:workload", &model).unwrap_err();
-        let write = ModelConnectionWrite {
-            connection_id: "workload".into(),
-            label: "Workload".into(),
-            api_key: Some("fixture-key".into()),
-            model: ModelConfig {
-                model: "fixture-model".into(),
-                base_url: "https://provider.example/v1".into(),
-                ..Default::default()
-            },
-        };
-        harness.save_model_connection(write.clone()).unwrap();
-        assert!(harness.wait_model_error("concurrent", &model, "configuration", &lookup).unwrap());
-        assert_eq!(harness.get_run("concurrent").unwrap().status, RunStatus::Running);
-
-        let matching = harness.get_run("matching").unwrap();
-        assert_eq!(matching.status, RunStatus::Ready);
-        assert_eq!(matching.waiting_reason, None);
-        assert!(matching.error.is_none());
-
-        assert_eq!(harness.get_run("wrong-url").unwrap().status, RunStatus::Waiting);
-        assert_eq!(harness.get_run("other-conn").unwrap().status, RunStatus::Waiting);
-
-        let invalid = HarnessError::Configuration("Unsupported model setting".into());
-        assert!(!harness.wait_model_error("concurrent", &model, "configuration", &invalid).unwrap());
-        assert!(harness.save_model_connection_with_wakeups(write).unwrap().1.is_empty());
-        assert_eq!(harness.get_run("concurrent").unwrap().error.unwrap().message, invalid.to_string());
     }
 }

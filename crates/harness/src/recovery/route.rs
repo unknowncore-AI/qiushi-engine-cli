@@ -101,9 +101,6 @@ impl Harness {
                     RouteAdvance::Selected
                 }
                 Selection::Waiting(info) => {
-                    if self.inner.connections.restored_key(snapshot, &info, None)?.is_some() {
-                        return Ok(Some(RouteAdvance::Changed));
-                    }
                     snapshot.status = RunStatus::Waiting;
                     snapshot.waiting_reason = Some("configuration".into());
                     snapshot.error = Some(info);

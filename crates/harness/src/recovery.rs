@@ -275,9 +275,6 @@ impl Harness {
             if self.wait_error_if_current(id, snapshot.revision, reason, error.clone())? {
                 return Ok(false);
             }
-            if reason == "configuration" {
-                return Ok(true);
-            }
         }
     }
 }

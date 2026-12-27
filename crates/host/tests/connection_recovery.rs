@@ -13,14 +13,14 @@ use tower::ServiceExt;
 mod postgres;
 
 #[tokio::test]
-async fn saving_a_missing_key_resumes_the_original_run() {
+async fn saving_a_key_preserves_waits_until_each_reply_is_retried() {
     resume_waits(StoreConfig::default()).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires AROS_TEST_PG_BIN and AROS_TEST_PG_SHARE"]
-async fn saving_a_missing_key_resumes_the_original_run_on_postgres() {
+async fn saving_a_key_preserves_waits_until_each_reply_is_retried_on_postgres() {
     use aros_storage::{BackendConfig, PostgresConfig, TlsMode};
     let pg = postgres::Pg::launch();
     let reference = "AROS_HOST_PG_CONNECTION_RECOVERY";
@@ -73,6 +73,7 @@ async fn resume_waits(storage: StoreConfig) {
         ..Default::default()
     };
     let harness = open();
+    let mut waits = Vec::new();
     for (id, first) in [("direct", "account"), ("fallback", "other")] {
         harness
             .submit_run(RunSpec {
@@ -101,10 +102,15 @@ async fn resume_waits(storage: StoreConfig) {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(
-            harness.drive(id).await.unwrap().waiting_reason.as_deref(),
-            Some("configuration")
-        );
+        let state = harness.drive(id).await.unwrap();
+        assert_eq!(state.waiting_reason.as_deref(), Some("configuration"));
+        let error = state.error.unwrap();
+        assert_eq!(error.code, "configuration_incomplete");
+        assert_eq!(error.details["missing_connection_id"], "account");
+        if first == "other" {
+            assert_eq!(error.details["source_missing_connection_id"], first);
+        }
+        waits.push((id, state.revision));
     }
     drop(harness);
     let harness = open();
@@ -130,27 +136,61 @@ async fn resume_waits(storage: StoreConfig) {
         .await
         .unwrap();
     assert!(response.status().is_success());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        for (id, index) in [("direct", 0), ("fallback", 1)] {
-            let changed = harness.event_notify_for(id).unwrap();
+    for &(id, revision) in &waits {
+        assert_eq!(harness.get_run(id).unwrap().revision, revision);
+    }
+    drop(harness);
+    let harness = open();
+    let host = Host::new(harness.clone(), executor.clone());
+    assert_eq!(host.recover().await.unwrap(), 0);
+    let router = host.router();
+
+    for (id, revision) in waits {
+        let waiting = harness.get_run(id).unwrap();
+        assert_eq!(waiting.status, RunStatus::Waiting);
+        assert_eq!(waiting.revision, revision);
+        assert!(requests.try_recv().is_err());
+        let body = json!({"command_id":format!("retry-{id}"),"expected_revision":revision});
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post(format!("/v1/runs/{id}/resume"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let model = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            model,
+            if id == "direct" {
+                "direct"
+            } else {
+                "alternate"
+            }
+        );
+        let changed = harness.event_notify_for(id).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let next = changed.notified();
                 tokio::pin!(next);
                 next.as_mut().enable();
                 let state = harness.get_run(id).unwrap();
                 if state.status == RunStatus::Completed {
-                    assert_eq!((state.turn_count, state.model_index), (1, index));
+                    assert_eq!(state.turn_count, 1);
                     break;
                 }
                 next.await;
             }
-        }
-    })
-    .await
-    .unwrap();
-    let mut names = [requests.try_recv().unwrap(), requests.try_recv().unwrap()];
-    names.sort();
-    assert_eq!(names, ["alternate", "direct"]);
+        })
+        .await
+        .unwrap();
+    }
     assert!(requests.try_recv().is_err());
     provider.abort();
 }

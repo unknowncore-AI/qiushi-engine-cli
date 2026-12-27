@@ -178,10 +178,12 @@ qiushi models connect custom --connection lab \
   --base-url "$BASE_URL" --model "$MODEL" --key-env MODEL_API_KEY
 ```
 
-Saving a missing key can resume **all** runs waiting for that connection
-on the same provider and endpoint. Each keeps its original model selection
-and budget. Paused sessions stay paused. Check the session status before
-retrying a reply or starting another study.
+Saving a model connection leaves existing configuration waits in place.
+For a blocked reply, `qiushi session wait "$SESSION_ID" --json` reports the
+`run_id` and the `configuration_incomplete` error. If this is still the
+current reply, open the session with `chat_command` and enter the
+`retry_command` (`/retry`) after correcting the configuration. This retries
+the selected reply only. Other sessions sharing the connection stay waiting.
 
 If you have several connections, add `--connection lab`. Choose one command per study.
 

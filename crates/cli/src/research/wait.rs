@@ -304,6 +304,16 @@ fn configuration_wait(session: &Value) -> bool {
         && !field(run, "id").is_empty()
 }
 
+fn retry_chat(api: &ResearchApi, session: &Value) -> Option<String> {
+    let id = field(session, "id");
+    if id.is_empty() || !session["deleted_at"].is_null()
+        || super::reply::current(session)?["id"] != session["main_run"]["id"]
+    {
+        return None;
+    }
+    Some(format!("{} chat --session {}", api.command_prefix(), super::routing::shell_arg(id)))
+}
+
 fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
     let decisions = session["decisions"]
         .as_array()
@@ -356,6 +366,15 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         let error = &main["error"];
         data["run_id"] = main["id"].clone();
         data["error"] = json!({"code":error["code"], "message":error["message"]});
+        for key in ["missing_connection_id", "source_missing_connection_id"] {
+            if let Some(id) = error["details"][key].as_str() {
+                data["error"]["details"][key] = json!(id);
+            }
+        }
+        if let Some(chat) = retry_chat(api, session) {
+            data["chat_command"] = json!(chat);
+            data["retry_command"] = json!("/retry");
+        }
     }
     Ok(data)
 }
@@ -492,8 +511,8 @@ pub(super) fn finish(
                 let run = &session["main_run"];
                 let reason = display::plain(field(&run["error"], "message"));
                 let run_id = display::plain(field(run, "id"));
-                if super::reply::current(&session).is_some_and(|reply| reply["id"] == run["id"]) {
-                    format!("Run {run_id}: {reason}\nAfter correcting the model connection, check {command} session show {id}. If the reply still needs attention, use /retry in {command} chat --session {id}")
+                if let Some(chat) = retry_chat(api, &session) {
+                    format!("Run {run_id}: {reason}\nAfter correcting the model connection, use /retry in {chat}")
                 } else {
                     format!("Run {run_id}: {reason}\nInspect with {command} session show {id}")
                 }
@@ -675,6 +694,18 @@ mod tests {
         assert_eq!(result["error"], json!({
             "code":"configuration_incomplete","message":"Select a model service"
         }));
+        assert!(result.get("retry_command").is_none());
+
+        session["id"] = json!("session1");
+        session["runs"] = json!([{"id":"current","kind":"core","actor":"Agent1","status":"waiting"}]);
+        session["main_run"]["error"]["details"]["missing_connection_id"] = json!("lab");
+        let result = summary(&api, &session).unwrap();
+        assert_eq!(result["error"]["details"], json!({"missing_connection_id":"lab"}));
+        assert_eq!(result["retry_command"], "/retry");
+        assert_eq!(result["chat_command"], format!("{} chat --session session1", api.command_prefix()));
+
+        session["runs"][0]["id"] = json!("newer");
+        assert!(summary(&api, &session).unwrap().get("retry_command").is_none());
         session["execution_control"] = json!({"state":"paused"});
         assert!(summary(&api, &session).unwrap().get("error").is_none());
         session["execution_control"] = Value::Null;
