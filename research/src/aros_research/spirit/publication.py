@@ -165,9 +165,12 @@ def publish_result(service, run, record, *, fallback="", kind="response", output
     if reference is not None and not published:
         service.store.event(run["session_id"], "publication_reference_invalid",
             {"run_id": run["id"], "published_message_id": reference})
+    has_artifacts = bool(outputs and outputs["artifacts"])
     needs_receipt = (structured and run["kind"] != "core"
-                     and (kind == "branch_result" or reference is not None or bool(outputs and outputs["artifacts"])))
-    if not text and not needs_receipt:
+                     and (kind == "branch_result" or reference is not None or has_artifacts))
+    # A failed attachment to a cited reply still needs its own file-only response.
+    separate_files = reference is not None and has_artifacts
+    if not text and not (needs_receipt or separate_files):
         return None, False
     from aros_research.conversation_order import publication_anchor
     anchor = publication_anchor(service, run, run["snapshot"] or {}, source["source_message_id"])

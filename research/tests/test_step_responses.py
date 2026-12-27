@@ -7,6 +7,7 @@ from aros_research import outputs
 from aros_research.core.dispatch import admit_step, prepare_run
 from aros_research.core.service import ResearchService
 from aros_research.database import connect
+from aros_research.spirit.publication import publish_result
 from aros_research.views import conversation, step_view
 
 
@@ -52,6 +53,23 @@ class StepResponseTests(unittest.TestCase):
         reply, = conversation(service, sid, response_step_id=step)["items"]
         self.assertEqual((reply["id"], reply["actor"], reply["source_run_id"]), (chosen, "Agent1", run))
         self.assertEqual(reply["outputs"]["source_run_id"], review["id"])
+
+    def test_misquoted_update_does_not_hide_the_current_runs_files(self):
+        service, sid = self.service, self.sid
+        with service.store.transaction(sid):
+            run = service.store.require("research_runs", self.run)
+            run["snapshot"] = {}
+            other = service.store.message(sid, run["actor"], [{"type": "text", "text": "Other fit"}],
+                                          step_id=self.step, source_run_id="parallel", source_tool_call_id="send")
+            record = {"Method": "Meta-Trace", "published_message_id": other, "artifacts": [{"path": "fit.csv"}]}
+            publish_result(service, run, record)
+
+        reply, = conversation(service, sid, response_step_id=self.step)["items"]
+        self.assertNotEqual(reply["id"], other)
+        self.assertEqual(reply["content"], [])
+        self.assertEqual(reply["source_run_id"], self.run)
+        self.assertEqual(reply["outputs"]["artifacts"], record["artifacts"])
+        self.assertIsNone(outputs.messages(service, [{"id": other}])[0]["outputs"])
 
     def test_selected_responses_keep_their_own_outputs_and_cursor(self):
         service, sid, run, step = self.service, self.sid, self.run, self.step
