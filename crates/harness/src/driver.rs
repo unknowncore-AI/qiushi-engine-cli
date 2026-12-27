@@ -787,6 +787,12 @@ impl Harness {
             if snapshot.revision != revision || (snapshot.status != RunStatus::Running && !settling_shutdown) {
                 return Ok(false);
             }
+            // Saving the connection may have won the writer since the failed lookup.
+            if reason == "configuration"
+                && self.inner.connections.restored_key(snapshot, &error, None)?.is_some()
+            {
+                return Ok(false);
+            }
             snapshot.status = RunStatus::Waiting;
             snapshot.waiting_reason = Some(reason.into());
             snapshot.error = Some(error);
@@ -932,6 +938,8 @@ impl Harness {
                 Ok(())
             })?;
         }
+        // The connection file may have been committed just before a shutdown.
+        self.wake_configuration_waiters(None)?;
         Ok(())
     }
 

@@ -71,6 +71,7 @@ impl From<HarnessError> for ApiError {
             }
             HarnessError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             HarnessError::Configuration(_)
+            | HarnessError::MissingModelKey(_)
             | HarnessError::InvalidRequest(_)
             | HarnessError::UnsupportedContent(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "host_error"),

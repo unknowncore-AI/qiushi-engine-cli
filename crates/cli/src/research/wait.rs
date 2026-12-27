@@ -493,7 +493,7 @@ pub(super) fn finish(
                 let reason = display::plain(field(&run["error"], "message"));
                 let run_id = display::plain(field(run, "id"));
                 if super::reply::current(&session).is_some_and(|reply| reply["id"] == run["id"]) {
-                    format!("Run {run_id}: {reason}\nAfter correcting the model connection, use /retry in {command} chat --session {id}")
+                    format!("Run {run_id}: {reason}\nAfter correcting the model connection, check {command} session show {id}. If the reply still needs attention, use /retry in {command} chat --session {id}")
                 } else {
                     format!("Run {run_id}: {reason}\nInspect with {command} session show {id}")
                 }

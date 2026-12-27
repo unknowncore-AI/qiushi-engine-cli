@@ -68,7 +68,7 @@ impl Harness {
             });
             match check {
                 Ok(()) => return Ok(true),
-                Err(error) => match self.advance_route(id, model, "configuration_incomplete")? {
+                Err(error) => match self.advance_route(id, model, &error.info())? {
                     RouteAdvance::Selected | RouteAdvance::Changed => continue,
                     RouteAdvance::Waiting => return Ok(false),
                     RouteAdvance::Unavailable => {
@@ -88,7 +88,7 @@ impl Harness {
         model: &ModelConfig,
         error: &HarnessError,
     ) -> Result<bool> {
-        match self.advance_route(id, model, &error.info().code)? {
+        match self.advance_route(id, model, &error.info())? {
             RouteAdvance::Selected | RouteAdvance::Changed => Ok(true),
             RouteAdvance::Waiting => Ok(false),
             RouteAdvance::Unavailable => self.wait_model_error(id, model, "configuration", error),
@@ -206,7 +206,7 @@ impl Harness {
                 "quota_exhausted" | "authentication" | "configuration_incomplete"
             );
         if can_switch {
-            match self.advance_route(id, attempted, &info.code)? {
+            match self.advance_route(id, attempted, &info)? {
                 RouteAdvance::Selected | RouteAdvance::Changed => return Ok(RecoveryDecision::Reprepare),
                 RouteAdvance::Waiting => return Ok(RecoveryDecision::Stop),
                 RouteAdvance::Unavailable => (),
@@ -274,6 +274,9 @@ impl Harness {
             }
             if self.wait_error_if_current(id, snapshot.revision, reason, error.clone())? {
                 return Ok(false);
+            }
+            if reason == "configuration" {
+                return Ok(true);
             }
         }
     }

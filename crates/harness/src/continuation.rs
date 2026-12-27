@@ -73,7 +73,8 @@ impl Harness {
             if requesting { return Ok(false); }
             let body = match model_update_body(snapshot, &update) {
                 Ok(body) => body,
-                Err(error @ (HarnessError::Configuration(_) | HarnessError::UnsupportedContent(_) | HarnessError::InvalidRequest(_) | HarnessError::Model { .. })) => {
+                Err(error @ (HarnessError::Configuration(_) | HarnessError::MissingModelKey(_)
+                    | HarnessError::UnsupportedContent(_) | HarnessError::InvalidRequest(_) | HarnessError::Model { .. })) => {
                     if snapshot.status != RunStatus::Paused {
                         snapshot.status = RunStatus::Waiting;
                         snapshot.waiting_reason = Some("configuration".into());

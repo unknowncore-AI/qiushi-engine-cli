@@ -178,6 +178,11 @@ qiushi models connect custom --connection lab \
   --base-url "$BASE_URL" --model "$MODEL" --key-env MODEL_API_KEY
 ```
 
+Saving a missing key can resume **all** runs waiting for that connection
+on the same provider and endpoint. Each keeps its original model selection
+and budget. Paused sessions stay paused. Check the session status before
+retrying a reply or starting another study.
+
 If you have several connections, add `--connection lab`. Choose one command per study.
 
 | Output | Command |

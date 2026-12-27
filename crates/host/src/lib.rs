@@ -435,9 +435,15 @@ async fn save_model_connection(
     State(host): State<Host>,
     Json(request): Json<ModelConnectionWrite>,
 ) -> Result<Json<ModelConnection>, ApiError> {
-    blocking(move || host.harness.save_model_connection(request))
-        .await
-        .map(Json)
+    blocking(move || {
+        let (saved, ready) = host.harness.save_model_connection_with_wakeups(request)?;
+        for id in ready {
+            host.drive(id);
+        }
+        Ok(saved)
+    })
+    .await
+    .map(Json)
 }
 
 async fn model_credential(

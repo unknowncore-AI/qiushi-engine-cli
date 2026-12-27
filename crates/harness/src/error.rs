@@ -18,6 +18,8 @@ pub enum HarnessError {
     Draining,
     #[error("configuration incomplete: {0}")]
     Configuration(String),
+    #[error("configuration incomplete: model connection {0:?} has no configured key")]
+    MissingModelKey(String),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("provider request failed: {0}")]
@@ -92,7 +94,7 @@ impl HarnessError {
         }
         let (code, retryable) = match self {
             Self::Draining => ("draining", true),
-            Self::Configuration(_) => ("configuration_incomplete", true),
+            Self::Configuration(_) | Self::MissingModelKey(_) => ("configuration_incomplete", true),
             Self::Provider(_) => ("model_request_failed", true),
             Self::UnsupportedContent(_) => ("unsupported_content", false),
             Self::InvalidRequest(_) => ("invalid_request", false),
@@ -104,7 +106,10 @@ impl HarnessError {
             code: code.into(),
             message: self.to_string(),
             retryable,
-            details: Default::default(),
+            details: match self {
+                Self::MissingModelKey(id) => [("missing_connection_id".into(), serde_json::json!(id))].into(),
+                _ => Default::default(),
+            },
         }
     }
 }

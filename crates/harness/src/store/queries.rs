@@ -554,6 +554,12 @@ pub const ACTIVE_RUN_IDS: Sql<'static> = Sql::new(
     r#"SELECT run_id FROM runs WHERE snapshot::jsonb->>'status' IN ('ready','running')"#,
 );
 
+pub const CONFIGURATION_WAITS: Sql<'static> = Sql::new(
+    "configuration_waits",
+    r#"SELECT run_id FROM runs WHERE json_extract(snapshot,'$.status')='waiting' AND json_extract(snapshot,'$.waiting_reason')='configuration'"#,
+    r#"SELECT run_id FROM runs WHERE snapshot::jsonb->>'status'='waiting' AND snapshot::jsonb->>'waiting_reason'='configuration'"#,
+);
+
 pub const RUNNABLE_RUN_IDS: Sql<'static> = Sql::new(
     "runnable_run_ids",
     r#"SELECT run_id FROM runs WHERE json_extract(snapshot,'$.status') IN ('ready','running','cancelling') OR (json_extract(snapshot,'$.status')='waiting' AND json_extract(snapshot,'$.waiting_reason') IN ('tools','recovery','host_shutdown')) ORDER BY rowid"#,

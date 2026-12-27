@@ -13,7 +13,7 @@ enum Selection {
 }
 
 impl Harness {
-    pub(super) fn advance_route(&self, id: &str, source: &aros_protocol::ModelConfig, reason: &str) -> Result<RouteAdvance> {
+    pub(super) fn advance_route(&self, id: &str, source: &aros_protocol::ModelConfig, cause: &ErrorInfo) -> Result<RouteAdvance> {
         loop {
             let before = self.get_run(id)?;
             if selected_model(&before)? != source { return Ok(RouteAdvance::Changed); }
@@ -22,7 +22,12 @@ impl Harness {
             {
                 return Ok(RouteAdvance::Unavailable);
             }
-            let selection = self.prepare_route(&before, reason)?;
+            let mut selection = self.prepare_route(&before, &cause.code)?;
+            if let (Selection::Waiting(wait), Some(id)) =
+                (&mut selection, cause.details.get("missing_connection_id"))
+            {
+                wait.details.insert("source_missing_connection_id".into(), id.clone());
+            }
             if let Some(result) = self.commit_route(id, before.revision, selection)? {
                 return Ok(result);
             }
@@ -96,6 +101,9 @@ impl Harness {
                     RouteAdvance::Selected
                 }
                 Selection::Waiting(info) => {
+                    if self.inner.connections.restored_key(snapshot, &info, None)?.is_some() {
+                        return Ok(Some(RouteAdvance::Changed));
+                    }
                     snapshot.status = RunStatus::Waiting;
                     snapshot.waiting_reason = Some("configuration".into());
                     snapshot.error = Some(info);
@@ -183,7 +191,7 @@ mod tests {
         ));
         assert!(matches!(
             harness
-                .advance_route("route-control", &old_model, "quota_exhausted")
+                .advance_route("route-control", &old_model, &failure.info())
                 .unwrap(),
             RouteAdvance::Changed
         ));
