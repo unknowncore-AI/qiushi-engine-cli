@@ -277,6 +277,23 @@ fn budget_shortfall(session: &Value) -> Option<&Value> {
         .then_some(&run["error"])
 }
 
+pub(super) fn closing_conflict(session: &Value) -> Option<&Value> {
+    let run = &session["main_run"];
+    let error = &run["error"];
+    let parent = field(run, "id");
+    let child = field(&error["details"], "run_id");
+    (error["code"] == "budget_closing_conflict"
+        && outcome(session) == Some("needs_attention")
+        && run["status"] == "waiting"
+        && run["waiting_reason"] == "external_tools"
+        && run["delivery_error"].is_null()
+        && !parent.is_empty()
+        && !child.is_empty()
+        && child != parent
+        && error["details"]["closing_reservation_run_id"] == parent)
+        .then_some(error)
+}
+
 fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
     let decisions = session["decisions"]
         .as_array()
@@ -323,6 +340,8 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         if let Some(error) = budget_shortfall(session) {
             data["error"] = json!({"code":error["code"],"message":error["message"]});
         }
+    } else if let Some(error) = closing_conflict(session) {
+        data["error"] = error.clone();
     }
     Ok(data)
 }
@@ -445,6 +464,9 @@ pub(super) fn finish(
                 } else {
                     format!("{message}\nView limits with {command} session budget {id}")
                 }
+            }
+            "needs_attention" if closing_conflict(&session).is_some() => {
+                format!("To raise the total limit, use {command} session budget {id} --max-total-tokens N")
             }
             "budget_exhausted" => format!("View limits with {command} session budget {id}"),
             "paused" => format!("Resume with {command} session control {id} resume"),
@@ -608,6 +630,38 @@ mod tests {
         assert_eq!(summary(&api, &session).unwrap()["error"], session["main_run"]["error"]);
         session["status"] = json!("waiting_for_condition");
         assert!(summary(&api, &session).unwrap().get("error").is_none());
+    }
+
+    #[test]
+    fn closing_conflict_identifies_both_runs_only_for_the_current_wait() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://127.0.0.1/".parse().unwrap(),
+        );
+        let error = json!({"code":"budget_closing_conflict","retryable":true,
+            "message":"Increase the shared token budget or cancel the waiting task.",
+            "details":{"run_id":"child","closing_reservation_run_id":"parent"}});
+        let mut session = json!({"status":"needs_attention","main_run":{
+            "id":"parent","status":"waiting","waiting_reason":"external_tools","error":error
+        }});
+        let result = summary(&api, &session).unwrap();
+        assert_eq!(result["outcome"], "needs_attention");
+        assert_eq!(result["error"], error);
+        let text = display::status(&session);
+        assert!(text.contains("Run parent is waiting for delegated Run child"));
+        assert!(text.contains(field(&error, "message")));
+
+        session["main_run"]["id"] = json!("other");
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
+        assert!(!display::status(&session).contains("child"));
+        session["main_run"]["id"] = json!("parent");
+        session["execution_control"] = json!({"state":"paused"});
+        assert_eq!(outcome(&session), Some("paused"));
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
+        session["execution_control"] = json!({"state":"active"});
+        session["status"] = json!("waiting_for_condition");
+        assert_eq!(outcome(&session), None);
+        assert!(!display::status(&session).contains("child"));
     }
 
     #[test]

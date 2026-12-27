@@ -213,6 +213,14 @@ fn render_message(message: &Value, skip_goal: bool, decisions: &Value) -> String
 
 pub(super) fn status(session: &Value) -> String {
     let mut text = format!("{} · {}", plain(field(session, "id")), progress(session));
+    if let Some(error) = super::wait::closing_conflict(session) {
+        text.push_str(&format!(
+            "\nRun {} is waiting for delegated Run {}. {}",
+            plain(field(&session["main_run"], "id")),
+            plain(field(&error["details"], "run_id")),
+            plain(field(error, "message")),
+        ));
+    }
     let control = &session["control"];
     if field(control, "status") == "rejected" {
         text.push_str("\nControl request failed");
