@@ -7,6 +7,9 @@ import sys
 import warnings
 
 
+_O200K_CACHE_FILE = "fb374d419588a4632f3f557e76b4b70aebbca790"
+
+
 @lru_cache(maxsize=1)
 def _encoding():
     try:
@@ -17,17 +20,19 @@ def _encoding():
         warnings.warn("Install the Research dependencies in this interpreter. Without tiktoken, "
                       "UTF-8 byte estimates can exclude recent history.", RuntimeWarning)
         return None
-    # The CLI normally supplies this location. The installed Python entry point
-    # can also run directly, without the supervisor's environment.
-    configured = os.environ.get("TIKTOKEN_CACHE_DIR")
-    legacy = os.environ.get("DATA_GYM_CACHE_DIR")
-    if configured or (legacy and configured is None):
-        return tiktoken.get_encoding("o200k_base")
     prefix = Path(sys.prefix)
     cache = prefix.parent / "python" / "tokenizer-cache"
-    if prefix.name != "venv" or not (prefix.parent / "bin" / "origo").is_file() or not cache.is_dir():
+    if prefix.name != "venv" or not cache.is_dir() or not any(
+            (prefix.parent / "bin" / name).is_file() for name in ("origo", "origo.exe")):
         return tiktoken.get_encoding("o200k_base")
-    os.environ["TIKTOKEN_CACHE_DIR"] = legacy or str(cache)
+    configured = os.environ.get("TIKTOKEN_CACHE_DIR")
+    legacy = os.environ.get("DATA_GYM_CACHE_DIR")
+    selected = configured or legacy
+    if not selected or (not (Path(selected) / _O200K_CACHE_FILE).is_file() and (cache / _O200K_CACHE_FILE).is_file()):
+        selected = str(cache)
+    if selected == (legacy if configured is None else configured):
+        return tiktoken.get_encoding("o200k_base")
+    os.environ["TIKTOKEN_CACHE_DIR"] = selected
     try:
         return tiktoken.get_encoding("o200k_base")
     finally:
