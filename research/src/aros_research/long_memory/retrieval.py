@@ -106,6 +106,43 @@ def _hits(service, session_id, terms, limit, excluded):
     return sorted(ranked.values(), key=lambda hit: -hit["score"])[:limit]
 
 
+def _main_reading(service, session_id):
+    """Only a completed Sparse publication can replace original Steps for Main."""
+    with transaction(service.path) as db:
+        row = db.execute("""SELECT j.publication_request,j.publication_ref
+            FROM long_memory_sessions s JOIN long_memory_jobs j
+              ON j.session_id=s.session_id AND j.job_id=s.sparse_job
+            WHERE s.session_id=:session AND j.status='published'""", {"session": session_id}).fetchone()
+        bundle = None
+        if row:
+            bundle = json.loads(json.loads(row["publication_request"])["text"])
+            bundle.pop("dense", None)  # Keep dense_ref, including in frozen Main checkpoints.
+            bundle["ref"] = json.loads(row["publication_ref"])
+
+        # Edits can target either layer. Keep the latest version of each changed
+        # module until Sparse has incorporated it, without extending coverage.
+        cutoff = (bundle or {}).get("authored_revision", 0)
+        changes = {}
+        for edit in db.execute("""SELECT revision,ref,
+                    CASE WHEN revision=:cutoff THEN modules ELSE request END AS payload
+                FROM long_memory_revisions WHERE session_id=:session AND status='published'
+                  AND revision>=:cutoff ORDER BY revision DESC""", {"session": session_id, "cutoff": cutoff}):
+            if edit["revision"] == cutoff:
+                # The cumulative module names keep superseded parent edits hidden
+                # after the child has incorporated the correction into Sparse.
+                bundle["incorporated_modules"] = sorted(json.loads(edit["payload"]))
+                break
+            request = json.loads(edit["payload"])
+            ref = json.loads(edit["ref"])
+            if bundle is None:
+                bundle = {"session_id": session_id, "ref": ref, "coverage": []}
+            for name, text in request["modules"].items():
+                changes.setdefault(name, {"text": text, "source": request["source"], "ref": ref})
+        if changes:
+            bundle["corrections"] = changes
+        return bundle
+
+
 def select_memory(service, session_id, *, task, limit=6, max_tokens=4096, exclude_sources=(), history_state=None):
     """Return published interpretation and separately scoped original readings.
 
@@ -119,8 +156,10 @@ and freezes it in its checkpoint. Reading does not attest new Step coverage.
         raise ValueError("History reading limit must be in 1..100")
     if type(max_tokens) is not int or max_tokens <= 0:
         raise ValueError("Original-history reading allocation must be positive")
-    published = service.context(session_id)
-    if history_state is not None:
+    if history_state is None:
+        published = service.context(session_id)
+    else:
+        published = _main_reading(service, session_id)
         from aros_research.context.history_selection import select_history
         if history_state["id"] != session_id:
             raise ValueError("History selection belongs to another Session")

@@ -217,8 +217,8 @@ def _published(memory, session_id):
     if (not isinstance(ref, dict) or not ref.get("object_id")
             or not (ref.get("version_id") or ref.get("revision"))):
         raise ValueError("Published history memory requires an immutable object/version reference")
-    if not _has_content(memory.get("dense")) and not _has_content(memory.get("sparse")):
-        raise ValueError("Published history memory has no Dense/Sparse content")
+    if not any(_has_content(memory.get(layer)) for layer in ("dense", "sparse", "corrections")):
+        raise ValueError("Published history memory has no content")
     coverage = memory.get("coverage")
     if not isinstance(coverage, list):
         raise ValueError("Published history memory needs explicit per-Step coverage")
@@ -237,7 +237,8 @@ def _published(memory, session_id):
     # The full coverage manifest is frozen in the checkpoint, not repeated as
     # thousands of model-visible entries alongside the published interpretation.
     view = deepcopy({key: value for key, value in memory.items()
-                     if key not in {"schema", "session_id", "status", "coverage", "coverage_sha256", "authored_revision"}})
+                     if key not in {"schema", "session_id", "status", "coverage", "coverage_sha256",
+                                    "authored_revision", "incorporated_modules"}})
     from aros_research.long_memory.model_view import reference
     for name in ("ref", "dense_ref", "authored_ref"):
         if isinstance(view.get(name), dict):
@@ -247,6 +248,10 @@ def _published(memory, session_id):
         # Sparse is the published reading of its Dense anchor plus later raw
         # sources. Keep uncovered modules, not a second full copy of each layer.
         view["dense"] = {name: text for name, text in dense.items() if not _has_content(sparse.get(name))}
+    for module in view.get("corrections", {}):
+        for layer in ("dense", "sparse"):
+            if isinstance(view.get(layer), Mapping):
+                view[layer].pop(module, None)
     return view, covered
 
 
@@ -291,11 +296,14 @@ def _inherited_claim(source, original, claim, bundle, lineage):
 
 
 def _revised_modules(publication):
-    change = (publication or {}).get("amendment") or {}
+    publication = publication or {}
+    revised = set(publication.get("incorporated_modules", ()))
+    revised.update(publication.get("corrections", {}))
+    change = publication.get("amendment") or {}
     source = change.get("source") if isinstance(change, Mapping) else None
     if isinstance(source, Mapping) and source.get("kind") in {"human", "file"}:
-        return change.get("modules", {})
-    return {}
+        revised.update(change.get("modules", {}))
+    return revised
 
 
 def select_history(session: Mapping, *, actor: str, policy: HistoryPolicy | Mapping | None = None) -> HistorySelection:
@@ -319,7 +327,10 @@ already-published bundle and frozen fork payload, without external I/O here.
         seen.add(key)
     memory, covered = _published(session.get("published_memory"), session["id"])
     inherited_bundles, inherited_claims, lineage = _frozen_publications(session.get("inherited_context"))
-    used_bundles, visible_bundles = set(), set()
+    # An edit before the first Sparse publication has no covered Step to match.
+    used_bundles = {i for i, (bundle, _) in enumerate(inherited_bundles)
+                    if not bundle["coverage"] and bundle.get("corrections")}
+    visible_bundles = set()
     recent = {index for index, record in enumerate(records) if history_step_is_complete(record)}
     recent = set(sorted(recent)[-policy.recent_full_steps:])
     kept, represented, retained = [], [], []
@@ -356,7 +367,7 @@ already-published bundle and frozen fork payload, without external I/O here.
         payload["published_memory"] = memory
     if inherited_view is not None:
         payload["inherited_context"] = inherited_view
-    revised = set(_revised_modules(memory))
+    revised = _revised_modules(session.get("published_memory"))
     for index in sorted(used_bundles):
         bundle, view = inherited_bundles[index]
         edits = _revised_modules(bundle)
@@ -364,12 +375,12 @@ already-published bundle and frozen fork payload, without external I/O here.
         if not authored and index not in visible_bundles:
             continue
         if authored and revised:
-            for layer in ("dense", "sparse"):
+            for layer in ("dense", "sparse", "corrections"):
                 if isinstance(view.get(layer), Mapping):
                     for name in revised:
                         view[layer].pop(name, None)
         revised.update(edits)
-        if view.get("dense") or view.get("sparse"):
+        if view.get("dense") or view.get("sparse") or view.get("corrections"):
             payload.setdefault("inherited_publications", []).append(view)
     if kept:
         payload["steps"] = kept
