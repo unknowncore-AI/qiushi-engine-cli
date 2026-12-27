@@ -294,6 +294,16 @@ pub(super) fn closing_conflict(session: &Value) -> Option<&Value> {
         .then_some(error)
 }
 
+fn configuration_wait(session: &Value) -> bool {
+    let run = &session["main_run"];
+    session["status"] == "needs_attention"
+        && run["status"] == "waiting"
+        && run["waiting_reason"] == "configuration"
+        && run["delivery_error"].is_null()
+        && run["error"]["code"] == "configuration_incomplete"
+        && !field(run, "id").is_empty()
+}
+
 fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
     let decisions = session["decisions"]
         .as_array()
@@ -342,6 +352,10 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         }
     } else if let Some(error) = closing_conflict(session) {
         data["error"] = error.clone();
+    } else if result == "needs_attention" && configuration_wait(session) {
+        let error = &main["error"];
+        data["run_id"] = main["id"].clone();
+        data["error"] = json!({"code":error["code"], "message":error["message"]});
     }
     Ok(data)
 }
@@ -474,6 +488,16 @@ pub(super) fn finish(
             },
             "paused" => format!("Resume with {command} session control {id} resume"),
             "needs_input" => format!("Answer in {command} chat --session {id}"),
+            "needs_attention" if configuration_wait(&session) => {
+                let run = &session["main_run"];
+                let reason = display::plain(field(&run["error"], "message"));
+                let run_id = display::plain(field(run, "id"));
+                if super::reply::current(&session).is_some_and(|reply| reply["id"] == run["id"]) {
+                    format!("Run {run_id}: {reason}\nAfter correcting the model connection, use /retry in {command} chat --session {id}")
+                } else {
+                    format!("Run {run_id}: {reason}\nInspect with {command} session show {id}")
+                }
+            }
             _ => format!("Inspect with {command} session show {id}"),
         };
         let prefix = if json || output.jsonl || output.print {
@@ -632,6 +656,32 @@ mod tests {
         }});
         assert_eq!(summary(&api, &session).unwrap()["error"], session["main_run"]["error"]);
         session["status"] = json!("waiting_for_condition");
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
+    }
+
+    #[test]
+    fn a_configuration_wait_reports_the_blocked_run_without_retrying_it() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://127.0.0.1/".parse().unwrap(),
+        );
+        let mut session = json!({"status":"needs_attention","main_run":{
+            "id":"current","status":"waiting","waiting_reason":"configuration",
+            "error":{"code":"configuration_incomplete","message":"Select a model service",
+                     "details":{"rejected_routes":["another"]}}
+        }});
+        let result = summary(&api, &session).unwrap();
+        assert_eq!(result["run_id"], "current");
+        assert_eq!(result["error"], json!({
+            "code":"configuration_incomplete","message":"Select a model service"
+        }));
+        session["execution_control"] = json!({"state":"paused"});
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
+        session["execution_control"] = Value::Null;
+        session["main_run"]["delivery_error"] = json!("Delivery pending");
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
+        session["main_run"]["delivery_error"] = Value::Null;
+        session["main_run"]["status"] = json!("ready");
         assert!(summary(&api, &session).unwrap().get("error").is_none());
     }
 
