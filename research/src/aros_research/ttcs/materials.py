@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from aros_research.knowledge_access import source_path
+from aros_research.workspace_layout import tool_location
 from aros_research.context.measurement import measure
 from ._runs import digest, encode, transaction
 
@@ -225,7 +226,7 @@ def capture_file(name, request, *, gateway=None):
     """Capture once in the worker; subsequent preparation uses these bytes."""
     path = source_path(name, request["workspace_root"], request.get("working_directory", "."), gateway=gateway)
     original = path.read_bytes()
-    reference = {"path": "workspace:///" + path.relative_to(Path(request["workspace_root"]).resolve()).as_posix(),
+    reference = {"path": tool_location(path.relative_to(Path(request["workspace_root"]).resolve()).as_posix()),
                  "byte_length": len(original), "parsed": False,
                  "sha256": sha256(original).hexdigest(),
                  "media_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream"}
@@ -246,7 +247,7 @@ def file_material(reference, original):
     from aros_research.knowledge.download import AcquisitionLimits
     limits = AcquisitionLimits(max_bytes=max(len(original), 64 * 1024 * 1024))
     with TemporaryDirectory(prefix="aros-ttcs-source-") as temporary:
-        frozen = Path(temporary) / name
+        frozen = Path(temporary) / ("source" + Path(name).suffix)
         frozen.write_bytes(original)
         parser = descriptor(frozen, name, media_type, limits)
         result = extract(frozen, parser, limits)

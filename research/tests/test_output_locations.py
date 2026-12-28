@@ -1,9 +1,13 @@
 """A published link and its Run-relative artifact must locate the same file."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from aros_research import outputs
 from aros_research.context.compiler import ContextCompiler
+from aros_research.knowledge_access import source_path
+from aros_research.ttcs.materials import capture_file
 
 
 class OutputLocationTests(unittest.TestCase):
@@ -40,3 +44,29 @@ class OutputLocationTests(unittest.TestCase):
         self.assertEqual(result["artifacts"][0]["path"], r"data\a #1.csv")
         with patch.object(outputs, "sep", "/"):
             self.assertEqual(outputs.authored(run, record, checkpoint=saved)["files"], [])
+
+    def test_captured_material_keeps_its_literal_name_across_reuse_and_publication(self):
+        with TemporaryDirectory() as root:
+            cwd = "Sessions/A #1/workspace"
+            folder = Path(root, cwd)
+            folder.mkdir(parents=True)
+            (folder / "d set.csv").write_bytes(b"another file")
+            (folder / "d%20set.csv").write_bytes(b"original")
+            spec = {"workspace_root": root, "working_directory": cwd}
+            reference, original = capture_file("d%20set.csv", spec)
+            self.assertEqual(source_path(reference["path"], root, cwd).read_bytes(), original)
+            run = {"kind": "core", "id": "r", "spec": spec}
+            result = outputs.authored(run, {"artifacts": [reference]}, checkpoint={
+                "workspace_snapshot": {"snapshot_id": "snap", "relative_path": "Sessions/A #1"}})
+            self.assertEqual(result["files"][0]["snapshot_path"], "workspace/d%20set.csv")
+
+    def test_explicit_roots_and_run_relative_bindings_stay_distinct(self):
+        run = {"kind": "core", "id": "r", "spec": {"working_directory": "Sessions/S/workspace"}}
+        artifacts = [{"path": "Sessions/S/report.md", "relative_to": "workspace"},
+                     {"file": {"uri": "report.md", "relative_to": "working_directory"}},
+                     {"file": {"path": "workspace:///Sessions/S/other%23.md"}},
+                     {"path": "../outside", "relative_to": "workspace"}]
+        result = outputs.authored(run, {"artifacts": artifacts}, checkpoint={
+            "workspace_snapshot": {"snapshot_id": "snap", "relative_path": "Sessions/S"}})
+        self.assertEqual([entry["snapshot_path"] for entry in result["files"]],
+                         ["report.md", "workspace/report.md", "other#.md"])

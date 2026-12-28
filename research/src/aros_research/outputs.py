@@ -95,8 +95,10 @@ def _file_path(artifact, cwd):
         if file.get("relative_to") == "working_directory":
             return _file_path({"path": file.get("path"), "uri": file.get("uri")}, cwd)
         # Retained Knowledge file bindings use user-root-relative paths.
-        return _workspace_uri(file.get("uri")) or _path(file.get("path"))
-    path = artifact.get("path", artifact.get("uri"))
+        return _workspace_uri(file.get("uri")) or _workspace_uri(file.get("path")) or _path(file.get("path"))
+    path = artifact.get("path")
+    if path is None:
+        path = artifact.get("uri")
     if not isinstance(path, str) or not path:
         return None
     explicit = _workspace_uri(path)
@@ -104,7 +106,9 @@ def _file_path(artifact, cwd):
         return explicit
     # The local Harness accepts native separators in Run-relative paths.
     # Workspace URIs and stored Knowledge bindings remain portable.
-    if "path" in artifact:
+    if artifact.get("path_relative_to", artifact.get("relative_to")) == "workspace":
+        return _path(path)
+    if artifact.get("path") is not None:
         path = path.replace(sep, "/")
     try:
         if path.startswith("/") or urlsplit(path).scheme:
