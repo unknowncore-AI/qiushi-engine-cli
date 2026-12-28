@@ -37,6 +37,7 @@ struct Group {
     class: Class,
     owners: VecDeque<OwnerQueue>,
     required_next: bool,
+    yielded_to_main: bool,
 }
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct Owner {
@@ -116,7 +117,10 @@ impl State {
         }
         // A saturated Session must not block another Session or other kinds of work.
         self.waiting.iter().enumerate().find_map(|(index, group)| {
-            if group.class == Class::Ttcs && self.waiting.iter().any(|g| g.class.is_main()) {
+            if group.class == Class::Ttcs
+                && !group.yielded_to_main
+                && self.waiting.iter().any(|g| g.class.is_main())
+            {
                 return None;
             }
             group.next(self).map(|next| (index, next))
@@ -125,6 +129,14 @@ impl State {
 
     fn admit(&mut self, index: usize, next: Selection) -> Option<Owner> {
         let mut group = self.waiting.remove(index).unwrap();
+        // Give Main first refusal, then let the older TTCS queue take its
+        // turn even if more Main requests arrived in the meantime.
+        if group.class.is_main() {
+            if let Some(ttcs) = self.waiting.iter_mut().find(|g| g.class == Class::Ttcs) {
+                ttcs.yielded_to_main = true;
+            }
+        }
+        group.yielded_to_main = false;
         let mut owner = group.owners.remove(next.owner).unwrap();
         owner.waiters.remove(next.waiter);
         owner.last_served[usize::from(next.required)] = self.next;
@@ -229,6 +241,7 @@ impl Lane {
                             class,
                             owners: VecDeque::new(),
                             required_next: true,
+                            yielded_to_main: false,
                         });
                         state.waiting.len() - 1
                     });

@@ -15,6 +15,13 @@ fn retry_delay_ms(backoff: u64, retry_after: Option<u64>) -> u64 {
     floor.saturating_add(sample % (spread + 1))
 }
 
+pub(crate) struct ConfiguredRoute {
+    pub pool: crate::scheduling::ModelPool,
+    pub initial_delay_ms: u64,
+    pub scope: Scope,
+    pub domain: DomainRef,
+}
+
 enum RecoveryDecision {
     Retry(Duration),
     Stop,
@@ -54,11 +61,11 @@ impl Harness {
             .map(|error| (state.revision, error)))
     }
 
-    pub(crate) fn configured_route(&self, id: &str) -> Result<bool> {
+    pub(crate) fn configured_route(&self, id: &str) -> Result<Option<ConfiguredRoute>> {
         loop {
             self.apply_pending_model_update(id)?;
             let snapshot = self.inner.store.get_state(id)?;
-            if !matches!(snapshot.status, RunStatus::Running | RunStatus::Ready) { return Ok(false); }
+            if !matches!(snapshot.status, RunStatus::Running | RunStatus::Ready) { return Ok(None); }
             let model = selected_model(&snapshot)?;
             let check = self.inner.model.check_assigned_configuration(model).and_then(|_| {
                 if let Some(reference) = &model.credential_ref {
@@ -67,15 +74,20 @@ impl Harness {
                 Ok(())
             });
             match check {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok(Some(ConfiguredRoute {
+                    pool: model.into(),
+                    initial_delay_ms: snapshot.spec.recovery.initial_delay_ms.min(snapshot.spec.recovery.max_delay_ms),
+                    scope: snapshot.spec.scope.clone(),
+                    domain: snapshot.spec.domain.clone(),
+                })),
                 Err(error) => match self.advance_route(id, model, &error.info())? {
                     RouteAdvance::Selected | RouteAdvance::Changed => continue,
-                    RouteAdvance::Waiting => return Ok(false),
+                    RouteAdvance::Waiting => return Ok(None),
                     RouteAdvance::Unavailable => {
                         if self.wait_model_error(id, model, "configuration", &error)? {
                             continue;
                         }
-                        return Ok(false);
+                        return Ok(None);
                     }
                 },
             }

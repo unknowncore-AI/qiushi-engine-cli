@@ -282,15 +282,16 @@ impl Connections {
     }
 }
 
+pub(crate) fn provider_protocol(name: &str) -> &str {
+    match name {
+        "openai" | "openai-compatible" | "openai_compatible" => "openai_compatible",
+        other => other,
+    }
+}
+
 // Keys may rotate while a Run waits, but a replacement connection must not
 // send its new credential to that Run's formerly selected service.
 fn same_credential_route(requested: &ModelConfig, saved: &ModelConfig) -> bool {
-    fn protocol(name: &str) -> &str {
-        match name {
-            "openai" | "openai-compatible" | "openai_compatible" => "openai_compatible",
-            other => other,
-        }
-    }
     fn endpoint(base: &str) -> Option<reqwest::Url> {
         let mut url = reqwest::Url::parse(base).ok()?;
         url.set_fragment(None);
@@ -298,7 +299,7 @@ fn same_credential_route(requested: &ModelConfig, saved: &ModelConfig) -> bool {
         url.set_path(&path);
         Some(url)
     }
-    protocol(&requested.provider) == protocol(&saved.provider)
+    provider_protocol(&requested.provider) == provider_protocol(&saved.provider)
         && matches!((endpoint(&requested.base_url), endpoint(&saved.base_url)),
             (Some(left), Some(right)) if left == right)
 }

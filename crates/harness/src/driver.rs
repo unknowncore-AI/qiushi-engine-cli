@@ -183,39 +183,65 @@ impl Harness {
                 }
                 if !allowed { return self.blocking_run(id, Self::get_run).await; }
             }
-            if !self.blocking_run(id, Self::configured_route).await? {
+            let Some(route) = self.blocking_run(id, Self::configured_route).await? else {
                 return self.blocking_run(id, Self::get_run).await;
-            }
-            let (scope, domain) = self.blocking_run(id, Self::run_identity).await?;
-            let admission = self.acquire_model(budgets::BudgetOwner::Run(id.to_owned()),
-                || self.inner.scheduler.acquire_for_run(&scope, &domain, id));
-            tokio::pin!(admission);
-            let immediate = poll_fn(|cx| Poll::Ready(match admission.as_mut().poll(cx) {
-                Poll::Ready(permits) => Some(permits),
-                Poll::Pending => None,
-            })).await;
-            let permits = if let Some(permits) = immediate { permits? } else {
-                self.blocking_run(id, |harness, id| {
-                    harness.inner.store.mutate_state(id, |transaction, snapshot| {
-                        if snapshot.status == RunStatus::Running && snapshot.waiting_reason.is_none() {
-                            snapshot.waiting_reason = Some("model_queue".into());
-                            emit(transaction, snapshot, RunEventKind::StatusChanged,
-                                json!({"status":"running","waiting_reason":"model_queue"}))?;
+            };
+            let recovery::ConfiguredRoute { scope, domain, pool, initial_delay_ms } = route;
+            // Drop the queued ticket before awaiting tool and process cleanup.
+            let admitted = 'admit: {
+                let admission = async {
+                    // A shared provider wait must not occupy a model or budget slot.
+                    while let Some(until) = self.inner.scheduler.cooldown(&pool) {
+                        let changed = state_changed.notified();
+                        tokio::pin!(changed);
+                        changed.as_mut().enable();
+                        if self.blocking_run(id, |h, id| {
+                            Ok(h.inner.store.get_state(id)?.pending_model_update.is_some())
+                        }).await? {
+                            // Preparation will select and check the replacement route.
+                            break;
                         }
-                        Ok(())
-                    })
-                }).await?;
-                loop {
-                    let notified = state_changed.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if self.blocking_run(id, Self::should_stop).await? {
-                        return self.settle_stopped(id).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(until) => {}
+                            _ = changed => {}
+                        }
                     }
-                    tokio::select! {p=&mut admission=>break p?,_=notified=>{}}
-                }
+                    self.acquire_model(budgets::BudgetOwner::Run(id.to_owned()),
+                        || self.inner.scheduler.acquire_for_run(&scope, &domain, id)).await
+                };
+                tokio::pin!(admission);
+                let immediate = poll_fn(|cx| Poll::Ready(match admission.as_mut().poll(cx) {
+                    Poll::Ready(permits) => Some(permits),
+                    Poll::Pending => None,
+                })).await;
+                let permits = if let Some(permits) = immediate { permits? } else {
+                    self.blocking_run(id, |harness, id| {
+                        harness.inner.store.mutate_state(id, |transaction, snapshot| {
+                            if snapshot.status == RunStatus::Running && snapshot.waiting_reason.is_none() {
+                                snapshot.waiting_reason = Some("model_queue".into());
+                                emit(transaction, snapshot, RunEventKind::StatusChanged,
+                                    json!({"status":"running","waiting_reason":"model_queue"}))?;
+                            }
+                            Ok(())
+                        })
+                    }).await?;
+                    loop {
+                        let notified = state_changed.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if self.blocking_run(id, Self::should_stop).await? {
+                            break 'admit None;
+                        }
+                        tokio::select! {p=&mut admission=>break p?,_=notified=>{}}
+                    }
+                };
+                Some(permits)
+            };
+            let Some(permits) = admitted else {
+                return self.settle_stopped(id).await;
             };
             if self.blocking_run(id, Self::should_stop).await? {
+                drop(permits);
                 return self.settle_stopped(id).await;
             }
             let user = scope.user_id.clone();
@@ -245,6 +271,11 @@ impl Harness {
                     let pending = harness.pending_turn(id)?;
                     if retrying != pending.is_some() { return Ok(PreparedAttempt::Reprepare); }
                     let selected_model = recovery::selected_model(&snapshot)?.clone();
+                    // A previous permit holder may have reported a limit while
+                    // this Run was queued. Rejoin without writing a new attempt.
+                    if harness.inner.scheduler.cooldown(&(&selected_model).into()).is_some() {
+                        return Ok(PreparedAttempt::Reprepare);
+                    }
                     let mut prepared_messages = None;
                     let request = if let Some((_, request)) = &pending {
                         let mut request = request.clone();
@@ -322,7 +353,10 @@ impl Harness {
                 .await?;
             let ((turn_id, attempt_id), selected_model, request) = match prepared {
                 PreparedAttempt::Reprepare => continue,
-                PreparedAttempt::Stopped => return self.blocking_run(id, Self::get_run).await,
+                PreparedAttempt::Stopped => {
+                    drop(permits);
+                    return self.blocking_run(id, Self::get_run).await;
+                }
                 PreparedAttempt::Request(identity, model, request) => (identity, model, request),
             };
             let (on_delta, stream_written) = stream_writer::start(
@@ -369,6 +403,14 @@ impl Harness {
                     }
                 }
             }.await;
+            if let Ok(Some(Err(HarnessError::Model {
+                code, retryable: true, retry_after_ms, ..
+            }))) = &response {
+                if code == "rate_limited" {
+                    let delay = retry_after_ms.unwrap_or(initial_delay_ms);
+                    self.inner.scheduler.rate_limited((&selected_model).into(), delay);
+                }
+            }
             let settling = self.inner.settlements.begin(budgets::BudgetOwner::Run(id.to_owned()));
             drop(permits);
             let stream_error = stream_written.finish().await.err();

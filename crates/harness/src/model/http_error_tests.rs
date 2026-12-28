@@ -134,6 +134,27 @@ fn provider_quota_messages_do_not_turn_rate_or_request_errors_into_billing_failu
     }
 }
 
+#[test]
+fn quota_exceeded_distinguishes_rate_windows_from_exhausted_allowances() {
+    for (status, message, retryable) in [
+        (Some(429), "Requests per minute quota exceeded", true),
+        (None, "每秒额度已用尽", true),
+        (Some(403), "Requests per second quota exceeded", true),
+        (Some(429), "Monthly quota exhausted", false),
+        (Some(429), "Insufficient credits for this requests per minute tier", false),
+        (Some(402), "Requests per minute quota exceeded", false),
+        (None, "Quota exceeded", false),
+    ] {
+        let body = json!({"error":{"code":"quota_exceeded","message":message}});
+        let error = crate::model::failure::provider(status, &body, Some(5000), None);
+        let expected = if retryable { "rate_limited" } else { "quota_exhausted" };
+        assert_eq!(error.info().code, expected, "{message}");
+        assert_eq!(error.info().retryable, retryable);
+        assert!(matches!(error, crate::HarnessError::Model { retry_after_ms, .. }
+            if retry_after_ms == retryable.then_some(5000)));
+    }
+}
+
 #[tokio::test]
 async fn permanent_gateway_rejections_preserve_completed_tools_without_retry_after_restart() {
     use aros_execution::LocalExecutor;

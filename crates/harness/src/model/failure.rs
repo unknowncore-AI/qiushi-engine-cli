@@ -374,11 +374,11 @@ pub(crate) fn retained_context_error(error: &ErrorInfo, request: &Value) -> Opti
     Some(corrected)
 }
 
-fn quota_rejection(status: Option<u16>, error: &Value) -> bool {
+fn quota_rejection(status: Option<u16>, error: &Value, quota_exceeded: bool) -> bool {
     if status.is_some_and(|status| !matches!(status, 400 | 402 | 403 | 429)) {
-        return false;
+        return quota_exceeded;
     }
-    let Some(message) = error.get("message").and_then(Value::as_str) else { return false; };
+    let Some(message) = error.get("message").and_then(Value::as_str) else { return quota_exceeded; };
     let message = message.to_ascii_lowercase();
     if ["insufficient credits", "insufficient balance", "insufficient funds",
         "credit balance is too low", "余额不足"].iter().any(|phrase| message.contains(phrase)) {
@@ -387,7 +387,7 @@ fn quota_rejection(status: Option<u16>, error: &Value) -> bool {
     if ["per minute", "per second", "每分钟", "每秒"].iter().any(|phrase| message.contains(phrase)) {
         return false;
     }
-    ["额度已用尽", "额度已耗尽"].iter().any(|phrase| message.contains(phrase))
+    quota_exceeded || ["额度已用尽", "额度已耗尽"].iter().any(|phrase| message.contains(phrase))
         || (["daily quota", "monthly quota", "daily usage limit", "monthly usage limit", "spend limit"]
             .iter().any(|phrase| message.contains(phrase))
             && ["exceeded", "exhausted", "reached"].iter().any(|phrase| message.contains(phrase)))
@@ -405,6 +405,8 @@ pub(super) fn provider(
         .filter_map(|key| error.get(*key).and_then(Value::as_str))
         .collect();
     let has = |values: &[&str]| codes.iter().any(|code| values.contains(code));
+    // Gateways use quota_exceeded for both billing limits and short rate windows.
+    let quota_exceeded = has(&["quota_exceeded"]);
     let daily_quota = error
         .get("details")
         .and_then(Value::as_array)
@@ -438,11 +440,10 @@ pub(super) fn provider(
         )
     } else if status == Some(402)
         || daily_quota
-        || quota_rejection(status, error)
+        || quota_rejection(status, error, quota_exceeded)
         || has(&[
             "Arrearage",
             "insufficient_quota",
-            "quota_exceeded",
             "billing_error",
             "billing_hard_limit_reached",
             "billing_not_active",
@@ -459,7 +460,7 @@ pub(super) fn provider(
             "model quota or billing allowance requires attention",
             false,
         )
-    } else if matches!(status, Some(401 | 403))
+    } else if (matches!(status, Some(401 | 403)) && !quota_exceeded)
         || has(&[
             "authentication_error",
             "invalid_api_key",
@@ -475,7 +476,7 @@ pub(super) fn provider(
             "model authentication or permission was rejected",
             false,
         )
-    } else if status == Some(429)
+    } else if quota_exceeded || status == Some(429)
         || has(&[
             "rate_limit_error",
             "rate_limit_exceeded",

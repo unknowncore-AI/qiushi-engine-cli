@@ -29,7 +29,43 @@ pub(crate) fn is_ttcs(domain: &DomainRef) -> bool {
     domain.kind == DomainKind::ResearchTask && domain.id.starts_with("ttcs:")
 }
 
+// Only admission shares a deadline. Attempts, budgets and fallback routes
+// still belong to the Run. No credential value enters the scheduler.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ModelPool {
+    provider: String,
+    endpoint: String,
+    credential: Option<String>,
+    key_env: Option<String>,
+    cloud_scope: [Option<String>; 3],
+    token_command: Option<u64>,
+    model: String,
+}
+
+impl From<&aros_protocol::ModelConfig> for ModelPool {
+    fn from(model: &aros_protocol::ModelConfig) -> Self {
+        Self {
+            provider: crate::connections::provider_protocol(&model.provider).to_owned(),
+            endpoint: model.base_url.trim_end_matches('/').to_owned(),
+            credential: model.credential_ref.clone(),
+            key_env: model.api_key_env.clone(),
+            cloud_scope: ["project", "location", "quota_project"].map(|key| {
+                model.provider_options.get(key)?.as_str().map(str::to_owned)
+            }),
+            // Distinguish external credential sources without retaining their arguments.
+            token_command: model.provider_options.get("token_command").map(|command| {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut id = DefaultHasher::new();
+                command.hash(&mut id);
+                id.finish()
+            }),
+            model: model.model.clone(),
+        }
+    }
+}
+
 pub(crate) struct Scheduler {
+    cooldowns: Mutex<HashMap<ModelPool, tokio::time::Instant>>,
     slots: Arc<ModelSlots>,
     users: Mutex<HashMap<String, UserLane>>,
 }
@@ -82,7 +118,26 @@ impl Scheduler {
         Self {
             slots: Arc::new(ModelSlots::new(options)),
             users: Mutex::new(HashMap::new()),
+            cooldowns: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn rate_limited(&self, pool: ModelPool, delay_ms: u64) {
+        let now = tokio::time::Instant::now();
+        let Some(until) = now.checked_add(std::time::Duration::from_millis(delay_ms)) else { return };
+        let mut deadlines = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        deadlines.retain(|_, deadline| *deadline > now);
+        deadlines.entry(pool).and_modify(|at| *at = (*at).max(until)).or_insert(until);
+    }
+
+    pub fn cooldown(&self, pool: &ModelPool) -> Option<tokio::time::Instant> {
+        let mut deadlines = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        let until = *deadlines.get(pool)?;
+        if until > tokio::time::Instant::now() {
+            return Some(until);
+        }
+        deadlines.remove(pool);
+        None
     }
 
     pub fn bind_global(&self, semaphore: Arc<Semaphore>) -> Result<()> {
@@ -241,8 +296,45 @@ mod tests {
             panic!("Spirit should take the shared slot before the queued TTCS turn");
         };
         assert_eq!(shared.available_permits(), 0);
+        // Further Main requests cannot keep passing the same queued branch.
+        let mut next = Box::pin(scheduler.acquire_for_run(&scope, &spirit, "next"));
+        assert!(next.as_mut().poll(&mut cx).is_pending());
         drop(active);
         assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+        assert!(matches!(next.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
         assert_eq!(shared.available_permits(), 1);
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+    use aros_protocol::ModelConfig;
+
+    #[test]
+    fn a_late_response_cannot_shorten_another_sessions_retry_after() {
+        let scheduler = Scheduler::new(HarnessOptions::default()).unwrap();
+        let mut route = ModelConfig {
+            provider: "openai".into(),
+            base_url: "https://example.org/v1/".into(),
+            credential_ref: Some("connection:one".into()),
+            model: "research".into(),
+            ..Default::default()
+        };
+        scheduler.rate_limited((&route).into(), 60000);
+        let first = scheduler.cooldown(&(&route).into()).unwrap();
+        route.base_url.pop();
+        route.provider = "openai-compatible".into();
+        route.temperature = Some(0.5);
+        scheduler.rate_limited((&route).into(), 10);
+        assert_eq!(scheduler.cooldown(&(&route).into()), Some(first));
+        route.credential_ref = Some("connection:two".into());
+        assert!(scheduler.cooldown(&(&route).into()).is_none());
+        route.credential_ref = Some("connection:one".into());
+        route.provider_options.insert("quota_project".into(), "independent".into());
+        assert!(scheduler.cooldown(&(&route).into()).is_none());
+        route.provider_options.clear();
+        route.model = "other".into();
+        assert!(scheduler.cooldown(&(&route).into()).is_none());
     }
 }
