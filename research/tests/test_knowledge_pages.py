@@ -88,6 +88,7 @@ class KnowledgePages(unittest.TestCase):
         self.documents.clear()
         long_title = "Title " * 4500
         ref = self.publish("saved", title=long_title)
+        self.documents["saved"]["metadata"]["material_identity"] = {"title": long_title}
         data = read(self.service, scope=self.scope, item_cursors=True)
         self.assertEqual(result_view("map", data, detailed=True)["items"][0]["title"], long_title)
         for view in (prepare(self.service, scope=self.scope), result_view("map", data)):

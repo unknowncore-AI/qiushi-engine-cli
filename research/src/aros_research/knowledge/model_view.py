@@ -341,8 +341,9 @@ def map_page(positions, items, render, fits):
             continue
         if selected:
             break
-        # Try to retain the entire summary with its limitations before using only refs.
-        compact = _without(item, {"title"})
+        # A long title can also appear in the published identity and file paths.
+        compact = _without(item, {"title", "material_identity", "material_file",
+                                  "representation_file", "overview_file"})
         if fits(page([compact])):
             selected.append(compact)
             continue
