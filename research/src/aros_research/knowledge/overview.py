@@ -823,8 +823,9 @@ class OverviewService:
             references.extend(part["representation_ref"] for part in parts.values())
         references = list({encoded(ref): ref for ref in references}.values())
         check()
+        publication_scope = scope if scope.get("project_id") else manifest["source"]["scope"]
         publication = self.universe.publish(command_id="knowledge-overview:" + identity(record),
-            scope=scope if scope.get("project_id") else manifest["source"]["scope"],
+            scope=publication_scope,
             kind="material_overview", title=identity_result.get("material_identity", {}).get("title", manifest["source"]["title"]),
             text=encoded(record),
             media_type="application/json", metadata={"material_ref": request["material_ref"],
@@ -838,7 +839,8 @@ class OverviewService:
                          if parts else [{"predicate": "represents", "target": request["representation_ref"]}]
                          if request["representation_ref"] is not None else [])])
         outputs = [json.loads(stage["output_json"]) for stage in stages]
-        result = {"overview_ref": publication["ref"], "summary": final["overview"], "request_view": final["request_view"],
+        result = {"overview_ref": publication["ref"], "overview_scope": publication_scope,
+                  "summary": final["overview"], "request_view": final["request_view"],
                   "material_ref": request["material_ref"], "representation_ref": request["representation_ref"],
                   "coverage": coverage, "context_key": context_key, "reused": False, **identity_result,
                   "generation_version": request["version"],

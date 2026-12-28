@@ -54,18 +54,8 @@ def resolve_scopes(db, universe, spec, refs, *, tool_call_id=None):
     source.update({"tool_call_id": tool_call_id} if tool_call_id else {"kind": "knowledge_contribution"})
     for start in range(0, len(pending), 100):
         batch = pending[start:start + 100]
-        try:
-            pages = universe.request({"op": "read_batch", "scope": scope, "refs": batch, "limit": 1})["items"]
-        except UniverseNotFound:
-            # A typed derived source can cite an unavailable original. Keep
-            # the successful read and retain only independently visible refs.
-            pages = []
-            for ref in batch:
-                try:
-                    pages.append(universe.read(ref, scope=scope, limit=1))
-                except UniverseNotFound:
-                    continue
-        records = [(page["object"]["ref"], page["object"]["scope"]) for page in pages]
+        records = [(obj["ref"], obj["scope"]) for obj in universe.read_objects(batch, scope=scope)
+                   if obj is not None]
         owners.update((encoded(ref), saved) for ref, saved in records)
         if session_id:
             _bind_many(db, scope, session_id, records, source, known_missing=True)
@@ -127,10 +117,13 @@ def _operation_scopes(knowledge, ref, scope, session_id):
     parsed = _matches(db.dialect, "manifest_json", ("source", "representation_ref"))
     original_scope = json_text(db.dialect, "manifest_json", "source", "scope")
     parsed_scope = json_text(db.dialect, "manifest_json", "source", "representation_scope")
+    overview_scope = json_text(db.dialect, "result_json", "overview_scope")
+    project = json_text(db.dialect, "scope_json", "project_id")
     rows = db.execute(f"""SELECT CASE
         WHEN {original} THEN COALESCE({original_scope},scope_json)
         WHEN {parsed} THEN COALESCE({parsed_scope},scope_json)
-        ELSE scope_json END FROM knowledge_overviews
+        ELSE COALESCE({overview_scope}, CASE WHEN {project} IS NULL THEN {original_scope} END, scope_json)
+        END FROM knowledge_overviews
         WHERE {session}=:session AND ({selected})""", {**ref, "session": session_id})
     for row in rows:
         saved = json.loads(row[0])
@@ -233,7 +226,7 @@ def _records(action, value):
     if action in {"investigate", "interpret"} and value.get("result_ref"):
         yield value["result_ref"], None
     if action == "overview" and value.get("overview_ref"):
-        yield value["overview_ref"], None
+        yield value["overview_ref"], value.get("overview_scope")
     if action == "synthesize":
         if value.get("synthesis_ref"):
             yield value["synthesis_ref"], value.get("scope")
@@ -259,6 +252,16 @@ def record_result(state_path, spec, call, value, *, universe=None):
     if not records:
         return
     with closing(connect(state_path)) as db:
+        if action == "map" and universe is not None:
+            # Materials and parsed versions can have different owners from the overview.
+            groups = {}
+            for ref, owner in records:
+                if owner and _same_owner(owner, spec["scope"]):
+                    groups.setdefault(encoded(owner), []).append(ref)
+            for owner, refs in groups.items():
+                resolve_scopes(db, universe, {**spec, "scope": json.loads(owner)}, refs,
+                               tool_call_id=call["tool_call_id"])
+            return
         bound = _bind_many(db, spec["scope"], session_id,
                            ((ref, owner or spec["scope"]) for ref, owner in records),
                            {"run_id": spec["run_id"], "tool_call_id": call["tool_call_id"]})
@@ -391,9 +394,13 @@ def read_source(knowledge, research, ref, *, scope, session_id, offset=0, limit=
         from ..core.run_identity import registered_scope
         if normalize_scope(current) != scope and not registered_scope(research, session_id, scope):
             raise missing
-        saved = source_scope(knowledge, scope, session_id, ref)
-        if saved:
-            return knowledge.read_source(ref, scope=saved, offset=offset, limit=limit, pointer=pointer)
+        retained = source_scope(knowledge, scope, session_id, ref)
+        if retained:
+            try:
+                return knowledge.read_source(ref, scope=retained, offset=offset, limit=limit, pointer=pointer)
+            except UniverseNotFound:
+                # Older receipts used the requesting project for all three versions.
+                pass
         from ..long_memory.sources import publication_scope
         saved = publication_scope(research, ref, scope=scope, session_id=session_id)
         if saved:
@@ -405,8 +412,18 @@ def read_source(knowledge, research, ref, *, scope, session_id, offset=0, limit=
                 result = knowledge.read_source(ref, scope=operation_scope, offset=offset, limit=limit, pointer=pointer)
             except UniverseNotFound:
                 continue
-            _bind(knowledge.db, scope, session_id, ref, result["object"]["scope"], {"kind": "knowledge_operation"})
+            owner = result["object"]["scope"]
+            if retained:
+                key = _key(scope, session_id, ref)
+                with knowledge.db.transaction(write=True, owner=("knowledge-session-source", key)):
+                    knowledge.db.execute("""UPDATE knowledge_session_sources SET scope_json=:actual
+                        WHERE key=:key AND scope_json=:prior""",
+                        {"key": key, "actual": encoded(owner), "prior": encoded(retained)})
+            else:
+                _bind(knowledge.db, scope, session_id, ref, owner, {"kind": "knowledge_operation"})
             return result
+        if retained:
+            raise missing
         from .human_sources import recover as recover_human_sources
         for recover in (recover_human_sources, _recover_context_maps, _recover_runs):
             recover(knowledge, research, scope, session_id)

@@ -142,6 +142,17 @@ def receipt_arguments(call, message, value):
     return call_arguments(call)
 
 
+def map_handles(page, kind, tools):
+    """Render map links in the tool vocabulary used by the current reader."""
+    result = {**page, "items": [
+        {**item, "read": arguments(item["read"], tools)} if item.get("read") else item
+        for item in page.get("items", [])
+    ]}
+    if page.get("next_cursor") is not None:
+        result["read"] = arguments({"action": "map", "kind": kind, "cursor": page["next_cursor"]}, tools)
+    return result
+
+
 def handle(research_tools, run, call):
     from .tool_scope import check
 
@@ -154,11 +165,7 @@ def handle(research_tools, run, call):
         # A map's continuation and source links remain deterministic reads.
         result = deepcopy(result)
         value = json.loads(result["content"][0]["text"])
-        for item in value.get("items", []):
-            if item.get("read"):
-                item["read"] = arguments(item["read"], run["spec"])
-        if value.get("next_cursor") is not None:
-            value["read"] = arguments({"action": "map", "kind": request["kind"],
-                                       "cursor": value["next_cursor"]}, run["spec"])
+        if "items" in value:
+            value = map_handles(value, request["kind"], run["spec"])
         result["content"][0]["text"] = json.dumps(value, ensure_ascii=False)
     return result

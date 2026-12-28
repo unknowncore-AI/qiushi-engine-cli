@@ -179,6 +179,22 @@ class UniverseClient:
         return self.request({"op": "read", "ref": ref, "scope": self._scope(scope), "offset": offset, "limit": limit,
                              **({"include_object": False} if not include_object else {})})
 
+    def read_objects(self, refs: Iterable[ObjectRef], *, scope: Mapping[str, str]) -> list[dict | None]:
+        """Return metadata in receipt order, retaining a slot for each missing version."""
+        def read_group(group):
+            try:
+                page = self.request({"op": "read_batch", "scope": self._scope(scope), "refs": group, "limit": 1})
+            except UniverseNotFound:
+                if len(group) == 1:
+                    return [None]
+                mid = len(group) // 2
+                return read_group(group[:mid]) + read_group(group[mid:])
+            return [entry["object"] for entry in page["items"]]
+
+        references = list(refs)
+        return [obj for start in range(0, len(references), 100)
+                for obj in read_group(references[start:start + 100])]
+
     def read_ranges(
         self, ranges: Iterable[Mapping[str, Any]], *, scope: Mapping[str, str] | None = None,
         include_object: bool = True,

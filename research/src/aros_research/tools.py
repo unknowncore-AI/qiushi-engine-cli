@@ -663,7 +663,8 @@ class ResearchTools:
                     service.workspace_root = spec["workspace_root"]
                     value = read(service, scope=spec["scope"],
                         session_id=spec["domain"].get("session_id") if args.get("kind") == "session" else None,
-                        cursor=args.get("cursor"), limit=page_limit)
+                        cursor=args.get("cursor"), limit=page_limit,
+                        item_cursors=args.get("detail") != "detailed")
                 elif action == "synthesize":
                     from .knowledge.synthesis_access import prepare, ready
                     try:
@@ -819,8 +820,7 @@ class ResearchTools:
             raise ValueError("Unknown Knowledge action")
         try:
             from .knowledge.session_sources import record_result
-            record_result(self.storage.target(self.data_dir / "knowledge.sqlite", "knowledge"), spec, call, value,
-                          universe=universe)
+            receipt = value
             if action == "read":
                 if args["ref"].get("kind") == "long_memory_raw":
                     from .long_memory.model_view import reference
@@ -831,8 +831,14 @@ class ResearchTools:
             value = for_model(value, spec)
             failed = (action in {"search", "gap_search", "acquire", "ingest", "investigate", "interpret", "overview", "synthesize"}
                       and value.get("status") in {"failed", "not_configured", "unavailable"})
-            result = tool_result(call, knowledge_result_view(action, value, detailed=args.get("detail") == "detailed",
-                                                           working_directory=spec.get("working_directory", ".")), error=failed)
+            projected = knowledge_result_view(action, value, detailed=args.get("detail") == "detailed",
+                                              working_directory=spec.get("working_directory", "."))
+            if action == "map":
+                # The unshown tail has not been read by this session.
+                receipt = {"items": receipt["items"][:len(projected["items"])]}
+            record_result(self.storage.target(self.data_dir / "knowledge.sqlite", "knowledge"), spec, call, receipt,
+                          universe=universe)
+            result = tool_result(call, projected, error=failed)
             result["content"].extend(native_content)
             return result
         except (ValueError, KeyError, UniverseError) as error:

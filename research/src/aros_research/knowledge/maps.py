@@ -12,14 +12,11 @@ import json
 
 from ..storage.sql import json_text
 from ._storage import encoded, identity, normalize_scope, scope_filter
-from .client import UniverseNotFound
 from .overview_identity import fields as identity_fields
 
 
-def _rows(knowledge, scope, session_id, before, through, limit):
+def _rows(knowledge, selected, session_id, before, through, limit):
     db = knowledge.db
-    owner = {key: scope[key] for key in ("user_id", "workspace_id")}
-    selected = owner if session_id and not knowledge.exact_scope else scope
     visible, values = scope_filter(db.dialect, "scope_json", selected, exact_scope=knowledge.exact_scope)
     if session_id:
         visible += f" AND {json_text(db.dialect, 'request_json', 'spec', 'domain', 'session_id')}=:session"
@@ -41,6 +38,21 @@ def _rows(knowledge, scope, session_id, before, through, limit):
                                              "limit": limit + 1}).fetchall()
 
 
+def _records(knowledge, rows, scope, session_id):
+    groups = {}
+    for index, row in enumerate(rows):
+        owner = json.loads(row["scope_json"]) if session_id and not knowledge.exact_scope else scope
+        _, indices, refs = groups.setdefault(encoded(owner), (owner, [], []))
+        indices.append(index)
+        refs.append(json.loads(row["result_json"])["overview_ref"])
+    ordered = [None] * len(rows)
+    for owner, indices, refs in groups.values():
+        records = knowledge.universe.read_objects(refs, scope=owner)
+        for index, record in zip(indices, records, strict=True):
+            ordered[index] = record
+    return ordered
+
+
 def _files(knowledge, items):
     # Reading a map must not need a live Host to rediscover a workspace root.
     if not knowledge.workspace_root or not items:
@@ -56,7 +68,7 @@ def _files(knowledge, items):
                 item[name + "_file"] = binding
 
 
-def read(knowledge, *, scope, session_id=None, cursor=None, limit=20):
+def read(knowledge, *, scope, session_id=None, cursor=None, limit=20, item_cursors=False):
     """Read already published summaries, newest completed receipts first.
 
     Callers bind scope/session_id through their existing authorization owner.
@@ -69,7 +81,10 @@ def read(knowledge, *, scope, session_id=None, cursor=None, limit=20):
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
     scope = normalize_scope(scope)
-    selection = identity(["overview-completion.v1", scope, session_id] + (["exact"] if knowledge.exact_scope else []))
+    selected = scope
+    if session_id and not knowledge.exact_scope:
+        selected = {key: scope[key] for key in ("user_id", "workspace_id")}
+    selection = identity(["overview-completion.v1", selected, session_id] + (["exact"] if knowledge.exact_scope else []))
     if cursor is not None:
         try:
             saved = json.loads(cursor)
@@ -79,23 +94,26 @@ def read(knowledge, *, scope, session_id=None, cursor=None, limit=20):
                 type(saved.get(key)) is not int or saved[key] < 0 for key in ("before", "through")):
             raise ValueError("Use the next_cursor returned by the Knowledge map")
         if saved.get("selection") != selection:
-            raise ValueError("Knowledge map cursor belongs to a different selection")
+            # Older session cursors also identified the project at the time of the read.
+            if selected == scope or saved.get("selection") != identity(["overview-completion.v1", scope, session_id]):
+                raise ValueError("Knowledge map cursor belongs to a different selection. Restart without a cursor.")
         before, through = saved["before"], saved["through"]
     else:
         through = knowledge.db.execute("SELECT COALESCE(MAX(completion_seq),0) FROM knowledge_overviews").fetchone()[0]
         before = through + 1
-    rows = _rows(knowledge, scope, session_id, before, through, limit)
+    def position(bound):
+        return encoded({"selection": selection, "before": bound, "through": through})
+
+    rows = _rows(knowledge, selected, session_id, before, through, limit)
+    positions = []
     items, unavailable = [], 0
-    for row in rows[:limit]:
-        result = json.loads(row["result_json"])
-        # A user-scoped request can have read a project-owned material. Check
-        # the actual published scope, not just the request's broader scope.
-        source_scope = json.loads(row["scope_json"]) if session_id and not knowledge.exact_scope else scope
-        try:
-            record = knowledge.universe.read(result["overview_ref"], scope=source_scope, limit=1)["object"]
-        except UniverseNotFound:
+    receipts = rows[:limit]
+    for row, record in zip(receipts, _records(knowledge, receipts, scope, session_id), strict=True):
+        if record is None:
             unavailable += 1
             continue
+        if item_cursors:
+            positions.append((position(row["completion_seq"] + 1), unavailable))
         meta = record["metadata"]
         items.append({"title": record["title"], "scope": record["scope"],
             "overview_ref": record["ref"], "material_ref": meta["material_ref"],
@@ -106,10 +124,13 @@ def read(knowledge, *, scope, session_id=None, cursor=None, limit=20):
                               "request_specific": meta["context_key"] != identity(None)},
             "read": {"action": "read", "ref": record["ref"]}})
     _files(knowledge, items)
-    next_cursor = encoded({"selection": selection, "before": rows[limit - 1]["completion_seq"], "through": through}) if len(rows) > limit else None
+    next_cursor = position(rows[limit - 1]["completion_seq"]) if len(rows) > limit else None
+    if item_cursors:
+        positions.append((next_cursor, unavailable))
     return {"schema": "research-knowledge-map.v1", "scope": scope, "session_id": session_id,
             "basis": "published_material_overviews", "aggregation": "per_material",
-            "items": deepcopy(items), "next_cursor": next_cursor, "unavailable": unavailable}
+            "items": deepcopy(items), "next_cursor": next_cursor, "unavailable": unavailable,
+            **({"positions": positions} if item_cursors else {})}
 
 
 def render(page):
