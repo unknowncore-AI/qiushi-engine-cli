@@ -33,17 +33,25 @@ class NetworkError(URLError):
         super().__init__(error["message"])
 
 
+class LocalHostRefused(URLError):
+    """The local Host did not accept the connection. No request was sent."""
+
+
+def _loopback(url):
+    host = urlsplit(url).hostname or ""
+    if host.rstrip(".") == "localhost":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class _HarnessProxyHandler(ProxyHandler):
     def proxy_open(self, request, proxy, scheme):
         # Local control traffic stays on this machine even without NO_PROXY.
-        host = urlsplit(request.full_url).hostname or ""
-        if host.rstrip(".") == "localhost":
+        if _loopback(request.full_url):
             return None
-        try:
-            if ip_address(host).is_loopback:
-                return None
-        except ValueError:
-            pass
         return super().proxy_open(request, proxy, scheme)
 
 
@@ -103,6 +111,10 @@ class HttpHarnessClient:
             except (ValueError, UnicodeDecodeError):
                 error = {"code": "http_error", "message": f"Harness returned HTTP {exc.code}"}
             raise HarnessError(exc.code, error) from exc
+        except URLError as exc:
+            if isinstance(exc.reason, ConnectionRefusedError) and _loopback(self.base_url):
+                raise LocalHostRefused(exc.reason) from exc
+            raise
 
     def open_http(self, request, *, timeout):
         payload = {"url": request.full_url, "method": request.get_method(),
