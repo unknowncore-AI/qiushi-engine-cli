@@ -578,12 +578,10 @@ class SpiritMemory:
             job_id, run_id = identity("spirit_memory"), identity("run")
             snapshots = {}
             previous = self._base(session_id, memory, snapshots=snapshots)
-            formal_answers = {}
-            conversation_copies = {}
             from aros_research.long_memory.agent import execution, TASK_GUIDANCE
             from aros_research.source_tools import arguments as read_arguments
             from aros_research.workspace_layout import model_location
-            capabilities = execution(service, session)
+            capabilities = execution(service, session, spirit=True)
             directory = capabilities["working_directory"]
             self._input_limit(model)
             limit, reserved = input_limit(model, policy)
@@ -591,83 +589,104 @@ class SpiritMemory:
             target = min(config["memory_target_tokens"], output) if output is not None else config["memory_target_tokens"]
             prompt = PROMPT.read_text() + ("\n\n" + TASK_GUIDANCE if capabilities["tools"] else "")
 
-            def plan(records):
-                through = records[-1]["seq"]
-                through_message = max((record["record"]["seq"] for record in records if record["kind"] == "message"),
-                    default=((memory or {}).get("source_cut") or {}).get("through_message", 0))
-                source_ref = {"kind": SOURCE_KIND, "session_id": session_id, "job_id": job_id, "view": "sources"}
-                native = [record.get("record", {}).get("native_source") for record in records]
-                native.append((previous or {}).get("native_source"))
-                cut = {"after_event": after, "through_event": through, "through_message": through_message,
-                    "event_ids": [record["seq"] for record in records], "previous_revision": base_revision,
-                    "ref": source_ref, "native_refs": [{**source_ref, "view": "native", **source}
-                        for source in native if source and source.get("snapshot_id")]}
-                request = {"schema": SCHEMA, "source_cut": cut, "previous_memory": previous, "configuration": config,
-                    "goals": self._goals(session_id, through), "records": records,
-                    "legacy_shared_instructions": session["instructions"],
-                    "core_memory_reference": deepcopy((shared_snapshot or {}).get("history_memory")),
-                    "input_measure": "estimated_tokens" if self.count else "utf8_bytes",
-                    "input_limit": limit, "output_reserve": reserved,
-                    "output_reserve_basis": output_reserve(model)[1], "context_policy": deepcopy(policy),
-                    "memory_directory": capabilities["memory_directory"],
-                    "source_working_directory": capabilities["source_working_directory"],
-                    "model": model, "fallback_models": fallbacks}
-                if parent is not None:
-                    request["parent"] = parent
-                if self.child_work is not None:
-                    request["child_work_required"] = True
-                core_memory = _core_memory_content(request["core_memory_reference"])
-                messages = [text_message("spirit-memory-system", "system", prompt),
-                    text_message("spirit-memory-goals", "user", encode({"goals": _goal_content(request["goals"]),
-                        "source_range": {"after_event": after, "through_event": through},
-                        "source_read": read_arguments({"action": "read", "ref": source_ref}, capabilities["tools"]),
-                        "memory_target_tokens": target, "legacy_shared_instructions": request["legacy_shared_instructions"],
-                        "core_memory_reference": {key: value for key, value in core_memory.items()
-                                                  if key not in {"dense", "sparse"}} if core_memory else None,
-                        "research_root": model_location(".", directory), "working_directory": ".",
-                        "memory_directory": model_location(capabilities["memory_directory"], directory),
-                        "source_working_directory": model_location(capabilities["source_working_directory"], directory)})),
-                    text_message("spirit-memory-previous", "user", "Complete previous memory:\n" + encode(_previous_content(previous)))]
-                derived = ["spirit-memory-previous"]
-                if core_memory:
-                    messages.insert(2, text_message("spirit-memory-core", "user",
-                        "Quoted Core research memory:\n" + encode(core_memory)))
-                    derived.insert(0, "spirit-memory-core")
-                formal_events = {record["seq"] for record in records if record["kind"] == "step_committed"}
-                message_events = {record["seq"] for record in records if record["kind"] == "message"}
-                for record in records:
-                    ident = "spirit-memory-event:" + str(record["seq"])
-                    formal = formal_answers.get(record["seq"])
-                    if formal and formal["event_seq"] > after and formal["event_seq"] not in formal_events:
-                        formal = None
-                    copies = {identifier: {**copy, "supplied": copy["event_seq"] in message_events}
-                              for identifier, copy in conversation_copies.get(record["seq"], {}).items()
-                              if copy["event_seq"] <= after or copy["event_seq"] in message_events}
-                    messages.append(text_message(ident, "user", "Quoted original research record:\n"
-                        + encode(self._model_record(record, source_ref, formal_answer=formal, conversation_copies=copies))))
-                    derived.append(ident)
-                messages.append(text_message("spirit-memory-task", "user", "Return the complete integrated memory for this fixed source cut."))
-                request["input_size"] = self._measure({"messages": messages, "tools": capabilities["tools"]})
-                return request, messages, derived
+            from aros_research.context.measurement import needs_initial_refresh, text_size
+
+            source_ref = {"kind": SOURCE_KIND, "session_id": session_id, "job_id": job_id, "view": "sources"}
+            reference = deepcopy((shared_snapshot or {}).get("history_memory"))
+            core_memory = _core_memory_content(reference)
+            guidance = {"source_read": read_arguments({"action": "read", "ref": source_ref}, capabilities["tools"]),
+                "memory_target_tokens": target, "legacy_shared_instructions": session["instructions"],
+                "core_memory_reference": {key: value for key, value in core_memory.items()
+                                          if key not in {"dense", "sparse"}} if core_memory else None,
+                "research_root": model_location(".", directory), "working_directory": ".",
+                "memory_directory": model_location(capabilities["memory_directory"], directory),
+                "source_working_directory": model_location(capabilities["source_working_directory"], directory)}
+            system = text_message("spirit-memory-system", "system", prompt)
+            task = text_message("spirit-memory-task", "user", "Return the complete integrated memory for this fixed source cut.")
+            body = []
+            if core_memory:
+                body.append(text_message("spirit-memory-core", "user", "Quoted Core research memory:\n" + encode(core_memory)))
+            body.append(text_message("spirit-memory-previous", "user", "Complete previous memory:\n" + encode(_previous_content(previous))))
+
+            def measure(messages):
+                return self._measure({"messages": messages, "tools": capabilities["tools"]})
+
+            # In compact JSON every interior text message has the same join
+            # between the preceding role and the next content key. o200k splits
+            # those words from the punctuation, so the insertion cost is local.
+            # Keep complete-prefix measurement for custom token counters.
+            incremental = self.count is None or self.count is text_size
+            if incremental:
+                fixed = measure([system, *body, task])
+                adjacent = self._measure([task, task])
+
+                def insertion(message):
+                    return self._measure([task, message, task]) - adjacent
 
             records = []
-            # Preserve a contiguous prefix of complete events. The next event
-            # remains uncovered; an oversized first event waits for capacity.
+            formal_events, message_events = set(), set()
+            # Both kinds of duplicate point strictly backwards in the event log.
+            # A later event cannot change an earlier projection.
             for event in events:
                 record = self._record(event, snapshots=snapshots)
-                if record["kind"] == "run_consumed" and record["data"].get("kind") == "core":
-                    formal_answers[record["seq"]] = self._formal_answer(record)
-                if record["kind"] == "run_consumed":
-                    conversation_copies[record["seq"]] = self._conversation_copies(record)
-                candidate = [*records, record]
-                planned = plan(candidate)
-                size = planned[0]["input_size"]
-                over = size > limit if self.count and limit is not None else not self.count and size > 1048576
-                if records and over:
+                seq, kind = record["seq"], record["kind"]
+                if not records or kind == "goal_revised":
+                    goals = self._goals(session_id, seq)
+                goal_message = text_message("spirit-memory-goals", "user", encode({**guidance,
+                    "goals": _goal_content(goals), "source_range": {"after_event": after, "through_event": seq}}))
+                formal, copies = None, {}
+                if kind == "run_consumed":
+                    if record["data"].get("kind") == "core":
+                        formal = self._formal_answer(record)
+                        if formal and formal["event_seq"] > after and formal["event_seq"] not in formal_events:
+                            formal = None
+                    copies = {identifier: {**copy, "supplied": copy["event_seq"] in message_events}
+                              for identifier, copy in self._conversation_copies(record).items()
+                              if copy["event_seq"] <= after or copy["event_seq"] in message_events}
+                projected = self._model_record(record, source_ref, formal_answer=formal, conversation_copies=copies)
+                message = text_message("spirit-memory-event:" + str(seq), "user",
+                                       "Quoted original research record:\n" + encode(projected))
+                if incremental:
+                    fixed += insertion(message)
+                    size = fixed + insertion(goal_message)
+                else:
+                    size = measure([system, goal_message, *body, message, task])
+                # Keep the first complete event even if it needs an initial refresh.
+                bound = limit if self.count else 1048576
+                if records and bound is not None and size > bound:
                     break
-                records = candidate
-                request, messages, derived = planned
-            cut, through = request["source_cut"], request["source_cut"]["through_event"]
+                records.append(record)
+                body.append(message)
+                if kind == "step_committed":
+                    formal_events.add(seq)
+                elif kind == "message":
+                    message_events.add(seq)
+                selected_goals, selected_message, input_size = goals, goal_message, size
+
+            messages = [system, selected_message, *body, task]
+            derived = [message["message_id"] for message in body]
+            through = records[-1]["seq"]
+            through_message = max((record["record"]["seq"] for record in records if record["kind"] == "message"),
+                default=((memory or {}).get("source_cut") or {}).get("through_message", 0))
+            native = [record.get("record", {}).get("native_source") for record in records]
+            native.append((previous or {}).get("native_source"))
+            cut = {"after_event": after, "through_event": through, "through_message": through_message,
+                "event_ids": [record["seq"] for record in records], "previous_revision": base_revision,
+                "ref": source_ref, "native_refs": [{**source_ref, "view": "native", **source}
+                    for source in native if source and source.get("snapshot_id")]}
+            request = {"schema": SCHEMA, "source_cut": cut, "previous_memory": previous, "configuration": config,
+                "goals": selected_goals, "records": records, "legacy_shared_instructions": session["instructions"],
+                "core_memory_reference": reference, "input_size": input_size,
+                "input_measure": "estimated_tokens" if self.count else "utf8_bytes",
+                "input_limit": limit, "output_reserve": reserved,
+                "output_reserve_basis": output_reserve(model)[1], "context_policy": deepcopy(policy),
+                "memory_directory": capabilities["memory_directory"],
+                "source_working_directory": capabilities["source_working_directory"],
+                "model": model, "fallback_models": fallbacks}
+            if parent is not None:
+                request["parent"] = parent
+            if self.child_work is not None:
+                request["child_work_required"] = True
             spec = {"run_id": run_id, "scope": session["scope"],
                     "domain": task_domain(session_id, job_id, parent),
                     "workspace_root": session["workspace_root"],
@@ -677,7 +696,6 @@ class SpiritMemory:
             selected = {ref["snapshot_id"] for ref in cut["native_refs"]}
             checkpoint = {"schema": SCHEMA, "memory_job_id": job_id,
                 "source_cut": cut, "memory_target_tokens": target, "messages": messages, "derived_message_ids": derived}
-            from aros_research.context.measurement import needs_initial_refresh
             return {"inputs": inputs, "spec": spec, "initial_refresh": needs_initial_refresh(spec),
                     "snapshots": [row for row in snapshots.values() if row["id"] in selected],
                     "job": {"id": job_id, "session": session_id, "base": base_revision, "after": after,

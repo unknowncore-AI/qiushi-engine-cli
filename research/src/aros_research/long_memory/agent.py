@@ -1,4 +1,4 @@
-"""Memory tasks use the Session's public tools and durable native observations."""
+"""Memory tasks read retained observations and work in their own draft directories."""
 from copy import deepcopy
 import json
 
@@ -30,17 +30,14 @@ def source_message_ids(snapshot, declared=(), *, matches=None):
 
 
 TASK_GUIDANCE = """This is a finite research-memory task over the supplied source cut.
-Use the inherited tools to inspect exact sources, resolve ambiguities and correct
-your reading before completing the requested narrative. A reference is an access
+When the records suffice, write the memory directly. Inspect original sources
+only to resolve gaps or ambiguities. A reference is an access
 path, not evidence that its content was read. Additional readings do not extend
 the program's declared coverage. Preserve original human corrections, conditions,
-failed routes and useful unfinished ideas. Do not repeat completed research tools.
-Use working_directory for draft notes and intermediate files. memory_directory
-locates shared memory inputs; its Navigator/*.md modules are published by the
-Memory owner from your final response. Drafts are not automatically published.
-The supplied locations are ordinary paths relative to your current directory,
-usable unchanged in file tools, Shell and Python. research_root locates the
-whole user research space; the source research has its own working directory.
+failed routes and useful unfinished ideas. Do not conduct experiments or
+choose a research direction for Main. Use working_directory only for drafts.
+Paths are relative to that directory. source_working_directory locates the
+original research files and memory_directory holds shared memory inputs.
 Progress.md and tracer/graph.json, when present under memory_directory, are Tracer's
 human-oriented interpretation. Read them only as a small optional reference;
 original research remains the evidence and defines this task's coverage. Your
@@ -51,11 +48,34 @@ goal or keep an autonomous loop running after completion.
 """
 
 
+_MEMORY_TOOLS = {"read", "image", "list", "search", "write", "edit", "read_source",
+                 "read_file", "read_image", "list_files", "write_file", "edit_file"}
+_FILE_READS = {"find", "asset", "read_pdf", "read_document"}
+
+
 def public_tools(catalog):
+    """Select only source access and scoped draft tools from the Session."""
+    from aros_research.source_tools import READ_SOURCE_TOOL, available
+
     if isinstance(catalog, str):
         catalog = json.loads(catalog)
-    return [deepcopy(tool) for tool in catalog
-            if tool["name"] not in {"active", "ask", "session", "communication"}]
+    selected = []
+    for tool in catalog:
+        name = tool["name"]
+        if name in _MEMORY_TOOLS:
+            selected.append(deepcopy(tool))
+        elif name in {"files", "knowledge"}:
+            actions = tool.get("input_schema", {}).get("properties", {}).get("action", {}).get("enum", [])
+            if name == "knowledge":
+                # Older Sessions exposed saved sources through knowledge(read).
+                if "read" in actions and not available(catalog):
+                    selected.append(deepcopy(READ_SOURCE_TOOL))
+            elif reads := [action for action in actions if action in _FILE_READS]:
+                # The Harness projects the corresponding fields and descriptions.
+                projected = deepcopy(tool)
+                projected["input_schema"]["properties"]["action"]["enum"] = reads
+                selected.append(projected)
+    return selected
 
 
 def work_directory(config, module):
@@ -64,16 +84,16 @@ def work_directory(config, module):
     return config["working_directory"]
 
 
-def execution(service, session):
-    """Inherit public capabilities, excluding Main-only conversation/control."""
+def execution(service, session, *, spirit=False):
+    """Navigator and Spirit memory share source access but keep separate drafts."""
     from aros_research.workspace_layout import support_directory
     from aros_research.core.context_policy import configuration
 
     tools = public_tools(session["tools"])
     root = support_directory(session["id"], "memory", session_root=session.get("session_directory"))
-    working = root + "/Navigator/workspace"
+    working = root + ("/Spirit/workspace" if spirit else "/Navigator/workspace")
     result = {"tools": tools,
-              "external_tools": [tool["name"] for tool in tools if tool["name"] in {"knowledge", "read_source", "extensions", "ttcs"}],
+              "external_tools": [tool["name"] for tool in tools if tool["name"] == "read_source"],
               "working_directory": working, "memory_directory": root,
               "source_working_directory": session["working_directory"],
               "write_scope": {"roots": [working]},
