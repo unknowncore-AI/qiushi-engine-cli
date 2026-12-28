@@ -27,9 +27,18 @@ def _terminal(step):
     return relay_state(json.loads(step["meta_trace"])) == "End"
 
 
+def latest_review_sql(step):
+    # A retry supersedes its parent even if their timestamps tie or the clock moves back.
+    return f"""SELECT leaf.id FROM research_runs leaf
+        WHERE leaf.step_id={step} AND leaf.kind='spirit'
+        AND NOT EXISTS(SELECT 1 FROM research_runs child WHERE child.step_id=leaf.step_id
+            AND child.kind='spirit' AND child.parent_run_id=leaf.id)
+        ORDER BY leaf.created_at DESC,leaf.id DESC LIMIT 1"""
+
+
 def _latest_run(service, step):
-    return service.store.one("""SELECT id,session_id,consumed FROM research_runs WHERE step_id=:step AND kind='spirit'
-        ORDER BY created_at DESC,id DESC LIMIT 1""", {"step": step["id"]})
+    return service.store.one(f"""SELECT id,session_id,consumed FROM research_runs
+        WHERE id=({latest_review_sql(':step')})""", {"step": step["id"]})
 
 
 def outcome_id_sql(run_id):
@@ -105,8 +114,7 @@ def attention_sql(service):
         JOIN research_commands review ON review.id={outcome_id_sql('r.id')}
         WHERE t.session_id=s.id AND t.loop_id=s.current_loop AND {status}='needs_attention'
         AND NOT EXISTS(SELECT 1 FROM research_steps newer WHERE newer.loop_id=t.loop_id AND newer.ordinal>t.ordinal)
-        AND NOT EXISTS(SELECT 1 FROM research_runs newer WHERE newer.step_id=t.id AND newer.kind='spirit'
-            AND (newer.created_at>r.created_at OR (newer.created_at=r.created_at AND newer.id>r.id)))
+        AND r.id=({latest_review_sql('t.id')})
         AND NOT EXISTS(SELECT 1 FROM research_commands retry WHERE retry.id='spirit-completion-retry:' || r.id))"""
 
 
@@ -216,6 +224,15 @@ def _handoff_error(review, record):
             or not isinstance(next_loop.get("mode"), str) or next_loop["mode"] not in MODES):
         return ("An End handoff.next_loop requires stage=research|delivery and a supported mode. "
                 "If choosing the first Core, supply both agent and phase.")
+    if decision == "complete" and "delivery_goal_revision" in review:
+        state = handoff.get("delivery")
+        if state is not None and state not in ("pending", "fulfilled", "withdrawn"):
+            return "Set handoff.delivery to pending, fulfilled or withdrawn."
+        if (next_loop or {}).get("stage") == "delivery":
+            if state in ("fulfilled", "withdrawn"):
+                return "Only an outstanding delivery can start a delivery Loop."
+        elif state is None and review["goal_revision"] != review["delivery_goal_revision"]:
+            return "The goal changed. Specify whether the agreed delivery is pending, fulfilled or withdrawn in handoff.delivery."
     return None
 
 
@@ -230,7 +247,8 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
     session = service.store.require("research_sessions", run["session_id"])
     latest = service.store.one(LATEST_STEP, {"session": run["session_id"]})
     if (session["cancelled"] or session["current_loop"] != review["loop_id"]
-            or not latest or latest["id"] != review["step_id"]):
+            or not latest or latest["id"] != review["step_id"]
+            or (_latest_run(service, latest) or {}).get("id") != run["id"]):
         return save("superseded")
     if session["paused"] or service._pending_decisions(run["session_id"]):
         return False
@@ -270,10 +288,16 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
                               or not isinstance(reason, str) or not reason.strip()):
             error = "Terminal review requires Spirit-Response, completion=complete|continue and completion_reason"
     if error is None and decision == "stop":
-        source = service.store.one("SELECT id FROM research_messages WHERE id=:id AND session_id=:session AND actor='human'",
-            {"id": record.get("source_message_id"), "session": run["session_id"]})
-        if not source:
-            error = "A human-requested stop must cite its source_message_id in this Session"
+        from aros_research.goal_access import human_source
+        from .control import current_loop_instruction
+        source = record.get("source_message_id")
+        try:
+            if not isinstance(source, str):
+                raise ValueError("Missing stop instruction")
+            human_source(service, session["id"], {"source_message_id": source})
+            current_loop_instruction(service, session, message=service.store.require("research_messages", source))
+        except (KeyError, ValueError):
+            error = "Cite the original human stop instruction for this Loop and goal in source_message_id."
     if error is None and decision in {"complete", "stop"}:
         blocked = _blocked_work(service, run)
         if blocked:
@@ -296,11 +320,17 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
             return save("waiting_for_work", work=work)
     role = handoff["agent"] if review.get("routing") and decision == "continue" else "Agent1"
     phase = handoff["phase"] if review.get("routing") and decision == "continue" else "Explore"
+    delivery = None
     if review.get("routing"):
         from aros_research.core.loops import agreed_delivery_of_active_research
         from .publication import publish_handoff
-        final = decision == "stop" or (decision == "complete" and next_loop is None
-                                       and not agreed_delivery_of_active_research(service, run["session_id"]))
+        final = decision == "stop"
+        if decision == "complete":
+            if "delivery_goal_revision" in review:
+                delivery = handoff.get("delivery") or "pending"
+            if next_loop is None:
+                final = (delivery != "pending" if delivery else
+                         not agreed_delivery_of_active_research(service, run["session_id"], legacy=True))
         publish_handoff(service, run, record, final=final)
     service.db.execute("UPDATE research_loops SET status=:status,next_role=:role,next_phase=:phase WHERE id=:id",
         {"status": "active" if decision == "continue" else "completed",
@@ -310,6 +340,9 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
     if review.get("routing") and next_loop is not None:
         result["next_loop"] = {key: next_loop[key] for key in ("stage", "mode", "agent", "phase")
                                if next_loop.get(key) is not None}
+    if delivery:
+        result["delivery"] = delivery
+    if delivery or next_loop is not None:
         result["human_seq"] = observed_seq
     if decision == "continue":
         result.update(next_role=role, next_phase=phase)
@@ -478,6 +511,8 @@ def prepare(service, session_id):
             "goal_revision": session["goal_revision"], "human_seq": human["seq"] if human else 0}
         if stage:
             checkpoint["step_handoff"]["stage"] = stage
+        if (checkpoint.get("loop") or {}).get("delivery"):
+            checkpoint["step_handoff"]["delivery_goal_revision"] = checkpoint["loop"]["goal_revision"]
         if previous:
             from .observations import model_messages
             from aros_research.context.native_source import reference

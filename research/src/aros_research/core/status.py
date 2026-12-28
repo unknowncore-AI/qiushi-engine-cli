@@ -1,13 +1,13 @@
 import json
 
-from aros_research.storage.sql import json_text
+from aros_research.storage.sql import json_int, json_text
 
 MODEL_WAIT_REASONS = ("configuration", "model_error", "model_recovery", "provider_unavailable", "context_limit",
                       "context_refresh", "output_limit", "model_limit", "model", "model_unavailable", "waiting_for_model")
 
 
 def waiting_review_sql(dialect):
-    from aros_research.spirit.boundary import outcome_id_sql
+    from aros_research.spirit.boundary import latest_review_sql, outcome_id_sql
     outcome = json_text(dialect, "completion.result", "status")
     return f"""SELECT review.id FROM research_runs review
         JOIN research_steps step ON step.id=review.step_id AND step.loop_id=s.current_loop
@@ -18,9 +18,7 @@ def waiting_review_sql(dialect):
             AND step.status='committed' AND {outcome}='waiting_for_work'
             AND NOT EXISTS(SELECT 1 FROM research_steps newer
                 WHERE newer.loop_id=step.loop_id AND newer.ordinal>step.ordinal)
-            AND NOT EXISTS(SELECT 1 FROM research_runs newer WHERE newer.step_id=step.id
-                AND newer.kind='spirit' AND (newer.created_at>review.created_at
-                    OR (newer.created_at=review.created_at AND newer.id>review.id)))"""
+            AND review.id=({latest_review_sql('step.id')})"""
 
 
 def session_status_sql(service):
@@ -92,7 +90,10 @@ def activity(service, session_ids):
     dialect = service.db.dialect
     rows = service.store.all(f"""SELECT s.id,s.current_loop,
         active_loop.status AS loop_status,active_loop.stage AS loop_stage,
-        active_loop.goal_revision AS loop_goal_revision,
+        COALESCE({json_int(dialect, 'ending.data', 'goal_revision')},active_loop.goal_revision) AS loop_goal_revision,
+        CASE WHEN {json_text(dialect, 'ending.data', 'status')}='stop'
+                 AND {json_int(dialect, 'ending.data', 'goal_revision')}=s.goal_revision
+            THEN {json_text(dialect, 'ending.data', 'source_message_id')} END AS stopped_by_message_id,
         CASE WHEN active_loop.status='completed' THEN {handoff_status_sql(dialect)} END AS handoff_status,
         step.ordinal AS step_number,step.phase AS step_phase,
         c.command_id,{json_text(dialect, 'c.payload', 'action')} AS action,
@@ -106,6 +107,11 @@ def activity(service, session_ids):
             AND o.error IS NOT NULL ORDER BY o.seq LIMIT 1) AS delivery_error
         FROM research_sessions s
         LEFT JOIN research_loops active_loop ON active_loop.id=s.current_loop
+        LEFT JOIN research_events ending ON ending.seq=CASE WHEN active_loop.status='completed' THEN (
+            SELECT e.seq FROM research_events e WHERE e.session_id=s.id AND e.kind='spirit_completion_reviewed'
+                AND {json_text(dialect, 'e.data', 'loop_id')}=active_loop.id
+                AND {json_text(dialect, 'e.data', 'status')} IN ('complete','stop')
+            ORDER BY e.seq DESC LIMIT 1) END
         LEFT JOIN research_outbox c ON c.command_id=(SELECT command_id FROM research_outbox
             WHERE session_id=s.id AND operation='domain_control' ORDER BY seq DESC LIMIT 1)
         LEFT JOIN research_runs r ON r.id=(SELECT id FROM research_runs candidate
@@ -118,6 +124,7 @@ def activity(service, session_ids):
         LEFT JOIN research_runs review ON r.id IS NULL AND review.id=({waiting_review_sql(dialect)})
         WHERE s.id IN ({placeholders})""", values)
     result = {row["id"]: {
+        **({"stopped_by_message_id": row["stopped_by_message_id"]} if row["stopped_by_message_id"] else {}),
         "loop_status": row["loop_status"], "loop_stage": row["loop_stage"],
         "loop_goal_revision": row["loop_goal_revision"], "handoff_status": row["handoff_status"],
         "control": control_view(row), "main_run": None if row["run_id"] is None else {

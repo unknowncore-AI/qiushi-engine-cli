@@ -446,6 +446,9 @@ fn status_label(session: &Value) -> &str {
         "idle" | "completed" if session["handoff_status"] == "budget_exhausted" => {
             "Next stage needs more budget"
         }
+        "idle" | "completed" if session["stopped_by_message_id"].is_string() => {
+            "Research stopped at your request"
+        }
         "idle" if super::wait::outcome(session) == Some("completed") => {
             "Research complete · Ready for your next message"
         }
@@ -1179,6 +1182,10 @@ mod status_tests {
         session["status"] = json!("paused");
         assert_eq!(status_label(&session), "Execution status unavailable");
         assert!(status(&json!({"status":"completed"})).contains("Research complete"));
+        assert_eq!(
+            status_label(&json!({"status":"completed","stopped_by_message_id":"m"})),
+            "Research stopped at your request"
+        );
         assert_eq!(
             status_label(&json!({"status":"unrecognized"})),
             "Unknown status"

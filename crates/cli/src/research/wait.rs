@@ -369,6 +369,9 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         "results_directory": display::results_directory(session),
         "pending_decisions": decisions, "open_inquiries": inquiries, "answer": answer.text, "outputs": answer.outputs
     });
+    if let Some(message) = session["stopped_by_message_id"].as_str() {
+        data["stopped_by_message_id"] = json!(message);
+    }
     if let Some(note) = answer.last_communication {
         data["last_communication"] = note;
     }

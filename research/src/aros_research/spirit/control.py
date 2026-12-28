@@ -9,12 +9,21 @@ from aros_research.loop_compat import LOOP_STARTED_KINDS, metadata, start_fields
 from .communication import MAIN_ACTORS, tool_result
 
 
-def _current_start_basis(service, session, *, message=None, decision=None):
-    """Keep a new Loop's human basis after its actual goal and dialogue boundary."""
+def current_loop_instruction(service, session, *, message=None, decision=None):
+    """Use the original human instruction for starting or stopping work in this Loop."""
     from aros_research.storage.sql import json_text
     if message and message["kind"] == "goal_revision":
         raise ValueError("Cite the original human instruction rather than a derived goal record")
-    key, identifier, kind = (("message_id", message["id"], "message") if message else
+    if message and message["kind"] == "decision_reply":
+        decision = service.store.one(f"""SELECT d.id FROM research_decisions d JOIN research_events e
+            ON e.session_id=d.session_id AND {json_text(service.db.dialect, 'e.data', 'decision_id')}=d.id
+            WHERE d.session_id=:session AND e.kind='decision_resolved' AND d.status='resolved'
+            AND {json_text(service.db.dialect, 'e.data', 'message_id')}=:message""",
+            {"session": session["id"], "message": message["id"]})
+        if not decision:
+            raise ValueError("Cite a resolved decision in this Session")
+    # A late answer cannot apply an earlier Loop's question to new work.
+    key, identifier, kind = (("message_id", message["id"], "message") if decision is None else
                              ("decision_id", decision["id"], "decision_requested"))
     position = service.store.one(f"""SELECT seq FROM research_events WHERE session_id=:session
         AND kind=:kind AND {json_text(service.db.dialect, 'data', key)}=:id ORDER BY seq LIMIT 1""",
@@ -319,7 +328,7 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
         if not source_message and decision_id and not decision_matches_goal(
                 service, session_id, decision["goal_revision"], current["goal_revision"]):
             raise ValueError("The human decision belongs to an earlier goal revision")
-        _current_start_basis(service, current, message=message if source_message else None,
+        current_loop_instruction(service, current, message=message if source_message else None,
                              decision=decision if not source_message else None)
         active = service.store.one("SELECT id,stage FROM research_loops WHERE session_id=:session AND status='active'", {"session": session_id})
         if action == "continue_research" and active:

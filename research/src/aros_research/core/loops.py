@@ -6,30 +6,41 @@ from .store import identity, now
 from aros_research.loop_compat import LOOP_STARTED_KINDS, metadata, start_fields
 
 
-def _agreed_delivery_sql(dialect):
+def _agreed_delivery_sql(dialect, *, legacy=False):
     from aros_research.storage.sql import json_bool, json_text
     event_loop = json_text(dialect, "e.data", "loop_id")
     delivery = json_bool(dialect, "e.data", "delivery")
     # Only the presence of an older delivery commitment matters, never its wording.
-    legacy = json_text(dialect, "e.data", "delivery_task")
+    task = json_text(dialect, "e.data", "delivery_task")
+    # Older handoffs had no explicit disposition. Preserve their original scheduling rule.
+    if legacy:
+        unchanged = """AND NOT EXISTS(SELECT 1 FROM research_goals g
+            LEFT JOIN research_messages author ON author.id=g.source_message_id
+            WHERE g.session_id=owner.id AND g.revision>c.goal_revision AND g.revision<=owner.goal_revision
+                AND (author.actor IS NULL OR author.actor!='SessionSpirit'))"""
+    else:
+        unchanged = ""
     return f"""EXISTS(SELECT 1 FROM research_events e
         WHERE e.session_id=owner.id AND e.kind IN {LOOP_STARTED_KINDS} AND {event_loop}=c.id
-        AND c.stage='research' AND ({delivery} OR {legacy} IS NOT NULL)
-        AND NOT EXISTS(SELECT 1 FROM research_goals g LEFT JOIN research_messages author ON author.id=g.source_message_id
-            WHERE g.session_id=owner.id AND g.revision>c.goal_revision AND g.revision<=owner.goal_revision
-                AND (author.actor IS NULL OR author.actor!='SessionSpirit'))
-        )"""
+        AND c.stage='research' AND ({delivery} OR {task} IS NOT NULL)
+        {unchanged})"""
+
+
+def _delivery_due_sql(dialect):
+    from aros_research.storage.sql import json_text
+    state = json_text(dialect, "review.result", "delivery")
+    return f"COALESCE({state}='pending', {_agreed_delivery_sql(dialect, legacy=True)})"
 
 
 def _completed_loop(dialect, *, columns=None):
     from aros_research.storage.sql import json_int, json_text
-    from aros_research.spirit.boundary import outcome_id_sql
+    from aros_research.spirit.boundary import latest_review_sql, outcome_id_sql
     columns = columns or f"""c.id AS loop_id,t.id AS step_id,r.id AS run_id,review.result,
-        {_agreed_delivery_sql(dialect)} AS delivery"""
+        {_delivery_due_sql(dialect)} AS delivery"""
     return f"""SELECT {columns}
         FROM research_sessions owner JOIN research_loops c ON c.id=owner.current_loop
         JOIN research_steps t ON t.loop_id=c.id AND t.status='committed'
-        JOIN research_runs r ON r.step_id=t.id AND r.kind='spirit'
+        JOIN research_runs r ON r.id=({latest_review_sql('t.id')})
         JOIN research_commands review ON review.id={outcome_id_sql('r.id')}
         WHERE c.status='completed'
         AND {json_text(dialect, 'review.result', 'status')}='complete'
@@ -38,9 +49,9 @@ def _completed_loop(dialect, *, columns=None):
             WHERE newer.loop_id=c.id AND newer.ordinal>t.ordinal)"""
 
 
-def agreed_delivery_of_active_research(service, session_id):
+def agreed_delivery_of_active_research(service, session_id, *, legacy=False):
     row = service.store.one(
-        f"SELECT {_agreed_delivery_sql(service.db.dialect)} AS delivery FROM research_sessions owner "
+        f"SELECT {_agreed_delivery_sql(service.db.dialect, legacy=legacy)} AS delivery FROM research_sessions owner "
         "JOIN research_loops c ON c.id=owner.current_loop WHERE owner.id=:session AND c.status='active'",
         {"session": session_id})
     return bool(row and row["delivery"])
@@ -52,13 +63,13 @@ def _completed_research(dialect):
 
 def alignment_pending_sql(dialect):
     from aros_research.storage.sql import json_int, json_text
-    from aros_research.spirit.boundary import outcome_id_sql
+    from aros_research.spirit.boundary import latest_review_sql, outcome_id_sql
     # The closing review covers the goal actually considered, which can be newer
     # than the goal at Loop admission. Retained Loops may have no review receipt.
     return f"""(EXISTS({_completed_research(dialect)} AND owner.id=s.id)
         OR EXISTS(SELECT 1 FROM research_loops c WHERE c.id=s.current_loop AND c.status='completed'
             AND s.goal_revision>COALESCE((SELECT MAX({json_int(dialect, 'review.result', 'goal_revision')})
-                FROM research_steps t JOIN research_runs r ON r.step_id=t.id AND r.kind='spirit'
+                FROM research_steps t JOIN research_runs r ON r.id=({latest_review_sql('t.id')})
                 JOIN research_commands review ON review.id={outcome_id_sql('r.id')}
                 WHERE t.loop_id=c.id AND {json_text(dialect, 'review.result', 'status')} IN ('complete','stop')),
                 c.goal_revision)))"""
@@ -76,6 +87,7 @@ def completed_handoff(service, session_id, *, research_only=False):
 
 
 def handoff_candidates_sql(dialect):
+    from aros_research.spirit.boundary import latest_review_sql
     from aros_research.storage.sql import json_int, json_text
     materialized = " MATERIALIZED" if dialect == "postgresql" else ""
     return f"""handoff_ordinals AS{materialized} (
@@ -87,7 +99,7 @@ def handoff_candidates_sql(dialect):
         FROM research_sessions owner JOIN research_loops c ON c.id=owner.current_loop
         JOIN handoff_ordinals latest ON latest.loop_id=c.id
         JOIN research_steps t ON t.loop_id=c.id AND t.ordinal=latest.ordinal AND t.status='committed'
-        JOIN research_runs r ON r.step_id=t.id AND r.kind='spirit'
+        JOIN research_runs r ON r.id=({latest_review_sql('t.id')})
         WHERE owner.paused=0 AND owner.cancelled=0 AND c.status='completed'),
         handoff_reviews AS{materialized} (
         SELECT r.session_id,r.loop_id,r.run_id,review.result FROM handoff_spirit r
@@ -119,7 +131,7 @@ def handoff_status_sql(dialect, *, reviews=None):
         if reviews else _completed_loop(dialect, columns=state) + " AND owner.id=s.id")
     return f"""({source}
         AND owner.paused=0 AND owner.cancelled=0
-        AND ({next_stage} IS NOT NULL OR {_agreed_delivery_sql(dialect)})
+        AND ({next_stage} IS NOT NULL OR {_delivery_due_sql(dialect)})
         AND NOT EXISTS(SELECT 1 FROM research_commands done WHERE done.id='delivery-handoff:' || c.id)
         AND NOT EXISTS(SELECT 1 FROM research_commands done WHERE done.id='loop-handoff:' || c.id)
         AND NOT EXISTS(SELECT 1 FROM research_decisions d WHERE d.session_id=owner.id AND d.status='pending')
@@ -193,7 +205,7 @@ def context(service, session):
     result["budget"] = {"max_steps": loop["max_steps"], "steps_used": used,
         "steps_remaining": None if loop["max_steps"] is None else max(0, loop["max_steps"] - used)}
     event = _start_record(service, session["id"], loop["id"])
-    if event.get("delivery") and agreed_delivery_of_active_research(service, session["id"]):
+    if event.get("delivery") and loop["status"] == "active" and loop["stage"] == "research":
         result["delivery"] = True
     if event.get("handoff"):
         result["handoff"] = event["handoff"]
@@ -255,5 +267,5 @@ def instructions(loop, actor="SessionSpirit", *, mode=None):
         return ("This Agent Loop serves Synthesis & Delivery. Develop the requested result from the research. "
                 "Judge completion by what the person can actually use.")
     return ("Guide this Agent Loop by the current goal and latest human input. "
-            "With agreed_delivery, ending research schedules the requested delivery once. "
+            "With agreed_delivery, check what still needs delivery before ending research. "
             "Use the latest human instructions to reassess outstanding commitments.")
