@@ -105,7 +105,8 @@ impl Harness {
             .executor
             .receipt_observed(execution_id)
             .map_err(execution)?;
-        let Some(receipt) = receipt.filter(|receipt| receipt.status.is_terminal()) else {
+        let Some(receipt) = receipt.filter(|r| r.status.is_terminal()
+            || (r.execution_id == execution_id && Self::lost_local_tool(&run_id, &call_id, r))) else {
             return Ok(None);
         };
         let (scope, domain) = self.run_identity(&run_id)?;
@@ -397,6 +398,9 @@ fn result_message(result: &JobResult, target: &RunSpec, executor: &aros_executio
         "total_bytes":chunk.total_bytes,"truncated":chunk.truncated})
     };
     let mut receipt = crate::job_tools::model_receipt(&result.receipt);
+    if Harness::local_supervisor_lost(&result.receipt) {
+        receipt["message"] = json!(Harness::LOST_SUPERVISOR);
+    }
     if let Some(environment) = receipt.get_mut("environment") {
         crate::environment_tools::relative_working_paths(environment,
             std::path::Path::new(&target.workspace_root), &target.working_directory);

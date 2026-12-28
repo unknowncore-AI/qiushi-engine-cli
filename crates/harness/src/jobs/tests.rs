@@ -1008,3 +1008,87 @@ fn waiting_external_tool_keeps_its_native_admission_until_result_or_control() {
     assert!(!retry.is_new());
     assert_eq!(retry.launch().unwrap().status, ExecutionStatus::Completed);
 }
+
+#[tokio::test]
+async fn lost_local_job_publishes_once_and_does_not_block_run_cancellation() {
+    for observed_before_cancel in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let executor = Arc::new(LocalExecutor::open(root.path().join("workspace"), root.path().join("execution")).unwrap());
+        let open = || Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap();
+        let h = open();
+        let run = "origin";
+        let execution = "job-watch";
+        let mut spec = spec(&executor, run, "loop", "project");
+        let scope = spec.scope.clone();
+        spec.tools = crate::builtin_tools();
+        h.submit_run(spec).unwrap();
+        assert!(!h.should_stop(run).unwrap());
+        let before = h.get_run(run).unwrap();
+        let (turn, attempt) = h.begin_attempt(run, before.revision, None, &json!({}), &before.spec.model).unwrap().unwrap();
+        let call = ToolCall {
+            tool_call_id: format!("call-{execution}"), name: "job".into(),
+            arguments: json!({"action":"start","command":["sh","-c","printf partial"]}),
+            ..Default::default()
+        };
+        let mut message = Message::text("start", MessageRole::Assistant, "");
+        message.tool_calls.push(call.clone());
+        h.commit_reply(run, &turn, &attempt, &crate::model::ModelReply {
+            raw: json!({}), message, usage: Usage::default(), finish_reason: "tool_calls".into(),
+        }).unwrap();
+        h.inner.store.mutate_state(run, |tx, _| {
+            tx.execute(crate::store::queries::START_TOOL, params![call.tool_call_id, execution])?;
+            Ok(())
+        }).unwrap();
+        watch(&h, &executor, run, execution, "echo once >> launches; printf partial");
+        let mut receipt = executor.wait(execution, Duration::from_secs(5)).unwrap();
+        assert_eq!(receipt.status, ExecutionStatus::Completed);
+        // Recreate the last durable write before supervisor loss. No process
+        // or supervisor remains in this fixture, so observation finds no owner.
+        receipt.status = ExecutionStatus::Running;
+        receipt.completed_at = None;
+        receipt.exit_code = None;
+        receipt.stdout = None;
+        receipt.stderr = None;
+        assert!(receipt.pid.is_some());
+        let path = root.path().join("execution/executions").join(execution).join("receipt.json");
+        std::fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        wait_status(&executor, execution, ExecutionStatus::Unknown);
+        let mut result = crate::tools::tool_value(&call, json!({"status":"running","execution_id":execution}));
+        result.execution_id = Some(execution.into());
+        h.commit_tool_result(run, &call, &result).unwrap();
+        h.pause(run).unwrap();
+        if observed_before_cancel {
+            h.observe_job(execution).unwrap();
+            assert!(h.pending_job_ids(None, 10).unwrap().is_empty());
+        }
+        let cancelled = h.cancel(run).unwrap();
+        if !observed_before_cancel {
+            assert_eq!(cancelled.status, RunStatus::Cancelling);
+            assert_eq!(h.settle_stopped(run).await.unwrap().status, RunStatus::Cancelled);
+        } else {
+            assert_eq!(cancelled.status, RunStatus::Cancelled);
+        }
+        assert!(h.pending_job_ids(None, 10).unwrap().is_empty());
+        let first = h.job_inbox(Some("session"), 0, 10).unwrap();
+        assert_eq!(first.items.len(), 1);
+        let saved = &first.items[0];
+        assert_eq!(saved.receipt.status, ExecutionStatus::Unknown);
+        assert_eq!(saved.receipt.exit_code, None);
+        assert_eq!(saved.stdout.data, b"partial");
+        let mut remote = saved.receipt.clone();
+        remote.backend_id = Some("remote".into());
+        assert!(!Harness::lost_local_tool(run, &call.tool_call_id, &remote));
+        assert!(!Harness::lost_local_tool(run, "another-call", &saved.receipt));
+        drop(h);
+        let h = open();
+        h.observe_job(execution).unwrap();
+        h.refresh_job(execution).unwrap();
+        let page = h.jobs(&scope, "session", Some("loop"), false, None, 10).unwrap();
+        assert!(page.active_executions.is_empty());
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].control.state, JobControlState::Unknown);
+        assert_eq!(page.items[0].delivery.as_ref().unwrap().delivery_id, saved.delivery_id);
+        assert_eq!(h.job_inbox(Some("session"), 0, 10).unwrap().items.len(), 1);
+        assert_eq!(std::fs::read(executor.workspace().root().join("launches")).unwrap(), b"once\n");
+    }
+}

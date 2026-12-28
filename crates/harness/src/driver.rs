@@ -902,10 +902,9 @@ impl Harness {
         let mut failure = None;
         for execution_id in execution_ids {
             let requested = (|| {
-                if self.inner.executor.receipt_snapshot(&execution_id)
-                    .map_err(|error| HarnessError::Execution(error.to_string()))?
-                    .is_some()
-                {
+                let Some(receipt) = self.inner.executor.receipt_snapshot(&execution_id)
+                    .map_err(|error| HarnessError::Execution(error.to_string()))? else { return Ok(()); };
+                if !self.lost_execution_owner(id, &execution_id, &receipt)? {
                     self.inner.executor.request_cancel(&execution_id)
                         .map_err(|error| HarnessError::Execution(error.to_string()))?;
                 }

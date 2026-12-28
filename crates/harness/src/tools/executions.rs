@@ -13,14 +13,23 @@ use std::{
 impl Harness {
     // A started local process has no other backend to ask once its supervisor
     // is gone. Report the missing outcome, without replaying the accepted call.
-    pub(crate) fn lost_local_shell(id: &str, call: &ToolCall, receipt: &ExecutionReceipt) -> bool {
+    pub(crate) fn local_supervisor_lost(receipt: &ExecutionReceipt) -> bool {
         receipt.status == ExecutionStatus::Unknown
-            && call.name == "shell"
             && receipt.backend_id.as_deref() == Some("local")
             && receipt.pid.is_some()
-            && receipt.run_id.as_deref() == Some(id)
-            && receipt.tool_call_id.as_ref() == Some(&call.tool_call_id)
     }
+
+    pub(crate) fn lost_local_tool(id: &str, call_id: &str, receipt: &ExecutionReceipt) -> bool {
+        Self::local_supervisor_lost(receipt)
+            && receipt.run_id.as_deref() == Some(id)
+            && receipt.tool_call_id.as_deref() == Some(call_id)
+    }
+
+    pub(crate) fn lost_local_shell(id: &str, call: &ToolCall, receipt: &ExecutionReceipt) -> bool {
+        call.name == "shell" && Self::lost_local_tool(id, &call.tool_call_id, receipt)
+    }
+
+    pub(crate) const LOST_SUPERVISOR: &'static str = "The local supervisor was lost. Output may be partial and the process may have had effects. Check before repeating dependent work. Independent work can continue.";
 
     pub(super) async fn shell_tool(&self, id: &str, call: &ToolCall) -> Result<ToolProgress> {
         let command = crate::job_tools::command_arguments(
@@ -226,7 +235,7 @@ impl Harness {
     }
 
     fn shell_background_result(&self, id: &str, call: &ToolCall, receipt: &ExecutionReceipt) -> Result<Option<ToolResult>> {
-        if call.name != "shell" || Self::lost_local_shell(id, call, receipt) || matches!(self.control_state(id)?.0,
+        if call.name != "shell" || matches!(self.control_state(id)?.0,
             RunStatus::Paused | RunStatus::Cancelling | RunStatus::Cancelled) {
             return Ok(None);
         }
@@ -247,7 +256,11 @@ impl Harness {
             self.watch_job(id, call, &receipt.execution_id)?;
         }
         let mut value = crate::job_tools::model_receipt(receipt);
-        value["message"] = json!("The command is retained as a background job. Its final output will arrive automatically; use job status/output/cancel with this execution_id. Do not submit this command again.");
+        value["message"] = if Self::lost_local_shell(id, call, receipt) {
+            json!(Self::LOST_SUPERVISOR)
+        } else {
+            json!("The command is retained as a background job. Its final output will arrive automatically; use job status/output/cancel with this execution_id. Do not submit this command again.")
+        };
         if waiting_for_resources {
             value["waiting_reason"] = json!("resources");
         }
@@ -295,7 +308,7 @@ impl Harness {
             "resources":receipt.resources.as_ref().map(crate::job_tools::model_resources)
         });
         if receipt.status == ExecutionStatus::Unknown {
-            value["message"] = json!("The local supervisor was lost. Output may be partial and the process may have had effects. Check before repeating dependent work. Independent work can continue.");
+            value["message"] = json!(Self::LOST_SUPERVISOR);
         }
         let output_failed = !output_errors.is_empty();
         if output_failed {
@@ -432,7 +445,13 @@ impl Harness {
                         continue;
                     }
                 }
-                let report_loss = needs_result && Self::lost_local_shell(&id, &call, &receipt);
+                let report_loss = receipt.execution_id == execution_id
+                    && Self::lost_local_tool(&id, &call.tool_call_id, &receipt);
+                if report_loss && !needs_result {
+                    // A previously acknowledged job returns only via its watch.
+                    self.blocking(move |harness| harness.refresh_job(&execution_id)).await?;
+                    continue;
+                }
                 if receipt.status == ExecutionStatus::Unknown && !report_loss {
                     let check_id = execution_id.clone();
                     let known_remote = unknown_refresh.contains_key(&execution_id);

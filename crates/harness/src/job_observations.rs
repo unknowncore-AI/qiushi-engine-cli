@@ -112,7 +112,7 @@ impl Harness {
             .executor
             .receipt_observed(id)
             .map_err(|error| HarnessError::Execution(error.to_string()))?;
-        let Some(receipt) = receipt.filter(|receipt| receipt.status.is_terminal()) else {
+        let Some(receipt) = receipt.filter(|r| r.status.is_terminal() || Self::local_supervisor_lost(r)) else {
             return Ok(());
         };
         let backend = receipt.backend_id.unwrap_or_else(|| "local".into());

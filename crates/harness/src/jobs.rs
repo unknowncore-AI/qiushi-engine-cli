@@ -223,24 +223,20 @@ impl Harness {
                 }
             }
         }
-        let active_executions = native
-            .into_iter()
-            .map(|(execution_id, (origin_run_id, receipt))| {
-                let control = self
-                    .inner
-                    .executor
-                    .job_control(&execution_id, receipt.as_ref())
-                    .map_err(execution)?;
-                Ok(OwnedExecution {
-                    execution_id,
-                    origin_run_id: origin_run_id.clone(),
-                    scope: scope.clone(),
-                    domain: serde_json::from_str(&identities[&origin_run_id])?,
-                    receipt,
-                    control,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut active_executions = Vec::with_capacity(native.len());
+        for (execution_id, (origin_run_id, receipt)) in native {
+            if let Some(current) = &receipt {
+                if self.lost_execution_owner(&origin_run_id, &execution_id, current)? {
+                    continue;
+                }
+            }
+            let control = self.inner.executor.job_control(&execution_id, receipt.as_ref()).map_err(execution)?;
+            active_executions.push(OwnedExecution {
+                execution_id,
+                domain: serde_json::from_str(&identities[&origin_run_id])?,
+                origin_run_id, scope: scope.clone(), receipt, control,
+            });
+        }
         Ok(JobPage {
             next_after: items
                 .last()
@@ -252,6 +248,21 @@ impl Harness {
             producer_runs,
             active_executions,
         })
+    }
+
+    // Only a registered tool can report a lost owner to the model. Keep
+    // unowned terminal/API processes and reconnectable backends observable.
+    pub(crate) fn lost_execution_owner(&self, run: &str, execution_id: &str, receipt: &ExecutionReceipt) -> Result<bool> {
+        let Some(call) = receipt.tool_call_id.as_deref() else { return Ok(false); };
+        if receipt.execution_id != execution_id || !Self::lost_local_tool(run, call, receipt) {
+            return Ok(false);
+        }
+        Ok(self.inner.store.reader()?.query_row(Sql::new("lost tool owner",
+            "SELECT EXISTS(SELECT 1 FROM job_watches WHERE execution_id=?1 AND run_id=?2 AND tool_call_id=?3
+                 UNION ALL SELECT 1 FROM tool_calls WHERE execution_id=?1 AND run_id=?2 AND tool_call_id=?3)",
+            "SELECT EXISTS(SELECT 1 FROM job_watches WHERE execution_id=$1 AND run_id=$2 AND tool_call_id=$3
+                 UNION ALL SELECT 1 FROM tool_calls WHERE execution_id=$1 AND run_id=$2 AND tool_call_id=$3)"),
+            params![execution_id, run, call], |row| row.get(0))?)
     }
 
     /// Admit one stable Session/Loop command. Its ordered intent and targets
