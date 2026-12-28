@@ -86,9 +86,12 @@ class Suspension:
         # A resume after SIGSTOP still needs SIGCONT before waitid confirms.
         if pause:
             if not self.stop_pending:
-                send(signal.SIGSTOP)
+                # A child created by vfork must reach exec before its parent
+                # can stop. Keep the group runnable until the leader stops.
+                os.kill(pid, signal.SIGSTOP)
                 self.stop_pending = True
             if os.waitid(os.P_PID, pid, os.WSTOPPED|os.WNOHANG|os.WNOWAIT) is None: return
+            send(signal.SIGSTOP)
             self.stop_pending = False
             self.since = time.monotonic(); receipt['status'] = 'paused'
         else:

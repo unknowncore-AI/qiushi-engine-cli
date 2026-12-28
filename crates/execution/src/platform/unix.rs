@@ -123,12 +123,7 @@ impl ChildProcess {
     pub(crate) fn suspend(&self, paused: bool) -> Result<bool> {
         // The supervisor retains the unreaped leader, so this process group
         // cannot be confused with a recycled PID from a previous execution.
-        let signal = if paused { libc::SIGSTOP } else { libc::SIGCONT };
-        if unsafe { libc::kill(-(self.child.id() as libc::pid_t), signal) } == 0 {
-            if paused { stopped(self.child.id()) } else { Ok(true) }
-        } else {
-            Err(io::Error::last_os_error().into())
-        }
+        suspend_group(self.child.id() as libc::pid_t, None, paused)
     }
 
     pub(crate) fn wait(&mut self) -> Result<ExitStatus> {
@@ -136,6 +131,27 @@ impl ChildProcess {
         self.reaped = true;
         Ok(status)
     }
+}
+
+/// The caller holds the unreaped child. A group-wide stop during vfork
+/// would also stop the child that the leader needs to finish spawning.
+pub(crate) fn suspend_group(pid: libc::pid_t, foreground: Option<libc::pid_t>, pause: bool) -> Result<bool> {
+    if pause {
+        if unsafe { libc::kill(pid, libc::SIGSTOP) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        if !stopped(pid as u32)? {
+            return Ok(false);
+        }
+    }
+    let signal = if pause { libc::SIGSTOP } else { libc::SIGCONT };
+    if let Some(group) = foreground {
+        if group != pid && group > 0 && unsafe { libc::getsid(group) } == pid {
+            signal_group(group, signal)?;
+        }
+    }
+    signal_group(pid, signal)?;
+    Ok(true)
 }
 
 /// Callers retain the original leader or verify the terminal foreground group
@@ -347,6 +363,37 @@ mod wait_tests {
         {
             (info.si_pid, info.si_code, info.si_status)
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_pause_during_posix_spawn_allows_the_leader_to_reach_its_stop() {
+        let work = tempfile::tempdir().unwrap();
+        let mut command = Command::new("python3");
+        command.current_dir(work.path()).arg("-c").arg(r#"
+import os
+os.mkfifo('input')
+setup = [(os.POSIX_SPAWN_OPEN, 5, 'ready', os.O_CREAT | os.O_WRONLY, 0o600),
+         (os.POSIX_SPAWN_OPEN, 4, 'input', os.O_RDONLY, 0)]
+pid = os.posix_spawn('/bin/true', ['true'], os.environ, file_actions=setup)
+assert os.waitpid(pid, 0)[1] == 0
+"#);
+        let mut leader = ChildProcess::spawn(&mut command).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !work.path().join("ready").exists() {
+            assert!(Instant::now() < deadline && !leader.exited().unwrap());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Opening the FIFO lets the child exec, which releases its vfork parent.
+        assert!(!leader.suspend(true).unwrap());
+        let _input = std::fs::OpenOptions::new().read(true).write(true)
+            .open(work.path().join("input")).unwrap();
+        while !leader.suspend(true).unwrap() {
+            assert!(Instant::now() < deadline, "spawn blocked by its own pause");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(leader.suspend(false).unwrap());
+        assert!(leader.wait().unwrap().success());
     }
 
     #[test]

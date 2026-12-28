@@ -750,13 +750,9 @@ impl TerminalProcess {
         #[cfg(unix)]
         {
             let pid = self.child.process_id().ok_or_else(|| io::Error::other("terminal child has no PID"))? as libc::pid_t;
-            let signal = if _paused { libc::SIGSTOP } else { libc::SIGCONT };
             let master = self.control.master.lock().unwrap();
-            if let Some(group) = master.as_ref().and_then(|master| master.process_group_leader()) {
-                if group != pid && group > 0 && unsafe { libc::getsid(group) } == pid { signal_group(group, signal)?; }
-            }
-            signal_group(pid, signal)?;
-            if _paused { crate::platform::process_stopped(pid as u32) } else { Ok(true) }
+            let foreground = master.as_ref().and_then(|master| master.process_group_leader());
+            crate::platform::suspend_group(pid, foreground, _paused)
         }
         #[cfg(windows)]
         { self.native_job.suspend(_paused) }
