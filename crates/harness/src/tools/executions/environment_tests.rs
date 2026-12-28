@@ -452,3 +452,50 @@ async fn preparation_resolves_toolchain_roots_from_the_research_directory() {
     ]);
     assert_eq!(fs::read(installation.join("original")).unwrap(), b"shared software");
 }
+
+#[tokio::test]
+async fn scoped_preparation_defaults_to_the_destination_owners_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let executor = open(root.path(), vec![]);
+    let workspace = executor.workspace().root();
+    let directory = "Sessions/research/scaling/branch";
+    fs::create_dir_all(workspace.join(directory)).unwrap();
+    let harness = Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap();
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = received.clone();
+    harness.bind_environment_preparer(Arc::new(move |request| {
+        captured.lock().unwrap().push(request.cache_dir);
+        Ok(ExecutionRequest {
+            execution_id: request.execution_id,
+            command: vec!["/bin/sh".into(), "-c".into(), "printf prepared".into()],
+            ..Default::default()
+        })
+    })).unwrap();
+    harness.submit_run(RunSpec {
+        run_id: "selection".into(),
+        scope: Scope { user_id: "owner".into(), workspace_id: "research".into(), ..Default::default() },
+        model: ModelConfig { base_url: "http://127.0.0.1:1".into(), model: "never-called".into(), ..Default::default() },
+        workspace_root: workspace.to_string_lossy().into_owned(),
+        working_directory: directory.into(),
+        write_scope: Some(WorkspaceWriteScope { roots: vec![directory.into()] }),
+        messages: vec![Message::text("goal", MessageRole::User, "Prepare Python")],
+        tools: super::super::default_tools(),
+        ..Default::default()
+    }).unwrap();
+    assert!(!harness.should_stop("selection").unwrap());
+    for (index, cache) in [None, Some("chosen")].into_iter().enumerate() {
+        let call = ToolCall {
+            tool_call_id: format!("scoped-{index}"), name: "job".into(),
+            arguments: json!({"action":"environment_prepare","preparation":{
+                "id":"python","version":index.to_string(),"destination":format!("env-{index}"),
+                "cache_dir":cache
+            }}), ..Default::default()
+        };
+        let job = invoke(&harness, &call).await;
+        let receipt = executor.wait(job.execution_id.as_deref().unwrap(), Duration::from_secs(5)).unwrap();
+        assert_eq!(receipt.status, ExecutionStatus::Completed);
+    }
+    assert_eq!(*received.lock().unwrap(), vec![
+        Some(format!("{directory}/.cache/environments")), Some(format!("{directory}/chosen")),
+    ]);
+}

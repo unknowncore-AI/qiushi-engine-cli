@@ -303,6 +303,18 @@ fn prepare(
     if let Some(path) = &mut request.cache_dir {
         *path = crate::scope_paths::resolve_execution_path(executor, &route, &directory, path)?;
     }
+    // A restricted branch cannot populate the shared system cache. Choose
+    // the root that owns this environment, even when the cwd is read-only.
+    if request.cache_dir.is_none() && request.toolchain.is_none() {
+        if let Some(scope) = &run.spec.write_scope {
+            if let Some(owner) = scope.roots.iter()
+                .filter(|owner| Path::new(&request.destination).starts_with(owner))
+                .max_by_key(|owner| owner.len())
+            {
+                request.cache_dir = Some(crate::scope_paths::resolve(owner, ".cache/environments")?);
+            }
+        }
+    }
     for path in &mut request.requirements_files {
         *path = crate::scope_paths::resolve_execution_path(executor, &route, &directory, path)?;
     }
