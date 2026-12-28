@@ -5,8 +5,10 @@ from unittest import TestCase
 from unittest.mock import Mock
 
 from aros_research.context.history_selection import history_step_digest, select_history
-from aros_research.database import transaction
+from aros_research.core.service import ResearchService
+from aros_research.database import connect, transaction
 from aros_research.long_memory import LongMemoryService
+from aros_research.long_memory.sources import publication_scope
 from aros_research.ttcs._runs import digest
 
 
@@ -17,7 +19,7 @@ class MainReading(TestCase):
         scope = {"user_id": "u", "workspace_id": "lab"}
         gateway = Mock()
         gateway.budget_group.return_value = {"scope": scope}
-        self.memory = LongMemoryService(Path(root) / "lab.sqlite", gateway, Mock())
+        self.memory = LongMemoryService(Path(root) / "long_memory.sqlite", gateway, Mock())
         self.memory.configure("lab", scope=scope, goal="Calibrate", model={"model": "fixture"},
                               workspace_root=root, budget_group_id="lab")
         self.steps = [{"id": str(i), "ordinal": i, "role": "Agent2", "phase": "Explore", "artifacts": [],
@@ -56,6 +58,43 @@ class MainReading(TestCase):
             "object_id": kw["object_id"], "version_id": str(number)}
         self.memory.revise(self.sid, expected_ref=self.memory.context(self.sid)["ref"],
                            modules=modules, source=source or {"kind": "human"}, command_id=str(number))
+
+    def test_project_changes_keep_each_revision_chain_and_the_forks_selected_edits(self):
+        self.save("sparse", 3)
+        base = self.memory.configuration(self.sid)["scope"]
+        project = {**base, "project_id": "bench"}
+        root = self.memory.path.parent
+        db = connect(root / "research.sqlite")
+        self.addCleanup(db.close)
+        research = ResearchService(db, None)
+        research.create_session("Revisit", session_id="fork", scope=base, workspace_root=str(root),
+                                model={"model": "fixture"}, sync_instruction_files=False)
+        publish = self.memory.publisher.publish_text
+
+        def edit(scope, name, module):
+            publish.side_effect = lambda **kw: {"origin": "local", "object_id": kw["object_id"], "version_id": name}
+            current = self.memory.context(self.sid)["ref"]
+            return self.memory.revise(self.sid, scope=scope, modules={module: name}, command_id=name,
+                source={"kind": "human"}, expected_ref={k: current[k] for k in ("object_id", "version_id")})["ref"]
+
+        original = edit(base, "initial", "history")
+        old = edit(project, "superseded", "evidence")
+        choice = edit(project, "chosen", "evidence")
+        other = edit(project, "conditions", "trajectory")
+        checkpoint = self.read().checkpoint
+        with research.store.transaction("fork"):
+            db.execute("INSERT INTO research_inherited_context(session_id,payload,native) VALUES('fork',:saved,'{}')",
+                       {"saved": json.dumps({"checkpoint": {"history_selection": checkpoint}})})
+        later = edit(project, "later", "evidence")
+        restored = edit(base, "returned", "history")
+        self.assertEqual(restored["object_id"], original["object_id"])
+        self.assertNotEqual(choice["object_id"], original["object_id"])
+        self.assertEqual([call.kwargs["base_version"] for call in publish.call_args_list],
+                         [None, None, "superseded", "chosen", "conditions", "initial"])
+        for ref in (choice, other):
+            self.assertEqual(publication_scope(research, ref, scope=base, session_id="fork"), project)
+        for ref in (old, later, restored):
+            self.assertIsNone(publication_scope(research, ref, scope=base, session_id="fork"))
 
     def test_sparse_keeps_anchor_reference_but_not_dense_body_in_main_checkpoint(self):
         self.save("dense", 4)

@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 
 from aros_research.core.store import now
+from aros_research.storage.sql import json_text
 from aros_research.ttcs._runs import Conflict, NotReady, digest, encode, transaction
 from .prompts import MODULES
 
@@ -58,7 +59,19 @@ def guard(memory, job, db):
     return True
 
 
-def revise(memory, session_id, *, expected_ref, modules, command_id, source):
+def _base_version(db, session_id, object_id, previous):
+    if previous is None:
+        return None
+    if previous["ref"]["object_id"] == object_id:
+        return previous["ref"]["version_id"]
+    name = json_text(db.dialect, "ref", "object_id")
+    row = db.execute(f"""SELECT ref FROM long_memory_revisions
+        WHERE session_id=:session AND status='published' AND {name}=:object
+        ORDER BY revision DESC LIMIT 1""", {"session": session_id, "object": object_id}).fetchone()
+    return json.loads(row["ref"])["version_id"] if row else None
+
+
+def revise(memory, session_id, *, expected_ref, modules, command_id, source, scope=None):
     if (not isinstance(modules, dict) or not modules or set(modules) - set(MODULES)
             or any(not isinstance(value, str) or not value.strip() for value in modules.values())):
         raise ValueError("Provide nonempty complete history, evidence or trajectory module text")
@@ -95,10 +108,15 @@ def revise(memory, session_id, *, expected_ref, modules, command_id, source):
                 bundle.setdefault(layer, {})[module] = text
             bundle["amendment"] = {"revision": revision, "previous_ref": expected_ref,
                                    "source": source, "modules": deepcopy(modules)}
-            publication = {"scope": state["scope"], "kind": "history_memory",
+            if scope is None:
+                scope = state["scope"]
+            if any(state["scope"][key] != scope[key] for key in ("user_id", "workspace_id")):
+                raise Conflict("A Session's saved research cannot move to another owner/workspace")
+            object_id = "long-memory-authored-" + digest([scope, session_id])
+            publication = {"scope": scope, "kind": "history_memory",
                 "title": f"{session_id} authored memory", "text": encode(bundle),
-                "sources": [expected_ref], "object_id": "long-memory-authored-" + digest([state["scope"], session_id]),
-                "base_version": previous["ref"]["version_id"] if previous else None,
+                "sources": [expected_ref], "object_id": object_id,
+                "base_version": _base_version(db, session_id, object_id, previous),
                 "operation_id": "long-memory-revise:" + digest([session_id, command_id])}
             db.execute("""INSERT INTO long_memory_revisions
                 (session_id,revision,command_id,request,base_job,modules,bundle,publication,status,created_at)

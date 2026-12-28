@@ -21,7 +21,7 @@ def _readable_session(research, scope, session_id):
             or registered_scope(research, session_id, scope)))
 
 
-def _inherited_publications(research, session_id):
+def _inherited_publications(research, session_id, *, include_edits=False):
     selection = json_text(research.db.dialect, "payload", "checkpoint", "history_selection")
     saved = research.store.one(f"SELECT {selection} AS selection FROM research_inherited_context WHERE session_id=:session",
                                {"session": session_id})
@@ -32,27 +32,47 @@ def _inherited_publications(research, session_id):
         for bundle in bundles:
             if bundle and bundle.get("status", "published") == "published" and bundle.get("session_id"):
                 publications.extend((bundle["session_id"], bundle[key]) for key in ("ref", "dense_ref") if bundle.get(key))
+                if include_edits:
+                    if bundle.get("authored_ref"):
+                        publications.append((bundle["session_id"], bundle["authored_ref"]))
+                    publications.extend((bundle["session_id"], edit["ref"]) for edit in
+                                        bundle.get("corrections", {}).values() if edit.get("ref"))
     return publications
 
 
-def _published_receipt(research, ref, owners):
+def _published_receipt(research, ref, owners, *, include_edits=False):
     target = research.db.target
     target = target.storage.target(target.local_path.with_name("long_memory.sqlite"), "long_memory")
     if target.storage.kind == "sqlite" and not target.local_path.is_file():
         return None
     with closing(connect(target)) as db:
-        present = (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='long_memory_jobs'").fetchone()
-                   if db.dialect == "sqlite" else db.execute("SELECT to_regclass('long_memory_jobs')").fetchone()[0])
-        if not present:
-            return None
         values = {f"session{i}": owner for i, owner in enumerate(sorted(owners))}
         parameters = ",".join(f":{key}" for key in values)
-        match = " AND ".join(f"{json_text(db.dialect, 'publication_ref', key)}=:{key}"
-                             for key in ("origin", "object_id", "version_id"))
+
+        def present(table):
+            if db.dialect == "sqlite":
+                return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=:table",
+                                  {"table": table}).fetchone()
+            return db.execute("SELECT to_regclass(:table)", {"table": table}).fetchone()[0]
+
+        def match(field):
+            return " AND ".join(f"{json_text(db.dialect, field, key)}=:{key}"
+                                for key in ("origin", "object_id", "version_id"))
+
+        if include_edits and present("long_memory_revisions"):
+            scope = json_text(db.dialect, "publication", "scope")
+            row = db.execute(f"""SELECT {scope} AS scope FROM long_memory_revisions
+                WHERE session_id IN ({parameters}) AND status='published' AND {match("ref")}""",
+                {**values, **ref}).fetchone()
+            if row:
+                return row
+        if not present("long_memory_jobs"):
+            return None
         original = json_text(db.dialect, "publication_request", "scope")
         sources = json_text(db.dialect, "publication_request", "sources")
         return db.execute(f"""SELECT {original} AS scope,{sources} AS sources FROM long_memory_jobs
-            WHERE session_id IN ({parameters}) AND status='published' AND {match}""", {**values, **ref}).fetchone()
+            WHERE session_id IN ({parameters}) AND status='published' AND {match("publication_ref")}""",
+            {**values, **ref}).fetchone()
 
 
 def publication_scope(research, ref, *, scope, session_id):
@@ -65,8 +85,9 @@ def publication_scope(research, ref, *, scope, session_id):
     if (not session_id or set(ref) != {"origin", "object_id", "version_id"}
             or not _readable_session(research, scope, session_id)):
         return None
-    owners = {session_id, *(owner for owner, saved in _inherited_publications(research, session_id) if saved == ref)}
-    row = _published_receipt(research, ref, owners)
+    inherited = _inherited_publications(research, session_id, include_edits=True)
+    owners = {session_id, *(owner for owner, saved in inherited if saved == ref)}
+    row = _published_receipt(research, ref, owners, include_edits=True)
     if row:
         source_scope = json.loads(row["scope"])
         if _same_owner(source_scope, scope):

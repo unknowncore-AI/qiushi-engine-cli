@@ -408,9 +408,10 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         from .revisions import context
         return context(self, state, {**json.loads(job["publication_request"]["text"]), "ref": job["publication_ref"]})
 
-    def revise(self, session_id, *, expected_ref, modules, command_id, source):
+    def revise(self, session_id, *, expected_ref, modules, command_id, source, scope=None):
         from .revisions import revise
-        return revise(self, session_id, expected_ref=expected_ref, modules=modules, command_id=command_id, source=source)
+        return revise(self, session_id, expected_ref=expected_ref, modules=modules, command_id=command_id,
+                      source=source, scope=scope)
 
     def input(self, job_id, message, command_id, *, source):
         from .inputs import submit

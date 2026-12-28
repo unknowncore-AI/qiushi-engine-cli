@@ -65,7 +65,7 @@ def file_lock(target, session_id, *, database=None):
     return operation_lock(target, lock, "memory-files", session_id, database=database)
 
 
-def sync(memory, session_id):
+def sync(memory, session_id, *, scope=None):
     gateway = memory.runs.gateway
     if not callable(getattr(gateway, "read_text", None)):
         return []
@@ -92,7 +92,7 @@ def sync(memory, session_id):
                 nonlocal bundle
                 result = memory.revise(session_id, expected_ref={key: ref[key] for key in ("object_id", "version_id")},
                     modules={module: text}, command_id="memory-file:" + digest(encode([session_id, module, ref, text])),
-                    source={"kind": "file", "path": path})
+                    source={"kind": "file", "path": path}, scope=scope)
                 bundle = memory.context(session_id)
                 return result
 

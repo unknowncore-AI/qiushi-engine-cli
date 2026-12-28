@@ -235,7 +235,7 @@ def advance(application, research, job_id, *, on_run_observed=None):
     result = memory.publish(job_id) if job["status"] in {"ready", "publishing"} else job
     if result["status"] == "published":
         from .long_memory.files import sync
-        sync(memory, job["session_id"])
+        sync(memory, job["session_id"], scope=_session_scope(research, job["session_id"]))
         _revision_feedback(research, memory, job["session_id"])
     return result
 
@@ -273,10 +273,18 @@ def _revision_feedback(research, memory, session_id):
         research.store.remember(command, "memory_revision_feedback", request, {"accepted": True})
 
 
+def _session_scope(research, session_id):
+    row = research.store.one("SELECT scope FROM research_sessions WHERE id=:id", {"id": session_id})
+    if row is None:
+        raise KeyError(session_id)
+    return json.loads(row["scope"])
+
+
 def revise(application, research, session_id, *, expected_ref, modules, command_id):
-    research.store.require("research_sessions", session_id)
+    scope = _session_scope(research, session_id)
     memory = owner(application)
-    result = memory.revise(session_id, expected_ref=expected_ref, modules=modules, command_id=command_id, source=_author())
+    result = memory.revise(session_id, expected_ref=expected_ref, modules=modules, command_id=command_id,
+                           source=_author(), scope=scope)
     _revision_feedback(research, memory, session_id)
     application.wake(session_id)
     return result
@@ -285,13 +293,13 @@ def revise(application, research, session_id, *, expected_ref, modules, command_
 def sync_files(application, research, session_id):
     """Run at file-change/active-Session boundaries, not a whole-tree scan."""
     from .long_memory.files import sync
-    research.store.require("research_sessions", session_id)
+    scope = _session_scope(research, session_id)
     memory = owner(application)
     try:
         memory.configuration(session_id)
     except KeyError:
         return []  # No Navigator publication/configuration yet.
-    result = sync(memory, session_id)
+    result = sync(memory, session_id, scope=scope)
     _revision_feedback(research, memory, session_id)
     return result
 
