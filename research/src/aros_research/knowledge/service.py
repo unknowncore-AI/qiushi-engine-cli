@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
+import base64
+import codecs
 import hashlib
 import json
 
@@ -23,6 +25,23 @@ if TYPE_CHECKING:
 
 def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _finish_text_page(page):
+    """If a byte page cuts through the last character, resume at its first byte."""
+    if page["text"] is not None or page["next_offset"] is None:
+        return
+    media = page["object"]["media_type"].split(";", 1)[0].lower()
+    if "pointer" not in page and not (media.startswith("text/") or media == "application/json" or media.endswith("+json")):
+        return
+    data = base64.b64decode(page["data_base64"], validate=True)
+    try:
+        text, consumed = codecs.utf_8_decode(data, "strict", False)
+    except UnicodeDecodeError:
+        return
+    if 0 < consumed < len(data):
+        page.update(text=text, data_base64=base64.b64encode(data[:consumed]).decode("ascii"),
+                    next_offset=page["offset"] + consumed)
 
 
 class KnowledgeService:
@@ -285,6 +304,7 @@ class KnowledgeService:
         else:
             from .structured import read
             page = read(self.universe, ref, scope=scope, pointer=pointer, offset=offset, limit=limit)
+        _finish_text_page(page)
         objects = self.annotate_files({"items": [page["object"]]})
         page["object"] = self.annotate_overviews(objects, scope=scope)["items"][0]
         return page
