@@ -69,24 +69,30 @@ def _has_answer(service, run, messages):
     return False
 
 
+def record_reply(service, session_id, message_id, command_id):
+    """Register the obligation in the transaction that accepts the human message."""
+    service.db.execute("""INSERT INTO research_replies(message_id,session_id,created_at)
+        VALUES(:message,:session,:created) ON CONFLICT(message_id) DO NOTHING""",
+        {"message": message_id, "session": session_id, "created": now()})
+    service.store.remember(command_id, "response_to_message",
+        dict(session_id=session_id, message_id=message_id), {"message_id": message_id})
+
+
 def response_to_message(service, session_id, message_id, command_id=None):
     message = service.store.require("research_messages", message_id)
     if message["session_id"] != session_id or message_author(message) != "human":
         raise ValueError("Reply to an actual human message in this Session")
     command_id = command_id or f"respond:{message_id}"
     request = dict(session_id=session_id, message_id=message_id)
-    if service.store.replay(command_id, "response_to_message", request):
+    saved = service.store.replay(command_id, "response_to_message", request)
+    if saved:
         reply = reply_record(service, message_id)
-        if reply and reply["result"]:
-            return reply["result"]
+        if reply and (not saved.get("id") or reply["run_id"]):
+            return reply["result"] or assign_reply(service, message_id)
     with service.store.transaction(session_id, command_id=command_id):
         saved = service.store.replay(command_id, "response_to_message", request)
-        service.db.execute("""INSERT INTO research_replies(message_id,session_id,created_at)
-            VALUES(:message,:session,:created) ON CONFLICT(message_id) DO NOTHING""",
-            {"message": message_id, "session": session_id, "created": now()})
-        if not saved:
-            service.store.remember(command_id, "response_to_message", request, {"message_id": message_id})
-        elif saved.get("id") and not reply_record(service, message_id)["run_id"]:
+        record_reply(service, session_id, message_id, None if saved else command_id)
+        if saved and saved.get("id") and not reply_record(service, message_id)["run_id"]:
             # Adopt a pre-reply-ledger command without dispatching it again.
             delivered = decoded(service.store.one("SELECT payload FROM research_outbox WHERE command_id=:id",
                                 {"id": f"input:{saved['id']}:{message_id}"}), "payload")

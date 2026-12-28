@@ -549,7 +549,7 @@ class ResearchApplication:
                 if method == "POST":
                     if action == "messages":
                         from .knowledge.human_sources import bind, validate
-                        result = service.message(session_id, payload["text"],
+                        result = service.message(session_id, payload["text"], request_reply=True,
                             recipient=payload.get("recipient"), command_id=command_id, sources=payload.get("sources"),
                             source_validator=lambda session, sources: validate(self, session, sources, project_access=project_access))
                         bind(self, service, session_id, result)

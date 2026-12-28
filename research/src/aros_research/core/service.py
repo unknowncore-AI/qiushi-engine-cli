@@ -729,10 +729,12 @@ class ResearchService:
             {"session": session_id, "after": after, "limit": limit})]
 
     def message(self, session_id, text, *, actor="human", recipient=None, command_id=None,
-                sources=None, source_validator=None):
+                sources=None, source_validator=None, request_reply=False):
         from aros_research.knowledge.human_sources import normalize
         sources = normalize(sources)
         validate_actor(actor, human=True)
+        if request_reply and actor != "human":
+            raise ValueError("Only human messages can request a reply")
         if recipient is not None:
             validate_actor(recipient)
         if not sources:
@@ -774,6 +776,9 @@ class ResearchService:
                                          sources=verified)
                 self._deliver_message(mid)
                 self.store.remember(command_id, "message", request, {"id": mid})
+                if request_reply:
+                    from aros_research.spirit.replies import record_reply
+                    record_reply(self, session_id, mid, "reply:" + mid)
         return decoded(self.store.require("research_messages", mid), "content")
 
     def communication(self, session_id, text, *, actor, command_id=None):

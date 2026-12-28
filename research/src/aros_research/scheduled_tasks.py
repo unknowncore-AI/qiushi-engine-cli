@@ -43,7 +43,7 @@ def execute(application, service, *, command_id, scope, workspace_root, text,
             service.lifecycle.ensure_active("session", session_id)
             if session["cancelled"]:
                 raise Conflict("This Session is cancelled; choose an active Session or a new Session")
-            message = service.message(session_id, text, command_id=command_id + ":message")
+            message = service.message(session_id, text, command_id=command_id + ":message", request_reply=True)
             message_id = message["id"]
 
     service.response_to_message(session_id, message_id, command_id="reply:" + message_id)
