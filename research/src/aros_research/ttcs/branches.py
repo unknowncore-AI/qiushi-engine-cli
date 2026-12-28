@@ -22,8 +22,10 @@ def admit_branches(db, request, requested):
     occupied = session_occupancy(db, request)
     remaining = max(0, limit - occupied)
     if requested > remaining:
+        next_step = ("Split this request into smaller tasks. The Session limit includes integration."
+                     if requested > limit else "Request fewer branches or wait for existing work to finish.")
         raise ValueError(f"Scaling requested {requested} new branches. Only {remaining} of {limit} slots remain "
-                         "in this Session. Request fewer branches or wait for existing work to finish.")
+                         f"in this Session. {next_step}")
 
 
 def submission_branches(path, spec, args):

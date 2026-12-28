@@ -220,7 +220,7 @@ def report_resumption(app, service, request, spec):
         publish(service, kind, task, result, source_version=NO_RESULT)
 
 
-def wait_notice(service, spec, kind, task):
+def wait_notice(service, spec, kind, task, *, snapshot=None, scaling=None):
     """A synchronous call can yield to Main without cancelling the active work."""
     session = spec["domain"].get("session_id")
     if not session:
@@ -233,6 +233,28 @@ def wait_notice(service, spec, kind, task):
         {"session": session, "kind": kind, "task": task})
     if row:
         return json.loads(row["result"])
+    if snapshot is not None:
+        from .spirit.continuity import organized_inputs
+        messages = snapshot.get("messages", ())
+        run_id = spec["run_id"]
+        queued = set()
+        if spec["domain"].get("kind") in {"research_step", "spirit", "standalone"}:
+            field = json_text(service.db.dialect, "payload", "message_id")
+            queued = {item["input_id"] for item in service.store.all(f"""SELECT {field} AS input_id
+                FROM research_outbox WHERE session_id=:session AND run_id=:run
+                AND operation='input' AND state='done'""", {"session": session, "run": run_id})}
+            queued.difference_update(item["message_id"] for item in messages if item["role"] == "user")
+        if queued or scaling is not None:
+            reported = set()
+            visible = organized_inputs(service, run_id, messages, ttcs_runs=reported)
+            if scaling is not None:
+                from .ttcs.results import branch_update
+                if update := branch_update(scaling, messages, organized=reported):
+                    return update
+            # Harness applies queued input after the tool group closes. Yield
+            # the wait, not the child task. Harness delivers the original input.
+            if queued - visible:
+                return {"task_id": task, "terminal": False, "status": "input_pending"}
 
 
 def publish_ttcs(service, collection):

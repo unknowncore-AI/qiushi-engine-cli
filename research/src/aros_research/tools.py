@@ -457,7 +457,8 @@ class ResearchTools:
                 return reply(collection, blocked)
         elif action == "wait" and not blocked:
             from .support_results import wait_notice
-            notice = wait_notice(self.research, spec, "ttcs", task_id)
+            notice = wait_notice(self.research, spec, "ttcs", task_id,
+                                 snapshot=run, scaling=task if readable else None)
             return tool_result(call, notice) if notice else None
         return reply(task, blocked)
 
@@ -632,7 +633,8 @@ class ResearchTools:
                     if value is None:
                         if action == "wait":
                             from .support_results import wait_notice
-                            notice = wait_notice(self.research, spec, "knowledge", args["task_id"])
+                            notice = wait_notice(self.research, spec, "knowledge", args["task_id"],
+                                                 snapshot=run)
                             if notice:
                                 return tool_result(call, notice)
                         return None
@@ -810,7 +812,8 @@ class ResearchTools:
                             return tool_result(call, {**{name: value[name] for name in ("task_id", "run_id", "status", "result_ref")},
                                 **({"blocked": blocked} if blocked else {})})
                         from .support_results import wait_notice
-                        notice = wait_notice(self.research, spec, "knowledge", key)
+                        notice = wait_notice(self.research, spec, "knowledge", key,
+                                             snapshot=run)
                         return tool_result(call, notice) if notice else None
                     from .support_results import publish_knowledge
                     value = publish_knowledge(self.research, value)

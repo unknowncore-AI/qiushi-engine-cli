@@ -97,7 +97,11 @@ def _groups(messages):
 
 def _source(run_id, messages):
     refs = [{"message_id": item["message_id"], "sha256": digest(item)} for item in messages]
-    return {"id": digest([run_id, refs]), "messages": refs}
+    from .ttcs.results import reported_branches
+    source = {"id": digest([run_id, refs]), "messages": refs}
+    if branches := reported_branches(messages):
+        source["ttcs_runs"] = sorted(branches)
+    return source
 
 
 def _compressible(messages, previous, derived, retained=()):

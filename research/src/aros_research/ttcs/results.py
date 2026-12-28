@@ -4,6 +4,7 @@ from copy import deepcopy
 
 from ._runs import Conflict, NotReady, transaction
 from aros_research.storage.sql import json_int
+from aros_research.workspace_layout import tool_location
 
 
 def collection_ready(task):
@@ -132,7 +133,7 @@ def result_view(task_id, value, *, preserve_empty_text=False, compact_assets=Tru
     run_id = value.get("run_id") or (result["trace_ref"] or {}).get("run_id")
     directory = (directories or {}).get(run_id, value.get("_working_directory"))
     if directory is not None:
-        result["working_directory"] = "workspace:///" + (directory if directory != "." else "")
+        result["working_directory"] = tool_location(directory if directory != "." else "")
     return result
 
 
@@ -163,6 +164,62 @@ def material_view(materials):
                         **{key: source[key] for key in ("path", "kind", "title") if isinstance(source.get(key), str)}})
     return {"state": materials["state"], "sources": sources,
             **({"error": materials["error"]} if materials.get("error") else {})}
+
+
+def reported_branches(messages):
+    """Track handoffs in this reader's own closed tool exchanges."""
+    waits = {call["tool_call_id"]: call["arguments"].get("task_id")
+             for message in messages if message["role"] == "assistant"
+             for call in message.get("tool_calls", ()) if call.get("name") == "ttcs"
+             and isinstance(call.get("arguments"), dict) and call["arguments"].get("action") == "wait"}
+    if not waits:
+        return set()
+    reported = set()
+    for message in messages:
+        task_id = waits.get(message.get("tool_call_id"))
+        if not task_id or message["role"] != "tool" or not message.get("content"):
+            continue
+        try:
+            receipt = json.loads(message["content"][0].get("text", ""))
+        except (ValueError, RecursionError):
+            continue
+        result = receipt.get("result", receipt) if isinstance(receipt, dict) else None
+        if not isinstance(result, dict) or result.get("task_id") != task_id:
+            continue
+        # A previous integration becomes a branch when the task is extended.
+        items = result.get("completed_branches", result.get("branches", ()))
+        for branch in (*items, result.get("integration")):
+            if not branch or branch.get("status", "completed") != "completed" or not branch.get("events_complete", True):
+                continue
+            ref = branch.get("trace_ref") or {}
+            if ref.get("task_id") == task_id and ref.get("run_id"):
+                reported.add(ref["run_id"])
+    return reported
+
+
+def branch_update(task, messages, *, organized=()):
+    """Expose finished contributions without collecting the unfinished assignment."""
+    if task["terminal"]:
+        return None
+    completed = []
+    for branch in task["branches"]:
+        if (branch["status"] != "completed" or not branch.get("run_id")
+                or not branch["events_complete"] or branch.get("partial")):
+            continue
+        assets = _assets(branch.get("assets", []))
+        if not assets and not any(block.get("type") != "text" or block.get("text")
+                                  for block in branch.get("content", ())):
+            continue
+        completed.append({"branch_id": branch["branch_id"], "role": branch["role"],
+                          "trace_ref": trace_ref(task["task_id"], branch),
+                          **({"assets": assets} if assets else {})})
+    if completed:
+        seen = reported_branches(messages).union(organized)
+        fresh = [item for item in completed if item["trace_ref"]["run_id"] not in seen]
+        if fresh:
+            return {"task_id": task["task_id"], "terminal": False, "completed_branches": fresh,
+                    "read": "Use ttcs read with task_id, run_id, revision and event_cursor from trace_ref. "
+                            "Use pointer /result/content for text. Remaining work continues."}
 
 
 def status_view(task):

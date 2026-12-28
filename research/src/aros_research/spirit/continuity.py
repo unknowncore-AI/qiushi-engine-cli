@@ -5,7 +5,7 @@ from aros_research.context.compiler import conversation_message
 from aros_research.ttcs._runs import digest
 
 
-def organized_inputs(service, source_run_id, messages):
+def organized_inputs(service, source_run_id, messages, *, ttcs_runs=None):
     """Source identities represented by adopted memory in this native prefix."""
     present = {message["message_id"] for message in messages if message["role"] == "user"}
     if not any(identifier.startswith("continuation-memory-") for identifier in present):
@@ -27,6 +27,9 @@ def organized_inputs(service, source_run_id, messages):
         # is retained here; later or unapplied ancestor cuts do not cover input.
         if "continuation-memory-" + digest([row["id"], saved]) in present:
             covered.update(item["message_id"] for source in saved["covered_sources"] for item in source["messages"])
+            if ttcs_runs is not None:
+                for source in saved["covered_sources"]:
+                    ttcs_runs.update(source.get("ttcs_runs", ()))
     return covered
 
 
