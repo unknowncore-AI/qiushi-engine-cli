@@ -50,7 +50,7 @@ qiushi demo
 
 The conducting cylinder is six wavelengths across. In this ideal two-dimensional model, both shells reduce its scattering width from **12.841λ to 0.656λ**. The power map cuts peak azimuthal permeability by a factor of ten, but it pushes the electric permittivity ten times closer to zero at the inner wall.
 
-Press **Space** to change the shell while keeping the same ray or field sample selected. Use **1–4** to switch between rays, total field, scattered field and angular scattering. **↑ ↓** move through samples, **[ ]** select a column, **g** opens the full research objective and **q** exits.
+Press **Space** to change the shell while keeping the same ray or field sample selected. Use **1–4** to switch between rays, total field, scattered field and angular scattering. **↑ ↓** move through samples, **[ ]** select a column, **g** opens the full research objective and **q** exits. If curves appear blank or subscripts are missing, press **b** to switch to simple plot characters. Press **b** again to restore the finer dot pattern.
 
 The [numerical solver](examples/cloaking.py) runs locally. See the [derivation and assumptions](examples/cloaking-notes.md) for the ideal material model and the limits of the calculation.
 
@@ -129,7 +129,7 @@ qiushi resume --pick
 
 Open a result directly with `qiushi chat --session "$ID" --result scattering.csv`. Paths are relative to the study’s results directory.
 
-**Files** and **Results** plot complete CSV and TSV tables up to 64 KiB. For curves, put increasing x values in the first column and a series in each remaining column. For a field map, put `y/x` in the first cell and evenly spaced coordinates along the top and left edges. Leave masked cells empty. Press **[ ]** to change columns and **p** to switch between the plot and the corresponding data row. Larger files and small panes open as text.
+**Files** and **Results** plot complete CSV and TSV tables up to 64 KiB. For curves, put increasing x values in the first column and a series in each remaining column. For a field map, put `y/x` in the first cell and evenly spaced coordinates along the top and left edges. Leave masked cells empty. Press **[ ]** to change columns and **p** to switch between the plot and the corresponding data row. Press **b** for curves in fonts without Braille characters. Larger files and small panes open as text.
 
 The study panel shows the original objective, any revision, active work, open questions and recent steps. At 100 columns or more it sits beside the conversation. In narrower terminals it opens over the conversation.
 

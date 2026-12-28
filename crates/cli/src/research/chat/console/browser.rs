@@ -282,9 +282,9 @@ impl Browser {
                 if self.page.plotting {
                     rows.extend(plot.rows(width, self.height));
                     toggle = if plot.multiple() && width >= 44 {
-                        "↑↓ point  [] column  p data  "
+                        "↑↓ point  [] column  b font  p data  "
                     } else {
-                        "↑↓ point  p data  "
+                        "↑↓ point  b font  p data  "
                     };
                 } else {
                     toggle = "p plot  ";
@@ -388,7 +388,7 @@ impl Browser {
                 ""
             };
             let keys = if self.page.plotting && width < 36 {
-                format!("p data  {back}{action}")
+                format!("p data  b font  {back}{action}")
             } else {
                 format!("{toggle}{open}{back}{action}")
             };

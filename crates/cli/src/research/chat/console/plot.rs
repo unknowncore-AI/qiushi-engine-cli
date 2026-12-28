@@ -15,6 +15,7 @@ pub(super) struct Plot {
     column: usize,
     header: bool,
     grid: bool,
+    pub(super) plain: bool,
 }
 
 fn number(value: f64) -> String {
@@ -146,6 +147,7 @@ impl Plot {
             column,
             header,
             grid,
+            plain: false,
         })
     }
 
@@ -188,6 +190,7 @@ impl Plot {
         let n = self.labels.len();
         let page = last.div_ceil(10);
         match key {
+            KeyCode::Char('b') => self.plain = !self.plain,
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = last,
             KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
@@ -300,10 +303,18 @@ impl Plot {
                 let run = (start..end)
                     .map(|j| {
                         if i == cy / 4 && j == cx / 2 {
-                            '●'
+                            if self.plain {
+                                '*'
+                            } else {
+                                '●'
+                            }
                         } else {
                             let bits = if active { selected[i][j] } else { row[j] };
-                            char::from_u32(0x2800 + u32::from(bits)).unwrap()
+                            if self.plain {
+                                plain_mark(bits)
+                            } else {
+                                char::from_u32(0x2800 + u32::from(bits)).unwrap()
+                            }
                         }
                     })
                     .collect::<String>();
@@ -409,6 +420,17 @@ fn shade(channel: u8, value: Option<f64>, rgb: bool) -> String {
         format!("{channel};5;{color}")
     }
 }
+// Keep the upper and lower halves distinct even when the font has no Braille.
+fn plain_mark(bits: u8) -> char {
+    const TOP: u8 = 1 | 2 | 8 | 16;
+    match (bits & TOP != 0, bits & !TOP != 0) {
+        (false, false) => ' ',
+        (true, false) => '\'',
+        (false, true) => '.',
+        (true, true) => ':',
+    }
+}
+
 // Unicode Braille numbers its dots down each column, with dots 7 and 8 last.
 fn segment(grid: &mut [Vec<u8>], (x, y): (usize, usize), (u, v): (usize, usize)) {
     const DOT: [[u8; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]];
@@ -423,6 +445,22 @@ fn segment(grid: &mut [Vec<u8>], (x, y): (usize, usize), (u, v): (usize, usize))
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_curves_preserve_the_sample_and_restore_the_dot_pattern() {
+        let mut plot = Plot::parse("scan.csv", "x,y\n0,0\n1,1\n2,0").unwrap();
+        let before = plot.chart(34, 12);
+        let point = plot.readout(34);
+        assert!(plot.navigate(KeyCode::Char('b')));
+        let lines = plot.chart(34, 12).join("\n");
+        assert!(!lines
+            .chars()
+            .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)));
+        assert!(lines.contains('*') && lines.contains(':'));
+        assert_eq!(plot.readout(34), point);
+        plot.navigate(KeyCode::Char('b'));
+        assert_eq!(plot.chart(34, 12), before);
+    }
 
     #[test]
     fn narrow_plot_uses_the_left_margin_and_keeps_the_selected_value() {

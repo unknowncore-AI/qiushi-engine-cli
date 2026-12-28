@@ -251,6 +251,11 @@ impl Study {
                 KeyCode::Char(c @ '1'..='4') => self.tab = c as usize - '1' as usize,
                 KeyCode::Char('g') => self.goal = true,
                 KeyCode::Char(' ') => self.power = !self.power,
+                KeyCode::Char('b') => {
+                    for plot in &mut self.plots {
+                        plot.navigate(key.code);
+                    }
+                }
                 code => {
                     // Both maps use the same sampling grid. Preserve the selected coordinate.
                     let start = self.tab * 2;
@@ -403,7 +408,10 @@ impl Study {
             "Linear map"
         };
         let suffix = if self.tab == 3 { "Both maps" } else { profile };
-        let title = chart_title(self.tab, cw - suffix.width() - 2);
+        let mut title = chart_title(self.tab, cw - suffix.width() - 2);
+        if chart.plain {
+            title = title.replace('₀', "0");
+        }
         right.push(format!(
             "{}{}{}",
             paint(Tone::Title, &title),
@@ -436,7 +444,11 @@ impl Study {
                 } else {
                     "Bare"
                 };
-                let selected = format!("{} {:.2}   θ {}°", series, val.unwrap(), theta);
+                let selected = if chart.plain {
+                    format!("{} {:.2} at {} deg", series, val.unwrap(), theta)
+                } else {
+                    format!("{} {:.2}   θ {}°", series, val.unwrap(), theta)
+                };
                 if cw >= 44 {
                     format!(
                         "{}   {}",
@@ -473,11 +485,11 @@ impl Study {
         rows.push(line(
             Tone::Muted,
             if w >= 73 {
-                "Space change map    ↑↓ sample    [ ] column    g objective    q quit"
+                "Space map   ↑↓ sample   [ ] column   b font   g objective   q quit"
             } else if w >= 52 {
-                "Space map   ↑↓ sample   [] column   g goal   q quit"
+                "Space map  ↑↓ sample  [] col  b font  g goal  q quit"
             } else {
-                "←→ view  Space map  g  q quit"
+                "←→ view Space map b font g q"
             },
         ));
         rows
