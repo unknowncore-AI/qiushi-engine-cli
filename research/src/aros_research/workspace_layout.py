@@ -45,7 +45,7 @@ def model_locations(working_directory, session_root=None, *, session_id=None, cu
     roots = {"research_root": ".", "sessions": "Sessions", "knowledge": "Knowledge",
              "universe": "Universe", "system": "System", "skills": "System/skills",
              "mcp": "System/mcp", "plugins": "System/plugins", "env": "System/env",
-             "connections": "System/connections/README.md",
+             "connections": "System/connections",
              "universe_guide": "Universe/README.md", "universe_buffer": "Universe/buffer",
              "universe_filter": "Universe/filter", "universe_topics": "Universe/topics",
              "universe_dreaming": "Universe/dreaming"}

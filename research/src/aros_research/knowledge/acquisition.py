@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import time
 from urllib.error import URLError
 
 import yaml
@@ -28,7 +29,8 @@ from ..storage.locks import OperationBusy
 from ..storage.sql import json_array_length, json_text
 from ._storage import atomic_json, encoded, identity, normalize_scope as _scope, operation_lock, scope_filter
 from .client import UniverseConflict, UniverseError, UniverseNotFound
-from .download import AcquisitionLimits, DownloadError, RETRYABLE_TRANSFER_CODES, RETRYABLE_TRANSFER_ERRORS, copy_stream, fetch_url, normalize_url
+from .download import (AcquisitionLimits, DownloadError, RETRYABLE_HTTP_CODES, RETRYABLE_TRANSFER_CODES,
+                       RETRYABLE_TRANSFER_ERRORS, copy_stream, fetch_url, normalize_url)
 from .ocr import OCRConfig
 from . import parsing, wikimedia
 
@@ -38,6 +40,11 @@ _ACQUISITION_CONTROLS = """EXISTS(SELECT 1 FROM auxiliary_commands c
     AND c.operation='work_control' AND c.delivered=0)"""
 _ACQUISITION_WORK = "control_state='active' AND (result_json IS NULL OR interpretation_ready=0)"
 _PENDING_ACQUISITIONS = f"(({_ACQUISITION_WORK}) OR {_ACQUISITION_CONTROLS})"
+
+
+def transfer_ready(dialect):
+    retry_at = json_text(dialect, "result_json", "error", "retry_at")
+    return f"(done<>0 OR COALESCE(CAST({retry_at} AS DOUBLE PRECISION), 0)<=:at)"
 
 
 def _source(source):
@@ -244,7 +251,8 @@ class AcquisitionService:
             with self._db() as db:
                 rows = db.execute(f"""SELECT ordinal FROM knowledge_acquisition_items
                     WHERE task_key=:key AND ordinal>:after AND {self._work_pending(db.dialect)}
-                    ORDER BY ordinal LIMIT :limit""", dict(key=key, after=after, limit=limit)).fetchall()
+                    AND {transfer_ready(db.dialect)}
+                    ORDER BY ordinal LIMIT :limit""", dict(key=key, after=after, limit=limit, at=time.time())).fetchall()
             if not rows:
                 return
             for row in rows:
@@ -729,6 +737,10 @@ class AcquisitionService:
                 control = db.execute("SELECT control_state FROM knowledge_acquisitions WHERE key=:key",
                                      {"key": key}).fetchone()[0]
                 progress = json.loads(row["progress_json"])
+                if not row["done"] and row["result_json"]:
+                    saved = json.loads(row["result_json"])
+                    if (saved.get("error") or {}).get("retry_at", 0) > time.time():
+                        return
                 # A retained native parser is already admitted and must reach its
                 # save boundary even when its parent no longer admits new items.
                 if control != "active" and not progress.get("parser_execution"):
@@ -772,9 +784,16 @@ class AcquisitionService:
                             result, scope=scope, source_path=None if result.get("collection") else source.get("path"))
                     done = True
             except DownloadError as error:
-                result = {"status": "download_failed", "material": progress.get("material"), "representation": None,
-                          "error": {"code": getattr(error, "code", type(error).__name__), "message": str(error)[:1000]}}
+                detail = {"code": error.code, "message": str(error)[:1000]}
                 done = True
+                if error.code in RETRYABLE_HTTP_CODES and "fetch" not in progress:
+                    failures = progress.get("transfer_failures", 0) + 1
+                    progress["transfer_failures"] = failures
+                    done = failures >= 3
+                    if not done or error.retry_after:
+                        detail["retry_at"] = time.time() + (error.retry_after or 2 ** (failures - 1))
+                result = {"status": "download_failed" if done else "retryable_error",
+                          "material": progress.get("material"), "representation": None, "error": detail}
             except (HarnessError, UniverseError, OSError, subprocess.TimeoutExpired) as error:
                 # Publication may already have committed. Replay its frozen command, not the download.
                 result = {"status": "retryable_error", "material": progress.get("material"), "representation": None,
@@ -814,7 +833,7 @@ class AcquisitionService:
                 check_interruption()
                 previous = self._head(material_id, scope) if "ref" not in source else self.universe.read(source["ref"], scope=scope, limit=1)["object"]
                 fetched = self._fetch_attempt(source, stage, previous, cached, scope, progress)
-            except RETRYABLE_TRANSFER_ERRORS:
+            except (DownloadError, *RETRYABLE_TRANSFER_ERRORS):
                 raise
             except URLError as error:
                 check_interruption()

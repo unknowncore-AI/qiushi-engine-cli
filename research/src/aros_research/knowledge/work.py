@@ -1,6 +1,7 @@
 """Discover each pending Knowledge contribution through its advancing owner."""
 import json
 import threading
+import time
 from itertools import islice
 
 from ..storage.sql import json_text
@@ -209,6 +210,7 @@ class AcquisitionDiscovery:
                     yield item
 
     def _items(self, db, acquirer, task, scope, capacity):
+        from .acquisition import transfer_ready
         request = {"scope": scope, "operation_id": task["operation_id"]}
         if task["control_state"] != "active":
             yield "acquisition", json.dumps({**request, "ordinal": None}, sort_keys=True)
@@ -216,8 +218,10 @@ class AcquisitionDiscovery:
         eligible = acquirer._work_pending(db.dialect, publish_files=bool(task["workspace_root"]))
         eligible += f" AND (done<>0 OR {json_text(db.dialect, 'progress_json', 'parser_execution')} IS NULL)"
         query = f"""SELECT ordinal FROM knowledge_acquisition_items
-            WHERE task_key=:key AND ordinal>:after AND {eligible} ORDER BY ordinal LIMIT :limit"""
-        params = {"key": task["key"], "after": self.item_after.get(task["key"], -1), "limit": capacity}
+            WHERE task_key=:key AND ordinal>:after AND {eligible} AND {transfer_ready(db.dialect)}
+            ORDER BY ordinal LIMIT :limit"""
+        params = {"key": task["key"], "after": self.item_after.get(task["key"], -1),
+                  "limit": capacity, "at": time.time()}
         rows = db.execute(query, params).fetchall()
         if not rows and params["after"] != -1:
             rows = db.execute(query, {**params, "after": -1}).fetchall()
@@ -227,6 +231,10 @@ class AcquisitionDiscovery:
                 yield "acquisition", json.dumps({**request, "ordinal": row["ordinal"]}, sort_keys=True)
         else:
             self.item_after.pop(task["key"], None)
+            if db.execute(f"""SELECT 1 FROM knowledge_acquisition_items
+                    WHERE task_key=:key AND NOT {transfer_ready(db.dialect)} LIMIT 1""",
+                    {"key": task["key"], "at": params["at"]}).fetchone():
+                return
             yield "acquisition", json.dumps({**request, "ordinal": None}, sort_keys=True)
 
 

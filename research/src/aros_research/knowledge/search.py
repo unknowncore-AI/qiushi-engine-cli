@@ -22,7 +22,7 @@ from ..storage.locks import OperationBusy
 from ..storage.sql import json_text
 from ._storage import atomic_json, encoded, identity, normalize_scope as _scope, operation_lock, scope_filter
 from .client import UniverseConflict
-from .download import normalize_url
+from .download import normalize_url, retry_after_seconds
 from ..network import open_request
 from . import search_providers
 from . import wikimedia
@@ -182,14 +182,15 @@ def _request(provider, query, limit, secret):
     return Request(provider.endpoint, data=json.dumps(payload).encode(), headers=headers, method="POST")
 
 
-def search_provider(provider, query, limit, *, gateway=None):
+def search_provider(provider, query, limit, *, gateway=None, secret=None):
     """One provider attempt. No silent fallback, model call, or credential logs."""
     result = {"provider": provider.name, "kind": provider.kind, "results": [],
               "observed_at": datetime.now(timezone.utc).isoformat(), "status": "failed"}
     if provider.kind == "deepseek" and len(query) > 128:
         return {**result, "error": {"code": "query_too_long"}}
     try:
-        secret = provider.credential()
+        if secret is None:
+            secret = provider.credential()
     except (OSError, UnicodeError):
         return {**result, "status": "not_configured", "error": {"code": "credential_unavailable"}}
     if provider.kind in KEY_ENV and not secret:
@@ -217,16 +218,16 @@ def search_provider(provider, query, limit, *, gateway=None):
                 **({"incomplete_results": True} if incomplete else {})}
     except HTTPError as error:
         with error:
-            retry = error.headers.get("Retry-After", "")
+            retry = retry_after_seconds(error.headers)
             rate_limited = error.code == 429 or (error.code == 403 and provider.kind == "github" and
-                (error.headers.get("X-RateLimit-Remaining") == "0" or retry.isdigit()))
+                (error.headers.get("X-RateLimit-Remaining") == "0" or retry is not None))
             code = "rate_limited" if rate_limited else "auth_failed" if error.code in {401, 403} else "redirect_blocked" if 300 <= error.code < 400 else "http_error"
-            if rate_limited and not retry.isdigit():
+            if rate_limited and retry is None:
                 reset = error.headers.get("X-RateLimit-Reset", "")
-                if reset.isdigit():
-                    retry = str(max(0, int(reset) - int(time.time())))
+                if reset.isascii() and reset.isdecimal() and len(reset) <= 12:
+                    retry = max(0, int(reset) - int(time.time()))
             return {**result, "error": {"code": code, "http_status": error.code,
-                    "retry_after_seconds": min(int(retry), 86400) if retry.isdigit() else None}}
+                    "retry_after_seconds": retry}}
     except NetworkError as error:
         return {**result, "error": {"code": error.code}}
     except (TimeoutError, URLError, OSError, HTTPException):
@@ -483,22 +484,50 @@ class SearchService:
             result = {"provider": config["name"], "kind": config["kind"], "status": "not_configured",
                       "results": [], "error": {"code": "provider_configuration_changed"}}
         else:
+            try:
+                secret = provider.credential()
+            except (OSError, UnicodeError):
+                return {"provider": provider.name, "kind": provider.kind, "status": "not_configured",
+                        "results": [], "error": {"code": "credential_unavailable"}}
             provider_key = identity([config["kind"], config["endpoint"]])
+            quota = identity(["retry-after", provider_key, secret])
             capacity = operation_lock(self.state_path, self.root / f"capacity-{provider_key}.lock",
                 "search-provider-capacity", provider_key, blocking=wait) if provider.kind == "crossref" else nullcontext(lambda: None)
             with capacity as check_capacity:
-                if not self._admit_provider(config, provider_key, wait=wait):
-                    return None
-                result = search_provider(provider, request["query"], request["limit"], gateway=self.gateway)
+                admitted = self._admit_provider(config, provider_key, quota, wait=wait)
+                if admitted is not True:
+                    return admitted
+                result = search_provider(provider, request["query"], request["limit"], gateway=self.gateway, secret=secret)
                 check_capacity()
+                error = result.get("error", {})
+                delay = error.get("retry_after_seconds")
+                if error.get("code") == "rate_limited" and delay is None:
+                    delay = max(1, config["min_interval"])
+                if delay and (error["code"] == "rate_limited" or error.get("http_status") == 503):
+                    until = time.time() + delay
+                    with self._db(write=True, owner=("knowledge-search-provider", quota)) as db:
+                        db.execute("""INSERT INTO knowledge_search_throttles(key,next_at) VALUES(:key,:until)
+                            ON CONFLICT(key) DO UPDATE SET next_at=excluded.next_at
+                            WHERE knowledge_search_throttles.next_at<excluded.next_at""",
+                            {"key": quota, "until": until})
         return result
 
-    def _admit_provider(self, config, provider_key, *, wait):
+    def _admit_provider(self, config, provider_key, quota, *, wait):
         interval = config["min_interval"]
-        if not interval:
-            return True
         gate = self.root / ("provider-" + provider_key)
         while True:
+            # Return an explicit local deferral alongside healthy providers.
+            # Do not occupy a search worker for a remote recovery window.
+            with self._db() as db:
+                row = db.execute("SELECT next_at FROM knowledge_search_throttles WHERE key=:key",
+                                 {"key": quota}).fetchone()
+            delay = row[0] - time.time() if row else 0
+            if delay > 0:
+                return {"provider": config["name"], "kind": config["kind"], "status": "failed",
+                        "results": [], "deferred": True, "error": {"code": "provider_cooldown",
+                        "retry_after_seconds": math.ceil(delay)}}
+            if not interval:
+                return True
             with operation_lock(self.state_path, gate.with_suffix(".lock"), "search-provider-interval", provider_key,
                                 blocking=wait) as check_lock:
                 now = time.time()
@@ -519,5 +548,5 @@ class SearchService:
             if not delay:
                 return True
             if not wait:
-                return False
+                return None
             time.sleep(delay)

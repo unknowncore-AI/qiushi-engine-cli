@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from email.message import Message
+from email.utils import parsedate_to_datetime
 import gzip
 import hashlib
 from http.client import IncompleteRead
@@ -48,14 +49,31 @@ class AcquisitionLimits:
 
 
 class DownloadError(ValueError):
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, retry_after=None):
         super().__init__(message)
         self.code = code
+        self.retry_after = retry_after
 
 
 RETRYABLE_TRANSFER_ERRORS = (InterruptedError, ConnectionError, BrokenPipeError,
                              ConnectionAbortedError, ConnectionRefusedError, ConnectionResetError, TimeoutError)
-RETRYABLE_TRANSFER_CODES = {error.__name__ for error in RETRYABLE_TRANSFER_ERRORS} | {"source_timeout", "source_disconnected"}
+RETRYABLE_HTTP_CODES = {f"http_{code}" for code in (202, 408, 425, 429, 500, 502, 503, 504)}
+RETRYABLE_TRANSFER_CODES = RETRYABLE_HTTP_CODES | {error.__name__ for error in RETRYABLE_TRANSFER_ERRORS} | {"source_timeout", "source_disconnected"}
+
+
+def retry_after_seconds(headers):
+    value = headers.get("Retry-After", "").strip()
+    if not value:
+        return None
+    try:
+        if len(value) <= 12 and value.isascii() and value.isdecimal():
+            return int(value)
+        deadline = parsedate_to_datetime(value)
+        if deadline.tzinfo is not None:
+            return max(0, math.ceil(deadline.timestamp() - time.time()))
+    except (OverflowError, OSError, TypeError, ValueError):
+        pass
+    return None
 
 
 def normalize_url(url: str) -> str:
@@ -140,7 +158,8 @@ def fetch_url(url: str, path: Path, limits: AcquisitionLimits, previous=None, *,
                     raise DownloadError("size_limit", "Saved source exceeds this request's max_bytes")
                 return result
             if status != 200:
-                raise DownloadError(f"http_{status}", f"Source returned HTTP {status}; stale bytes were not substituted")
+                raise DownloadError(f"http_{status}", f"Source returned HTTP {status}; stale bytes were not substituted",
+                                    retry_after=retry_after_seconds(response.headers))
             transfer_encoding = response.headers.get("Content-Encoding", "identity").lower()
             if transfer_encoding not in {"identity", "gzip"}:
                 raise DownloadError("content_encoding", f"Unsupported Content-Encoding: {transfer_encoding}")
