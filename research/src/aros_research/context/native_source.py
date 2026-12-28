@@ -7,6 +7,7 @@ from aros_research.core.run_identity import registered, same_owner
 from aros_research.core.store import encode
 from aros_research.database import connect
 from aros_research.spirit.observations import project
+from aros_research.storage.sql import json_int
 
 
 KIND = "native_observation"
@@ -51,9 +52,20 @@ def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_i
         # the main Session's context requests.
         owners = {job_id}
     else:
-        owners = {row["id"] for row in service.store.all("""SELECT id FROM research_context_requests
-            WHERE session_id=:session AND run_id=:run AND (CAST(:cut AS TEXT) IS NULL OR created_at<=:cut)""",
-            {"session": session_id, "run": run_id, "cut": through})}
+        query = "SELECT id FROM research_context_requests WHERE session_id=:session AND run_id=:run"
+        params = {"session": session_id, "run": run_id}
+        if through is not None:
+            query += " AND created_at<=:cut"
+            params["cut"] = through
+        if job_id is not None:
+            query += " AND id=:job"
+            params["job"] = job_id
+        elif revision is not None:
+            # Older requests without a cursor still need the saved snapshot check below.
+            cursor = json_int(service.db.dialect, "job", "source_cursor", "revision")
+            query += f" AND COALESCE({cursor},:revision)=:revision"
+            params["revision"] = revision
+        owners = {row["id"] for row in service.store.all(query, params)}
     if not owners or (job_id is not None and job_id not in owners):
         return []
     # ResearchApplication uses sibling domain targets with the same storage
