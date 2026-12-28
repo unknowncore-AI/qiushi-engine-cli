@@ -1,0 +1,146 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock
+
+from aros_research.context.history_selection import history_step_digest, select_history
+from aros_research.database import transaction
+from aros_research.long_memory import LongMemoryService
+from aros_research.ttcs._runs import digest
+
+
+class MainReading(TestCase):
+    def setUp(self):
+        root = self.enterContext(TemporaryDirectory())
+        self.sid = "lab"
+        scope = {"user_id": "u", "workspace_id": "lab"}
+        gateway = Mock()
+        gateway.budget_group.return_value = {"scope": scope}
+        self.memory = LongMemoryService(Path(root) / "lab.sqlite", gateway, Mock())
+        self.memory.configure("lab", scope=scope, goal="Calibrate", model={"model": "fixture"},
+                              workspace_root=root, budget_group_id="lab")
+        self.steps = [{"id": str(i), "ordinal": i, "role": "Agent2", "phase": "Explore", "artifacts": [],
+                       "meta_trace": {"Deep-Reasoning": f"Trial {i} at 8 V",
+                                      "Research-Relay": {"tx_task": "Measure", "rx_task": "Explain"}}}
+                      for i in range(1, 8)]
+
+    def save(self, layer, end, **extra):
+        ident = f"{layer}-{end}"
+        coverage = [{"step_id": s["id"], "ordinal": s["ordinal"], "sha256": history_step_digest(s)}
+                    for s in self.steps[:end]]
+        anchor = self.memory.configuration(self.sid)["dense_job"] if layer == "sparse" else None
+        plan = {"coverage": coverage, "coverage_sha256": digest(coverage), "anchor_job": anchor, **extra}
+        outputs = {"history": {"text": ident}, "evidence": {"text": "sensor A"},
+                   "trajectory": {"text": "initial calibration"}}
+        bundle = self.memory._bundle({"session_id": self.sid, "kind": layer,
+                                      "request": {"plan": plan}, "outputs": outputs})
+        with transaction(self.memory.path, write=True, owner=("long-memory-session", self.sid)) as db:
+            db.execute("""INSERT INTO long_memory_jobs
+                (job_id,session_id,kind,source_revision,request,status,outputs,publication_request,publication_ref)
+                VALUES(:id,:session,:layer,:n,:request,'published',:outputs,:publication,:ref)""",
+                {"id": ident, "session": self.sid, "layer": layer, "n": end, "request": json.dumps({"plan": plan}),
+                 "outputs": json.dumps(outputs),
+                 "publication": json.dumps({"text": json.dumps(bundle)}),
+                 "ref": json.dumps({"object_id": layer, "version_id": ident})})
+            db.execute(f"""UPDATE long_memory_sessions SET {layer}_job=:id,published_job=:id
+                           WHERE session_id=:session""", {"id": ident, "session": self.sid})
+
+    def read(self, inherited=None):
+        session = {"id": self.sid, "steps": self.steps, "inherited_context": inherited}
+        response = self.memory.select_memory(self.sid, task="Calibrate", history_state=session, max_tokens=1)
+        return select_history({**session, "published_memory": response["published_memory"]}, actor="Agent2")
+
+    def edit(self, number, *, source=None, **modules):
+        self.memory.publisher.publish_text.side_effect = lambda **kw: {
+            "object_id": kw["object_id"], "version_id": str(number)}
+        self.memory.revise(self.sid, expected_ref=self.memory.context(self.sid)["ref"],
+                           modules=modules, source=source or {"kind": "human"}, command_id=str(number))
+
+    def test_sparse_keeps_anchor_reference_but_not_dense_body_in_main_checkpoint(self):
+        self.save("dense", 4)
+        self.save("sparse", 5)
+        original = self.memory.context(self.sid)
+        self.assertEqual(original["dense"]["history"], "dense-4")
+        view = self.read()
+        saved = view.checkpoint["published_memory"]
+        self.assertNotIn("dense", saved)
+        self.assertEqual(saved["dense_ref"], original["dense_ref"])
+        self.assertEqual(saved["sparse"], original["sparse"])
+        self.assertNotIn("dense", view.payload["published_memory"])
+        external = self.memory.select_memory(self.sid, task="Calibrate", max_tokens=1)
+        self.assertEqual(external["published_memory"], original)
+
+    def test_dense_does_not_replace_steps_or_the_previous_sparse(self):
+        self.save("dense", 3)
+        self.assertEqual(len(self.read().payload["steps"]), 7)
+        self.save("sparse", 3)
+        self.edit(1, evidence="sensor B")
+        self.save("dense", 6)
+        self.edit(2, trajectory="new calibration")
+        view = self.read()
+        self.assertEqual([s["ordinal"] for s in view.payload["steps"]], [4, 5, 6, 7])
+        for expected in ("sparse-3", "sensor B", "new calibration"):
+            self.assertEqual(view.render().count(expected), 1)
+        self.assertNotIn("dense-6", view.render())
+        self.assertNotIn("sensor A", view.render())
+        self.assertEqual(self.memory.context(self.sid)["dense"]["history"], "dense-6")
+        self.save("sparse", 7, authored_revision=2)
+        self.assertNotIn("corrections", self.read().payload["published_memory"])
+
+    def test_edit_before_first_sparse_does_not_claim_coverage(self):
+        self.save("dense", 6)
+        self.edit(1, evidence="sensor C")
+        view = self.read()
+        self.assertEqual(len(view.payload["steps"]), 7)
+        self.assertIn("sensor C", view.render())
+        self.assertNotIn("dense-6", view.render())
+        inherited = {"origin": {"session_id": self.sid, "snapshot_id": "cut", "step_id": "7"},
+                     "steps": self.steps, "checkpoint": {"history_selection": view.checkpoint}}
+        self.edit(2, evidence="sensor D")
+        self.assertIn("sensor D", self.read().render())
+        fork = select_history({"id": "fork", "inherited_context": inherited}, actor="SessionSpirit")
+        self.assertIn("sensor C", fork.render())
+        self.assertNotIn("sensor D", fork.render())
+
+    def test_absorbed_module_still_masks_parent_without_hiding_unrelated_edits(self):
+        self.save("dense", 4)
+        self.edit(1, evidence="parent reading", trajectory="parent procedure")
+        inherited = {"origin": {"session_id": self.sid, "snapshot_id": "cut", "step_id": "7"},
+                     "steps": self.steps, "checkpoint": {"history_selection": self.read().checkpoint}}
+        config = self.memory.configuration(self.sid)
+        self.sid = "child"
+        self.memory.configure(self.sid, scope=config["scope"], goal="Follow-up", model={"model": "fixture"},
+                              workspace_root=config["config"]["workspace_root"], budget_group_id="lab")
+        self.save("dense", 5)
+        self.edit(1, evidence="sensor A")
+        pending = self.read(inherited)
+        self.assertNotIn("parent reading", pending.render())
+        self.assertIn("parent procedure", pending.render())
+        self.save("sparse", 7, authored_revision=1)
+        settled = self.read(inherited)
+        self.assertNotIn("parent reading", settled.render())
+        self.assertIn("parent procedure", settled.render())
+        self.assertEqual(settled.render().count("sensor A"), 1)
+        self.assertEqual(settled.checkpoint["published_memory"]["incorporated_modules"], ["evidence"])
+        self.assertNotIn("incorporated_modules", settled.render())
+        self.assertNotIn("corrections", settled.payload["published_memory"])
+        self.edit(2, history="revised child history")
+        later = self.read(inherited).render()
+        self.assertIn("revised child history", later)
+        self.assertNotIn("parent reading", later)
+        self.assertIn("parent procedure", later)
+        self.assertIn("sensor A", later)
+
+    def test_rendered_corrections_exclude_user_file_and_publication_metadata(self):
+        self.save("dense", 4)
+        self.edit(1, source={"kind": "human", "user_id": "operator-secret"}, evidence="calibrated")
+        self.edit(2, source={"kind": "file", "path": "personal-note.md"}, history="repeatable")
+        view = self.read()
+        edits = view.checkpoint["published_memory"]["corrections"]
+        self.assertEqual(edits["evidence"]["source"]["user_id"], "operator-secret")
+        self.assertEqual(edits["history"]["source"]["path"], "personal-note.md")
+        for private in ("operator-secret", "personal-note.md", edits["history"]["ref"]["object_id"]):
+            self.assertNotIn(private, view.render())
+        for visible in ("calibrated", "repeatable", "human", "file"):
+            self.assertIn(visible, view.render())

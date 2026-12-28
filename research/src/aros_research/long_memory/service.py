@@ -335,8 +335,13 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
                     db.execute(f"UPDATE long_memory_sessions SET {column}=:job,published_job=:job,active_job=NULL WHERE session_id=:session",
                                {"job": job_id, "session": job["session_id"]})
                     if job["kind"] == "dense":
-                        db.execute("UPDATE long_memory_sessions SET dense_invalid=0 WHERE session_id=:session AND source_revision=:revision",
-                                   {"session": job["session_id"], "revision": job["source_revision"]})
+                        # Each new source adds one revision and one row. A revision
+                        # without a new row is an edit that still needs a rebuild.
+                        edits = job["source_revision"] - len(job["request"]["plan"]["source_refs"])
+                        db.execute("""UPDATE long_memory_sessions SET dense_invalid=0
+                            WHERE session_id=:session AND dense_invalid=1 AND source_revision=:edits +
+                                (SELECT COUNT(*) FROM long_memory_sources WHERE session_id=:session)""",
+                            {"session": job["session_id"], "edits": edits})
         return self.get(job_id)
 
     def _admit_publication(self, job_id, *, check=None):

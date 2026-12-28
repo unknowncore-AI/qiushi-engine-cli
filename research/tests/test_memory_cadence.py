@@ -1,0 +1,61 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from aros_research.database import transaction
+from aros_research.long_memory import LongMemoryService
+
+
+class MemoryCadence(TestCase):
+    def setUp(self):
+        root = self.enterContext(TemporaryDirectory())
+        scope = {"user_id": "u", "workspace_id": "lab"}
+        gateway = Mock()
+        gateway.budget_group.return_value = {"scope": scope}
+        self.memory = LongMemoryService(Path(root) / "history.sqlite", gateway, Mock())
+        self.memory.configure("lab", scope=scope, goal="Calibrate the sensor", model={"model": "fixture"},
+                              workspace_root=root, budget_group_id="lab", dense_interval=4, sparse_interval=2)
+
+    def observations(self, *numbers, voltage=8):
+        self.memory.record_steps("lab", [
+            {"id": str(n), "ordinal": n, "role": "Agent3", "phase": "Explore", "artifacts": [],
+             "meta_trace": {"Deep-Reasoning": f"Recorded at {voltage} V.",
+                            "Research-Relay": {"tx_task": "Measure", "rx_task": "Interpret"}}}
+            for n in numbers])
+
+    def publish_dense(self, plan):
+        self.assertEqual(plan["kind"], "dense")
+        with transaction(self.memory.path, write=True, owner=("long-memory-session", "lab")) as db:
+            db.execute("""INSERT INTO long_memory_jobs
+                (job_id,session_id,kind,source_revision,request,status,publication_request)
+                VALUES(:id,'lab','dense',:cut,:request,'publishing',:publication)""",
+                {"id": plan["job_id"], "cut": plan["source_revision"], "request": json.dumps({"plan": plan}),
+                 "publication": json.dumps({"object_id": "anchor"})})
+        self.memory.publisher.publish_text.return_value = {"object_id": "anchor", "version_id": plan["job_id"]}
+        with patch.object(self.memory, "get"):
+            self.memory.publish(plan["job_id"])
+
+    def test_queued_observations_use_the_new_anchor(self):
+        self.observations(1, 2)
+        self.assertEqual(self.memory.plan("lab")["kind"], "sparse")
+        self.observations(3, 4)
+        plan = self.memory.plan("lab")
+        self.observations(5, 6, 7, 8, 9)
+        self.publish_dense(plan)
+        self.assertEqual(self.memory.due_sessions(), ["lab"])
+        reading = self.memory.plan("lab")
+        self.assertEqual(reading["kind"], "sparse")
+        self.assertEqual(reading["anchor_job"], plan["job_id"])
+        self.assertEqual([r["source"]["step_id"] for r in reading["raw_refs"]], list("56789"))
+
+    def test_publication_clears_only_edits_in_its_input(self):
+        self.observations(1, 2, 3, 4)
+        pending = self.memory.plan("lab")
+        self.observations(1, voltage=6)
+        self.publish_dense(pending)
+        repair = self.memory.plan("lab")
+        self.observations(5)
+        self.publish_dense(repair)
+        self.assertEqual(self.memory.plan("lab")["kind"], "sparse")

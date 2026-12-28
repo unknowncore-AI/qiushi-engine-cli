@@ -11,7 +11,12 @@ def _pick(value, fields):
 def publication(value):
     result = {key: deepcopy(item) for key, item in value.items()
               if key not in {"schema", "session_id", "status", "coverage", "coverage_sha256", "ref",
-                             "authored_ref", "authored_revision", "amendment"}}
+                             "authored_ref", "authored_revision", "amendment", "incorporated_modules", "corrections"}}
+    if value.get("corrections"):
+        result["corrections"] = {
+            name: {"text": edit["text"], "kind": edit["source"]["kind"]}
+            for name, edit in value["corrections"].items()
+        }
     # Sparse can stand in for its Dense anchor. Keep that one exact expansion
     # address; the fully inline publication does not need another object ledger.
     if isinstance(result.get("dense_ref"), dict):

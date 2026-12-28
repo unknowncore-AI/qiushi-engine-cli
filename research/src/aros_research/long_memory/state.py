@@ -270,13 +270,21 @@ class LongMemoryState:
                 {"dense": state["dense_job"], "sparse": state["sparse_job"]})}
         if not state["source_revision"]:
             return {**base, "status": "up_to_date"}
-        dense_due = state["dense_invalid"] or state["source_revision"] - positions.get("dense", 0) >= state["config"]["dense_interval"]
-        sparse_due = (state["source_revision"] - positions.get("sparse", 0) >= state["config"]["sparse_interval"]
-                      or (force and state["source_revision"] > positions.get("sparse", 0))
-                      or positions.get("dense", 0) > positions.get("sparse", 0))
-        kind = "dense" if dense_due else "sparse" if sparse_due else None
-        if kind is None:
-            return {**base, "status": "up_to_date" if state["source_revision"] == positions.get("sparse", 0) else "not_due"}
+        dense = positions.get("dense", 0)
+        sparse = positions.get("sparse", 0)
+        pending = state["source_revision"] - sparse
+        # A corrected source takes priority. Otherwise let Sparse consume a
+        # new anchor even if more than a full interval arrived during its run.
+        if state["dense_invalid"]:
+            kind = "dense"
+        elif dense > sparse:
+            kind = "sparse"
+        elif state["source_revision"] - dense >= state["config"]["dense_interval"]:
+            kind = "dense"
+        elif pending >= state["config"]["sparse_interval"] or (force and pending > 0):
+            kind = "sparse"
+        else:
+            return {**base, "status": "not_due" if pending else "up_to_date"}
         with transaction(self.path) as db:
             rows = db.execute("""SELECT r.ref,r.coverage FROM long_memory_sources s
                 JOIN long_memory_raw r USING(version_id) WHERE s.session_id=:session ORDER BY s.position""", {"session": session_id}).fetchall()
