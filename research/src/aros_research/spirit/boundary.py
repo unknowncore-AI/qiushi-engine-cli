@@ -192,6 +192,11 @@ def observed_human_seq(service, session_id, run_id, review, snapshot=None):
 
 
 def handoff_response(record):
+    handoff = record.get("handoff")
+    if record.get("Method") == "Spirit-Response" and "understanding" not in record and isinstance(handoff, dict):
+        reason = handoff.get("understanding")
+        if isinstance(reason, str) and reason.strip():
+            return {**record, "understanding": reason}
     if "Method" not in record and "understanding" in record and "handoff" in record:
         return {**record, "Method": "Spirit-Response"}
     return record

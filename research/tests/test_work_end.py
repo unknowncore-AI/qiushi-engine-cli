@@ -58,6 +58,19 @@ class WorkEndTests(unittest.TestCase):
             self.assertTrue(boundary.consume_review(self.service, run, record))
         return boundary._outcome(self.service, run["id"])["status"]
 
+    def test_end_reads_an_authored_reason_inside_the_route_without_replacing_a_top_level_one(self):
+        route = {"state": "End", "delivery": "fulfilled", "understanding": "The measurements agree."}
+        response = {"Method": "Spirit-Response", "handoff": route}
+        record = boundary.handoff_response(response)
+        self.assertEqual(record["understanding"], route["understanding"])
+        self.assertNotIn("understanding", response)
+        self.assertIsNone(boundary._handoff_error({"routing": True}, record))
+        explicit = {**response, "understanding": "A control still disagrees."}
+        self.assertEqual(boundary.handoff_response(explicit), explicit)
+        for missing in (None, "  ", {"message": "Finished"}):
+            invalid = {**response, "handoff": {**route, "understanding": missing}}
+            self.assertIsNotNone(boundary._handoff_error({"routing": True}, boundary.handoff_response(invalid)))
+
     def test_stop_is_bound_to_the_current_loop_and_expires_with_its_goal(self):
         current = self.instruction()
         old = self.review()
