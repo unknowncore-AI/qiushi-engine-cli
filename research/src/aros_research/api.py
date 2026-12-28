@@ -6,6 +6,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
 import os
+import socket
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -609,6 +610,8 @@ class ResearchApplication:
 
 class ResearchHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    # Absorb connections arriving together while the accept loop is occupied.
+    request_queue_size = socket.SOMAXCONN
 
     def __init__(self, address, application: ResearchApplication, *, maintenance=None):
         from .maintenance import Maintenance
