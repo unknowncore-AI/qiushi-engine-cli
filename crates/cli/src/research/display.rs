@@ -368,6 +368,9 @@ fn status_label(session: &Value) -> &str {
                     if lifecycle == "waiting_for_condition" => return "Waiting for the shared budget update",
                 ("budget_group", "budget_input_too_large") => return "Estimated request exceeds the shared token allowance",
                 ("budget", "budget_input_too_large") => return "Estimated request exceeds the Run token allowance",
+                ("external_tools", "budget_input_too_large") if lifecycle == "budget_exhausted" => {
+                    return "Delegated request exceeds its token allowance"
+                }
                 ("budget_group", "invalid_request") => return "Shared token limit reached",
                 ("budget", "budget_headroom_reserved" | "invalid_request") => {
                     return "Run budget limit reached"
@@ -986,6 +989,9 @@ mod status_tests {
         assert_eq!(status_label(&session), "Waiting for the shared budget update");
         assert_eq!(super::super::wait::outcome(&session), None);
         session["status"] = json!("budget_exhausted");
+        session["main_run"]["waiting_reason"] = json!("external_tools");
+        assert_eq!(status_label(&session), "Delegated request exceeds its token allowance");
+        session["main_run"]["waiting_reason"] = json!("budget_group");
         session["main_run"]["error"]["code"] = json!("authentication");
         assert_eq!(status_label(&session), "Research needs attention");
     }

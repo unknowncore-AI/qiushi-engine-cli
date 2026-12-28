@@ -21,7 +21,8 @@ FINAL_RECEIPT = (f"r.source_version NOT LIKE '{TTCS_REPORT}%' AND r.source_versi
 
 def record_closing_wait(service, session_id, parent, revision, closing):
     """Remember only dependencies of an actual, still unanswered tool call."""
-    children = {child: rev for (owner, child), rev in closing.items() if owner == parent and child != parent}
+    # A reservation can block its holder. A hard shortfall blocks every actual waiter.
+    children = {child: rev for (owner, child), rev in closing.items() if owner in (None, parent) and child != parent}
     if not children:
         return
     query = """SELECT control_data FROM research_runs WHERE session_id=:session AND id=:id
@@ -55,12 +56,16 @@ def model_blocker(snapshot, *, closing=None):
     error = snapshot.get("error")
     if snapshot.get("status") != "waiting" or not isinstance(error, dict):
         return None
-    if (closing is not None and snapshot.get("waiting_reason") == "budget_group"
-            and error.get("code") == "budget_headroom_reserved"):
-        holder = (error.get("details") or {}).get("closing_reservation_run_id")
-        if holder and snapshot.get("revision") is not None:
-            closing[holder, snapshot.get("run_id") or snapshot["spec"]["run_id"]] = snapshot["revision"]
-    if snapshot.get("waiting_reason") not in MODEL_WAIT_REASONS:
+    reason = snapshot.get("waiting_reason")
+    if closing is not None and snapshot.get("revision") is not None and reason in {"budget", "budget_group"}:
+        child = snapshot.get("run_id") or snapshot["spec"]["run_id"]
+        if error.get("code") == "budget_input_too_large":
+            closing[None, child] = snapshot["revision"]
+        elif reason == "budget_group" and error.get("code") == "budget_headroom_reserved":
+            holder = (error.get("details") or {}).get("closing_reservation_run_id")
+            if holder:
+                closing[holder, child] = snapshot["revision"]
+    if reason not in MODEL_WAIT_REASONS:
         return None
     return {"run_id": snapshot.get("run_id") or snapshot["spec"]["run_id"],
             "waiting_reason": snapshot["waiting_reason"], "error": deepcopy(error)}

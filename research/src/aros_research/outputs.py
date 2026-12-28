@@ -1,6 +1,7 @@
 """Explicit authored outputs, separate from the complete native asset ledger."""
 from copy import deepcopy
 import json
+from os import sep
 import posixpath
 from urllib.parse import unquote, urlsplit
 
@@ -101,6 +102,10 @@ def _file_path(artifact, cwd):
     explicit = _workspace_uri(path)
     if explicit is not None:
         return explicit
+    # The local Harness accepts native separators in Run-relative paths.
+    # Workspace URIs and stored Knowledge bindings remain portable.
+    if "path" in artifact:
+        path = path.replace(sep, "/")
     try:
         if path.startswith("/") or urlsplit(path).scheme:
             return None

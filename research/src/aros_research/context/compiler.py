@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
+import posixpath
 from .loader import PROMPTS, ROLE_FILES, SOURCE_VERSION, PromptLoader
 from .meta_trace import ROLES
 from .history_selection import select_history
@@ -53,13 +54,19 @@ class ContextCompiler:
         if actor in ROLES:
             identity["phase"] = phase
         if session.get("working_directory"):
-            from aros_research.workspace_layout import model_locations
+            from aros_research.workspace_layout import model_locations, tool_location
             locations = model_locations(session["working_directory"], session.get("session_directory"), session_id=session["id"])
             identity["research_root"] = locations["research_root"]
             identity["working_directory"] = locations["working_directory"]
             if "session" in locations:
                 identity["session_directory"] = locations["session"]
             identity["file_locations"] = locations
+            cwd = session["working_directory"]
+            data = tool_location(posixpath.normpath(posixpath.join(cwd, "data.csv")))
+            example = posixpath.normpath(posixpath.join(locations.get("deliverables", "."), "report.pdf"))
+            uri = tool_location(posixpath.normpath(posixpath.join(cwd, example)))
+            parts.append(f'For `data.csv` here, use `{{"path":"data.csv"}}` in artifacts and `[Data]({data})`. '
+                         f'For `{example}`, use `{{"uri":"{uri}","title":"Report"}}` and `[Report]({uri})`.')
         parts.append("# Current identity\n" + json.dumps(identity, ensure_ascii=False))
         if session.get("working_directory"):
             parts.append("All file_locations are ordinary paths relative to this Run's current directory. "

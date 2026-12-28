@@ -113,12 +113,12 @@ def refresh(application, research, session_id, loop_id, *, task_ids=None, publis
         from .knowledge import KnowledgeService
         from .knowledge.dependencies import model_blockers, pending_dependencies
         from .support_api import SupportAPI
-        from .core.run_identity import registered
+        from .core.run_identity import registered, same_scope
         with ExitStack() as stack:
             owner, blocked = None, {}
             scope = json.loads(research.store.require("research_sessions", session_id)["scope"])
             for snapshot in run_snapshots:
-                if snapshot["spec"]["scope"] != scope and not registered(research, session_id, snapshot["spec"]):
+                if not same_scope(snapshot["spec"]["scope"], scope) and not registered(research, session_id, snapshot["spec"]):
                     raise ValueError("Select a Run in this research scope")
                 from .support_tool_errors import tool_failures
                 run_id = snapshot["spec"]["run_id"]

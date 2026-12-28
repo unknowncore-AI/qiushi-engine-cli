@@ -1,0 +1,101 @@
+"""Session waits must allow progress across a shared research workspace."""
+import json
+from functools import partial
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+
+from aros_research.core.dispatch import admit_step, prepare_run
+from aros_research.core.service import ResearchService
+from aros_research.database import connect
+from aros_research.support_lifecycle import refresh
+
+
+class WaitDependencies(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        db = connect(self.root / "research.sqlite")
+        self.addCleanup(db.close)
+        self.runs = {}
+        gateway = SimpleNamespace(get=self.runs.__getitem__, pending_tools=lambda run: [])
+        app = SimpleNamespace(data_dir=self.root, storage=None, gateway=gateway)
+        self.service = ResearchService(db, gateway, support_work=partial(refresh, app))
+
+    def session(self, **scope):
+        return self.service.create_session("Compare the estimates.", workspace_root=str(self.root),
+            scope={"user_id": "u", "workspace_id": "w", **scope}, model={"model": "fixture"},
+            sync_instruction_files=False)["id"]
+
+    def observe(self, session):
+        with self.service.store.transaction(session):
+            run = prepare_run(self.service, self.service.context_state(session),
+                              actor="Agent2", kind="dialogue", messages=[])
+        return self.record(run["id"])
+
+    def record(self, run_id):
+        run = self.service.store.require("research_runs", run_id)
+        spec = json.loads(run["spec"])
+        self.runs[run_id] = {"status": "waiting", "waiting_reason": "external_tools", "spec": spec}
+        return run
+
+    def wait(self, run, call="watch", **condition):
+        reply = self.service.handle_session(run["session_id"], {"action": "wait_for", "condition": condition},
+                         actor=run["actor"], run_id=run["id"], tool_call_id=call)
+        if reply["status"] == "completed":
+            return json.loads(reply["result"]["content"][0]["text"])
+        return reply
+
+    def test_unassigned_project_has_the_same_scope_on_the_host(self):
+        owner = self.observe(self.session())
+        peer = self.observe(self.session(project_id=None))
+        target = self.runs[owner["id"]]
+        self.assertNotIn("project_id", target["spec"]["scope"])
+        self.assertEqual(self.wait(peer, run_ids=[owner["id"]])["status"], "waiting_for_condition")
+        target["status"] = "completed"
+        self.assertEqual(self.wait(peer, run_ids=[owner["id"]])["status"], "ready")
+        for field in ("project_id", "workspace_id", "user_id"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "scope"):
+                self.runs[field] = {"status": "running", "spec": {"run_id": field,
+                    "scope": {**target["spec"]["scope"], field: "other"}}}
+                self.wait(peer, field, run_ids=[field])
+
+    def test_indirect_wait_for_an_unfinished_step_returns_to_the_caller(self):
+        session = self.session()
+        self.service.start_loop(session, include_snapshot=False)
+        core = self.record(admit_step(self.service, session, execution_allowed=True))
+        observer = self.observe(session)
+        other = self.observe(self.session())
+        self.assertEqual(self.wait(observer, step_id=1)["status"], "waiting_for_condition")
+        self.assertEqual(self.wait(other, run_ids=[observer["id"]])["status"], "waiting_for_condition")
+        reply = self.wait(core, run_ids=[other["id"]])
+        self.assertEqual(reply["status"], "dependency_blocked")
+        self.assertEqual(reply["observed"]["blocked"][0]["error"]["code"], "circular_wait")
+        self.assertEqual(self.wait(core, run_ids=[other["id"]]), reply)
+        self.assertEqual(self.wait(observer, step_id=1)["status"], "waiting_for_condition")
+
+    def test_parallel_reply_can_observe_its_main_but_a_pausing_branch_cannot(self):
+        from aros_research.spirit.dialogue import branch
+
+        session = self.session()
+        self.service.start_loop(session, include_snapshot=False)
+        core = self.record(admit_step(self.service, session, execution_allowed=True))
+        message = self.service.message(session, "Report progress", recipient=core["actor"])
+        reply = branch(self.service, session, core["id"], "Report progress", source_message_id=message["id"])
+        self.assertEqual(self.wait(self.record(reply["run_id"]), step_id=1)["status"], "waiting_for_condition")
+        paused = branch(self.service, session, core["id"], "Explain this result")
+        with self.assertRaisesRegex(ValueError, "handoff"):
+            self.wait(self.record(paused["run_id"]), step_id=1)
+
+    def test_idle_means_no_loop_and_a_human_can_still_wake_a_timed_wait(self):
+        session = self.session()
+        peer = self.observe(session)
+        self.assertEqual(self.wait(peer, "now", loop_status="idle")["status"], "ready")
+        self.service.start_loop(session, include_snapshot=False)
+        blocked = self.wait(peer, "idle", loop_status="idle")
+        self.assertEqual(blocked["observed"]["blocked"][0]["error"]["code"], "unreachable_condition")
+        self.assertEqual(self.wait(peer, not_before=4000000000)["status"], "waiting_for_condition")
+        message = self.service.message(session, "Use the revised units.", recipient=peer["actor"])
+        result = self.wait(peer, not_before=4000000000)
+        self.assertEqual(result["status"], "human_input")
+        self.assertEqual(result["human_message"]["id"], message["id"])

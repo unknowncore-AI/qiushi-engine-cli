@@ -186,13 +186,10 @@ def session_view(service, session_id, *, view="full"):
                        conversation=page["items"], conversation_has_more=page["has_more"],
                        conversation_before=page["next_before"], decisions=decisions,
                        status=service._status(session_id),
-                       last_event_seq=watermark, usage=usage,
-                       budget={"max_steps": session["max_steps"], "steps_used": len(steps),
-                               "steps_remaining": None if session["max_steps"] is None else max(0, session["max_steps"] - len(steps)),
-                               "max_total_tokens": session["max_total_tokens"],
-                               "known_tokens_used": usage["known_total_tokens"]})
+                       last_event_seq=watermark, usage=usage)
         from .core.status import activity
         session.update(activity(service, [session_id])[session_id])
+        session["budget"] = service._budget(session)
         session.update(service.metadata.get(session_id))
         session["lifecycle"] = service.lifecycle.get("session", session_id)
         session.update(deleted_at=session["lifecycle"]["deleted_at"], lifecycle_revision=session["lifecycle"]["revision"])

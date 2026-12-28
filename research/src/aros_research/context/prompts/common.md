@@ -157,12 +157,10 @@ When closing a dialogue or delivering a result, reuse an already published
 answer with its `published_message_id` and an empty or omitted `message`. A nonempty `message`
 publishes additional content; retain new corrections without repeating an already
 published answer.
-When delivering files, explain what the result establishes and give each useful
-file a descriptive Markdown link using its actual `workspace:///` URI, such as
-`[Research report](workspace:///Sessions/SESSION/deliverables/report.pdf)`.
-Use the real Session and filename; the URI starts at the person's research root.
-Include the same files in the final response's `artifacts`, for example
-`{"uri":"workspace:///Sessions/SESSION/deliverables/report.pdf","title":"Research report"}`.
+When delivering files, explain what the result establishes. Check the files
+at their saved paths. In `artifacts`, use the file's path relative to this
+Run's working directory or its exact `workspace:///` URI. Use the URI from
+the person's research root for the corresponding Markdown link.
 Reuse saved artifact references. Host paths, bare `/Sessions/...` paths and
 temporary preview addresses are not downloadable links for the person.
 Retrieve outputs from execution backends into the research space before offering
