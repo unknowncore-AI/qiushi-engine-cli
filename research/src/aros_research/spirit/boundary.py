@@ -17,9 +17,18 @@ LATEST_STEP = """SELECT t.id,t.ordinal,t.role,t.phase,t.loop_id,t.meta_trace FRO
     WHERE t.session_id=:session AND t.status='committed'
     ORDER BY t.ordinal DESC LIMIT 1"""
 
-UNPREPARED = """EXISTS(SELECT 1 FROM research_steps t WHERE t.session_id=s.id AND t.loop_id=s.current_loop
-    AND t.status='committed' AND NOT EXISTS(SELECT 1 FROM research_steps newer
-        WHERE newer.loop_id=t.loop_id AND newer.ordinal>t.ordinal)
+
+def current_step_sql(session, step="t"):
+    # The newest Step can still be in progress. Select it before filtering
+    # on status so that a previous review cannot restart the Loop.
+    return f"""{step}.session_id={session}.id AND {step}.loop_id={session}.current_loop
+        AND {step}.ordinal=(SELECT recent.ordinal FROM research_steps recent
+            WHERE recent.session_id={session}.id AND recent.loop_id={session}.current_loop
+            ORDER BY recent.ordinal DESC LIMIT 1)"""
+
+
+UNPREPARED = f"""EXISTS(SELECT 1 FROM research_steps t WHERE {current_step_sql('s')}
+    AND t.status='committed'
     AND NOT EXISTS(SELECT 1 FROM research_runs r WHERE r.step_id=t.id AND r.kind='spirit'))"""
 
 
@@ -115,8 +124,7 @@ def attention_sql(service):
     status = json_text(service.db.dialect, "review.result", "status")
     return f"""EXISTS(SELECT 1 FROM research_steps t JOIN research_runs r ON r.step_id=t.id AND r.kind='spirit'
         JOIN research_commands review ON review.id={outcome_id_sql('r.id')}
-        WHERE t.session_id=s.id AND t.loop_id=s.current_loop AND {status}='needs_attention'
-        AND NOT EXISTS(SELECT 1 FROM research_steps newer WHERE newer.loop_id=t.loop_id AND newer.ordinal>t.ordinal)
+        WHERE {current_step_sql('s')} AND {status}='needs_attention'
         AND r.id=({latest_review_sql('t.id')})
         AND NOT EXISTS(SELECT 1 FROM research_commands retry WHERE retry.id='spirit-completion-retry:' || r.id))"""
 

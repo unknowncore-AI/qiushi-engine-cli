@@ -10,7 +10,7 @@ from aros_research.spirit.awaiting import handle_wait
 
 
 class DelegatedAllowanceTests(unittest.TestCase):
-    def test_only_an_actual_wait_on_the_holder_needs_attention(self):
+    def session(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         db = connect(Path(tmp.name) / "research.sqlite")
@@ -28,16 +28,21 @@ class DelegatedAllowanceTests(unittest.TestCase):
         runs[parent] = {"spec": spec, "revision": 2, "status": "waiting", "waiting_reason": "external_tools"}
         observe(service, runs[parent])
 
+        def wait():
+            return handle_wait(service, sid, {"condition": {"run_ids": ["aux"]}},
+                               actor=row["actor"], run_id=parent, tool_call_id="wait")
+
+        return service, runs, parent, child, wait
+
+    def test_only_an_actual_wait_on_the_holder_needs_attention(self):
+        service, runs, parent, child, wait = self.session()
+
         def reserved(revision, holder):
             runs["aux"] = {"spec": child, "revision": revision, "status": "waiting", "waiting_reason": "budget_group",
                            "error": {"code": "budget_headroom_reserved",
                                      "details": {"closing_reservation_run_id": holder,
                                                  "token_budgets": [{"other_closing_tokens": 700}]}}}
             observe(service, runs["aux"])
-
-        def wait():
-            return handle_wait(service, sid, {"condition": {"run_ids": ["aux"]}},
-                               actor=row["actor"], run_id=parent, tool_call_id="wait")
 
         reserved(2, parent)
         self.assertEqual(service.list_sessions()[0]["status"], "waiting_for_condition")
@@ -58,6 +63,29 @@ class DelegatedAllowanceTests(unittest.TestCase):
         self.assertEqual(wait(), saved)
         runs["aux"] = {"spec": child, "revision": 5, "status": "ready"}
         observe(service, runs["aux"])
+        session = service.list_sessions()[0]
+        self.assertEqual(session["status"], "waiting_for_condition")
+        self.assertIsNone(session["main_run"]["error"])
+
+    def test_wait_reports_the_delegated_shortfall_until_that_revision_moves_on(self):
+        service, runs, parent, child, wait = self.session()
+        error = {"code": "budget_input_too_large", "message": "Input exceeds available tokens."}
+        for revision, reason in enumerate(("budget_group", "budget"), start=2):
+            runs["aux"] = {"spec": child, "revision": revision, "status": "waiting",
+                           "waiting_reason": reason, "error": error}
+            observe(service, runs["aux"])
+            self.assertEqual(service.list_sessions()[0]["status"], "waiting_for_condition")
+            self.assertEqual(wait()["status"], "waiting_for_condition")
+            session = service.list_sessions(status="budget_exhausted")
+            self.assertEqual(len(session), 1)
+            main = session[0]["main_run"]
+            self.assertEqual(main["id"], parent)
+            self.assertEqual(main["waiting_reason"], "external_tools")
+            cause = {"run_id": "aux"}
+            if reason == "budget":
+                cause["budget_scope"] = "run"
+            self.assertEqual(main["error"], {**error, "details": cause})
+        observe(service, {"spec": child, "revision": 4, "status": "ready"})
         session = service.list_sessions()[0]
         self.assertEqual(session["status"], "waiting_for_condition")
         self.assertIsNone(session["main_run"]["error"])

@@ -546,6 +546,26 @@ class ResearchService:
                 "unknown_attempt_ids": unknown_attempts, "in_flight_attempt_ids": in_flight,
                 "run_count": len(rows)}
 
+    def _budget(self, session):
+        steps, limit = len(session["steps"]), session["max_steps"]
+        tokens = session["usage"]["known_total_tokens"]
+        run = session.get("main_run") or {}
+        error = run.get("error") or {}
+        if (session.get("status") == "budget_exhausted" and run.get("status") == "waiting"
+                and error.get("code") == "budget_input_too_large"):
+            # The shared admission decision can reach Research before the last Run
+            # usage. Its known count excludes estimates and reservations.
+            group = self.store.one("SELECT group_id FROM research_budget_groups WHERE session_id=:session",
+                                   {"session": session["id"]})
+            for row in (error.get("details") or {}).get("token_budgets", []):
+                known = row.get("known_total_tokens")
+                if (group and row.get("scope") == "budget_group" and row.get("budget_group_id") == group["group_id"]
+                        and row.get("max_total_tokens") == session["max_total_tokens"] and type(known) is int):
+                    tokens = max(tokens, known)
+        return {"max_steps": limit, "steps_used": steps,
+                "steps_remaining": None if limit is None else max(0, limit - steps),
+                "max_total_tokens": session["max_total_tokens"], "known_tokens_used": tokens}
+
     def _status(self, session_id):
         from .status import session_status_sql
         return self.store.one(f"SELECT {session_status_sql(self)} AS status FROM research_sessions s WHERE s.id=:session",
@@ -576,9 +596,7 @@ class ResearchService:
             {"session": session_id})]
         session["spirit_memory"] = decoded(self.store.one("SELECT * FROM research_spirit_memory WHERE session_id=:session ORDER BY revision DESC LIMIT 1", {"session": session_id}), "content", "artifacts", "source_cut")
         session["usage"] = self._usage(session_id)
-        session["budget"] = {"max_steps": session["max_steps"], "steps_used": len(session["steps"]),
-            "steps_remaining": None if session["max_steps"] is None else max(0, session["max_steps"] - len(session["steps"])),
-            "max_total_tokens": session["max_total_tokens"], "known_tokens_used": session["usage"]["known_total_tokens"]}
+        session["budget"] = self._budget(session)
         return session
 
     def snapshot(self, session_id):
@@ -604,17 +622,14 @@ class ResearchService:
             decisions = decision_records(self, self.store.all(
                 "SELECT * FROM research_decisions WHERE session_id=:session ORDER BY created_at,id", {"session": session_id}))
             memory = decoded(self.store.one("SELECT * FROM research_spirit_memory WHERE session_id=:session ORDER BY revision DESC LIMIT 1", {"session": session_id}), "content", "artifacts", "source_cut")
-            usage = self._usage(session_id)
+            usage = self._usage(session_id, runs=runs)
             session.update(goal=goals[-1]["goal"], goal_versions=goals, loops=loops, steps=steps, runs=runs,
                            conversation=conversation, decisions=decisions, spirit_memory=memory, usage=usage,
                            status=self._status(session_id),
-                           last_event_seq=self.db.execute("SELECT COALESCE(MAX(seq),0) FROM research_events WHERE session_id=:session", {"session": session_id}).fetchone()[0],
-                           budget={"max_steps": session["max_steps"], "steps_used": len(steps),
-                                   "steps_remaining": None if session["max_steps"] is None else max(0, session["max_steps"] - len(steps)),
-                                   "max_total_tokens": session["max_total_tokens"],
-                                   "known_tokens_used": usage["known_total_tokens"]})
+                           last_event_seq=self.db.execute("SELECT COALESCE(MAX(seq),0) FROM research_events WHERE session_id=:session", {"session": session_id}).fetchone()[0])
             from .status import activity
             session.update(activity(self, [session_id])[session_id])
+            session["budget"] = self._budget(session)
             session.update(self.metadata.get(session_id))
             session["lifecycle"] = self.lifecycle.get("session", session_id)
             session.update(deleted_at=session["lifecycle"]["deleted_at"], lifecycle_revision=session["lifecycle"]["revision"])
@@ -690,8 +705,8 @@ class ResearchService:
 
     def pending_sessions(self):
         from aros_research.spirit.boundary import UNPREPARED, attention_sql
-        from .loops import handoff_candidates_sql, handoff_pending_sql
-        return [row["id"] for row in self.store.all(f"""WITH {handoff_candidates_sql(self.db.dialect)}, pending AS (
+        from .loops import handoff_pending_sql
+        return [row["id"] for row in self.store.all(f"""WITH pending AS (
           SELECT o.session_id AS id FROM research_outbox o
             WHERE o.state='pending' AND o.operation!='trace_export'
           UNION
@@ -709,7 +724,7 @@ class ResearchService:
           SELECT s.id FROM research_sessions s WHERE s.paused=0 AND s.cancelled=0 AND {UNPREPARED}
           UNION
           SELECT s.id FROM research_sessions s WHERE s.paused=0 AND s.cancelled=0
-            AND {handoff_pending_sql(self.db.dialect, reviews='handoff_reviews')}
+            AND {handoff_pending_sql(self.db.dialect)}
           UNION
           SELECT s.id FROM research_sessions s WHERE s.paused=0 AND s.cancelled=0
             AND EXISTS(SELECT 1 FROM research_loops c WHERE c.session_id=s.id AND c.status='active')
