@@ -276,36 +276,46 @@ def normalized_usage(snapshot):
     return result or None
 
 
-def observe(service, snapshot):
+def _prepare_observation(service, snapshot):
+    """Serialize native history before reserving a writer."""
     run_id = snapshot["spec"]["run_id"]
-    query = "SELECT session_id,revision,control_data,snapshot IS NOT NULL AS observed FROM research_runs WHERE id=:id"
-    run = service.store.one(query, {"id": run_id})
+    run = service.store.one("""SELECT session_id,revision,snapshot IS NOT NULL AS observed
+        FROM research_runs WHERE id=:id""", {"id": run_id})
     if run is None:
         raise KeyError(run_id)
-    session_id = run["session_id"]
-    if snapshot["spec"]["domain"].get("session_id") != session_id:
+    if snapshot["spec"]["domain"].get("session_id") != run["session_id"]:
         raise ValueError("Harness snapshot belongs to another Session")
     revision = snapshot["revision"]
     if revision < run["revision"] or revision == run["revision"] and run["observed"]:
+        return None
+    return {"id": run_id, "session": run["session_id"], "revision": revision, "status": snapshot["status"],
+            "snapshot": encode(snapshot), "trace": encode(snapshot_projection(snapshot)),
+            "projection": snapshot_control_projection(snapshot)}
+
+
+def _publish_observation(service, prepared):
+    run = service.store.one("""SELECT revision,control_data,snapshot IS NOT NULL AS observed
+        FROM research_runs WHERE id=:id AND session_id=:session""",
+        {"id": prepared["id"], "session": prepared["session"]})
+    if run is None:
+        raise KeyError(prepared["id"])
+    revision = prepared["revision"]
+    if revision < run["revision"] or revision == run["revision"] and run["observed"]:
         return
-    payload = encode(snapshot)
-    trace = encode(snapshot_projection(snapshot))
-    # Preparing native history can be expensive; reserve the writer only to publish it.
-    with service.store.transaction(session_id):
-        run = service.store.one(query, {"id": run_id})
-        if run is None:
-            raise KeyError(run_id)
-        if revision < run["revision"] or revision == run["revision"] and run["observed"]:
-            return
-        control = json.loads(run["control_data"])
-        control["snapshot"] = snapshot_control_projection(snapshot)
-        service.db.execute("""UPDATE research_runs SET snapshot=:snapshot,trace_snapshot=:trace,control_data=:control,
-            revision=:revision,status=:status WHERE id=:id""",
-            {"snapshot": payload, "trace": trace, "control": encode(control),
-             "revision": revision, "status": snapshot["status"], "id": run_id})
-        if run["revision"] != revision:
-            service.store.event(session_id, "run_observed", {"run_id": run_id, "status": snapshot["status"],
-                                                             "revision": revision})
+    control = json.loads(run["control_data"])
+    control["snapshot"] = prepared["projection"]
+    service.db.execute("""UPDATE research_runs SET snapshot=:snapshot,trace_snapshot=:trace,control_data=:control,
+        revision=:revision,status=:status WHERE id=:id""", {**prepared, "control": encode(control)})
+    if run["revision"] != revision:
+        service.store.event(prepared["session"], "run_observed",
+            {"run_id": prepared["id"], "status": prepared["status"], "revision": revision})
+
+
+def observe(service, snapshot):
+    prepared = _prepare_observation(service, snapshot)
+    if prepared is not None:
+        with service.store.transaction(prepared["session"]):
+            _publish_observation(service, prepared)
 
 
 def refresh(service, run_id):
@@ -450,16 +460,24 @@ def _dispatch_command(service, command, payload, deferred_budgets):
         from aros_research.instruction_files import advance as sync_instructions
         sync_instructions(service, command)
         return
-    observer = service.store.one("SELECT * FROM research_observer_runs WHERE run_id=:run",
-                                 {"run": command["run_id"]}) if operation == "model" else None
-    run = {**observer, "id": observer["run_id"]} if observer else service.store.require("research_runs", command["run_id"])
-    def observe_result(snapshot):
+    owner = {"run": command["run_id"], "session": session_id}
+    observer = service.store.one("""SELECT run_id,session_id,role,owner_id,status FROM research_observer_runs
+        WHERE run_id=:run AND session_id=:session""", owner) if operation == "model" else None
+    run = {"id": observer["run_id"], "status": observer["status"]} if observer else service.store.one(
+        "SELECT id,status FROM research_runs WHERE id=:run AND session_id=:session", owner)
+    if run is None:
+        raise KeyError(command["run_id"])
+
+    def prepare_result(snapshot):
+        spec = snapshot["spec"]
+        if spec["run_id"] != run["id"] or spec["domain"].get("session_id") != session_id:
+            raise ValueError("Harness reply belongs to a different Run or Session")
         if observer:
             from aros_research.observers.runs import observe as observe_observer
             observe_observer(service, observer, snapshot)
-        else:
-            observe(service, snapshot)
-    session = service.store.require("research_sessions", session_id)
+            return None
+        return _prepare_observation(service, snapshot)
+
     if operation == "reconcile_create":
         reconcile_cancelled_create(service, command)
         return
@@ -470,17 +488,15 @@ def _dispatch_command(service, command, payload, deferred_budgets):
         # A response can be lost after create took effect. Reconcile that
         # identity before allowing the queued human pause/cancel to proceed.
         if command["error"]:
-            snapshot = service.gateway.get(run["id"])
-            observe(service, snapshot)
-            with service.store.transaction(session_id):
-                service.db.execute("UPDATE research_outbox SET state='done',error=NULL WHERE command_id=:id", {"id": command["command_id"]})
+            prepared = prepare_result(service.gateway.get(run["id"]))
+            _commit_delivery(service, command, payload, prepared)
         return
     if operation != "create" and run["status"] == "pending_create":
         return
     budget_intent = operation == "budget" and "changes" in payload
     if operation in {"input", "control", "tool_result", "budget", "model", "context_policy"} and run["status"] in TERMINAL and not budget_intent:
         with service.store.transaction(session_id):
-            service.db.execute("UPDATE research_outbox SET state='retained',error=:error WHERE command_id=:id",
+            service.db.execute("UPDATE research_outbox SET state='retained',error=:error WHERE command_id=:id AND state='pending'",
                 {"error": "Run is terminal; input/result retained in domain history", "id": command["command_id"]})
         return
     try:
@@ -519,28 +535,39 @@ def _dispatch_command(service, command, payload, deferred_budgets):
                     return
             else:
                 snapshot = service.gateway.control(run["id"], payload["operation"], command["command_id"])
-        observe_result(snapshot)
+        prepared = prepare_result(snapshot)
     except Exception:
         if operation in {"input", "control", "tool_result", "budget", "model", "context_policy"}:
             try:
                 actual = service.gateway.get(run["id"])
-                observe_result(actual)
+                recovered = prepare_result(actual)
+                if recovered is not None:
+                    with service.store.transaction(session_id):
+                        _publish_observation(service, recovered)
             except Exception:
                 actual = None
             if actual and actual["status"] in TERMINAL and not budget_intent:
                 with service.store.transaction(session_id):
-                    service.db.execute("UPDATE research_outbox SET state='retained',error=:error WHERE command_id=:id",
+                    service.db.execute("UPDATE research_outbox SET state='retained',error=:error WHERE command_id=:id AND state='pending'",
                         {"error": "Observed terminal Run after delivery; original payload retained", "id": command["command_id"]})
                 return
         raise
-    with service.store.transaction(session_id):
+    _commit_delivery(service, command, payload, prepared)
+
+
+def _commit_delivery(service, command, payload, prepared):
+    """Acknowledge a command with its Run observation, even if a newer revision won."""
+    operation = command["operation"]
+    with service.store.transaction(command["session_id"]):
+        if prepared is not None:
+            _publish_observation(service, prepared)
         service.db.execute("UPDATE research_outbox SET state='done',error=NULL WHERE command_id=:id", {"id": command["command_id"]})
         if operation == "control" and payload.get("branch_id") and payload["operation"] == "resume":
             from aros_research.spirit.branch_pause import released
-            released(service, run["id"], payload["control_epoch"])
+            released(service, command["run_id"], payload["control_epoch"])
         if operation == "budget" and payload.get("migration_group_id"):
             service.db.execute("UPDATE research_budget_members SET migrated=1 WHERE run_id=:run AND group_id=:group",
-                               {"run": run["id"], "group": payload["migration_group_id"]})
+                               {"run": command["run_id"], "group": payload["migration_group_id"]})
 
 
 def reconcile_cancelled_create(service, command):
