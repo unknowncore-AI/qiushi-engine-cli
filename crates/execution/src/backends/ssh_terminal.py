@@ -203,48 +203,24 @@ def tty_work(cfg, request, job, receipt, owner):
     input_stop = threading.Event()
     input_errors = []
     try:
-        # Default interactive shells do not occupy a batch slot while waiting
-        # for input. Explicit resource/native limit requests retain admission.
-        admitted = request.get('resources') is not None or any(
-            value is not None for value in request.get('limits', {}).values())
-        slots = cfg['state_root'] + '/capacity'
-        if admitted: os.makedirs(slots, mode=0o700, exist_ok=True)
-        while admitted and slot is None:
-            pause_admission(job, receipt)
-            if os.path.exists(job+'/cancel'):
-                receipt.update(status='cancelled', completed_at=stamp()); save(job+'/receipt.json', receipt); return
-            for index in range(cfg['max_concurrent']):
-                slot = locked(slots+'/'+str(index)+'.lock', False)
-                if slot: break
-            if slot is None: time.sleep(.05)
-        root = os.path.realpath(cfg['workspace_root'])
-        cwd = os.path.realpath(os.path.join(root, request.get('cwd', '.')))
-        if os.path.commonpath((root, cwd)) != root or not os.path.isdir(cwd):
-            raise ValueError('remote cwd must remain inside the configured remote workspace')
-        env = {k:v for k,v in os.environ.items() if k in ('PATH','LANG','LC_ALL','TZ')}
-        env.update(HOME=root, TERM='xterm-256color'); env.update(request.get('env', {}))
-        command = request['command']
-        if request.get('environment_ref'):
-            binding = verify_environment(load(job+'/environment.json'), request['environment_ref'], root)
-            command = activate_environment(request, env, cwd, binding)
-            receipt['environment'] = binding; save(job+'/receipt.json', receipt)
-        # Interactive terminals may bypass batch capacity, but never control.
-        pause_admission(job, receipt)
-        if os.path.exists(job+'/cancel'):
-            receipt.update(status='cancelled', completed_at=stamp()); save(job+'/receipt.json', receipt); return
-        master, slave = os.openpty(); tty_size(slave, load(job+'/terminal-meta.json')['size'])
-        def prepare_child():
-            import resource
-            os.setsid(); fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-            for key, code in [('address_space_bytes', resource.RLIMIT_AS), ('cpu_time_seconds', resource.RLIMIT_CPU)]:
-                value = request.get('limits', {}).get(key)
-                if value is not None: resource.setrlimit(code, (int(value), int(value)))
-        try:
-            process = subprocess.Popen(command, cwd=cwd, env=env, stdin=slave, stdout=slave,
-                                       stderr=slave, preexec_fn=prepare_child)
-        finally: os.close(slave)
-        os.set_blocking(master, False)
-        receipt.update(status='running', pid=process.pid, started_at=stamp()); save(job+'/receipt.json', receipt)
+        prepared = prepare_launch(cfg, request, job, receipt, terminal=True)
+        if prepared is None:
+            return
+        launch, slot, cwd, env, command = prepared
+        with launch:
+            master, slave = os.openpty(); tty_size(slave, load(job+'/terminal-meta.json')['size'])
+            def prepare_child():
+                import resource
+                os.setsid(); fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+                for key, code in [('address_space_bytes', resource.RLIMIT_AS), ('cpu_time_seconds', resource.RLIMIT_CPU)]:
+                    value = request.get('limits', {}).get(key)
+                    if value is not None: resource.setrlimit(code, (int(value), int(value)))
+            try:
+                process = subprocess.Popen(command, cwd=cwd, env=env, stdin=slave, stdout=slave,
+                                           stderr=slave, preexec_fn=prepare_child)
+            finally: os.close(slave)
+            os.set_blocking(master, False)
+            receipt.update(status='running', pid=process.pid, started_at=stamp()); save(job+'/receipt.json', receipt)
         def consume_commands():
             try:
                 while True:

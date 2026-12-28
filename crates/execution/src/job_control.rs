@@ -41,10 +41,10 @@ impl Control {
 }
 
 fn awaiting_start(receipt: &ExecutionReceipt) -> bool {
-    matches!(
-        receipt.status,
-        ExecutionStatus::Queued | ExecutionStatus::Paused
-    ) && receipt.pid.is_none()
+    let registered = receipt.backend_execution_id.is_some();
+    (matches!(receipt.status, ExecutionStatus::Queued | ExecutionStatus::Paused)
+        || (registered && receipt.status == ExecutionStatus::Unknown))
+        && receipt.pid.is_none()
         && receipt.started_at.is_none()
 }
 
@@ -70,6 +70,23 @@ fn control(directory: &Path) -> Result<Option<Control>> {
         Err(ExecutionError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+// A remote queue outlives the start RPC. Replay both controls from the
+// same record, including after a lost response with no confirmed start.
+pub(crate) fn remote_intents(
+    directory: &Path,
+    receipt: &ExecutionReceipt,
+) -> Result<(Option<Intent>, Option<Intent>)> {
+    let Some(current) = control(directory)? else {
+        return Ok((None, None));
+    };
+    let admission = current
+        .admission
+        .as_ref()
+        .filter(|_| awaiting_start(receipt))
+        .map(|hold| hold.session);
+    Ok((current.job(), admission))
 }
 
 pub(crate) fn intent(directory: &Path) -> Result<Option<Intent>> {
@@ -112,7 +129,7 @@ impl LocalExecutor {
         FileExt::lock_exclusive(&lock)?;
         let receipt = self.receipt_snapshot(id)?;
         let queued = receipt.as_ref().is_none_or(awaiting_start);
-        if receipt.is_some_and(|receipt| receipt.status.is_terminal())
+        if receipt.as_ref().is_some_and(|receipt| receipt.status.is_terminal())
             || (admission_only && !queued)
         {
             return Ok(());
@@ -150,6 +167,11 @@ impl LocalExecutor {
         )?;
         self.resource_notify();
         if admission_only {
+            if receipt.as_ref().is_some_and(|r| r.backend_execution_id.is_some())
+                && matches!(self.stored_backend(&directory)?, BackendConfig::Ssh { .. })
+            {
+                crate::observations::control(self, id, command.sequence)?;
+            }
             return Ok(());
         }
         let Intent { action, sequence } = command;

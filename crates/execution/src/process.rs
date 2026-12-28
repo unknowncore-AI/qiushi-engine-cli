@@ -431,23 +431,26 @@ impl LocalExecutor {
                     // delivering it. The same execution owner resumes that
                     // intent; never restart the job or infer that it stopped.
                     let cancelled = directory.join("cancel").exists();
-                    let intent = if !cancelled || matches!(read, ReceiptRead::Control(_)) {
-                        crate::job_control::intent(&directory)?
+                    let (intent, admission) = if cancelled && !matches!(read, ReceiptRead::Control(_)) {
+                        (None, None)
+                    } else if matches!(backend, crate::BackendConfig::Ssh { .. }) {
+                        crate::job_control::remote_intents(&directory, &receipt)?
                     } else {
-                        None
+                        (crate::job_control::intent(&directory)?, None)
                     };
                     if let ReceiptRead::Control(sequence) = read {
-                        if intent.as_ref().map(|current| current.sequence) != Some(sequence) {
+                        if ![intent, admission].into_iter().flatten().any(|i| i.sequence == sequence) {
                             return Ok(Some(receipt));
                         }
                     }
                     let observation = if cancelled {
                         self.external_cancel(&backend, &directory, &receipt)
+                    } else if matches!(backend, crate::BackendConfig::Ssh { .. })
+                        && (intent.is_some() || admission.is_some())
+                    {
+                        crate::backends::ssh::control(&backend, &directory, &receipt, intent, admission)
                     } else if let Some(intent) = intent {
-                        match backend {
-                            crate::BackendConfig::Ssh { .. } => crate::backends::ssh::control(&backend, &directory, &receipt, intent.action),
-                            _ => crate::backends::container::control(&backend, &directory, &receipt, intent.action),
-                        }
+                        crate::backends::container::control(&backend, &directory, &receipt, intent.action)
                     } else {
                         self.external_receipt(&backend, &directory, &receipt)
                     };

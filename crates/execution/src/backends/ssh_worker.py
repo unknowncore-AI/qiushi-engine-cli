@@ -58,24 +58,88 @@ def pause_admission(job, receipt):
         receipt['status'] = 'queued'; save(job+'/receipt.json', receipt)
 
 
+def acquire_slot(cfg, job, receipt):
+    slots = cfg['state_root'] + '/capacity'
+    os.makedirs(slots, mode=0o700, exist_ok=True)
+    while True:
+        pause_admission(job, receipt)
+        if os.path.exists(job+'/cancel'):
+            receipt.update(status='cancelled', completed_at=stamp())
+            save(job+'/receipt.json', receipt)
+            return None
+        for index in range(cfg['max_concurrent']):
+            slot = locked(slots+'/'+str(index)+'.lock', False)
+            if slot:
+                return slot
+        time.sleep(.05)
+
+
 class Suspension:
     def __init__(self):
         self.since = None
+        self.stop_pending = False
         self.elapsed = 0
 
     def update(self, job, receipt, pid, stopping, send):
         pause = not stopping and os.path.exists(job+'/pause')
-        if pause == (self.since is not None): return
-        send(signal.SIGSTOP if pause else signal.SIGCONT)
+        if pause == (self.since is not None) and not self.stop_pending: return
+        # A resume after SIGSTOP still needs SIGCONT before waitid confirms.
         if pause:
+            if not self.stop_pending:
+                send(signal.SIGSTOP)
+                self.stop_pending = True
             if os.waitid(os.P_PID, pid, os.WSTOPPED|os.WNOHANG|os.WNOWAIT) is None: return
+            self.stop_pending = False
             self.since = time.monotonic(); receipt['status'] = 'paused'
         else:
+            send(signal.SIGCONT)
+            self.stop_pending = False
+            if self.since is None: return
             self.elapsed += time.monotonic()-self.since; self.since = None; receipt['status'] = 'running'
         save(job+'/receipt.json', receipt)
 
     def running_elapsed(self, started):
         return (self.since or time.monotonic())-started-self.elapsed
+
+
+def prepare_launch(cfg, request, job, receipt, terminal=False):
+    # Interactive shells without resource limits do not consume a batch slot.
+    admitted = not terminal or request.get('resources') is not None or any(
+        value is not None for value in request.get('limits', {}).values())
+    while True:
+        slot = acquire_slot(cfg, job, receipt) if admitted else None
+        if admitted and slot is None:
+            return None
+        if not admitted:
+            pause_admission(job, receipt)
+            if os.path.exists(job+'/cancel'):
+                receipt.update(status='cancelled', completed_at=stamp())
+                save(job+'/receipt.json', receipt)
+                return None
+        root = os.path.realpath(cfg['workspace_root'])
+        cwd = os.path.realpath(os.path.join(root, request.get('cwd', '.')))
+        if os.path.commonpath((root, cwd)) != root or not os.path.isdir(cwd):
+            raise ValueError('remote cwd must be a directory inside the configured remote workspace')
+        env = {k:v for k,v in os.environ.items() if k in ('PATH','LANG','LC_ALL','TZ')}
+        env['HOME'] = root
+        if terminal:
+            env['TERM'] = 'xterm-256color'
+        env.update(request.get('env', {}))
+        command = request['command']
+        if request.get('environment_ref'):
+            binding = verify_environment(load(job+'/environment.json'), request['environment_ref'], root)
+            command = activate_environment(request, env, cwd, binding)
+            receipt['environment'] = binding
+            save(job+'/receipt.json', receipt)
+
+        # Serialize just this job's spawn and first running receipt with controls.
+        # A pause during preparation must not keep a free slot from a peer.
+        launch = locked(job+'/launch.lock')
+        if not os.path.exists(job+'/cancel') and not os.path.exists(job+'/pause'):
+            return launch, slot, cwd, env, command
+        launch.close()
+        if slot:
+            slot.close()
 
 
 def work(cfg, request, job, receipt, owner):
@@ -88,45 +152,24 @@ def work(cfg, request, job, receipt, owner):
     slot = None
     process = None
     try:
-        slots = cfg['state_root'] + '/capacity'
-        os.makedirs(slots, mode=0o700, exist_ok=True)
-        while slot is None:
-            pause_admission(job, receipt)
-            if os.path.exists(job + '/cancel'):
-                receipt.update(status='cancelled', completed_at=stamp()); save(job+'/receipt.json', receipt); return
-            for index in range(cfg['max_concurrent']):
-                slot = locked(slots + '/' + str(index) + '.lock', False)
-                if slot:
-                    break
-            if slot is None:
-                time.sleep(.05)
-        root = os.path.realpath(cfg['workspace_root'])
-        cwd = os.path.realpath(os.path.join(root, request.get('cwd', '.')))
-        if os.path.commonpath((root, cwd)) != root or not os.path.isdir(cwd):
-            raise ValueError('remote cwd must be a directory inside the configured remote workspace')
         limits = request.get('limits', {})
         def apply_limits():
             import resource
             for key, code in [('address_space_bytes', resource.RLIMIT_AS), ('cpu_time_seconds', resource.RLIMIT_CPU)]:
                 if key in limits:
                     value = int(limits[key]); resource.setrlimit(code, (value, value))
-        env = {k:v for k,v in os.environ.items() if k in ('PATH','LANG','LC_ALL','TZ')}
-        env['HOME'] = root; env.update(request.get('env', {}))
-        command = request['command']
-        if request.get('environment_ref'):
-            binding = verify_environment(load(job+'/environment.json'), request['environment_ref'], root)
-            command = activate_environment(request, env, cwd, binding)
-            receipt['environment'] = binding; save(job+'/receipt.json', receipt)
-        pause_admission(job, receipt)
-        if os.path.exists(job + '/cancel'):
-            receipt.update(status='cancelled', completed_at=stamp()); save(job+'/receipt.json', receipt); return
-        # Registration precedes spawn. No later RPC retries this spawn, including
-        # when the owner died between Popen and recording its actual identity.
-        input_data = request.get('stdin')
-        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, preexec_fn=apply_limits)
-        receipt.update(status='running', pid=process.pid, started_at=stamp())
-        save(job+'/receipt.json', receipt)
+        prepared = prepare_launch(cfg, request, job, receipt)
+        if prepared is None:
+            return
+        launch, slot, cwd, env, command = prepared
+        with launch:
+            # Registration precedes spawn. No later RPC retries this spawn, including
+            # when the owner died between Popen and recording its actual identity.
+            input_data = request.get('stdin')
+            process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, preexec_fn=apply_limits)
+            receipt.update(status='running', pid=process.pid, started_at=stamp())
+            save(job+'/receipt.json', receipt)
         selector=selectors.DefaultSelector(); outputs={}; digests={}; counts={}; totals={}
         for name, pipe in [('stdout',process.stdout),('stderr',process.stderr)]:
             os.set_blocking(pipe.fileno(),False); selector.register(pipe, selectors.EVENT_READ, name)
@@ -204,6 +247,41 @@ def work(cfg, request, job, receipt, owner):
         owner.close()
 
 
+def apply_holds(job, receipt, payload):
+    # Session pauses only hold starts. Job controls also apply after spawn.
+    # Keep their independent ordering across lost replies and delayed RPCs.
+    path = job+'/holds.json'
+    marker = job+'/pause'
+    holds = load(path) if os.path.exists(path) else {}
+    updates = {}
+    if payload['op'] != 'admission':
+        updates['job'] = dict(sequence=payload.get('sequence'), action=payload['op'])
+    queued = not receipt.get('started_at') and not receipt.get('pid')
+    if queued and payload.get('admission'):
+        updates['session'] = payload['admission']
+    if not updates:
+        return
+    changed = False
+    for name, update in updates.items():
+        previous = holds.get(name)
+        if previous and previous.get('sequence') is not None:
+            if update.get('sequence') is None or update['sequence'] <= previous['sequence']:
+                continue
+        if previous != update:
+            holds[name] = update
+            changed = True
+    if changed:
+        save(path, holds)
+    paused = holds.get('job', {}).get('action') == 'pause'
+    if queued and holds.get('session', {}).get('action') == 'pause':
+        paused = True
+    if paused != os.path.exists(marker):
+        if paused:
+            with open(marker, 'ab') as f: os.fsync(f.fileno())
+        else:
+            os.unlink(marker)
+
+
 def main(payload):
     if not hasattr(os,'waitid') or not hasattr(os,'fork'):
         raise ValueError('SSH execution requires a POSIX Python with fork and waitid/WNOWAIT')
@@ -277,18 +355,16 @@ def main(payload):
         if op in ('terminal_input','terminal_resize'): return tty_command(job, payload)
     if op=='receipt': return observe(job)
     if op=='cancel':
-        r=observe(job)
-        if not terminal(r) and r['status']!='unknown':
-            with open(job+'/cancel','ab') as f: f.flush();os.fsync(f.fileno())
-        return observe(job)
-    if op in ('pause', 'resume'):
-        r=observe(job)
-        if not terminal(r) and r['status']!='unknown':
-            if op=='pause':
-                with open(job+'/pause','ab') as f: f.flush();os.fsync(f.fileno())
-            else:
-                try: os.unlink(job+'/pause')
-                except FileNotFoundError: pass
+        with locked(job+'/launch.lock'):
+            r=observe(job)
+            if not terminal(r) and r['status']!='unknown':
+                with open(job+'/cancel','ab') as f: f.flush();os.fsync(f.fileno())
+            return observe(job)
+    if op in ('pause', 'resume', 'admission'):
+        with locked(job+'/launch.lock'):
+            r = observe(job)
+            if not terminal(r) and r['status'] != 'unknown':
+                apply_holds(job, r, payload)
         return observe(job)
     if op=='output':
         stream=payload['stream']

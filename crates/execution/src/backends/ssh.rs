@@ -152,8 +152,11 @@ fn start_io(
     storage::write_json(&dir.join("receipt.json"), receipt)?;
     if dir.join("cancel").exists() {
         *receipt = cancel(b, dir, receipt)?;
-    } else if let Some(intent) = crate::job_control::intent(dir)? {
-        *receipt = control(b, dir, receipt, intent.action)?;
+    } else {
+        let (intent, admission) = crate::job_control::remote_intents(dir, receipt)?;
+        if intent.is_some() || admission.is_some() {
+            *receipt = control(b, dir, receipt, intent, admission)?;
+        }
     }
     Ok(())
 }
@@ -205,6 +208,8 @@ fn update(
     dir: &Path,
     r: &ExecutionReceipt,
     op: &str,
+    sequence: Option<u64>,
+    admission: Option<crate::job_control::Intent>,
 ) -> Result<ExecutionReceipt> {
     let native = r
         .backend_execution_id
@@ -212,7 +217,7 @@ fn update(
         .map(Ok)
         .unwrap_or_else(|| super::native_identity(dir, &r.execution_id))?;
     let receipt: ExecutionReceipt =
-        serde_json::from_value(call(b, json!({"op":op,"native_id":native}))?)?;
+        serde_json::from_value(call(b, json!({"op":op,"sequence":sequence,"admission":admission,"native_id":native}))?)?;
     storage::write_json(&dir.join("receipt.json"), &receipt)?;
     Ok(receipt)
 }
@@ -221,18 +226,26 @@ pub(super) fn receipt(
     dir: &Path,
     r: &ExecutionReceipt,
 ) -> Result<ExecutionReceipt> {
-    update(b, dir, r, "receipt")
+    update(b, dir, r, "receipt", None, None)
 }
 pub(super) fn cancel(
     b: &BackendConfig,
     dir: &Path,
     r: &ExecutionReceipt,
 ) -> Result<ExecutionReceipt> {
-    update(b, dir, r, "cancel")
+    update(b, dir, r, "cancel", None, None)
 }
 
-pub(crate) fn control(b: &BackendConfig, dir: &Path, r: &ExecutionReceipt, action: aros_protocol::JobControlAction) -> Result<ExecutionReceipt> {
-    update(b, dir, r, action.as_str())
+pub(crate) fn control(
+    b: &BackendConfig,
+    dir: &Path,
+    r: &ExecutionReceipt,
+    job: Option<crate::job_control::Intent>,
+    admission: Option<crate::job_control::Intent>,
+) -> Result<ExecutionReceipt> {
+    let action = job.map(|value| value.action);
+    let op = action.as_ref().map_or("admission", |action| action.as_str());
+    update(b, dir, r, op, job.map(|value| value.sequence), admission)
 }
 pub(crate) fn purge(b: &BackendConfig, dir: &Path, r: &ExecutionReceipt) -> Result<bool> {
     let native = r
