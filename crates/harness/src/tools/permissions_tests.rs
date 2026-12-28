@@ -89,6 +89,35 @@ fn text_of(result: &ToolResult) -> String {
 }
 
 #[tokio::test]
+async fn mcp_request_distinguishes_a_missing_method_from_a_wrong_type() {
+    let root = tempfile::tempdir().unwrap();
+    let executor = Arc::new(
+        LocalExecutor::open(root.path().join("workspace"), root.path().join("execution")).unwrap(),
+    );
+    let harness = Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap();
+    harness.submit_run(spec(&executor, "mcp-input")).unwrap();
+    commit_calls(
+        &harness,
+        "mcp-input",
+        vec![
+            call("absent", "mcp", json!({"action":"request","server":"local"})),
+            call("null", "mcp", json!({"action":"request","server":"local","method":null})),
+            call("number", "mcp", json!({"action":"request","server":"local","method":7})),
+        ],
+    );
+    assert!(harness.process_pending_tools("mcp-input").await.unwrap());
+    let completed = results(&harness, "mcp-input");
+    for (id, reason) in [
+        ("absent", "method is required"),
+        ("null", "method must be a string"),
+        ("number", "method must be a string"),
+    ] {
+        let result = &completed[id];
+        assert!(result.is_error && text_of(result).contains(reason), "{result:?}");
+    }
+}
+
+#[tokio::test]
 async fn pause_before_tool_registration_prevents_new_file_work() {
     let root = tempfile::tempdir().unwrap();
     let executor = Arc::new(LocalExecutor::open(root.path().join("workspace"), root.path().join("execution")).unwrap());

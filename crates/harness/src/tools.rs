@@ -289,7 +289,8 @@ impl Harness {
 pub(crate) fn required_string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value
         .get(key)
-        .and_then(Value::as_str)
+        .ok_or_else(|| HarnessError::InvalidRequest(format!("{key} is required")))?
+        .as_str()
         .ok_or_else(|| HarnessError::InvalidRequest(format!("{key} must be a string")))
 }
 

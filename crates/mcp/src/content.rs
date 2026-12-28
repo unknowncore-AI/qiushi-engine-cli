@@ -19,8 +19,8 @@ pub fn tool_result(receipt: &McpReceipt, tool_call_id: &str) -> Result<ToolResul
         });
         return Ok(result);
     };
-    result.is_error = raw.get("isError").and_then(Value::as_bool).unwrap_or(false)
-        || matches!(receipt.status.as_str(), "failed" | "cancelled" | "unknown");
+    let tool_failed = raw.get("isError") == Some(&Value::Bool(true));
+    result.is_error = tool_failed || matches!(receipt.status.as_str(), "failed" | "cancelled" | "unknown");
     let projected = if let Some(content) = raw.get("content").and_then(Value::as_array) {
         for block in content {
             project(block, &mut result)?;
@@ -43,7 +43,8 @@ pub fn tool_result(receipt: &McpReceipt, tool_call_id: &str) -> Result<ToolResul
         }
         // Only consume fields projected above. Service-authored metadata and
         // extension fields keep their exact keys and values, including hashes.
-        let mut consumed = vec![projected, "structuredContent", "isError"];
+        let mut consumed = vec![projected, "structuredContent"];
+        if !tool_failed { consumed.push("isError"); }
         if raw["resultType"] == "complete" { consumed.push("resultType"); }
         project_fields(raw, &consumed, &mut result)?;
     }
@@ -217,6 +218,29 @@ mod tests {
             assert!(!text.contains(internal), "unexpected bookkeeping {internal}");
         }
         assert_eq!(receipt, original);
+    }
+
+    #[test]
+    fn identical_tool_text_distinguishes_an_empty_answer_from_a_service_error() {
+        for failed in [false, true] {
+            let receipt = McpReceipt {
+                status: "completed".into(),
+                result: Some(json!({
+                    "content": [{"type": "text", "text": "No records available"}],
+                    "isError": failed
+                })),
+                ..Default::default()
+            };
+            let result = tool_result(&receipt, "call").unwrap();
+            assert_eq!(result.is_error, failed);
+            let blocks = texts(&result);
+            assert_eq!(blocks[0], "No records available");
+            if failed {
+                assert_eq!(blocks[1..], [r#"{"isError":true}"#]);
+            } else {
+                assert_eq!(blocks.len(), 1);
+            }
+        }
     }
 
     #[test]
