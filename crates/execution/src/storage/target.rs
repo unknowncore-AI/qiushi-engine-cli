@@ -168,7 +168,9 @@ impl FileTarget {
         #[cfg(windows)]
         {
             let parent = self.native_directory_path()?;
-            crate::platform::atomic_replace(&parent.join(temporary), &parent.join(&self.name))?;
+            let source = parent.join(temporary);
+            let target = parent.join(&self.name);
+            replace_on_windows(|| crate::platform::atomic_replace(&source, &target))?;
         }
         #[cfg(not(windows))]
         self.directory
@@ -192,4 +194,56 @@ pub(crate) fn native_identity(file: &File) -> Result<String> {
         version.identity[1] >> 32,
         version.identity[1] & 0xffff_ffff
     ));
+}
+
+// An overlapping reader can briefly deny replacement. Keep the same staged
+// file and publication lock. Never remove the destination or replay its writer.
+#[cfg(any(windows, test))]
+fn replace_on_windows(mut replace: impl FnMut() -> Result<()>) -> Result<()> {
+    for millis in [2, 4, 8, 16, 32] {
+        match replace() {
+            Err(ExecutionError::Io(e)) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(millis));
+            }
+            result => return result,
+        }
+    }
+    replace()
+}
+
+#[test]
+fn only_transient_windows_sharing_and_lock_conflicts_retry_publication() {
+    let mut errors = [32, 33].into_iter();
+    replace_on_windows(|| match errors.next() {
+        Some(code) => Err(std::io::Error::from_raw_os_error(code).into()),
+        None => Ok(()),
+    }).unwrap();
+    let mut calls = 0;
+    let failure = replace_on_windows(|| {
+        calls += 1;
+        Err(std::io::Error::from_raw_os_error(5).into())
+    });
+    assert!(matches!(failure, Err(ExecutionError::Io(e)) if e.raw_os_error() == Some(5)));
+    assert_eq!(calls, 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn temporary_reader_without_delete_sharing_delays_but_does_not_lose_publication() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let staged = root.path().join("staged");
+    let target = root.path().join("receipt.json");
+    std::fs::write(&staged, b"new").unwrap();
+    std::fs::write(&target, b"old").unwrap();
+    let mut reader = Some(std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&target).unwrap());
+    replace_on_windows(|| {
+        let result = crate::platform::atomic_replace(&staged, &target);
+        if reader.take().is_some() {
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        }
+        result
+    }).unwrap();
+    assert_eq!(std::fs::read(target).unwrap(), b"new");
 }
