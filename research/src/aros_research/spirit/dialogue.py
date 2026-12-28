@@ -394,22 +394,32 @@ def consume_dialogue(service, run_id):
 def capture_snapshot(service, run_id):
     from aros_research.core.dispatch import observe
     from aros_research.core.service import decoded
-    run = service.store.require("research_runs", run_id)
+    run = service.store.one("""SELECT session_id,status,CASE WHEN status='pending_create' THEN spec END AS spec
+        FROM research_runs WHERE id=:id""", {"id": run_id})
+    if run is None:
+        raise KeyError(run_id)
     if run["status"] == "pending_create":
-        snapshot = {"spec": decoded(run, "spec")["spec"], "messages": decoded(run, "spec")["spec"]["messages"], "revision": 0, "status": "ready"}
+        spec = json.loads(run["spec"])
+        snapshot = {"spec": spec, "messages": spec["messages"], "revision": 0, "status": "ready"}
     else:
         snapshot = service.gateway.get(run_id)
         observe(service, snapshot)
-    with service.store.transaction(run["session_id"]):
-        old = service.store.one("SELECT * FROM research_native_snapshots WHERE run_id=:run AND revision=:revision", {"run": run_id, "revision": snapshot["revision"]})
-        if old:
-            return decoded(old, "snapshot")
-        ident = identity("native")
-        service.db.execute("""INSERT INTO research_native_snapshots(id,session_id,run_id,revision,snapshot,created_at)
-            VALUES(:id,:session,:run,:revision,:snapshot,:created)""",
-            {"id": ident, "session": run["session_id"], "run": run_id, "revision": snapshot["revision"],
-             "snapshot": encode(snapshot), "created": now()})
-        return decoded(service.store.require("research_native_snapshots", ident), "snapshot")
+    key = {"run": run_id, "revision": snapshot["revision"]}
+    lookup = """SELECT id,session_id,run_id,revision,snapshot,created_at FROM research_native_snapshots
+        WHERE run_id=:run AND revision=:revision"""
+    row = service.store.one(lookup, key)
+    if row is None:
+        # Serialize outside the write transaction. Another branch can save the
+        # same revision while we prepare it, in which case reuse its snapshot.
+        row = {"id": identity("native"), "session_id": run["session_id"], "run_id": run_id,
+               "revision": snapshot["revision"], "snapshot": encode(snapshot), "created_at": now()}
+        with service.store.transaction(run["session_id"]):
+            inserted = service.db.execute("""INSERT INTO research_native_snapshots(id,session_id,run_id,revision,snapshot,created_at)
+                VALUES(:id,:session_id,:run_id,:revision,:snapshot,:created_at)
+                ON CONFLICT(run_id,revision) DO NOTHING RETURNING id""", row).fetchone()
+            if inserted is None:
+                row = service.store.one(lookup, key)
+    return decoded(row, "snapshot")
 
 
 def branch(service, session_id, run_id, prompt, *, command_id=None, input_id=None, source_message_id=None):

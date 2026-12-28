@@ -75,6 +75,10 @@ def response_to_message(service, session_id, message_id, command_id=None):
         raise ValueError("Reply to an actual human message in this Session")
     command_id = command_id or f"respond:{message_id}"
     request = dict(session_id=session_id, message_id=message_id)
+    if service.store.replay(command_id, "response_to_message", request):
+        reply = reply_record(service, message_id)
+        if reply and reply["result"]:
+            return reply["result"]
     with service.store.transaction(session_id, command_id=command_id):
         saved = service.store.replay(command_id, "response_to_message", request)
         service.db.execute("""INSERT INTO research_replies(message_id,session_id,created_at)

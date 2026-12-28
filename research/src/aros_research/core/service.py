@@ -754,11 +754,13 @@ class ResearchService:
                 old_message = self.store.require("research_messages", json.loads(previous["result"])["id"])
                 if old_message["human_user_id"] is None:
                     replay_request = legacy
+        # A retry of a committed message can read the original without joining
+        # the writer queue. A concurrent first delivery still resolves inside the transaction.
+        saved = self.store.replay(command_id, "message", replay_request)
+        if saved:
+            return decoded(self.store.require("research_messages", saved["id"]), "content")
         verified = []
         if sources:
-            saved = self.store.replay(command_id, "message", replay_request)
-            if saved:
-                return decoded(self.store.require("research_messages", saved["id"]), "content")
             if source_validator is None:
                 raise ValueError("Message sources require authenticated Universe validation")
             verified = source_validator(self.store.require("research_sessions", session_id), sources)
