@@ -100,3 +100,34 @@ class WorkEndTests(unittest.TestCase):
                          "protocol_correction")
         self.assertEqual(self.finish(self.review(run["id"]), delivery="withdrawn"), "complete")
         self.assertIsNone(self.service.snapshot(self.sid)["handoff_status"])
+
+    def test_new_delivery_is_checked_even_without_an_earlier_commitment(self):
+        review = {"routing": True, "stage": "research", "goal_revision": 1}
+        handoff = {"state": "End", "next_loop": {"stage": "delivery", "mode": "writing"}}
+        result = {"Method": "Spirit-Response", "understanding": "Estimate ready.", "handoff": handoff}
+        self.assertIsNone(boundary._handoff_error(review, result))
+        for state in ("withdrawn", "fulfilled"):
+            handoff["delivery"] = state
+            self.assertIn("outstanding delivery", boundary._handoff_error(review, result))
+
+    def test_answer_after_completion_returns_to_the_same_step_before_delivery(self):
+        service, sid = self.service, self.sid
+        question = service.request_decision(sid, "Send a report?", ["Summary only", "Full report"],
+                                            actor="Agent1", inquiry=True)
+        previous = self.review()
+        self.assertEqual(self.finish(previous, delivery="pending"), "complete")
+        service.resolve_decision(question["id"], "Keep only the estimate.", command_id="preference")
+        loops.continue_handoff(service, sid)
+        self.assertIsNone(admit_step(service, sid, execution_allowed=True))
+        retry = boundary.prepare(service, sid)
+        self.assertEqual((retry["step_id"], retry["parent_run_id"]), (self.step["id"], previous["id"]))
+        self.assertIn("Keep only the estimate.", retry["spec"])
+        self.assertIsNone(boundary.prepare(service, sid))
+        self.assertEqual(len(service.snapshot(sid)["loops"]), 1)
+        with service.store.transaction(sid):
+            service.db.execute("UPDATE research_runs SET status='completed',consumed=1 WHERE id=:id", {"id": retry["id"]})
+        self.assertEqual(self.finish({**retry, "status": "completed", "snapshot": {}}, delivery="withdrawn"), "complete")
+        loops.continue_handoff(service, sid)
+        state = service.snapshot(sid)
+        self.assertIsNone(state["handoff_status"])
+        self.assertEqual((len(state["loops"]), len(state["steps"])), (1, 1))

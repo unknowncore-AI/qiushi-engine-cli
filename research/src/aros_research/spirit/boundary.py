@@ -93,6 +93,9 @@ def _retry_requested(service, run):
         return False
     if outcome["status"] in {"reassess", "protocol_correction"}:
         return True
+    if outcome["status"] == "complete":
+        return service.store.one("SELECT id FROM research_loops WHERE id=:loop AND status='active'",
+                                 {"loop": outcome["loop_id"]}) is not None
     if outcome["status"] == "waiting_for_work":
         from aros_research.loop_work import can_review, refresh
         refresh(service, run["session_id"])
@@ -151,24 +154,27 @@ def defer_decision(service, run, decision):
         _save_outcome(service, run, review, "waiting_for_human", decision_id=decision["id"])
 
 
-def _observed_human_seq(service, run, review):
+def observed_human_seq(service, session_id, run_id, review, snapshot=None):
     through = review.get("human_seq", 0)
     humans = service.store.all("""SELECT id,kind,seq,recipient FROM research_messages
         WHERE session_id=:session AND actor='human' AND seq>:after ORDER BY seq""",
-        {"session": run["session_id"], "after": through})
-    if not humans:
+        {"session": session_id, "after": through})
+    if not any(human["recipient"] in (None, "SessionSpirit") for human in humans):
         return through
     for human in humans:
         if human["recipient"] not in (None, "SessionSpirit"):
             break
         through = human["seq"]
-    messages = run["snapshot"].get("messages", [])
+    if snapshot is None:
+        row = service.store.one("SELECT snapshot FROM research_runs WHERE id=:id", {"id": run_id})
+        snapshot = json.loads(row["snapshot"] or "{}")
+    messages = snapshot.get("messages", [])
     final = next((i for i in range(len(messages) - 1, -1, -1)
                   if messages[i].get("role") == "assistant" and not messages[i].get("tool_calls")), 0)
     observed = messages[:final]
     visible = {message.get("message_id") for message in observed}
     missing = [human for human in humans if human["recipient"] in (None, "SessionSpirit")
-               and not visible.intersection({human["id"], f"{human['id']}:{run['id']}"})]
+               and not visible.intersection({human["id"], f"{human['id']}:{run_id}"})]
     if not missing:
         return through
     if any(human["kind"] != "decision_reply" for human in missing):
@@ -179,7 +185,7 @@ def _observed_human_seq(service, run, review):
     decisions = service.store.all(f"""SELECT {message_id} AS message_id,d.tool_call_id FROM research_events e
         JOIN research_decisions d ON d.id={decision_id}
         WHERE e.session_id=:session AND e.kind='decision_resolved'
-        AND d.run_id=:run AND d.status='resolved'""", {"session": run["session_id"], "run": run["id"]})
+        AND d.run_id=:run AND d.status='resolved'""", {"session": session_id, "run": run_id})
     calls = {item["tool_call_id"] for item in observed if item.get("role") == "tool" and item.get("tool_call_id")}
     answered = {decision["message_id"] for decision in decisions if decision["tool_call_id"] in calls}
     return through if all(human["id"] in answered for human in missing) else None
@@ -224,14 +230,14 @@ def _handoff_error(review, record):
             or not isinstance(next_loop.get("mode"), str) or next_loop["mode"] not in MODES):
         return ("An End handoff.next_loop requires stage=research|delivery and a supported mode. "
                 "If choosing the first Core, supply both agent and phase.")
-    if decision == "complete" and "delivery_goal_revision" in review:
+    if decision == "complete" and (review.get("stage") == "research" or "delivery_goal_revision" in review):
         state = handoff.get("delivery")
         if state is not None and state not in ("pending", "fulfilled", "withdrawn"):
             return "Set handoff.delivery to pending, fulfilled or withdrawn."
         if (next_loop or {}).get("stage") == "delivery":
             if state in ("fulfilled", "withdrawn"):
                 return "Only an outstanding delivery can start a delivery Loop."
-        elif state is None and review["goal_revision"] != review["delivery_goal_revision"]:
+        elif state is None and review["goal_revision"] != review.get("delivery_goal_revision", review["goal_revision"]):
             return "The goal changed. Specify whether the agreed delivery is pending, fulfilled or withdrawn in handoff.delivery."
     return None
 
@@ -268,7 +274,7 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
     elif session["goal_revision"] != review["goal_revision"]:
         return save("reassess",
                              reason="The goal changed during the handoff; read the current working goal")
-    elif (observed_seq := _observed_human_seq(service, run, review)) is None:
+    elif (observed_seq := observed_human_seq(service, run["session_id"], run["id"], review, run["snapshot"])) is None:
         return save("reassess",
                              reason="A human input was not observed before the handoff")
     handoff = record.get("handoff") or {}
@@ -421,7 +427,7 @@ def waiting(service, session_id):
     if run and (_review(service, run["id"]) or _terminal(step)):
         result = _outcome(service, run["id"])
         if not run["consumed"] or (result and result["status"] in {
-                "needs_attention", "waiting_for_human", "reassess", "protocol_correction", "waiting_for_work"}):
+                "complete", "needs_attention", "waiting_for_human", "reassess", "protocol_correction", "waiting_for_work"}):
             return True
     return run is None or (not run["consumed"] and not service.store.one(
         "SELECT id FROM research_waits WHERE run_id=:run AND status='waiting' LIMIT 1", {"run": run["id"]}))

@@ -215,6 +215,7 @@ def context(service, session):
 def continue_handoff(service, session_id):
     """Schedule the saved plan after result and human-reply consumption, once."""
     from aros_research.loop_work import coordinate, can_start, refresh
+    from aros_research.spirit.boundary import observed_human_seq
     query = f"SELECT s.current_loop FROM research_sessions s WHERE s.id=:session AND {handoff_pending_sql(service.db.dialect)}"
     if not service.store.one(query, {"session": session_id}):
         return
@@ -225,13 +226,18 @@ def continue_handoff(service, session_id):
                                       {"session": session_id})
         if completed is None:
             return
-        plan = json.loads(completed["result"]).get("next_loop")
+        outcome = json.loads(completed["result"])
+        plan = outcome.get("next_loop")
         command = ("loop-handoff:" if plan else "delivery-handoff:") + current["current_loop"]
         with service.store.transaction(session_id, command_id=command):
             selected = service.store.one(query, {"session": session_id})
             if not selected or selected["current_loop"] != current["current_loop"]:
                 return
             if not can_start(service, session_id):
+                return
+            if observed_human_seq(service, session_id, completed["run_id"], outcome) is None:
+                service.db.execute("UPDATE research_loops SET status='active' WHERE id=:loop",
+                                   {"loop": completed["loop_id"]})
                 return
             if plan:
                 service._start_loop(session_id, stage=plan["stage"], mode=plan["mode"],
