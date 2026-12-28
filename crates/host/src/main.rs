@@ -138,6 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &args.workspace,
         args.data_dir.join("execution"),
         ExecutorOptions {
+            max_concurrent: pool.local_concurrency(),
             policy: ExecutionPolicy {
                 filesystem,
                 private_paths,

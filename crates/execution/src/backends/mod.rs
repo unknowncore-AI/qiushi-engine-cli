@@ -45,9 +45,11 @@ fn wait_for_activation(lock: fs::File, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const MAX_BACKEND_SLOTS: usize = 256;
+
 fn concurrency() -> usize {
     std::thread::available_parallelism()
-        .map(|count| count.get().clamp(1, 256))
+        .map(|count| count.get().min(MAX_BACKEND_SLOTS))
         .unwrap_or(1)
 }
 fn remote_concurrency() -> usize {
@@ -188,7 +190,7 @@ impl BackendConfig {
         {
             return Err(invalid("invalid backend_id"));
         }
-        if self.max_concurrent() == 0 || self.max_concurrent() > 256 {
+        if self.max_concurrent() == 0 || self.max_concurrent() > MAX_BACKEND_SLOTS {
             return Err(invalid("max_concurrent must be between 1 and 256"));
         }
         match self {

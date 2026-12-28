@@ -196,6 +196,12 @@ fn selected_rows(db: &Connection, legacy: bool) -> Result<Vec<Record>> {
 }
 
 impl LocalResourcePool {
+    /// The pool resolves fractional CPU reservations and process capacity together.
+    /// Counting logical CPUs again here would make some admitted slots unreachable.
+    pub fn local_concurrency(&self) -> usize {
+        (self.settings.capacity.max_processes as usize).min(crate::backends::MAX_BACKEND_SLOTS)
+    }
+
     pub fn open(
         default_state_root: impl AsRef<Path>,
         config: LocalResourcePoolConfig,
