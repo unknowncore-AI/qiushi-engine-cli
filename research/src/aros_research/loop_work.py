@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from .job_results import job_observation_ready
 from .storage.sql import json_text
 from .storage.locks import OperationBusy
 from .support_parent import MAIN_WORK
@@ -189,7 +190,7 @@ def step_work(service, session_id):
         states[state] = states.get(state, 0) + 1
     commands = {item["execution_id"] for item in work["active_executions"]}
     for job in work["jobs"]:
-        if (job.get("receipt") or {}).get("status") not in {"completed", "failed", "cancelled", "timed_out"}:
+        if not job_observation_ready(job):
             commands.add(job["execution_id"])
     if commands:
         counts["executions"] = len(commands)
@@ -321,9 +322,7 @@ def can_start(service, session_id, *, caller_run_id=None):
     # Explicit cancellation retains terminal work for human inspection. It must
     # not require another model response or carry running work into a new Loop.
     return (not state["agents"] and not state["producer_runs"] and not state["active_executions"]
-            and state["jobs"] is not None and all(
-                (job.get("receipt") or {}).get("status") in {"completed", "failed", "cancelled", "timed_out"}
-                for job in state["jobs"])
+            and state["jobs"] is not None and all(map(job_observation_ready, state["jobs"]))
             and all(item["state"] == "awaiting_main" for item in state["support"]))
 
 
@@ -349,9 +348,7 @@ def can_review(service, session_id, *, exclude_run_id=None):
     loop_id = state["loop_id"]
     # Completed support contributions are read by the concluding Main. They
     # need not have been read by the Main that originally delegated the work.
-    execution_finished = state["jobs"] is not None and all(
-        (job.get("receipt") or {}).get("status") in {"completed", "failed", "cancelled", "timed_out"}
-        for job in state["jobs"])
+    execution_finished = state["jobs"] is not None and all(map(job_observation_ready, state["jobs"]))
     support_finished = (all(item["state"] == "awaiting_main" for item in state["support"])
                         if service.support_work else not loop_id or ready(service, session_id, loop_id))
     return (not state["agents"] and not state["producer_runs"] and not state["active_executions"]

@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from urllib.parse import quote, urlencode
 
 from ..client import HarnessError
+from ..job_results import job_observation_ready
 from ..loop_compat import metadata
 
 LIMIT = 100
@@ -178,7 +179,7 @@ def read(application, binding, *, research=None):
                               run_ids=[item["origin_run_id"]], scope=item["scope"], domain=item["domain"],
                               status=receipt.get("status", "pending"), waiting_reason=None,
                               control=item.get("control"), detail_path="/v1/executions/" + quote(execution_id, safe=""))
-                if child["status"] not in TERMINAL:
+                if child["status"] not in TERMINAL and not job_observation_ready(item):
                     pending.append(child)
                     continue
                 received = bool(delivery.get("delivered_to_run_id") in origins and not item.get("delivery_pending"))

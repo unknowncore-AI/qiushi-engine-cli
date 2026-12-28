@@ -11,6 +11,17 @@ INITIAL_DELIVERY_LIMIT = 16
 CONTINUING_DELIVERY_LIMIT = 4
 
 
+def job_observation_ready(job):
+    """A lost local supervisor can publish one observation without an exit status."""
+    receipt = job.get("receipt") or {}
+    if receipt.get("status") in {"completed", "failed", "cancelled", "timed_out"}:
+        return True
+    delivery = job.get("delivery") or {}
+    return bool(receipt.get("status") == "unknown" and receipt.get("backend_id") == "local"
+                and receipt.get("pid") is not None and delivery.get("delivery_id")
+                and (delivery.get("receipt") or {}).get("execution_id") == job["execution_id"])
+
+
 def _main_origin(service, session_id, loop_id, run_id):
     origin = service.store.one("SELECT status,spec,actor,kind FROM research_runs WHERE id=:run AND session_id=:session",
                                {"run": run_id, "session": session_id})
@@ -124,7 +135,7 @@ def memory_children(service, binding, snapshot, *, held=False):
                 continue
             execution_id = item["execution_id"]
             receipt, delivery = item.get("receipt") or {}, item.get("delivery")
-            if receipt.get("status") not in {*terminal, "timed_out"} or not delivery:
+            if not job_observation_ready(item) or not delivery:
                 pending[execution_id] = {"execution_id": execution_id,
                     "state": receipt.get("status", "awaiting_receipt")}
                 continue
