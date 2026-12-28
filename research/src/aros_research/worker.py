@@ -9,7 +9,7 @@ import random
 import threading
 import time
 
-from .client import HarnessError
+from .client import HarnessError, LocalHostRefused
 from .external_tools import ExternalTools
 from .maintenance import Maintenance
 from .loop_work import LoopWorkBusy, nonblocking
@@ -24,8 +24,11 @@ INTERACTIVE = {"session", "context", "copilot", "main_tools"}
 CONTROL = {"control", "group_control", "purge"}
 
 
-def retry_delay(attempt):
-    ceiling = min(300, 30 * 2 ** min(attempt - 1, 4))
+def retry_delay(attempt, *, local_refusal=False):
+    # A local restart can finish in a second. Keep the longer delay for
+    # timeouts, rate limits and requests that may already have been accepted.
+    initial = 1 if local_refusal else 30
+    ceiling = min(300, initial * 2 ** min(attempt - 1, 9))
     return random.uniform(ceiling / 2, ceiling)
 
 
@@ -476,6 +479,7 @@ class ResearchWorker:
                 with self.lock:
                     self.retry_at[key] = time.monotonic() + self.interval
                 return
+            local_refusal = isinstance(error, LocalHostRefused)
             held = False
             if failure in {"contract", "internal"} and key[0] in {"session", "main_tools", "context"}:
                 try:
@@ -489,8 +493,11 @@ class ResearchWorker:
                 if held:
                     self.retry_at.pop(key, None)
                 else:
-                    self.retry_at[key] = time.monotonic() + retry_delay(attempt)
-            if first_failure:
+                    delay = retry_delay(attempt, local_refusal=local_refusal)
+                    self.retry_at[key] = time.monotonic() + delay
+            if first_failure and not held and local_refusal:
+                LOG.warning("Local Host refused connection. Retrying %s/%s in %.2fs", *key, delay)
+            elif first_failure:
                 LOG.exception("Research continuation %s (%s) for %s/%s",
                               "interrupted" if held else "deferred", failure, *key)
         finally:
