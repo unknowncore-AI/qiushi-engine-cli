@@ -723,6 +723,66 @@ async fn recover_queued_shell(watch_present: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_correction_resumes_main_while_the_original_shell_keeps_running() {
+    let fixture = Fixture::new();
+    let harness = fixture.open();
+    let mut model = Model::serve(2, |turn, _| {
+        if turn == 0 {
+            let command = json!({
+                "command":["/bin/sh","-c","echo run >> effect; while [ ! -f done ]; do sleep .02; done; echo result"],
+                "resources":{"cpu_millis":1000,"memory_bytes":MEMORY},"timeout_ms":60_000
+            });
+            json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+                {"id":"work","type":"function","function":{"name":"shell","arguments":command.to_string()}},
+                {"id":"later","type":"function","function":{"name":"shell",
+                    "arguments":json!({"command":["/bin/sh","-c","touch old-plan"]}).to_string()}}
+            ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
+        } else {
+            json!({"choices":[{"message":{"role":"assistant","content":"Revisiting plan."},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
+        }
+    }).await;
+    fixture.submit(&harness, &model.url);
+    let driving = tokio::spawn({
+        let driver = harness.clone();
+        async move { driver.drive(RUN).await.unwrap() }
+    });
+    timeout(WAIT, async {
+        while !fixture.file("effect").exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let id = format!("exec-{}", shell_call(&harness).tool_call_id);
+    fixture.wait_status(&id, ExecutionStatus::Running).await;
+    harness.send_input(RUN, Message::text("human", MessageRole::User, "Change the parameters.")).unwrap();
+    let mut reply = Message::text("answer", MessageRole::User, "The old parameters no longer apply.");
+    reply.provider_extensions.insert("aros".into(), json!({"reconsider_for":"human"}));
+    harness.send_input(RUN, reply).unwrap();
+    let requests = model.finish().await;
+    let handle = model_tool_value(&requests[1], "work");
+    assert_eq!(handle["execution_id"], id);
+    assert_eq!(handle["status"], "running");
+    let later = model_tool_value(&requests[1], "later");
+    assert_eq!(later["error"]["code"], "input_correction");
+    assert_eq!(later["executed"], false);
+    assert!(!fixture.file("old-plan").exists());
+    assert!(requests[1]["messages"].to_string().contains("The old parameters no longer apply."));
+    // Finish the original Run before releasing the command. Otherwise it
+    // can consume the result itself and legitimately request another turn.
+    let finished = timeout(WAIT, driving).await.unwrap().unwrap();
+    assert_eq!(finished.status, RunStatus::Completed);
+    fs::write(fixture.file("done"), "").unwrap();
+    fixture.wait_status(&id, ExecutionStatus::Completed).await;
+    harness.refresh_jobs().unwrap();
+    harness.refresh_jobs().unwrap();
+    let inbox = harness.job_inbox(None, 0, 100).unwrap();
+    assert_eq!(inbox.items.len(), 1);
+    assert_eq!(inbox.items[0].receipt.execution_id, id);
+    assert_eq!(inbox.items[0].stdout.data, b"result\n");
+    assert_eq!(fs::read(fixture.file("effect")).unwrap(), b"run\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn immediately_admitted_shell_keeps_its_synchronous_terminal_result() {
     let fixture = Fixture::new();
     let harness = fixture.open();

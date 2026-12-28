@@ -432,18 +432,32 @@ fn admit(harness: &Harness, id: &str, call: &ToolCall, turn: &str, position: i64
         if snapshot.status != RunStatus::Running || harness.inner.shutting_down.load(Ordering::Acquire) {
             return Ok(Admission::Skipped);
         }
-        let status: Option<String> = transaction.query_row(
+        let state: Option<(String, bool)> = transaction.query_row(
             crate::store::queries::DISPATCH_TOOL_STATE, params![id, call.tool_call_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
-        match status.as_deref() {
-            Some("running") => return Ok(Admission::Admitted),
-            Some("pending") => {},
+        let Some((status, possible_correction)) = state else { return Ok(Admission::Skipped); };
+        match status.as_str() {
+            "running" => return Ok(Admission::Admitted),
+            "pending" => {},
             _ => return Ok(Admission::Skipped),
         }
         if snapshot.finalization.as_ref().is_some_and(|state| state.stage == RunFinalizationStage::Finalizing) {
             if !with_context { return Ok(Admission::NeedsContext); }
             super::commit_result(transaction, snapshot, call, &crate::finalization::closed_tool(call))?;
+            return Ok(Admission::Skipped);
+        }
+        if possible_correction && super::pending_correction(transaction, id)?
+            && !transaction.query_row(crate::store::queries::TOOL_ALREADY_STARTED,
+                params![id, turn, call.tool_call_id], |row| row.get::<_, bool>(0))?
+        {
+            if !with_context { return Ok(Admission::NeedsContext); }
+            let mut result = super::tool_value(call, json!({
+                "executed":false,"error":{"code":"input_correction",
+                    "message":"Review the new human input before deciding whether to run this action."}
+            }));
+            result.is_error = true;
+            super::commit_result(transaction, snapshot, call, &result)?;
             return Ok(Admission::Skipped);
         }
         if let Some(execution_id) = dependency {

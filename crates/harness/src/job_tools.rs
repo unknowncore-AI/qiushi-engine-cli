@@ -503,21 +503,40 @@ async fn wait(
     let started = Instant::now();
     let limit = Duration::from_millis(wait_ms);
     let mut interrupted = false;
+    let changed = harness.inner.store.state_notify_for(run_id)?;
+    let notified = changed.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    let observe = || harness.wait_execution(id, WAIT_SLICE.min(limit.saturating_sub(started.elapsed())));
+    let waiting = observe();
+    tokio::pin!(waiting);
+    let mut check_input = true;
     while !receipt.status.is_terminal()
         && receipt.status != ExecutionStatus::Unknown
         && started.elapsed() < limit
     {
-        let status = harness.blocking_run(run_id, Harness::control_state).await?.0;
-        if matches!(
-            status,
-            RunStatus::Paused | RunStatus::Cancelling | RunStatus::Cancelled
-        ) || harness.inner.shutting_down.load(Ordering::Acquire)
-        {
+        let stop = harness.blocking_run(run_id, move |harness, id| {
+            let status = harness.control_state(id)?.0;
+            Ok(matches!(status, RunStatus::Paused | RunStatus::Cancelling | RunStatus::Cancelled)
+                || harness.inner.shutting_down.load(Ordering::Acquire)
+                || (check_input && crate::tools::pending_correction(&*harness.inner.store.reader()?, id)?))
+        }).await?;
+        if stop {
             interrupted = true;
             break;
         }
-        let duration = WAIT_SLICE.min(limit.saturating_sub(started.elapsed()));
-        receipt = harness.wait_execution(id, duration).await?;
+        tokio::select! {
+            next = &mut waiting => {
+                receipt = next?;
+                waiting.set(observe());
+                check_input = false;
+            }
+            _ = &mut notified => {
+                notified.set(changed.notified());
+                notified.as_mut().enable();
+                check_input = true;
+            }
+        }
     }
     receipt_result(
         call,

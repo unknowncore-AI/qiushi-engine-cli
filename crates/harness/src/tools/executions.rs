@@ -131,10 +131,18 @@ impl Harness {
             })
             .await?;
         let state_changed = self.inner.store.state_notify_for(id)?;
-        let mut first_observation = true;
+        // Subscribe before reading pending input. Keep the subscription alive
+        // across receipt polls so a branch reply cannot fall between them.
+        let notified = state_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        // Unrelated state notifications must not restart a receipt poll.
+        let observe = || self.wait_execution(&execution_id, Duration::from_secs(1));
+        let waiting = observe();
+        tokio::pin!(waiting);
+        let mut inspect_handoff = true;
         loop {
-            if first_observation || receipt.status == ExecutionStatus::Queued {
-                first_observation = false;
+            if inspect_handoff || receipt.status == ExecutionStatus::Queued {
                 let current = receipt.clone();
                 let original = call.clone();
                 if let Some(result) = self.persist_received(id, (original, current), |harness, id, (call, receipt)| {
@@ -182,32 +190,17 @@ impl Harness {
                     break;
                 }
             }
-            let waiting = self.wait_execution(&execution_id, Duration::from_secs(1));
-            tokio::pin!(waiting);
-            loop {
-                let notified = state_changed.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let status = self.blocking_run(id, Self::control_state).await?.0;
-                if status == RunStatus::Paused
-                    || ((detached || remote) && self.inner.shutting_down.load(std::sync::atomic::Ordering::Acquire))
-                {
-                    return Ok(ToolProgress::Waiting);
+            tokio::select! {
+                result = &mut waiting => {
+                    let next = result?;
+                    waiting.set(observe());
+                    inspect_handoff = next.status != receipt.status;
+                    receipt = next;
                 }
-                if matches!(status, RunStatus::Cancelling | RunStatus::Cancelled) {
-                    let cancel_id = execution_id.clone();
-                    self.blocking(move |harness| {
-                        harness
-                            .inner
-                            .executor
-                            .request_cancel(&cancel_id)
-                            .map_err(|error| HarnessError::Execution(error.to_string()))
-                    })
-                    .await?;
-                }
-                tokio::select! {
-                    result=&mut waiting=>{receipt=result?;break;}
-                    _=notified=>{}
+                _ = &mut notified => {
+                    notified.set(state_changed.notified());
+                    notified.as_mut().enable();
+                    inspect_handoff = true;
                 }
             }
         }
@@ -232,7 +225,9 @@ impl Harness {
         let waiting_for_resources = receipt.status == ExecutionStatus::Queued
             && self.inner.executor.execution_waiting_for_resources(&receipt.execution_id)?;
         if !watched {
-            if !waiting_for_resources {
+            if !waiting_for_resources && (receipt.status != ExecutionStatus::Running
+                || !super::pending_correction(&*self.inner.store.reader()?, id)?)
+            {
                 return Ok(None);
             }
             self.watch_job(id, call, &receipt.execution_id)?;

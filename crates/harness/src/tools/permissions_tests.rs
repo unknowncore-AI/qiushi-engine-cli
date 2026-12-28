@@ -410,3 +410,33 @@ fn execution_permissions_leave_each_provider_native_request_unchanged() {
         );
     }
 }
+
+#[tokio::test]
+async fn restricted_files_actions_cannot_modify_a_writable_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let executor = Arc::new(
+        LocalExecutor::open(root.path().join("workspace"), root.path().join("execution")).unwrap(),
+    );
+    executor.workspace().ensure_directory("draft").unwrap();
+    executor.workspace().write("draft/note.txt", b"notes", None).unwrap();
+    let harness = Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap();
+    let mut run = spec(&executor, "memory");
+    run.working_directory = "draft".into();
+    run.write_scope = Some(WorkspaceWriteScope { roots: vec!["draft".into()] });
+    let files = run.tools.iter_mut().find(|tool| tool.name == "files").unwrap();
+    files.input_schema["properties"]["action"]["enum"] = json!(["asset"]);
+    harness.submit_run(run).unwrap();
+    commit_calls(
+        &harness,
+        "memory",
+        vec![
+            call("original", "files", json!({"action":"asset","path":"note.txt"})),
+            call("remove", "files", json!({"action":"delete","path":"note.txt"})),
+        ],
+    );
+    assert!(harness.process_pending_tools("memory").await.unwrap());
+    let completed = results(&harness, "memory");
+    assert!(!completed["original"].is_error);
+    assert!(completed["remove"].is_error);
+    assert!(executor.workspace().root().join("draft/note.txt").is_file());
+}

@@ -1049,8 +1049,28 @@ pub const DISPATCH_TOOLS: Sql<'static> = Sql::new(
 
 pub const DISPATCH_TOOL_STATE: Sql<'static> = Sql::new(
     "dispatch_tool_state",
-    r#"SELECT status FROM tool_calls WHERE run_id=?1 AND tool_call_id=?2"#,
-    r#"SELECT status FROM tool_calls WHERE run_id=$1 AND tool_call_id=$2"#,
+    r#"SELECT status, execution_id IS NULL AND EXISTS(
+          SELECT 1 FROM inputs WHERE run_id=?1 AND applied=0 LIMIT 1 OFFSET 1)
+       FROM tool_calls WHERE run_id=?1 AND tool_call_id=?2"#,
+    r#"SELECT status, execution_id IS NULL AND EXISTS(
+          SELECT 1 FROM inputs WHERE run_id=$1 AND applied=0 LIMIT 1 OFFSET 1)
+       FROM tool_calls WHERE run_id=$1 AND tool_call_id=$2"#,
+);
+
+// Recovery can put a previously started call back in pending. Only the
+// current response's events can contain its original admission.
+pub const TOOL_ALREADY_STARTED: Sql<'static> = Sql::new(
+    "tool_already_started",
+    r#"SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND seq>COALESCE(
+          (SELECT seq FROM events WHERE run_id=?1 AND json_extract(event,'$.kind')='message_added'
+           AND json_extract(event,'$.data.turn_id')=?2 ORDER BY seq DESC LIMIT 1),0)
+       AND json_extract(event,'$.kind')='tool_started'
+       AND json_extract(event,'$.data.tool_call.tool_call_id')=?3)"#,
+    r#"SELECT EXISTS(SELECT 1 FROM events WHERE run_id=$1 AND seq>COALESCE(
+          (SELECT seq FROM events WHERE run_id=$1 AND index_data::jsonb->>'kind'='message_added'
+           AND index_data::jsonb#>>'{data,turn_id}'=$2 ORDER BY seq DESC LIMIT 1),0)
+       AND index_data::jsonb->>'kind'='tool_started'
+       AND event::json#>>'{data,tool_call,tool_call_id}'=$3)"#,
 );
 
 pub const START_TOOL: Sql<'static> = Sql::new(

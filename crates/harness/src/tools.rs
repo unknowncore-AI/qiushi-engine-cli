@@ -211,6 +211,19 @@ impl Harness {
             self.blocking_run(id, move |harness, id| harness.defer_tool(id, &call, false)).await?;
             return Ok(ToolProgress::Deferred);
         }
+        if call.name == "files" {
+            if let Some(actions) = context.tools.iter().find(|tool| tool.name == call.name)
+                .and_then(|tool| tool.input_schema.pointer("/properties/action/enum"))
+                .and_then(Value::as_array)
+            {
+                if !actions.contains(&call.arguments["action"]) {
+                    let offered = actions.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+                    return Err(HarnessError::InvalidRequest(format!(
+                        "files.action must be one of the actions available in this Run: {offered}"
+                    )));
+                }
+            }
+        }
         let directory=crate::scope_paths::directory(&context.working_directory)?;
         let scoped_call=crate::scope_paths::call(&self.inner.executor,&directory,call)?;
         let call=&scoped_call;
@@ -306,6 +319,23 @@ fn tool_error(call: &ToolCall, message: &str) -> ToolResult {
     let mut result = tool_value(call, json!({"error":message}));
     result.is_error = true;
     result
+}
+
+// A late branch answer has no authority over a plan that already took in
+// the human input. Both messages must still be pending in this Run, in order.
+pub(crate) fn pending_correction(db: &aros_storage::Connection, id: &str) -> Result<bool> {
+    let mut statement = db.prepare(crate::store::queries::PENDING_INPUTS)?;
+    let mut earlier = std::collections::HashSet::new();
+    for row in statement.query_map([id], |row| row.get::<_, String>(0))? {
+        let input: Message = serde_json::from_str(&row?)?;
+        let source = input.provider_extensions.get("aros")
+            .and_then(|value| value["reconsider_for"].as_str());
+        if source.is_some_and(|id| earlier.contains(id)) {
+            return Ok(true);
+        }
+        earlier.insert(input.message_id);
+    }
+    Ok(false)
 }
 
 /// One commit path for builtin, human and research-worker results.

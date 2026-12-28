@@ -461,6 +461,11 @@ def branch(service, session_id, run_id, prompt, *, command_id=None, input_id=Non
         if goal_update:
             messages.append(text_message(identity("branch-goal"), "user",
                 "Current Session working goal for this exchange:\n" + encode(goal_update)))
+        reconsider = (
+            'If this exchange changes the plan and Main should reconsider it now, include '
+            '"reconsider_pending": true in the final JSON. Running programs continue in the '
+            'background. Omit this field for ordinary updates. '
+        ) if source_message_id else ""
         messages.append(text_message(input_id or identity("branch_task"), "user",
             "You are a dialogue branch of the SAME Main. Answer the human's current exchange; retain "
             "the frozen native prefix and actual tool results. The original research path retains "
@@ -469,7 +474,7 @@ def branch(service, session_id, run_id, prompt, *, command_id=None, input_id=Non
             "to the original path. Use tools to answer this exchange without duplicating its work. "
             "Do not commit a Core Step or start a Loop. Use active for consequential decisions. "
             "Return the actual findings, answer, "
-            "unfinished work and artifact references. " + response_contract(source["actor"]) + "\n\n" + prompt))
+            "unfinished work and artifact references. " + reconsider + response_contract(source["actor"]) + "\n\n" + prompt))
         # A branch shares Spirit's scheduling domain but never owns research handoff.
         messages[-1]["provider_extensions"] = {"aros": {"observation": "dialogue_branch"}}
         if owns_pause and source["status"] != "paused":
@@ -545,8 +550,17 @@ def merge_branch(service, branch_id, *, command_id=None):
         mid, created = publish_result(service, publication_run, record, fallback=human_response, kind="branch_result")
         # A terminal Main cannot receive input, but its successor still needs
         # the branch's actual observations, not only the public reply text.
-        service.store.enqueue(branch["session_id"], source["id"], "input",
-            text_message(mid, "user", receipt), f"branch-result:{branch_id}")
+        handoff = text_message(mid, "user", receipt)
+        replies = observations.get("reply_to")
+        method = "Spirit-Response" if source["actor"] == "SessionSpirit" else "Main-Response"
+        if replies and record.get("Method") == method and record.get("reconsider_pending") is True:
+            original = decoded(service.store.one("""SELECT payload FROM research_outbox
+                WHERE session_id=:session AND run_id=:run AND command_id=:command""",
+                {"session": branch["session_id"], "run": source["id"],
+                 "command": f"input:{source['id']}:{replies[-1]}"}), "payload")
+            if original:
+                handoff["provider_extensions"] = {"aros": {"reconsider_for": original["payload"]["message_id"]}}
+        service.store.enqueue(branch["session_id"], source["id"], "input", handoff, f"branch-result:{branch_id}")
         service._deliver_message(mid, source_run_id=run["id"], observations=observations,
                                  exclude_run_ids=(source["id"],), reuse=not created)
         service.db.execute("UPDATE research_branches SET status='merged',receipt_message_id=:message WHERE id=:id", {"message": mid, "id": branch_id})
