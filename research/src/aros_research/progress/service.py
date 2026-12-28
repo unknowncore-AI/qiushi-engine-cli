@@ -177,14 +177,28 @@ def _prepare(service, session_id):
                 ORDER BY j.created_at DESC,j.id DESC LIMIT 1""", {"session": session_id})
             retry = bool(latest and latest["state"] == "failed" and models.changed(
                 service, session_id, models.applied_selection(json.loads(latest["request"]), json.loads(latest["checkpoint"]))))
-        state["pending_since"] = (state["pending_since"] or now()) if complete_step or important or retry else None
+        # A committed Core record can update the overview while a long Spirit
+        # review is in flight. Keep it for the complete Step explanation.
+        previews = [item for item in deferred if item["kind"] == "meta_trace" and not item.get("attempted")]
+        since = state["pending_since"]
+        if previews and not since:
+            event = service.store.one("""SELECT created_at FROM research_events
+                WHERE session_id=:session AND seq=:seq""",
+                {"session": session_id, "seq": min(item["event_seq"] for item in previews)})
+            since = event["created_at"] if event else state["latest_at"]
+        state["pending_since"] = (since or now()) if complete_step or important or retry or previews else None
         service.db.execute("""UPDATE research_progress_state SET scanned_event=:cursor,
             native_cursor=:native,pending_sources=:sources,pending_since=:since,latest_at=:latest
             WHERE session_id=:session""",
             {"cursor": state["scanned_event"], "sources": encode(queued), "since": state["pending_since"],
              "native": state["native_cursor"], "latest": state["latest_at"], "session": session_id})
-        if not ready or not state["pending_since"] or not (complete_step or important or retry) or (
-                not complete_step and not retry and not _due(state, datetime.now(timezone.utc))):
+        due = _due(state, datetime.now(timezone.utc))
+        if previews and due:
+            ready.extend(previews)
+            ready.sort(key=lambda item: item["event_seq"])
+        else:
+            previews = []
+        if not (complete_step or retry or previews or important and due):
             return None
         published = _published(service, state)
         previous = json.loads(published["landscape"]) if published else None
@@ -195,6 +209,7 @@ def _prepare(service, session_id):
             {"session": session_id, "revision": session["goal_revision"]})
         return {"state": state, "session": session, "goal": goal, "previous": previous,
                 "queue": ready, "pending": queued, "deferred": deferred,
+                "previews": {item["id"] for item in previews},
                 "from_event": published["through_event"] if published else 0,
                 "name_session": _name_session(service, session_id, queued)}
 
@@ -206,7 +221,10 @@ def admit(service, session_id):
         return prepared
     config = step_explanations.configuration(service, session_id)
     queued = prepared["queue"]
-    targets = step_explanations.progress_targets(service, session_id, queued)
+    def step_sources(items):
+        return [item for item in items if item["id"] not in prepared["previews"]]
+
+    targets = step_explanations.progress_targets(service, session_id, step_sources(queued))
     native_tools = runs.read_tools(service)
     tools = [*native_tools, RESEARCH_READ]
     model, fallbacks, selection = models.select(service, session_id)
@@ -217,7 +235,7 @@ def admit(service, session_id):
             name_session=prepared["name_session"], step_explanations=targets, output_tokens=output_tokens)
         if count == len(queued):
             break
-        selected_targets = step_explanations.progress_targets(service, session_id, queued[:count])
+        selected_targets = step_explanations.progress_targets(service, session_id, step_sources(queued[:count]))
         languages = {target["step_id"]: target["languages"] for target in targets}
         selected_languages = {target["step_id"]: target["languages"] for target in selected_targets}
         if selected_languages == {target["step_id"]: languages[target["step_id"]]
@@ -245,15 +263,20 @@ def admit(service, session_id):
         selected = {ident: item for item in request["step_explanations"] for ident in item["queue_source_ids"]}
         deferred = {ident for item in targets for ident in item.get("source_ids", [item["source_id"]])
                     if ident in selected and selected[ident]["languages"] != item["languages"]}
-        remaining = [*(item for item in queued[:count] if item["id"] in deferred), *remaining, *prepared["deferred"]]
+        shown = {item["id"] for item in queued[:count]} & prepared["previews"]
+        if shown:
+            request["preview_source_ids"] = sorted(shown)
+        remaining = [*(item for item in queued[:count] if item["id"] in deferred),
+                     *(item for item in remaining if item["id"] not in prepared["previews"]),
+                     *({**item, "attempted": True} if item["id"] in shown else item
+                       for item in prepared["deferred"])]
         remaining.sort(key=lambda item: item["event_seq"])
-        waiting = {item["id"] for item in prepared["deferred"]}
         through = (min(item["event_seq"] for item in remaining) - 1
                    if remaining else state["scanned_event"])
         service.db.execute("""UPDATE research_progress_state SET
             pending_sources=:sources,pending_since=:since WHERE session_id=:session""",
             {"sources": encode(remaining), "since": state["pending_since"]
-             if any(not item.get("attempted") and item["id"] not in waiting for item in remaining) else None,
+             if any(not item.get("attempted") for item in remaining) else None,
              "session": session_id})
         return _start_job(service, session_id, state, request, messages, model, fallbacks, selection,
                           native_tools=native_tools, from_event=prepared["from_event"], through_event=through)
@@ -315,6 +338,8 @@ def _refresh_target(service, session_id, command_id):
 
 def _take_retry_sources(service, session_id, state, request):
     retained = {item["id"] for item in request["fresh"]}
+    # Retrying an overview cannot consume a trace reserved for the complete Step.
+    retained.difference_update(request.get("preview_source_ids", ()))
     remaining = [item for item in json.loads(state["pending_sources"]) if item["id"] not in retained]
     service.db.execute("""UPDATE research_progress_state SET pending_sources=:sources,
         pending_since=:since WHERE session_id=:session""",
