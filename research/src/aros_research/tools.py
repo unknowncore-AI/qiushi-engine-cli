@@ -140,7 +140,7 @@ KNOWLEDGE_TOOL = {
                     "or long_memory_raw, preserve kind and every owner-provided source/version field instead of converting to a Universe ref."},
             "cursor": {"type": "string"},
             "pointer": {"type": "string", "description": "For read of a JSON Universe object: select an exact field using JSON Pointer, e.g. /step/meta_trace. offset and limit then page the selected field's UTF-8 bytes. Omit for the original file."},
-            "original": {"type": "boolean", "description": "For native_observation read: return the saved Image selected by ref.content_index as a native image. Default reads return concise source references. The saved preview is not recomputed from the current workspace file; offset and limit apply only to text reads."},
+            "original": {"type": "boolean", "description": "For native_observation, return the saved image or inline recording at ref.content_index. Text reads support literal query and character offsets."},
             "direction": {"type": "string", "enum": ["out", "in", "both"],
                           "description": "For related: out follows this object's relations; in finds objects derived from or referring to this exact version."},
             "predicate": {"type": "string", "description": "For related: select this relationship type."},
@@ -172,10 +172,9 @@ class ResearchTools:
         self.on_run_observed = on_run_observed
 
     def handlers(self):
-        handlers = {"ttcs": self.ttcs, "extensions": self.extensions}
+        handlers = {"ttcs": self.ttcs, "extensions": self.extensions, "read_source": self.read_source}
         if self.universe_executable:
             handlers["knowledge"] = self.knowledge
-            handlers["read_source"] = self.read_source
         return handlers
 
     def read_source(self, run, call):
@@ -510,8 +509,13 @@ class ResearchTools:
                 "For read, use ref=material_ref for the original or ref=representation_ref for parsed text. "
                 "The material_ref/representation_ref pair belongs to overview and does not select a source for this action.")
         key = f"{spec['run_id']}:{call['tool_call_id']}"
-        universe = UniverseClient(self.data_dir / "universe", executable=self.universe_executable,
-                                  scope=spec["scope"], storage=self.storage)
+        from .source_tools import SESSION_SOURCES
+        universe = None
+        if action != "read" or args["ref"].get("kind") not in SESSION_SOURCES:
+            if not self.universe_executable:
+                raise ValueError("Knowledge is unavailable. Use a retained Session observation or memory ref.")
+            universe = UniverseClient(self.data_dir / "universe", executable=self.universe_executable,
+                                      scope=spec["scope"], storage=self.storage)
         if action == "providers":
             from .knowledge.configuration import search_configuration
             value = {"items": [provider.description() for provider in search_configuration(self.data_dir)]}
@@ -519,10 +523,13 @@ class ResearchTools:
             limit = min(args.get("limit", 8192), 32768)
             if args.get("pointer") is not None and args["ref"].get("kind"):
                 raise ValueError("pointer selects fields of a JSON Universe object; native source readers use their own references")
+            if "query" in args and args["ref"].get("kind") != "native_observation":
+                raise ValueError("A read query requires a native observation ref")
             if args["ref"].get("kind") == "native_observation":
                 from .context.native_source import read_source
                 value = read_source(self.research, args["ref"], caller=spec,
-                                    offset=args.get("offset", 0), limit=limit, original=args.get("original", False))
+                                    offset=args.get("offset", 0), limit=limit, original=args.get("original", False),
+                                    query=args.get("query"))
                 native_content = value.pop("content", [])
             elif args["ref"].get("kind") == "session_spirit_memory":
                 from .spirit.memory import SpiritMemory

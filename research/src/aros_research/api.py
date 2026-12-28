@@ -72,11 +72,13 @@ class ResearchApplication:
     def default_tools(self):
         from .tools import TTCS_TOOL
         from .knowledge.request_tool import KNOWLEDGE_REQUEST_TOOL
-        from .source_tools import READ_SOURCE_TOOL
+        from .source_tools import READ_SOURCE_TOOL, session_reader
         from .extension_actions import EXTENSIONS_TOOL
         tools = self.gateway.capabilities()["tools"] + [TTCS_TOOL, EXTENSIONS_TOOL]
         if self.universe_executable:
             tools.extend([KNOWLEDGE_REQUEST_TOOL, READ_SOURCE_TOOL])
+        else:
+            tools.append(session_reader())
         return tools
 
     def prepare_session_areas(self, service, session_id):

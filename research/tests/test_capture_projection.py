@@ -28,6 +28,45 @@ class CaptureProjectionTests(unittest.TestCase):
         checkpoint = json.loads(service.store.require("research_steps", step)["checkpoint"])
         return service, sid, run, step, checkpoint
 
+    def test_source_search_and_media_refs_use_the_same_saved_observation(self):
+        from aros_research.core.dispatch import observe
+        from aros_research.api import ResearchApplication
+        from aros_research.tools import ResearchTools
+
+        service, _, run, _, _ = self.prepare_step()
+        spec = json.loads(service.store.require("research_runs", run)["spec"])
+        audio = {"type": "audio", "source": {"media_type": "audio/wav", "uri": "data:audio/wav;base64,YQ=="}}
+        message = {"role": "user", "message_id": "sample", "content": [
+            {"type": "text", "text": "α" * 9000 + " Δ signal"}, audio]}
+        snapshot = {"spec": spec, "messages": [message], "status": "running", "revision": 1,
+                    "last_event_seq": 1, "turn_count": 0}
+        observe(service, snapshot)
+        service.gateway = Mock()
+        service.gateway.get.return_value = snapshot
+        saved = service.capture_snapshot(run)
+        ref = {"kind": "native_observation", "run_id": run, "snapshot_id": saved["id"],
+               "revision": 1, "message_id": "sample"}
+        root = service.db.target.local_path.parent
+        service.gateway.capabilities.return_value = {"tools": []}
+        catalog = ResearchApplication(root, service.gateway).default_tools()
+        caller = {"spec": {**spec, "tools": catalog}}
+        self.assertIn("read_source", [tool["name"] for tool in catalog])
+        reader = ResearchTools(root, service.gateway, service).handlers()["read_source"]
+
+        def read(**args):
+            result = reader(caller, {"tool_call_id": "read", "name": "read_source", "arguments": args})
+            self.assertFalse(result["is_error"])
+            return json.loads(result["content"][0]["text"]), result["content"][1:]
+
+        match, _ = read(ref=ref, query="Δ signal", limit=32)
+        page, _ = read(ref=ref, limit=16384)
+        self.assertEqual(match["match_offset"], page["text"].index("Δ signal"))
+        self.assertIn("Δ signal", match["text"])
+        self.assertNotIn("base64", page["text"])
+        selected = json.loads(page["text"])["content"][1]["native_ref"]
+        self.assertEqual(selected, {**ref, "content_index": 1})
+        self.assertEqual(read(ref=selected, original=True)[1], [audio])
+
     def test_stale_snapshot_cannot_be_restored_by_replaying_a_pending_fork(self):
         service, sid, run, step, checkpoint = self.prepare_step()
         service.gateway = Mock()

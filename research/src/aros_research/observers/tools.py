@@ -20,10 +20,10 @@ RESEARCH_READ = {
         "step: the complete record of one Step by ordinal — Deep-Reasoning, Research-Relay (or historical Cell-Relay), declared outputs, "
         "the Spirit guidance that followed it and its saved explanation. "
         "source: read an exact native observation reference or the organizer's source_index alias in character pages; "
-        "content_index optionally selects one retained media/content block. Continue at next_offset. "
+        "content_index selects one block. Continue at next_offset. "
         "messages: the research conversation with human reply owners, waits and errors; "
         "before/after are message seq cursors. "
-        "Files are read with read/list/search/image using the paths given here."),
+        "Use workspace tools for files."),
     "input_schema": {"type": "object", "properties": {
         "action": {"type": "string", "enum": ["session", "lineage", "step", "source", "messages"]},
         "step": {"type": "integer", "minimum": 0},
@@ -39,6 +39,7 @@ RESEARCH_READ = {
                 "source_index": {"type": "integer", "minimum": 1},
                 "content_index": {"type": "integer", "minimum": 0}},
              "required": ["kind", "source_index"], "additionalProperties": False}]},
+        "query": {"type": "string", "minLength": 1, "description": "For source, find literal text at or after offset. Continue at match_offset + 1 for the next occurrence."},
         "offset": {"type": "integer", "minimum": 0},
         "from_step": {"type": "integer", "minimum": 0},
         "to_step": {"type": "integer", "minimum": 0},
@@ -211,7 +212,7 @@ def research_read(service):
             value = step_record(service, session_id, ordinal, working_directory=directory)
         elif action == "source":
             from aros_research.context.native_source import read_source
-            value = read_source(service, arguments["ref"], caller=run["spec"],
+            value = read_source(service, arguments["ref"], caller=run["spec"], query=arguments.get("query"),
                                 offset=arguments.get("offset", 0),
                                 limit=min(arguments.get("limit", SOURCE_PAGE), MAX_SOURCE_PAGE))
         else:

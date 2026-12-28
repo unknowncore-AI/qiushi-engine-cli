@@ -9,7 +9,7 @@ READ_SOURCE_TOOL = {
         "Read a retained source directly, without starting a Knowledge inquiry. Copy its ref, "
         "then follow next_offset for more. Exact material refs select the original saved version; "
         "pointer selects a JSON field. Native observations and memory refs preserve their saved "
-        "revision; original=true reads the selected original image block. Knowledge result refs "
+        "revision; original=true reads the selected media block. Knowledge result refs "
         "select one task, source_run_id and section; map and task refs read their saved directory "
         "or current task status. Ordinary workspace paths use read or files."
     ),
@@ -28,12 +28,27 @@ READ_SOURCE_TOOL = {
                 "characters for native/Spirit records, items for result directories."
             )},
             "pointer": {"type": "string", "description": "JSON Pointer within an exact Universe source."},
-            "original": {"type": "boolean", "description": "Return the saved native image selected by ref.content_index."},
+            "query": {"type": "string", "minLength": 1, "description": "Find literal text within a native_observation, starting at offset."},
+            "original": {"type": "boolean", "description": "Read the saved image or inline recording at ref.content_index."},
         },
         "required": ["ref"],
         "additionalProperties": False,
     },
 }
+
+
+SESSION_SOURCES = ("native_observation", "session_spirit_memory", "long_memory_raw")
+
+
+def session_reader():
+    """A Session can resolve its own observations and memory without Universe."""
+    tool = deepcopy(READ_SOURCE_TOOL)
+    tool["description"] = "Read a saved Session observation or memory by exact ref. Continue at next_offset."
+    fields = tool["input_schema"]["properties"]
+    del fields["pointer"]
+    fields["ref"]["description"] = "Copy the supplied ref for " + ", ".join(SESSION_SOURCES) + "."
+    fields["limit"]["description"] = "Characters for observations and Spirit memory, bytes for raw memory."
+    return tool
 
 
 def available(tools):
@@ -131,8 +146,8 @@ def handle(research_tools, run, call):
     from .tool_scope import check
 
     check(run["spec"], "read_source", call["arguments"])
-    if set(call["arguments"]) - {"ref", "offset", "limit", "pointer", "original"}:
-        raise ValueError("read_source accepts ref, offset, limit, pointer and original")
+    if call["arguments"].keys() - READ_SOURCE_TOOL["input_schema"]["properties"].keys():
+        raise ValueError("read_source accepts ref, offset, limit, query, pointer and original")
     request = knowledge_arguments(call["arguments"])
     result = research_tools._knowledge(run, {**call, "arguments": request})
     if request["action"] == "map":

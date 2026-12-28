@@ -142,41 +142,56 @@ def _organizer_source(service, ref, caller):
     return spec, messages[index - 1], snapshot["revision"]
 
 
-def _image(ref, spec, message):
+def _media(ref, spec, message):
     index = ref.get("content_index")
     if type(index) is not int or not 0 <= index < len(message.get("content", [])):
-        raise ValueError("Select one saved image with content_index")
+        raise ValueError("Select a saved media block with content_index")
     block = message["content"][index]
     if block.get("type") != "image":
-        raise ValueError("The selected content block is not an Image")
+        source = block.get("source") or {}
+        mime = source.get("media_type") or ""
+        uri = source.get("uri") or ""
+        if not (block.get("type") in ("audio", "file") and mime.startswith(("audio/", "video/"))
+                and uri.startswith(f"data:{mime};base64,")):
+            raise ValueError("Select an image or an inline audio or video recording")
     return {"ref": deepcopy(ref), "working_directory": spec.get("working_directory", "."),
             "content": [deepcopy(block)]}
 
 
-def _page(ref, spec, message, offset, limit):
+def _page(ref, spec, message, offset, limit, query):
     text = encode(message)
-    end = min(len(text), offset + limit)
-    return {"ref": deepcopy(ref), "media_type": "application/json",
-            "working_directory": spec.get("working_directory", "."),
-            "text": text[offset:end], "offset": offset, "offset_unit": "characters",
-            "next_offset": end if end < len(text) else None, "total_characters": len(text)}
+    page = {"ref": deepcopy(ref), "media_type": "application/json", "offset_unit": "characters",
+            "working_directory": spec.get("working_directory", "."), "total_characters": len(text)}
+    if query is not None:
+        match = text.find(query, offset)
+        if match < 0:
+            return {**page, "match_offset": None, "offset": offset, "next_offset": None, "text": ""}
+        page["match_offset"] = match
+        margin = max(0, limit - len(query)) // 2
+        offset = max(offset, match - margin)
+    end = offset + limit
+    return {**page, "text": text[offset:end], "offset": offset, "next_offset": end if end < len(text) else None}
 
 
-def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, include_runtime=True):
+def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, include_runtime=True, query=None):
     """Read one projected original, using the same character pages as Spirit sources.
 
     The adapter supplies the native caller spec. A Session's registered old Run
     retains access after a project move. Forks can read ancestor evidence within
     their saved Step boundary, not later work or unmerged branches. No gateway
     refresh, snapshot creation, or latest-version alias. original=True returns
-    one explicitly selected saved Image block, not the current workspace file.
+    one explicitly selected saved media block.
     """
+    if not isinstance(ref, dict):
+        raise ValueError("Supply the complete observation reference")
+    if query is not None and (not isinstance(query, str) or not query or original):
+        raise ValueError("Use a nonempty literal query on a text page")
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 1048576:
         raise ValueError("Use a nonnegative character offset and a read size from 1 to 1048576")
     if ref.get("kind") == KIND and "source_index" in ref:
         spec, saved, revision = _organizer_source(service, ref, caller)
         if original:
-            return _image(ref, spec, saved)
+            return _media(ref, spec, saved)
         from aros_research.spirit.observations import model_messages
         message = model_messages({"run_id": spec["run_id"], "revision": revision,
                                   "messages": [saved]}, read_refs=[ref], include_runtime=include_runtime)[0]
@@ -185,7 +200,7 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
             if type(index) is not int or not 0 <= index < len(saved.get("content", [])):
                 raise KeyError(index)
             message["content"] = [message["content"][index]]
-        return _page(ref, spec, message, offset, limit)
+        return _page(ref, spec, message, offset, limit, query)
     directory = "continuation_job_id" in ref and "message_id" not in ref
     if (ref.get("kind") != KIND or set(ref) - {"kind", *FIELDS}
             or not isinstance(ref.get("run_id"), str) or not ref["run_id"]
@@ -261,21 +276,21 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
         entries = [{"message_id": item["message_id"], "role": item["role"],
                     **({"tools": [call["name"] for call in item["tool_calls"]]} if item.get("tool_calls") else {})}
                    for item in snapshot["messages"]]
-        return _page(ref, spec, {"messages": entries}, offset, limit)
+        return _page(ref, spec, {"messages": entries}, offset, limit, query)
     messages = [message for message in snapshot.get("messages", []) if message["message_id"] == ref["message_id"]]
     if len(messages) != 1:
         raise missing
     resolved = reference({**ref, **origin})
     if original:
-        return _image(resolved, spec, messages[0])
+        return _media(resolved, spec, messages[0])
     message = project({"run_id": ref["run_id"], "revision": ref["revision"], "messages": messages},
                       include_runtime=include_runtime)["messages"][0]
     for block in message.get("content", []):
         if block.get("type") == "source_reference":
-            block["native_ref"].update(origin)
+            block["native_ref"].update(kind=KIND, **origin)
     if "content_index" in ref:
         index = ref["content_index"]
         if type(index) is not int or not 0 <= index < len(message.get("content", [])):
             raise KeyError(index)
         message["content"] = [message["content"][index]]
-    return _page(resolved, spec, message, offset, limit)
+    return _page(resolved, spec, message, offset, limit, query)
