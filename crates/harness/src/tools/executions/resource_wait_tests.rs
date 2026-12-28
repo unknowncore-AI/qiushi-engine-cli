@@ -1075,3 +1075,123 @@ async fn queued_scoped_shell_leaves_unrelated_input_readable_in_the_same_turn() 
     fixture.wait_status(&id, ExecutionStatus::Completed).await;
     assert_eq!(fs::read(fixture.file("out/summary")).unwrap(), b"original table");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_shell_owner_loss_preserves_outcome_and_resumes() {
+    for mode in ["recover", "direct", "old-ledger", "paused"] {
+        check_lost_owner(mode).await;
+    }
+}
+
+async fn check_lost_owner(mode: &str) {
+    use aros_storage::params;
+    let mut model = Model::serve(2, |turn, request| {
+        if turn == 0 {
+            let values = model_values(request, "tool");
+            assert!(values.iter().any(|v| v["status"] == "unknown" && v["execution_id"] == "exec-loss"));
+            json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+                {"id":"independent", "type":"function", "function":{"name":"shell","arguments":
+                    json!({"command":["/bin/sh","-c","echo new > independent"]}).to_string()}}
+            ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
+        } else {
+            json!({"choices":[{"message":{"role":"assistant","content":"Done"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
+        }
+    }).await;
+    let root = tempfile::tempdir().unwrap();
+    let executor = Arc::new(LocalExecutor::open_with_options(
+        root.path().join("workspace"), root.path().join("state"), ExecutorOptions::default(),
+    ).unwrap());
+    let open = || Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap();
+    let harness = open();
+    let id = "local-work";
+    let execution = "exec-loss";
+    let run = harness.submit_run(RunSpec {
+        run_id: id.into(),
+        scope: Scope { user_id: "owner".into(), workspace_id: "research".into(), ..Default::default() },
+        messages: vec![Message::text("goal", MessageRole::User, "Continue independent research")],
+        tools: crate::builtin_tools(),
+        model: ModelConfig { base_url: model.url.clone(), model: "local-fixture".into(),
+            request_timeout_ms: Some(3000), ..Default::default() },
+        budget: RunBudget { max_turns: Some(3), ..Default::default() },
+        workspace_root: executor.workspace().root().to_string_lossy().into_owned(),
+        ..Default::default()
+    }).unwrap();
+    assert!(!harness.should_stop(id).unwrap());
+    let snapshot = harness.get_run(&run.spec.run_id).unwrap();
+    let (turn, attempt) = harness.begin_attempt(id, snapshot.revision, None, &json!({}), &snapshot.spec.model).unwrap().unwrap();
+    let request = ExecutionRequest {
+        execution_id: execution.into(), run_id: Some(id.into()), tool_call_id: Some("loss".into()),
+        command: vec!["/bin/sh".into(), "-c".into(), "echo once >> launches; echo partial; exec sleep 4".into()],
+        ..Default::default()
+    };
+    let call = ToolCall {
+        tool_call_id: "loss".into(), name: "shell".into(), arguments: json!({"command":request.command}),
+        ..Default::default()
+    };
+    harness.commit_reply(id, &turn, &attempt, &crate::model::ModelReply {
+        raw: json!({"tool_calls":"accepted"}),
+        message: Message { message_id: "requested".into(), role: MessageRole::Assistant, tool_calls: vec![call.clone(), ToolCall {
+            tool_call_id: "must-reconsider".into(), name: "shell".into(), arguments: json!({"command":["/bin/sh","-c","echo unsafe > dependent"]}), ..Default::default()
+        }], ..Default::default() },
+        usage: Usage::default(), finish_reason: "tool_calls".into(),
+    }).unwrap();
+    harness.inner.store.mutate_state(id, |tx, _| {
+        assert_eq!(tx.execute(crate::store::queries::START_TOOL, params![call.tool_call_id, execution])?, 1);
+        Ok(())
+    }).unwrap();
+    if matches!(mode, "old-ledger" | "paused") {
+        harness.inner.store.mutate_state(id, |tx, state| {
+            tx.execute(crate::store::queries::UPDATE_TOOL_STATUS, params![call.tool_call_id, "uncertain"])?;
+            state.status = if mode == "paused" { RunStatus::Paused } else { RunStatus::Waiting };
+            state.waiting_reason = Some(if mode == "paused" { "human_pause" } else { "uncertain_tool" }.into());
+            Ok(())
+        }).unwrap();
+    }
+    executor.start_background(request).unwrap();
+    let directory = root.path().join("state/executions").join(execution);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fs::read_to_string(directory.join("stdout")).unwrap_or_default() != "partial\n" {
+        assert!(Instant::now() < deadline, "{:?}", fs::read_dir(&directory).unwrap().collect::<Vec<_>>());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let receipt = executor.receipt_snapshot(execution).unwrap().unwrap();
+    assert_eq!(receipt.status, ExecutionStatus::Running);
+    assert!(receipt.pid.is_some());
+    let supervisor: serde_json::Value = serde_json::from_slice(&fs::read(directory.join("supervisor-ready.json")).unwrap()).unwrap();
+    let pid = supervisor["pid"].as_u64().unwrap() as i32;
+    assert!(pid > 1 && supervisor["execution_id"] == execution);
+    drop(harness);
+    // The PID belongs to the short-lived supervisor launched by this test.
+    assert!(std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status().unwrap().success());
+    let observed = executor.wait(execution, Duration::from_secs(2)).unwrap();
+    assert_eq!(observed.status, ExecutionStatus::Unknown);
+    let harness = open();
+    let recovery = if mode == "recover" { harness.collect_recovered_executions(id).await } else { Ok(()) };
+    timeout(WAIT, harness.drive(id)).await.unwrap().unwrap();
+    drop(harness);
+    let harness = open();
+    let current = harness.get_run(id).unwrap();
+    assert_eq!(fs::read_to_string(executor.workspace().root().join("launches")).unwrap(), "once\n");
+    assert!(!executor.workspace().root().join("dependent").exists());
+    if mode == "paused" {
+        assert_eq!(current.status, RunStatus::Paused);
+        assert_eq!(current.waiting_reason.as_deref(), Some("human_pause"));
+    } else {
+        assert_eq!(current.status, RunStatus::Completed, "{:?}", current.error);
+        assert_eq!(model.finish().await.len(), 2);
+        assert_eq!(fs::read_to_string(executor.workspace().root().join("independent")).unwrap(), "new\n");
+        let blocked = current.messages.iter().find(|m| m.tool_call_id.as_deref() == Some("must-reconsider")).unwrap();
+        let ContentBlock::Text { text } = &blocked.content[0] else { panic!("missing deferred operation") };
+        assert!(text.contains("dependency_not_ready"), "{text}");
+    }
+    let results: Vec<_> = current.messages.iter().filter(|m| m.tool_call_id.as_deref() == Some("loss")).collect();
+    assert_eq!(results.len(), 1);
+    let ContentBlock::Text { text } = &results[0].content[0] else { panic!("missing shell output") };
+    let result: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(result["status"], "unknown");
+    assert_eq!(result["execution_id"], execution);
+    assert!(result["exit_code"].is_null());
+    assert_eq!(result["stdout"], "partial\n");
+    recovery.unwrap();
+}

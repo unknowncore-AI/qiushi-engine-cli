@@ -361,6 +361,7 @@ fn status_label(session: &Value) -> &str {
         }
         if status == "waiting" {
             match (reason, field(&main["error"], "code")) {
+                ("uncertain_tool", _) => return "Tool outcome unknown. Review the Run before retrying",
                 ("budget_group", "budget_headroom_reserved") => {
                     return "Waiting for reserved tokens to be released"
                 }

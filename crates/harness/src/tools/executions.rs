@@ -11,6 +11,17 @@ use std::{
 };
 
 impl Harness {
+    // A started local process has no other backend to ask once its supervisor
+    // is gone. Report the missing outcome, without replaying the accepted call.
+    pub(crate) fn lost_local_shell(id: &str, call: &ToolCall, receipt: &ExecutionReceipt) -> bool {
+        receipt.status == ExecutionStatus::Unknown
+            && call.name == "shell"
+            && receipt.backend_id.as_deref() == Some("local")
+            && receipt.pid.is_some()
+            && receipt.run_id.as_deref() == Some(id)
+            && receipt.tool_call_id.as_ref() == Some(&call.tool_call_id)
+    }
+
     pub(super) async fn shell_tool(&self, id: &str, call: &ToolCall) -> Result<ToolProgress> {
         let command = crate::job_tools::command_arguments(
             call.arguments
@@ -158,6 +169,9 @@ impl Harness {
                 break;
             }
             if receipt.status == ExecutionStatus::Unknown && !remote {
+                if Self::lost_local_shell(id, call, &receipt) {
+                    break;
+                }
                 let uncertain = call.clone();
                 self.blocking_run(id, move |harness, id| {
                     harness.mark_tool_uncertain(id, &uncertain)
@@ -212,7 +226,7 @@ impl Harness {
     }
 
     fn shell_background_result(&self, id: &str, call: &ToolCall, receipt: &ExecutionReceipt) -> Result<Option<ToolResult>> {
-        if call.name != "shell" || matches!(self.control_state(id)?.0,
+        if call.name != "shell" || Self::lost_local_shell(id, call, receipt) || matches!(self.control_state(id)?.0,
             RunStatus::Paused | RunStatus::Cancelling | RunStatus::Cancelled) {
             return Ok(None);
         }
@@ -280,6 +294,9 @@ impl Harness {
             "error":receipt.error,"environment":receipt.environment.as_ref().map(crate::environment_tools::binding_view),
             "resources":receipt.resources.as_ref().map(crate::job_tools::model_resources)
         });
+        if receipt.status == ExecutionStatus::Unknown {
+            value["message"] = json!("The local supervisor was lost. Output may be partial and the process may have had effects. Check before repeating dependent work. Independent work can continue.");
+        }
         let output_failed = !output_errors.is_empty();
         if output_failed {
             value["output_errors"] = json!(output_errors);
@@ -415,7 +432,8 @@ impl Harness {
                         continue;
                     }
                 }
-                if receipt.status == ExecutionStatus::Unknown {
+                let report_loss = needs_result && Self::lost_local_shell(&id, &call, &receipt);
+                if receipt.status == ExecutionStatus::Unknown && !report_loss {
                     let check_id = execution_id.clone();
                     let known_remote = unknown_refresh.contains_key(&execution_id);
                     let can_observe = self
@@ -456,7 +474,7 @@ impl Harness {
                     }
                     continue;
                 }
-                if !receipt.status.is_terminal() {
+                if !receipt.status.is_terminal() && !report_loss {
                     waiting.push((id, call, execution_id, needs_result));
                     continue;
                 }

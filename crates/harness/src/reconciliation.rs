@@ -32,18 +32,29 @@ impl Harness {
         let calls = {
             let connection = self.inner.store.reader()?;
             let mut query = connection.prepare(Sql::new("unsettled execution tools",
-                "SELECT t.run_id,t.tool_call_id,t.execution_id FROM tool_calls t JOIN runs r ON r.run_id=t.run_id
+                "SELECT t.run_id,t.tool_call_id,t.execution_id,t.call FROM tool_calls t JOIN runs r ON r.run_id=t.run_id
                  WHERE t.rowid IN (SELECT rowid FROM tool_calls WHERE status='uncertain')
                    AND t.execution_id IS NOT NULL AND json_extract(r.snapshot,'$.status') NOT IN ('completed','cancelled','failed')",
-                "SELECT t.run_id,t.tool_call_id,t.execution_id FROM tool_calls t JOIN runs r ON r.run_id=t.run_id WHERE t.status='uncertain' AND t.execution_id IS NOT NULL AND r.snapshot::jsonb->>'status' NOT IN ('completed','cancelled','failed')"))?;
-            query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
+                "SELECT t.run_id,t.tool_call_id,t.execution_id,t.call FROM tool_calls t JOIN runs r ON r.run_id=t.run_id WHERE t.status='uncertain' AND t.execution_id IS NOT NULL AND r.snapshot::jsonb->>'status' NOT IN ('completed','cancelled','failed')"))?;
+            query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)))?
                 .collect::<std::result::Result<Vec<_>, _>>()?
         };
-        for (id, call_id, execution_id) in calls {
+        for (id, call_id, execution_id, raw) in calls {
             let Ok(Some(receipt)) = self.inner.executor.receipt_snapshot(&execution_id) else { continue };
             if receipt.status == ExecutionStatus::Unknown {
                 let Ok(backend) = self.inner.executor.execution_backend(&execution_id) else { continue };
                 if matches!(backend, aros_execution::BackendConfig::Local { .. }) {
+                    let call: ToolCall = serde_json::from_str(&raw)?;
+                    if !Self::lost_local_shell(&id, &call, &receipt) {
+                        continue;
+                    }
+                    // An earlier Host may already have persisted the wait.
+                    let Ok(result) = self.execution_result(&call, receipt) else { continue };
+                    self.inner.store.append_messages(&id, |transaction, snapshot| {
+                        crate::tools::commit_result(transaction, snapshot, &call, &result)?;
+                        settle_result_wait(transaction, snapshot, None, &call_id)?;
+                        crate::domain_control::enforce(transaction, snapshot)
+                    })?;
                     continue;
                 }
             }

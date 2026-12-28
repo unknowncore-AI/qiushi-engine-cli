@@ -45,6 +45,7 @@ pub(super) fn outcome(session: &Value) -> Option<&'static str> {
         _ => match field(main, "waiting_reason") {
             "human" => Some("needs_input"),
             "human_pause" => Some("paused"),
+            "uncertain_tool" if main["status"] == "waiting" => Some("needs_attention"),
             "configuration"
             | "model_error"
             | "model_limit"
@@ -397,6 +398,8 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         }
     } else if let Some(error) = closing_conflict(session) {
         data["error"] = error.clone();
+    } else if result == "needs_attention" && main["waiting_reason"] == "uncertain_tool" {
+        data["run_id"] = main["id"].clone();
     } else if result == "needs_attention" && configuration_wait(session) {
         let error = &main["error"];
         data["run_id"] = main["id"].clone();
@@ -750,6 +753,30 @@ mod tests {
         assert!(group["error"].get("budget_scope").is_none());
         session["main_run"]["id"] = json!("child");
         assert!(summary(&api, &session).unwrap().get("error").is_none());
+    }
+
+    #[test]
+    fn an_unknown_tool_outcome_needs_review_while_ordinary_waits_keep_following() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://127.0.0.1/".parse().unwrap(),
+        );
+        let mut session = json!({"status":"waiting_for_condition","main_run":{
+            "id":"current","status":"waiting","waiting_reason":"uncertain_tool"
+        }});
+        assert_eq!(outcome(&session), Some("needs_attention"));
+        let value = summary(&api, &session).unwrap();
+        assert_eq!(value["run_id"], "current");
+        assert_eq!(value["waiting_reason"], "uncertain_tool");
+        assert!(display::status(&session).contains("Tool outcome unknown"));
+        session["control"] = json!({"status":"pending"});
+        assert_eq!(outcome(&session), None);
+        session["control"] = Value::Null;
+        session["main_run"]["status"] = json!("running");
+        assert_eq!(outcome(&session), None);
+        session["main_run"]["status"] = json!("waiting");
+        session["main_run"]["waiting_reason"] = json!("external_tools");
+        assert_eq!(outcome(&session), None);
     }
 
     #[test]

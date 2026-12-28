@@ -402,23 +402,27 @@ fn unfinished_shell_dependency(
     let rows = {
         let connection = harness.inner.store.reader()?;
         let mut statement = connection.prepare(aros_storage::Sql::new(
-            "earlier background shell owners",
-            "SELECT c.call,c.execution_id FROM tool_calls c JOIN job_watches w ON w.execution_id=c.execution_id AND w.run_id=c.run_id AND w.tool_call_id=c.tool_call_id WHERE c.run_id=?1 AND c.turn_id=?2 AND c.position<?3 AND c.status='completed' ORDER BY c.position",
-            "SELECT c.call,c.execution_id FROM tool_calls c JOIN job_watches w ON w.execution_id=c.execution_id AND w.run_id=c.run_id AND w.tool_call_id=c.tool_call_id WHERE c.run_id=$1 AND c.turn_id=$2 AND c.position<$3 AND c.status='completed' ORDER BY c.position",
+            "earlier unresolved shell owners",
+            "SELECT c.call,c.execution_id,w.execution_id IS NOT NULL FROM tool_calls c LEFT JOIN job_watches w ON w.execution_id=c.execution_id AND w.run_id=c.run_id AND w.tool_call_id=c.tool_call_id WHERE c.run_id=?1 AND c.turn_id=?2 AND c.position<?3 AND c.status='completed' AND c.execution_id IS NOT NULL AND (w.execution_id IS NOT NULL OR json_extract(c.result,'$.is_error')=1) ORDER BY c.position",
+            "SELECT c.call,c.execution_id,w.execution_id IS NOT NULL FROM tool_calls c LEFT JOIN job_watches w ON w.execution_id=c.execution_id AND w.run_id=c.run_id AND w.tool_call_id=c.tool_call_id WHERE c.run_id=$1 AND c.turn_id=$2 AND c.position<$3 AND c.status='completed' AND c.execution_id IS NOT NULL AND (w.execution_id IS NOT NULL OR (c.index_data::jsonb->>'is_error')='true') ORDER BY c.position",
         ))?;
         let rows = statement.query_map(params![id, turn, position], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?))
         })?.collect::<std::result::Result<Vec<_>, _>>()?;
         rows
     };
-    for (raw, execution_id) in rows {
+    for (raw, execution_id, watched) in rows {
         let call: ToolCall = serde_json::from_str(&raw)?;
         if call.name != "shell" {
             continue;
         }
-        if !harness.inner.executor.receipt_snapshot(&execution_id)?
-            .is_some_and(|receipt| receipt.status.is_terminal())
-        {
+        let receipt = harness.inner.executor.receipt_snapshot(&execution_id)?;
+        let unresolved = if watched {
+            !receipt.is_some_and(|r| r.status.is_terminal())
+        } else {
+            receipt.is_some_and(|r| Harness::lost_local_shell(id, &call, &r))
+        };
+        if unresolved {
             return Ok(Some(execution_id));
         }
     }
@@ -464,7 +468,7 @@ fn admit(harness: &Harness, id: &str, call: &ToolCall, turn: &str, position: i64
             if !with_context { return Ok(Admission::NeedsContext); }
             let mut result = super::tool_value(call, json!({
                 "error":{"code":"dependency_not_ready",
-                    "message":"Not executed: an earlier shell in this batch is still pending. Wait for its final job result before submitting dependent file operations again."},
+                    "message":"Not executed: an earlier shell in this batch has no confirmed outcome. Check its status and outputs before continuing dependent work."},
                 "execution_id":execution_id,"executed":false
             }));
             result.is_error = true;

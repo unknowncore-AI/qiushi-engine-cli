@@ -865,6 +865,7 @@ pub(crate) fn supervise(
     // leader or Windows handles). Lingering descendants end with the command.
     process.terminate(true)?;
     let status = process.wait()?;
+    receipt.exit_code = status.code();
     resource_launch.finish()?;
     let input_error = input.and_then(|writer| writer.finish().err()).filter(|error| {
         // A command may intentionally stop reading before consuming its whole
@@ -884,7 +885,6 @@ pub(crate) fn supervise(
         receipt.stdout = Some(stdout.finish(&request.execution_id, OutputStream::Stdout)?);
         receipt.stderr = Some(stderr.finish(&request.execution_id, OutputStream::Stderr)?);
     }
-    receipt.exit_code = status.code();
     receipt.status = stopping
         .map(|(cause, _)| cause)
         .unwrap_or(if status.success() {
