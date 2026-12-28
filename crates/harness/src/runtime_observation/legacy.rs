@@ -138,8 +138,8 @@ impl Harness {
             return Ok(false);
         }
         let saved: Option<(String, String, u32, Option<String>)> = self.inner.store.reader()?.query_row(Sql::new("last completed prepared input",
-            "SELECT a.attempt_id,a.request,t.ordinal,a.response FROM turns t JOIN model_attempts a ON a.turn_id=t.turn_id JOIN attempt_models m ON m.attempt_id=a.attempt_id WHERE t.run_id=?1 AND a.status='completed' AND a.request IS NOT NULL AND json_extract(m.config,'$.provider')='anthropic' ORDER BY t.ordinal DESC,a.rowid DESC LIMIT 1",
-            "SELECT a.attempt_id,a.request,t.ordinal,a.response FROM turns t JOIN model_attempts a ON a.turn_id=t.turn_id JOIN attempt_models m ON m.attempt_id=a.attempt_id WHERE t.run_id=$1 AND a.status='completed' AND a.request IS NOT NULL AND m.config::jsonb->>'provider'='anthropic' ORDER BY t.ordinal DESC,a.row_order DESC LIMIT 1"),
+            "SELECT a.attempt_id,COALESCE(a.request,(SELECT origin.request FROM model_attempts origin WHERE origin.attempt_id=a.request_source AND origin.turn_id=a.turn_id)),t.ordinal,a.response FROM turns t JOIN model_attempts a ON a.turn_id=t.turn_id JOIN attempt_models m ON m.attempt_id=a.attempt_id WHERE t.run_id=?1 AND a.status='completed' AND (a.request IS NOT NULL OR a.request_source IS NOT NULL) AND json_extract(m.config,'$.provider')='anthropic' ORDER BY t.ordinal DESC,a.rowid DESC LIMIT 1",
+            "SELECT a.attempt_id,COALESCE(a.request,(SELECT origin.request FROM model_attempts origin WHERE origin.attempt_id=a.request_source AND origin.turn_id=a.turn_id)),t.ordinal,a.response FROM turns t JOIN model_attempts a ON a.turn_id=t.turn_id JOIN attempt_models m ON m.attempt_id=a.attempt_id WHERE t.run_id=$1 AND a.status='completed' AND (a.request IS NOT NULL OR a.request_source IS NOT NULL) AND m.config::jsonb->>'provider'='anthropic' ORDER BY t.ordinal DESC,a.row_order DESC LIMIT 1"),
             [&snapshot.spec.run_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
         let Some((source_attempt, saved, ordinal, response_id)) = saved else {
             return Ok(false);

@@ -199,7 +199,7 @@ fn reported_cache_is_independent_of_prices_and_keeps_missing_distinct_from_zero(
 #[test]
 fn frozen_prices_project_once_and_do_not_mix_currencies() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(aros_storage::Sql::new("SQLite unit fixture","CREATE TABLE runs(run_id TEXT PRIMARY KEY);CREATE TABLE turns(turn_id TEXT,run_id TEXT);CREATE TABLE model_operations(operation_key TEXT PRIMARY KEY,budget_group_id TEXT);CREATE TABLE model_attempts(attempt_id TEXT PRIMARY KEY,turn_id TEXT,operation_key TEXT,status TEXT,response TEXT,started_at TEXT DEFAULT '2026-11-04T12:00:00Z',request TEXT DEFAULT '{}' );CREATE TABLE attempt_models(attempt_id TEXT,config TEXT);CREATE TABLE attempt_usage(attempt_id TEXT,input_tokens INTEGER,output_tokens INTEGER,usage_source TEXT);CREATE TABLE run_budget_groups(run_id TEXT,group_id TEXT);CREATE TABLE retired_run_usage(run_id TEXT PRIMARY KEY,group_id TEXT,usage TEXT,costs TEXT);INSERT INTO runs VALUES('r');INSERT INTO turns VALUES('t','r');INSERT INTO run_budget_groups VALUES('r','g');", "")).unwrap();
+    db.execute_batch(aros_storage::Sql::new("SQLite unit fixture","CREATE TABLE runs(run_id TEXT PRIMARY KEY);CREATE TABLE turns(turn_id TEXT,run_id TEXT);CREATE TABLE model_operations(operation_key TEXT PRIMARY KEY,budget_group_id TEXT);CREATE TABLE model_attempts(attempt_id TEXT PRIMARY KEY,turn_id TEXT,operation_key TEXT,status TEXT,response TEXT,started_at TEXT DEFAULT '2026-11-04T12:00:00Z',request TEXT DEFAULT '{}',request_source TEXT);CREATE TABLE attempt_models(attempt_id TEXT,config TEXT);CREATE TABLE attempt_usage(attempt_id TEXT,input_tokens INTEGER,output_tokens INTEGER,usage_source TEXT);CREATE TABLE run_budget_groups(run_id TEXT,group_id TEXT);CREATE TABLE retired_run_usage(run_id TEXT PRIMARY KEY,group_id TEXT,usage TEXT,costs TEXT);INSERT INTO runs VALUES('r');INSERT INTO turns VALUES('t','r');INSERT INTO run_budget_groups VALUES('r','g');", "")).unwrap();
     crate::import::initialize(&db).unwrap();
     let raw = json!({"usage":{"prompt_tokens":1000,"completion_tokens":100}});
     for (id, currency, status) in [
@@ -314,7 +314,7 @@ fn terminal_stream_metadata_preserves_cache_meters_after_content_failure() {
 fn aliyun_cache_tariff_uses_request_structure_without_reading_message_text() {
     let db = Connection::open_in_memory().unwrap();
     let sql = |text| aros_storage::Sql::new("cache tariff fixture", text, "");
-    db.execute_batch(sql("CREATE TABLE runs(run_id TEXT PRIMARY KEY);CREATE TABLE turns(turn_id TEXT,run_id TEXT);CREATE TABLE model_attempts(attempt_id TEXT PRIMARY KEY,turn_id TEXT,status TEXT,response TEXT,started_at TEXT,request TEXT);CREATE TABLE attempt_models(attempt_id TEXT,config TEXT);CREATE TABLE attempt_usage(attempt_id TEXT,input_tokens INTEGER,output_tokens INTEGER,usage_source TEXT);INSERT INTO runs VALUES('r');INSERT INTO turns VALUES('t','r');")).unwrap();
+    db.execute_batch(sql("CREATE TABLE runs(run_id TEXT PRIMARY KEY);CREATE TABLE turns(turn_id TEXT,run_id TEXT);CREATE TABLE model_attempts(attempt_id TEXT PRIMARY KEY,turn_id TEXT,status TEXT,response TEXT,started_at TEXT,request TEXT,request_source TEXT);CREATE TABLE attempt_models(attempt_id TEXT,config TEXT);CREATE TABLE attempt_usage(attempt_id TEXT,input_tokens INTEGER,output_tokens INTEGER,usage_source TEXT);INSERT INTO runs VALUES('r');INSERT INTO turns VALUES('t','r');")).unwrap();
     let mut model = priced("openai_compatible");
     model.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();
     model.pricing_options = Some(vec![ModelPricingOption {
@@ -333,7 +333,7 @@ fn aliyun_cache_tariff_uses_request_structure_without_reading_message_text() {
             json!({"messages":[{"role":"user","content":[{"type":"text","text":"question","cache_control":{"type":"ephemeral"}}]}]}),
         ),
     ] {
-        db.execute(sql("INSERT INTO model_attempts VALUES(?1,'t','completed',?2,'2026-11-04T12:00:00Z',?3)"),params![id,raw.to_string(),request.to_string()]).unwrap();
+        db.execute(sql("INSERT INTO model_attempts(attempt_id,turn_id,status,response,started_at,request) VALUES(?1,'t','completed',?2,'2026-11-04T12:00:00Z',?3)"),params![id,raw.to_string(),request.to_string()]).unwrap();
         db.execute(
             sql("INSERT INTO attempt_models VALUES(?1,?2)"),
             params![id, serde_json::to_string(&model).unwrap()],

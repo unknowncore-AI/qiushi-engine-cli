@@ -452,6 +452,22 @@ pub(crate) fn lock_owner(path: &Path) -> Result<File> {
     Ok(owner_lock)
 }
 
+fn ensure_request_source(connection: &Connection) -> Result<()> {
+    if !connection.query_row(Sql::new(
+        "has retry request source",
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('model_attempts') WHERE name='request_source')",
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+            AND table_name='model_attempts' AND column_name='request_source')",
+    ), [], |row| row.get::<_, bool>(0))? {
+        connection.execute_batch(Sql::new(
+            "add retry request source",
+            "ALTER TABLE model_attempts ADD COLUMN request_source TEXT",
+            "ALTER TABLE model_attempts ADD COLUMN request_source TEXT",
+        ))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn initialize(connection: &Connection) -> Result<()> {
     connection.execute_batch(queries::BASE_SCHEMA)?;
     connection.execute_batch(queries::JOB_SCHEMA)?;
@@ -467,6 +483,7 @@ pub(crate) fn initialize(connection: &Connection) -> Result<()> {
         // attempt. Keep those unknown input boundaries NULL, never backfill.
         connection.execute_batch(crate::store::queries::ADD_ATTEMPT_REQUEST)?;
     }
+    ensure_request_source(connection)?;
     context::upgrade(connection)?;
     let version: String = connection.query_row(queries::SCHEMA_VERSION, [], |row| row.get(0))?;
     if version != "7" {

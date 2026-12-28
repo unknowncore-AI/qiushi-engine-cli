@@ -185,14 +185,14 @@ pub const CONTEXT_BOUNDARY: Sql<'static> = Sql::new(
 
 pub const CONTEXT_OBSERVED_USAGE: Sql<'static> = Sql::new(
     "context_observed_usage",
-    r#"SELECT u.input_tokens,u.output_tokens,a.request FROM model_attempts a
+    r#"SELECT u.input_tokens,u.output_tokens,COALESCE(a.request,(SELECT origin.request FROM model_attempts origin WHERE origin.attempt_id=a.request_source AND origin.turn_id=a.turn_id)) FROM model_attempts a
                  JOIN turns t ON t.turn_id=a.turn_id
                  JOIN attempt_usage u ON u.attempt_id=a.attempt_id
                  JOIN attempt_models m ON m.attempt_id=a.attempt_id
                  WHERE t.run_id=?1 AND t.ordinal>?2 AND a.status='completed'
                    AND u.input_tokens IS NOT NULL AND m.config=?3
                  ORDER BY t.ordinal DESC,a.rowid DESC LIMIT 1"#,
-    r#"SELECT u.input_tokens,u.output_tokens,a.request FROM model_attempts a JOIN turns t ON t.turn_id=a.turn_id JOIN attempt_usage u ON u.attempt_id=a.attempt_id JOIN attempt_models m ON m.attempt_id=a.attempt_id WHERE t.run_id=$1 AND t.ordinal>$2 AND a.status='completed' AND u.input_tokens IS NOT NULL AND m.config=$3 ORDER BY t.ordinal DESC,a.row_order DESC LIMIT 1"#,
+    r#"SELECT u.input_tokens,u.output_tokens,COALESCE(a.request,(SELECT origin.request FROM model_attempts origin WHERE origin.attempt_id=a.request_source AND origin.turn_id=a.turn_id)) FROM model_attempts a JOIN turns t ON t.turn_id=a.turn_id JOIN attempt_usage u ON u.attempt_id=a.attempt_id JOIN attempt_models m ON m.attempt_id=a.attempt_id WHERE t.run_id=$1 AND t.ordinal>$2 AND a.status='completed' AND u.input_tokens IS NOT NULL AND m.config=$3 ORDER BY t.ordinal DESC,a.row_order DESC LIMIT 1"#,
 );
 
 pub const INITIAL_CONTEXT_REFRESH: Sql<'static> = Sql::new(
@@ -269,8 +269,8 @@ pub const UNPROJECTED_COSTS: Sql<'static> = Sql::new(
 
 pub const COST_CONTEXT: Sql<'static> = Sql::new(
     "cost_context",
-    r#"SELECT a.attempt_id,t.run_id,m.config,a.response,u.input_tokens,u.output_tokens,u.usage_source,a.started_at,CASE WHEN json_extract(m.config,'$.base_url') LIKE 'https://dashscope.aliyuncs.com%' THEN a.request END FROM model_attempts a LEFT JOIN turns t ON t.turn_id=a.turn_id LEFT JOIN attempt_models m ON m.attempt_id=a.attempt_id JOIN attempt_usage u ON u.attempt_id=a.attempt_id WHERE a.attempt_id IN (SELECT value FROM json_each(?1))"#,
-    r#"SELECT a.attempt_id,t.run_id,m.config,a.response,u.input_tokens,u.output_tokens,u.usage_source,a.started_at,CASE WHEN m.config::jsonb->>'base_url' LIKE 'https://dashscope.aliyuncs.com%' THEN a.request END FROM model_attempts a LEFT JOIN turns t ON t.turn_id=a.turn_id LEFT JOIN attempt_models m ON m.attempt_id=a.attempt_id JOIN attempt_usage u ON u.attempt_id=a.attempt_id WHERE a.attempt_id IN (SELECT jsonb_array_elements_text($1::jsonb))"#,
+    r#"SELECT a.attempt_id,t.run_id,m.config,a.response,u.input_tokens,u.output_tokens,u.usage_source,a.started_at,CASE WHEN json_extract(m.config,'$.base_url') LIKE 'https://dashscope.aliyuncs.com%' THEN COALESCE(a.request,(SELECT origin.request FROM model_attempts origin WHERE origin.attempt_id=a.request_source AND origin.turn_id=a.turn_id)) END FROM model_attempts a LEFT JOIN turns t ON t.turn_id=a.turn_id LEFT JOIN attempt_models m ON m.attempt_id=a.attempt_id JOIN attempt_usage u ON u.attempt_id=a.attempt_id WHERE a.attempt_id IN (SELECT value FROM json_each(?1))"#,
+    r#"SELECT a.attempt_id,t.run_id,m.config,a.response,u.input_tokens,u.output_tokens,u.usage_source,a.started_at,CASE WHEN m.config::jsonb->>'base_url' LIKE 'https://dashscope.aliyuncs.com%' THEN COALESCE(a.request,(SELECT origin.request FROM model_attempts origin WHERE origin.attempt_id=a.request_source AND origin.turn_id=a.turn_id)) END FROM model_attempts a LEFT JOIN turns t ON t.turn_id=a.turn_id LEFT JOIN attempt_models m ON m.attempt_id=a.attempt_id JOIN attempt_usage u ON u.attempt_id=a.attempt_id WHERE a.attempt_id IN (SELECT jsonb_array_elements_text($1::jsonb))"#,
 );
 
 pub const UPSERT_COST: Sql<'static> = Sql::new(
@@ -658,6 +658,20 @@ pub const INSERT_ATTEMPT_FROM_TURN: Sql<'static> = Sql::new(
        SELECT $1,turn_id,'requesting',$3,request FROM turns WHERE turn_id=$2"#,
 );
 
+// Only reuse an immutable body from this Turn. Never point at another
+// reference or at turns.request, which can change on reroute and completion.
+pub const INSERT_RETRY: Sql<'static> = Sql::new(
+    "insert_retry",
+    "INSERT INTO model_attempts(attempt_id,turn_id,status,started_at,request,request_source)
+     SELECT ?1,?2,'requesting',?3,CASE WHEN source IS NULL THEN ?4 END,source
+     FROM (SELECT (SELECT attempt_id FROM model_attempts
+                   WHERE turn_id=?2 AND request=?4 ORDER BY rowid DESC LIMIT 1) AS source)",
+    "INSERT INTO model_attempts(attempt_id,turn_id,status,started_at,request,request_source)
+     SELECT $1,$2,'requesting',$3,CASE WHEN source IS NULL THEN $4 END,source
+     FROM (SELECT (SELECT attempt_id FROM model_attempts
+                   WHERE turn_id=$2 AND request=$4 ORDER BY row_order DESC LIMIT 1) AS source) AS prior",
+);
+
 pub const INSERT_ATTEMPT: Sql<'static> = Sql::new(
     "insert_attempt",
     r#"INSERT INTO model_attempts(attempt_id,turn_id,status,started_at,request) VALUES (?1,?2,'requesting',?3,?4)"#,
@@ -924,7 +938,7 @@ CREATE TABLE IF NOT EXISTS run_messages(run_id TEXT NOT NULL REFERENCES runs(run
                attempt_id TEXT PRIMARY KEY, turn_id TEXT REFERENCES turns(turn_id),
                operation_key TEXT REFERENCES model_operations(operation_key),
                status TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT,
-               response TEXT, error TEXT, request TEXT
+               response TEXT, error TEXT, request TEXT, request_source TEXT
              );
              CREATE TABLE IF NOT EXISTS attempt_models (
                attempt_id TEXT PRIMARY KEY REFERENCES model_attempts(attempt_id), config TEXT NOT NULL
@@ -965,7 +979,7 @@ CREATE TABLE IF NOT EXISTS events(run_id TEXT NOT NULL REFERENCES runs(run_id),s
 CREATE TABLE IF NOT EXISTS turns(turn_id TEXT PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs(run_id),ordinal BIGINT NOT NULL,status TEXT NOT NULL,request TEXT NOT NULL,response TEXT,usage TEXT,UNIQUE(run_id,ordinal));
 CREATE TABLE IF NOT EXISTS model_operations(operation_key TEXT PRIMARY KEY,request TEXT NOT NULL,budget_group_id TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS model_operations_budget ON model_operations(budget_group_id);
-CREATE TABLE IF NOT EXISTS model_attempts(attempt_id TEXT PRIMARY KEY,turn_id TEXT REFERENCES turns(turn_id),operation_key TEXT REFERENCES model_operations(operation_key),status TEXT NOT NULL,started_at TEXT NOT NULL,finished_at TEXT,response TEXT,error TEXT,request TEXT,row_order BIGSERIAL NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS model_attempts(attempt_id TEXT PRIMARY KEY,turn_id TEXT REFERENCES turns(turn_id),operation_key TEXT REFERENCES model_operations(operation_key),status TEXT NOT NULL,started_at TEXT NOT NULL,finished_at TEXT,response TEXT,error TEXT,request TEXT,request_source TEXT,row_order BIGSERIAL NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS attempt_models(attempt_id TEXT PRIMARY KEY REFERENCES model_attempts(attempt_id),config TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tool_calls(tool_call_id TEXT PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs(run_id),turn_id TEXT NOT NULL REFERENCES turns(turn_id),position BIGINT NOT NULL,call TEXT NOT NULL,execution_id TEXT,status TEXT NOT NULL,result TEXT,row_order BIGSERIAL NOT NULL UNIQUE);
 CREATE INDEX IF NOT EXISTS model_attempts_by_turn ON model_attempts(turn_id,row_order);

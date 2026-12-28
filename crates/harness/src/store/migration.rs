@@ -412,6 +412,7 @@ impl Harness {
 
 fn initialize_empty(db: &Connection) -> Result<()> {
     db.execute_batch(super::queries::BASE_SCHEMA)?;
+    super::ensure_request_source(db)?;
     db.execute_batch(super::queries::JOB_SCHEMA)?;
     super::content_index::add_columns(db)?;
     for sql in [
@@ -485,7 +486,7 @@ const TABLES: &[Table] = &[
     table!("model_operations", "operation_key,request,budget_group_id,index_data", "operation_key"),
     table!(
         "model_attempts",
-        "attempt_id,turn_id,status,started_at,finished_at,response,error,request,operation_key",
+        "attempt_id,turn_id,status,started_at,finished_at,response,error,request,operation_key,request_source",
         "rowid",
         ordered
     ),
@@ -556,6 +557,8 @@ fn has_table(db: &rusqlite::Connection, name: &str) -> Result<bool> {
 }
 fn source_definition(db: &rusqlite::Connection, table: &Table) -> Result<Table> {
     let previous = match table.name {
+        "model_attempts" => Some(("request_source",
+            "attempt_id,turn_id,status,started_at,finished_at,response,error,request,operation_key")),
         "run_messages" => Some(("index_data", "run_id,ordinal,body")),
         "events" => Some(("index_data", "run_id,seq,event")),
         "command_receipts" => Some(("index_data", "command_id,request,snapshot")),

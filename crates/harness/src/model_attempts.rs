@@ -11,11 +11,11 @@ use serde_json::{json, Value};
 
 const READ: Sql<'static> = Sql::new(
     "read_model_attempt",
-    "SELECT a.turn_id,a.status,a.started_at,a.finished_at,a.request,a.response,a.error,m.config \
+    "SELECT a.turn_id,a.status,a.started_at,a.finished_at,COALESCE(a.request,(SELECT origin.request FROM model_attempts origin WHERE origin.attempt_id=a.request_source AND origin.turn_id=a.turn_id)),a.response,a.error,m.config \
      FROM model_attempts a JOIN turns t ON t.turn_id=a.turn_id \
      LEFT JOIN attempt_models m ON m.attempt_id=a.attempt_id \
      WHERE t.run_id=?1 AND a.attempt_id=?2",
-    "SELECT a.turn_id,a.status,a.started_at,a.finished_at,a.request,a.response,a.error,m.config \
+    "SELECT a.turn_id,a.status,a.started_at,a.finished_at,COALESCE(a.request,(SELECT origin.request FROM model_attempts origin WHERE origin.attempt_id=a.request_source AND origin.turn_id=a.turn_id)),a.response,a.error,m.config \
      FROM model_attempts a JOIN turns t ON t.turn_id=a.turn_id \
      LEFT JOIN attempt_models m ON m.attempt_id=a.attempt_id \
      WHERE t.run_id=$1 AND a.attempt_id=$2",

@@ -32,7 +32,11 @@ impl Harness {
         self.inner.store.mutate_state(id,|transaction,snapshot| {
             domain_control::enforce(transaction,snapshot)?;
             if matches!(snapshot.status,RunStatus::Paused|RunStatus::Cancelling|RunStatus::Cancelled) {return Ok(None);}
-            if snapshot.status != RunStatus::Running || snapshot.revision != revision { return Ok(None); }
+            if snapshot.status != RunStatus::Running || snapshot.revision != revision
+                || snapshot.pending_model_update.is_some()
+            {
+                return Ok(None);
+            }
             if pending.is_none() && transaction.query_row(crate::store::queries::HAS_INPUTS, [id], |row| row.get::<_,bool>(0))? {
                 return Ok(None);
             }
@@ -104,7 +108,9 @@ impl Harness {
             let attempt_id=Uuid::new_v4().to_string();
             // The first PostgreSQL attempt can read the body just inserted in this
             // transaction. On retry, the selected provider may require another body.
-            if !exists && transaction.is_postgres() {
+            if exists {
+                transaction.execute(crate::store::queries::INSERT_RETRY, params![attempt_id, turn_id, now(), request_body])?;
+            } else if transaction.is_postgres() {
                 transaction.execute(crate::store::queries::INSERT_ATTEMPT_FROM_TURN, params![attempt_id, turn_id, now()])?;
             } else {
                 transaction.execute(crate::store::queries::INSERT_ATTEMPT, params![attempt_id, turn_id, now(), request_body])?;
@@ -222,6 +228,19 @@ mod tests {
         let body = ModelClient::request_body(&prepared.spec, &prepared.messages).unwrap();
         assert!(body.to_string().contains("Use the corrected question"));
 
+        // The route may change after applying the previous update but before
+        // reading the snapshot used for preparation, even at a matching revision.
+        let queued = harness.update_model_command("admission", ModelUpdateRequest {
+            command_id: "during-preparation".into(),
+            model: ModelConfig { model: "intermediate".into(), ..prepared.spec.model.clone() },
+            fallback_models: vec![],
+            expected_revision: Some(prepared.revision),
+        }).unwrap();
+        assert!(queued.pending_model_update.is_some());
+        assert!(harness.begin_attempt("admission", queued.revision, None, &body, &queued.spec.model)
+            .unwrap().is_none());
+        assert!(harness.apply_pending_model_update("admission").unwrap());
+
         let paused = harness.pause("admission").unwrap();
         let mut model = paused.spec.model.clone();
         model.model = "chosen-later".into();
@@ -281,6 +300,20 @@ mod tests {
                 Message::text("next", MessageRole::User, "For the next turn"),
             )
             .unwrap();
+        for _ in 0..2 {
+            let state = harness.get_run("admission").unwrap();
+            let (_, duplicate) = harness.begin_attempt("admission", state.revision,
+                Some(turn.clone()), &body, &state.spec.model).unwrap().unwrap();
+            let source: String = harness.inner.store.reader().unwrap().query_row(aros_storage::Sql::new(
+                "exact retry source",
+                "SELECT request_source FROM model_attempts WHERE attempt_id=?1 AND request IS NULL",
+                "SELECT request_source FROM model_attempts WHERE attempt_id=$1 AND request IS NULL",
+            ), [&duplicate], |row| row.get(0)).unwrap();
+            assert_eq!(source, attempt);
+            assert_eq!(harness.read_model_attempt("admission", &duplicate).unwrap().request, body);
+            harness.record_attempt_error("admission", &turn, &duplicate,
+                &HarnessError::Provider("temporary interruption".into()), "failed").unwrap();
+        }
         let retry = harness.get_run("admission").unwrap();
         let (pending, request) = harness.pending_turn("admission").unwrap().unwrap();
         assert_eq!(pending, turn);
