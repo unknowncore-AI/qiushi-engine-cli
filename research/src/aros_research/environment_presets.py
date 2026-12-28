@@ -119,6 +119,10 @@ def _install_tex(software: Path, cache: Path, *, offline: bool) -> Path:
     platform_id = asset.removeprefix("TinyTeX-1-").split("-v", 1)[0]
     version = f"tinytex-{TINYTEX_RELEASE}-templates-{TEX_PRESET_VERSION}"
     root = software / "research-tex" / version / platform_id
+    # The complete tree is published by rename. A reader can use it even
+    # when the branch may write only inside its own working directory.
+    if (root / "prepared.json").is_file():
+        return root
     with _installation_lock(root.parent / (platform_id + ".lock")):
         if (root / "prepared.json").is_file():
             return root
