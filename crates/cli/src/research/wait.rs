@@ -117,15 +117,18 @@ struct Answer {
 }
 
 fn has_outputs(message: &Value) -> bool {
-    message["outputs"]["artifacts"]
-        .as_array()
-        .is_some_and(|items| !items.is_empty())
+    ["artifacts", "files"].iter().any(|key| {
+        message["outputs"][*key]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    })
 }
 
 fn message_answer(message: &Value) -> Option<Answer> {
     let text = message["content"]
-        .as_array()?
-        .iter()
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|b| b["type"] == "text")
         .filter_map(|b| b["text"].as_str())
         .collect::<Vec<_>>()
@@ -142,6 +145,7 @@ fn attached_publication(message: &Value, step: &Value) -> bool {
     message["step_id"] == step["id"]
         && message["kind"] == "communication"
         && (message["actor"] == "SessionSpirit" || publication(message, step))
+        && message["outputs"]["source_run_id"].is_string()
         && has_outputs(message)
 }
 
@@ -282,12 +286,17 @@ fn answer(api: &ResearchApi, session: &Value, step: &Value) -> Result<Answer> {
 
 fn budget_shortfall(session: &Value) -> Option<&Value> {
     let run = &session["main_run"];
+    let error = &run["error"];
+    let child = field(&error["details"], "run_id");
+    let delegated = run["waiting_reason"] == "external_tools"
+        && !child.is_empty()
+        && child != field(run, "id");
     (session["status"] == "budget_exhausted"
         && run["status"] == "waiting"
         && run["delivery_error"].is_null()
-        && matches!(field(run, "waiting_reason"), "budget" | "budget_group")
-        && run["error"]["code"] == "budget_input_too_large")
-        .then_some(&run["error"])
+        && (delegated || matches!(field(run, "waiting_reason"), "budget" | "budget_group"))
+        && error["code"] == "budget_input_too_large")
+        .then_some(error)
 }
 
 pub(super) fn closing_conflict(session: &Value) -> Option<&Value> {
@@ -378,6 +387,13 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
     if result == "budget_exhausted" {
         if let Some(error) = budget_shortfall(session) {
             data["error"] = json!({"code":error["code"],"message":error["message"]});
+            if main["waiting_reason"] == "external_tools" {
+                data["run_id"] = main["id"].clone();
+                data["error"]["waiting_on_run_id"] = error["details"]["run_id"].clone();
+                if error["details"]["budget_scope"] == "run" {
+                    data["error"]["budget_scope"] = json!("run");
+                }
+            }
         }
     } else if let Some(error) = closing_conflict(session) {
         data["error"] = error.clone();
@@ -518,8 +534,14 @@ pub(super) fn finish(
             "budget_exhausted" if budget_shortfall(&session).is_some() => {
                 let run = &session["main_run"];
                 let message = display::plain(field(&run["error"], "message"));
-                if run["waiting_reason"] == "budget" {
-                    format!("{message}\nInspect Run {} with {command} session show {id}", display::plain(field(run, "id")))
+                let details = &run["error"]["details"];
+                if run["waiting_reason"] == "budget" || details["budget_scope"] == "run" {
+                    let blocked = if run["waiting_reason"] == "external_tools" {
+                        field(details, "run_id")
+                    } else {
+                        field(run, "id")
+                    };
+                    format!("{message}\nInspect Run {} with {command} session show {id}", display::plain(blocked))
                 } else {
                     format!("{message}\nView limits with {command} session budget {id}")
                 }
@@ -705,6 +727,32 @@ mod tests {
     }
 
     #[test]
+    fn delegated_shortfall_identifies_the_child_and_its_limit() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://127.0.0.1/".parse().unwrap(),
+        );
+        let mut session = json!({"status":"budget_exhausted","main_run":{
+            "id":"parent","status":"waiting","waiting_reason":"external_tools",
+            "error":{"code":"budget_input_too_large","message":"Request needs 201 tokens.",
+                     "details":{"run_id":"child","budget_scope":"run","private":"hidden"}}
+        }});
+        let result = summary(&api, &session).unwrap();
+        assert_eq!(result["outcome"], "budget_exhausted");
+        assert_eq!(result["run_id"], "parent");
+        assert_eq!(result["error"], json!({
+            "code":"budget_input_too_large","message":"Request needs 201 tokens.",
+            "waiting_on_run_id":"child","budget_scope":"run"
+        }));
+        session["main_run"]["error"]["details"] = json!({"run_id":"child"});
+        let group = summary(&api, &session).unwrap();
+        assert_eq!(group["error"]["waiting_on_run_id"], "child");
+        assert!(group["error"].get("budget_scope").is_none());
+        session["main_run"]["id"] = json!("child");
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
+    }
+
+    #[test]
     fn a_configuration_wait_reports_the_blocked_run_without_retrying_it() {
         let api = ResearchApi::new(
             &reqwest::blocking::Client::new(),
@@ -798,6 +846,13 @@ mod tests {
         let result = summary(&api, &session).unwrap();
         assert_eq!(result["answer"], "Final result");
         assert_eq!(result["outputs"], session["conversation"][1]["outputs"]);
+        let mut files_only = session.clone();
+        for content in [json!([]), Value::Null] {
+            files_only["conversation"][1]["content"] = content;
+            let result = summary(&api, &files_only).unwrap();
+            assert!(result["answer"].is_null());
+            assert_eq!(result["outputs"], files_only["conversation"][1]["outputs"]);
+        }
         session["conversation"][1]["outputs"] = Value::Null;
         assert!(summary(&api, &session).unwrap()["outputs"].is_null());
         session["conversation"][1]["content"] = json!([]);
