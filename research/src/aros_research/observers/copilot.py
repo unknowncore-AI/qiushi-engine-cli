@@ -107,12 +107,33 @@ def _thread(service, session_id, human_user_id):
         {"session": session_id, "user": human_user_id or ""})
 
 
+def _run_record(service, session_id, run_id):
+    from aros_research.progress.document import public
+
+    params = {"session": session_id, "run": run_id}
+    job = service.store.one("""SELECT id,state,landscape FROM research_progress_jobs
+        WHERE session_id=:session AND run_id=:run""", params)
+    if not job:
+        return service.store.one("""SELECT kind,actor,status,step_id FROM research_runs
+            WHERE session_id=:session AND id=:run""", params)
+    pages = service.store.all("""SELECT COALESCE(s.ordinal,0) AS ordinal,p.language,p.text
+        FROM research_step_explanation_jobs p
+        LEFT JOIN research_steps s ON s.id=p.step_id AND s.session_id=p.session_id
+        WHERE p.session_id=:session AND p.progress_job_id=:job AND p.state='available'
+        ORDER BY ordinal,p.language""", {"session": session_id, "job": job["id"]})
+    return {"kind": "progress", "state": job["state"], "step_explanations": pages,
+            "landscape": public(json.loads(job["landscape"])) if job["landscape"] else None}
+
+
 def _pointed(service, session_id, refs, working_directory):
     resolved = []
     for ref in refs:
         value = {"ref": ref}
         if ref["kind"] == "step":
             value["record"] = step_record(service, session_id, ref["ordinal"], working_directory=working_directory)
+        elif ref["kind"] == "run":
+            if record := _run_record(service, session_id, ref["run_id"]):
+                value["record"] = record
         elif ref["kind"] in {"file", "output"}:
             value["file_path"] = model_location(ref["path"], working_directory)
         elif ref["kind"] == "message":

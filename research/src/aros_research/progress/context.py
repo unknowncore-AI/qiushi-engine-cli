@@ -22,7 +22,8 @@ EXPLANATION_MEDIA_TYPE = "text/markdown"
 
 def automatic(request):
     """Explicit overview and Step refreshes remain available during a pause."""
-    return not (request.get("overview_only") or request.get("explanations_only"))
+    return request.get("follow_session_control", False) or not (
+        request.get("overview_only") or request.get("explanations_only"))
 
 
 def _excerpt(text, budget):

@@ -8,6 +8,53 @@ from . import context, models, sources
 from .tools import RESEARCH_READ
 
 
+def missing_pages(service, session_id, steps, *, manual=False):
+    """Group failed pages by the job that still owns the source and language."""
+    config = step_explanations.configuration(service, session_id)
+    missing = {}
+    for step in dict.fromkeys(steps):
+        current = spectrum_sources.latest(service, session_id, step)
+        if current is None:
+            continue
+        for language, page in spectrum_sources.page_states(service, current["version"]).items():
+            if page["state"] != "failed" or not page["progress_job_id"]:
+                continue
+            if manual or (config["enabled"] and language in config["languages"]):
+                missing.setdefault(page["progress_job_id"], {})[step, language] = current["version"]
+    return missing
+
+
+def retry_targets(request, missing):
+    result = []
+    for target in request.get("step_explanations", []):
+        step = target["step_id"]
+        languages = [lang for lang in target["languages"] if (step, lang) in missing]
+        if languages:
+            result.append({**target, "languages": languages, "source_version": missing[step, languages[0]]})
+    return result
+
+
+def repair(service, session_id, queued):
+    attempted = [item for item in queued if item.get("attempted")]
+    if not attempted:
+        return None
+    ownership = spectrum_sources.Ownership(service, session_id)
+    steps = [location[0] for item in attempted if (location := ownership.locate(item))]
+    pending = {item["id"] for item in attempted}
+    for owner, missing in missing_pages(service, session_id, steps).items():
+        job = service.store.require("research_progress_jobs", owner)
+        request = json.loads(job["request"])
+        if job["state"] != "published" and not request.get("explanations_only"):
+            continue
+        pages = [page for page in retry_targets(request, missing)
+                 if pending.intersection(page.get("source_ids", [page["source_id"]]))]
+        if pages:
+            ids = {ident for page in pages for ident in page.get("source_ids", [page["source_id"]])}
+            return {**job, "repair": {"session_id": session_id, "previous": None, "goal": request["goal"],
+                "fresh": [item for item in request["fresh"] if item["id"] in ids],
+                "step_explanations": pages, "explanations_only": True, "retry_of": owner}}
+
+
 def _target(service, session_id, step_id, language, command_id):
     request = {"session_id": session_id, "step_id": step_id, "language": language}
     replay = service.store.replay(command_id, "spectrum.refresh", request)

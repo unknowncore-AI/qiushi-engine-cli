@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 
 from aros_research.outputs import visible_files
+from aros_research.spirit.boundary import latest_review_sql
 from aros_research.storage.sql import json_array_length, json_text
 from aros_research.context.meta_trace import research_relay, relay_state
 from aros_research.run_projection import step_relay_sql
@@ -57,8 +58,9 @@ def lineage(service, session_id):
     loops = service.store.all("""SELECT id,ordinal,goal_revision,mode,stage,status,created_at FROM research_loops
         WHERE session_id=:session ORDER BY ordinal""", values)
     steps = []
-    by_step = {}
+    by_step, reviews = {}, {}
     for row in service.store.all(f"""SELECT id,loop_id,ordinal,role,phase,status,run_id,trace_record,
+            ({latest_review_sql("research_steps.id")}) AS review,
             CASE WHEN trace_record IS NULL THEN {step_relay_sql(service.db.dialect, 'meta_trace')} END AS relay,
             CASE WHEN trace_record IS NULL AND status='committed'
                 THEN {json_text(service.db.dialect, 'checkpoint', 'outputs')} END AS outputs,
@@ -83,14 +85,17 @@ def lineage(service, session_id):
                 "guidance": None, "support": []}
         steps.append(step)
         by_step[row["id"]] = step
+        reviews[row["id"]] = row["review"]
     relations = run_relations(service, session_id)
     from aros_research.run_statistics import step_counts
     step_counts(steps, relations)
     run_step = {run["id"]: run["step_id"] for run in relations if run["step_id"]}
     support = []
     for run in relations:
-        if run["kind"] == "spirit" and run["after_step_id"] in by_step:
-            by_step[run["after_step_id"]]["guidance"] = {"run_id": run["id"], "status": run["status"]}
+        if run["kind"] == "spirit":
+            step_id = run["step_id"] or run["after_step_id"]
+            if step_id in by_step and reviews[step_id] in (None, run["id"]):
+                by_step[step_id]["guidance"] = {"run_id": run["id"], "status": run["status"]}
         for work in run["delegations"]:
             origin = run["step_id"] or run_step.get(run.get("parent_run_id"))
             returned = sorted({run_step[result["target_run_id"]] for result in work["results"]
