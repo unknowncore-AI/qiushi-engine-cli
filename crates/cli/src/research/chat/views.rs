@@ -51,7 +51,7 @@ pub(super) enum View {
     Jobs,
     Trace(Option<u64>),
     Tool(u64),
-    Files { area: &'static str, path: String },
+    Files { root: FileRoot, path: String },
 }
 
 impl View {
@@ -95,10 +95,12 @@ impl View {
                 })
             }
             "/files" | "/results" => Self::Files {
-                area: if name == "/files" {
-                    "workspace"
+                root: if name == "/results" {
+                    FileRoot::Results
+                } else if arg.is_empty() {
+                    FileRoot::Session
                 } else {
-                    "deliverables"
+                    FileRoot::Workspace
                 },
                 path: arg.into(),
             },
@@ -218,7 +220,7 @@ impl View {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join("\n"),
-            Self::Files { area, path } => return files(api, &session, area, &path),
+            Self::Files { root, path } => return files(api, &session, root, &path),
             Self::History(_) | Self::Trace(_) | Self::Tool(_) | Self::Jobs => unreachable!(),
         })
     }
@@ -363,6 +365,12 @@ fn trace(
     Ok(rows.join("\n"))
 }
 
+pub(super) enum FileRoot {
+    Session,
+    Workspace,
+    Results,
+}
+
 #[derive(Clone)]
 pub(super) struct SessionFiles {
     api: ResearchApi,
@@ -370,20 +378,27 @@ pub(super) struct SessionFiles {
 }
 
 impl SessionFiles {
-    pub fn new(mut api: ResearchApi, session: &Value, area: &str) -> Result<Self> {
-        let root = if area == "deliverables" {
-            display::results_directory(session)
-        } else {
-            session["working_directory"].as_str().map(str::to_owned)
+    pub fn new(mut api: ResearchApi, session: &Value, root: FileRoot) -> Result<Self> {
+        let cwd = session["working_directory"].as_str();
+        let (root, area) = match root {
+            FileRoot::Session => (
+                session["session_directory"]
+                    .as_str()
+                    .or(cwd)
+                    .map(str::to_owned),
+                None,
+            ),
+            FileRoot::Workspace => (cwd.map(str::to_owned), Some("workspace")),
+            FileRoot::Results => (display::results_directory(session), Some("deliverables")),
         };
         if let Some(route) = &mut api.shared {
             route.session = Some(field(session, "id").to_owned());
-            route.area = Some(area.to_owned());
+            route.area = area.map(str::to_owned);
         }
         let root = match root {
             Some(root) => root,
-            None if api.shared.is_some() => area.to_owned(),
-            None if area == "deliverables" => {
+            None if api.shared.is_some() => area.unwrap_or_else(|| field(session, "id")).to_owned(),
+            None if area == Some("deliverables") => {
                 return Err("No separate results directory. Use /files.".into())
             }
             None => return Err("Missing working directory.".into()),
@@ -391,7 +406,7 @@ impl SessionFiles {
         Ok(Self { api, root })
     }
 
-    fn path(&self, relative: &str) -> String {
+    pub fn path(&self, relative: &str) -> String {
         if relative.is_empty() {
             self.root.clone()
         } else {
@@ -444,8 +459,8 @@ impl SessionFiles {
     }
 }
 
-fn files(api: &ResearchApi, session: &Value, area: &str, subdir: &str) -> Result<String> {
-    let files = SessionFiles::new(api.clone(), session, area)?;
+fn files(api: &ResearchApi, session: &Value, root: FileRoot, subdir: &str) -> Result<String> {
+    let files = SessionFiles::new(api.clone(), session, root)?;
     let listing = files.list(subdir, 100)?;
     let mut lines = vec![files.path(subdir)];
     if listing.entries.is_empty() {
@@ -478,8 +493,20 @@ mod tests {
             &reqwest::blocking::Client::new(),
             &"http://localhost/".parse().unwrap(),
         );
-        let session = serde_json::json!({"id":"S101", "session_directory":"Studies/a"});
-        let personal = SessionFiles::new(api.clone(), &session, "deliverables").unwrap();
+        let mut session = serde_json::json!({
+            "id":"S101", "session_directory":"Studies/a", "working_directory":"Studies/a/inputs"
+        });
+        let open = |api: &ResearchApi, session: &Value, command| {
+            let Some(View::Files { root, path }) = View::parse(command).unwrap() else {
+                panic!("expected a file view");
+            };
+            (SessionFiles::new(api.clone(), session, root).unwrap(), path)
+        };
+        let (files, path) = open(&api, &session, "/files");
+        assert_eq!(files.service_path(&path), "Studies/a");
+        let (files, path) = open(&api, &session, "/files raw data");
+        assert_eq!(files.service_path(&path), "Studies/a/inputs/raw data");
+        let (personal, _) = open(&api, &session, "/results");
         assert_eq!(personal.service_path("Run A"), "Studies/a/deliverables/Run A");
 
         api.shared = Some(SharedProjectRoute {
@@ -488,9 +515,18 @@ mod tests {
             session: None,
             area: None,
         });
-        let shared = SessionFiles::new(api, &session, "deliverables").unwrap();
+        let (root, path) = open(&api, &session, "/files");
+        assert_eq!(root.service_path(&path), ".");
+        let route = root.api.shared.unwrap();
+        assert_eq!(route.session.as_deref(), Some("S101"));
+        assert!(route.area.is_none());
+        let (shared, _) = open(&api, &session, "/results");
         assert_eq!(shared.service_path(""), ".");
         assert_eq!(shared.service_path("Run A"), "Run A");
         assert!(shared.api.command_prefix().contains("--shared-session=S101 --shared-area=deliverables"));
+        api.shared = None;
+        session["session_directory"] = Value::Null;
+        let (files, path) = open(&api, &session, "/files");
+        assert_eq!(files.service_path(&path), "Studies/a/inputs");
     }
 }

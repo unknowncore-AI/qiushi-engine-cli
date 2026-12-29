@@ -1,4 +1,5 @@
-use super::super::{display, views::SessionFiles, ResearchApi, Result, Value};
+use super::super::views::{FileRoot, SessionFiles};
+use super::super::{display, ResearchApi, Result, Value};
 use super::{clip, paint, plot::Plot, Tone, View};
 use aros_protocol::{DirectoryEntry, DirectoryListing, EntryKind};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -118,9 +119,13 @@ impl Browser {
         results: bool,
         initial: Option<&str>,
     ) -> Self {
-        let area = if results { "deliverables" } else { "workspace" };
+        let root = if results {
+            FileRoot::Results
+        } else {
+            FileRoot::Session
+        };
         let mut page = Page::new(String::new(), false);
-        let files = match SessionFiles::new(api, session, area) {
+        let files = match SessionFiles::new(api, session, root) {
             Ok(files) => Some(files),
             Err(error) => {
                 page.content = Content::Notice(error.to_string());
@@ -262,12 +267,15 @@ impl Browser {
         }
         let was_plotting = self.page.plotting;
         self.page.plotting = false;
-        let path = &self.page.path;
+        let path = self.files.as_ref().map_or_else(
+            || self.page.path.clone(),
+            |files| files.path(&self.page.path),
+        );
         if height >= 3 && !path.is_empty() {
             let label = if path.width() > width {
                 format!("…/{}", path.rsplit('/').next().unwrap_or_default())
             } else {
-                path.clone()
+                path
             };
             rows.push(paint(Tone::Title, clip(&label, width)));
         }
