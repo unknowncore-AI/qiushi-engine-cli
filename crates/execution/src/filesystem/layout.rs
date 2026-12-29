@@ -184,12 +184,14 @@ impl Workspace {
                 )
             })?;
         }
+        let default_connections = crate::connection_guide::default_connection_guide();
         for (path, content) in [
             (
                 LAYOUT_MARKER,
                 b"{\"format_version\":1,\"layout\":\"aros-research-space\"}\n".as_slice(),
             ),
             ("Universe/README.md", include_str!("universe.md").as_bytes()),
+            ("System/connections/README.md", default_connections.as_bytes()),
         ] {
             match fs::symlink_metadata(self.root.join(path)) {
                 Ok(_) => (),

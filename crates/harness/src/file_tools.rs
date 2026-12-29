@@ -28,9 +28,19 @@ pub(crate) fn invoke(executor: &LocalExecutor, workspace: &Workspace, call: &Too
     let args = &call.arguments;
     let result = match crate::tools::builtin_name(&call.name) {
         "read_file" => {
+            if let Some(map) = args.as_object() {
+                for key in map.keys() {
+                    if !matches!(key.as_str(), "path" | "offset" | "max_bytes" | "limit") {
+                        return Err(HarnessError::InvalidRequest(format!(
+                            "Unknown read parameter {key}; use max_bytes (bytes, up to 32768) with offset"
+                        )));
+                    }
+                }
+            }
             let path = required_string(args, "path")?;
             let offset = optional_u64(args, "offset", 0)?;
-            let limit = optional_u64(args, "max_bytes", DEFAULT_READ_BYTES)?.min(MAX_READ_BYTES) as usize;
+            let default_bytes = optional_u64(args, "limit", DEFAULT_READ_BYTES)?;
+            let limit = optional_u64(args, "max_bytes", default_bytes)?.min(MAX_READ_BYTES) as usize;
             let chunk = workspace
                 .read_text(path, offset, limit)
                 .map_err(execution)?;

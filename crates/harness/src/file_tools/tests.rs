@@ -474,3 +474,48 @@ async fn committed_file_mutation_survives_result_transaction_failure_and_resume(
         assert!(harness.get_run("file-recovery").unwrap().result.is_none());
     }
 }
+
+#[test]
+fn read_file_accepts_limit_alias_and_explains_unknown_sizing_parameters() {
+    let temporary = tempfile::tempdir().unwrap();
+    let executor = LocalExecutor::open(
+        temporary.path().join("workspace"),
+        temporary.path().join("execution"),
+    )
+    .unwrap();
+    executor
+        .workspace()
+        .write("notes.txt", b"abcdef0123456789", None)
+        .unwrap();
+    let result = invoke(
+        &executor,
+        executor.workspace(),
+        &ToolCall {
+            tool_call_id: "read-limit".into(),
+            name: "read".into(),
+            arguments: json!({"path": "notes.txt", "limit": 6}),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ContentBlock::Text { text } = &result.content[0] else {
+        panic!("expected text content");
+    };
+    let page: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(page["text"], "abcdef");
+    assert_eq!(page["truncated"], true);
+
+    let err = invoke(
+        &executor,
+        executor.workspace(),
+        &ToolCall {
+            tool_call_id: "read-max-chars".into(),
+            name: "read".into(),
+            arguments: json!({"path": "notes.txt", "max_chars": 100}),
+            ..Default::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("Unknown read parameter max_chars") && err.contains("max_bytes"));
+}

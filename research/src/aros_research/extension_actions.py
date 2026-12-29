@@ -139,6 +139,13 @@ def handle_extension_call(run, call, gateway):
         if call.get("name") != "extensions":
             raise PackageError("expected an extensions tool call")
         args = action_arguments(action, args, _ACTIONS[action], _schema["properties"])
+        required = _OPERATION_DETAILS.get(action, {}).get("required", set())
+        missing = sorted(field for field in required if args.get(field) in (None, ""))
+        if missing:
+            hint = ""
+            if "revision" in missing and action in {"activate", "disable", "unregister"}:
+                hint = ' (find the installed revision with extensions(action="discover", kind=..., name=...))'
+            raise PackageError(f"extensions {action} requires {', '.join(missing)}{hint}")
         workspace = Path(spec["workspace_root"]).resolve()
         if action in extensions.SOURCE_READ_ACTIONS or action in extensions.SOURCE_WRITE_ACTIONS:
             value = extensions.invoke_action(extensions.source_action, workspace, call["arguments"], command_id=key,

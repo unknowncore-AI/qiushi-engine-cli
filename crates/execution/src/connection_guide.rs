@@ -3,6 +3,10 @@ use aros_protocol::{ComputeTarget, NetworkConnection, NetworkConnectionState};
 
 const GUIDE_PATH: &str = "System/connections/README.md";
 
+pub(crate) fn default_connection_guide() -> String {
+    connection_guide(&[], &[], None)
+}
+
 impl LocalExecutor {
     pub fn publish_connection_guide(
         &self,

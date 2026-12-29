@@ -177,6 +177,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_environment_preparer(config)?;
     }
     tokio::task::spawn_blocking(move || {
+        if let Err(error) = executor.refresh_connection_guide() {
+            tracing::warn!(%error, "Saved connection guide could not be refreshed on startup");
+        }
         if let Err(error) = executor.refresh_local_software() {
             tracing::warn!(%error, "Local software discovery could not publish its observations");
         }
