@@ -29,7 +29,7 @@ fn read_capacity() -> &'static Semaphore {
 }
 
 fn light_read(context: &super::ToolContext, call: &ToolCall) -> bool {
-    if context.external_tools.contains(&call.name)
+    if crate::file_tools::reading::external(call, &context.tools, &context.external_tools)
         || !context.tools.iter().any(|tool| tool.name == call.name)
         || context.allowed_tools.as_ref().is_some_and(|names| !names.contains(&call.name))
     {
@@ -41,15 +41,8 @@ fn light_read(context: &super::ToolContext, call: &ToolCall) -> bool {
             call.arguments.get("ref").is_none()
                 && call.arguments.get("pages").is_none()
                 && call.arguments["path"].as_str().is_some_and(|path| {
-                    call.arguments["format"].as_str().is_none_or(|format| format == "text")
-                        && !matches!(
-                            Path::new(path)
-                                .extension()
-                                .and_then(|ext| ext.to_str())
-                                .map(str::to_ascii_lowercase)
-                                .as_deref(),
-                            Some("pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "docx" | "pptx" | "xlsx" | "epub")
-                        )
+                    call.arguments["format"].as_str()
+                        .unwrap_or_else(|| crate::file_tools::reading::path_format(path)) == "text"
                 })
         }
         "files" => call.arguments["action"].as_str() == Some("find"),

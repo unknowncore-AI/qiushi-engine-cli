@@ -198,7 +198,7 @@ pub(crate) fn call(executor: &LocalExecutor, directory: &str, original: &ToolCal
         }
         "files" if call.arguments["action"] == "find" => &[("path", true)],
         "files" => &[("path", false)],
-        "list_files" | "search" => &[("path", true)],
+        "list_files" | "search" | "glob" | "grep" => &[("path", true)],
         _ => return Ok(call),
     };
     let mut request = None;
@@ -264,6 +264,8 @@ pub(crate) fn result(root: &Path, directory: &str, tool: &str, result: &mut Tool
             | "edit_file"
             | "list_files"
             | "search"
+            | "glob"
+            | "grep"
             | "git"
             | "shell"
             | "job"

@@ -258,10 +258,12 @@ mod tests {
         assert_eq!(catalog["extension_services"], true);
         let names: Vec<_> = catalog["tools"].as_array().unwrap().iter()
             .map(|tool| tool["name"].as_str().unwrap()).collect();
-        for name in ["read", "write", "edit", "list", "image", "shell", "job", "mcp"] {
+        for name in ["read", "write", "edit", "list", "grep", "glob", "shell", "job", "mcp"] {
             assert!(names.contains(&name));
         }
-        for name in ["read_file", "write_file", "edit_file", "list_files", "read_image"] {
+        let read = catalog["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "read").unwrap();
+        assert!(read["input_schema"]["properties"]["format"]["enum"].as_array().unwrap().contains(&json!("image")));
+        for name in ["read_file", "write_file", "edit_file", "list_files", "read_image", "image", "search"] {
             assert!(!names.contains(&name));
         }
         assert!(discovery["registered_tools"].as_array().unwrap().iter()

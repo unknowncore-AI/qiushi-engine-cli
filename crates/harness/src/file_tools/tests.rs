@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn search_pages_advance_over_long_hits_without_dropping_the_next_row() {
+    let source = vec!["α".repeat(MAX_READ_BYTES as usize), "z".into(), "y".into()];
+    let mut first = source.clone();
+    assert_eq!(search_page(&mut first, 0).unwrap(), Some(1));
+    assert_eq!(first, source[..1]);
+    let mut next = source.clone();
+    assert_eq!(search_page(&mut next, 1).unwrap(), None);
+    assert_eq!(next, source[1..]);
+    assert_eq!(search_page(&mut next, 3).unwrap(), None);
+    assert!(next.is_empty());
+}
+
+#[test]
 fn filesystem_tools_finish_without_blocking_transport_on_busy_control_reads() {
     for action in ["search", "read_document", "read_pdf"] {
         filesystem_tool_with_busy_control_reads(action);
@@ -89,7 +102,7 @@ fn filesystem_tool_with_busy_control_reads(action: &str) {
 #[test]
 fn control_stop_cancels_search_queued_behind_other_blocking_work() {
     for control in ["pause", "cancel", "domain_pause", "domain_cancel", "shutdown"] {
-        for action in ["search", "find"] {
+        for action in ["search", "find", "grep", "glob"] {
             queued_search_stops(control, action);
         }
     }
@@ -130,6 +143,7 @@ fn queued_search_stops(control: &str, action: &str) {
     ready_worker.recv().unwrap();
 
     let find = action == "find";
+    let search_name = action.to_owned();
     let result = runtime.block_on(async {
         let searched = tokio::spawn(async move {
             let stopped = harness.inner.store.tool_stop_signal("stopping").unwrap();
@@ -140,7 +154,7 @@ fn queued_search_stops(control: &str, action: &str) {
                 }, stopped).await
             } else {
                 search(&harness, "stopping", &ToolCall {
-                    tool_call_id: "search-stopping".into(), name: "search".into(),
+                    tool_call_id: "search-stopping".into(), name: search_name,
                     arguments: json!({"path":"evidence.txt", "pattern":"needle"}), ..Default::default()
                 }, stopped).await
             }
@@ -169,7 +183,7 @@ fn queued_search_stops(control: &str, action: &str) {
     let ContentBlock::Text { text } = &result.content[0] else { panic!("text result expected") };
     let page: Value = serde_json::from_str(text).unwrap();
     assert_eq!(page["incomplete"], true, "{control} did not reach the queued search");
-    assert_eq!(page[if find { "entries" } else { "matches" }], json!([]));
+    assert_eq!(page[if find || action == "glob" { "entries" } else { "matches" }], json!([]));
     assert!(page["issues"].as_array().unwrap().iter().any(|issue| issue["kind"] == "cancelled"));
 }
 
@@ -189,12 +203,16 @@ async fn file_tool_errors_are_actionable_without_failing_other_calls_or_the_run(
     executor.workspace().write("study/figure.PDF", b"\0\xff", None).unwrap();
     executor.workspace().write("figure.PDF", b"outside the Run directory", None).unwrap();
     let harness = Harness::open(temporary.path().join("harness.sqlite"), executor.clone()).unwrap();
+    // Frozen Runs can still offer search and document actions on files.
+    let mut tools = crate::tools::default_tools();
+    tools.retain(|tool| !matches!(tool.name.as_str(), "files" | "glob" | "grep"));
+    tools.extend([search_spec(), crate::file_ops::spec()]);
     harness.submit_run(RunSpec {
         run_id: "discovery-errors".into(),
         workspace_root: executor.workspace().root().to_string_lossy().into_owned(),
         working_directory: "study".into(),
         scope: Scope { user_id: "researcher".into(), workspace_id: "research".into(), ..Default::default() },
-        tools: crate::tools::default_tools(),
+        tools,
         model: ModelConfig { model: "not-called".into(), base_url: "http://127.0.0.1:1".into(), ..Default::default() },
         ..Default::default()
     }).unwrap();

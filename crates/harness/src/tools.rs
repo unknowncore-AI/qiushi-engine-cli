@@ -17,17 +17,22 @@ mod permissions_tests;
 /// New default catalogs use Harness::available_tools(); stored catalogs remain
 /// authoritative, and a model cannot invoke an unadvertised capability.
 pub fn builtin_tools() -> Vec<ToolSpec> {
+    catalog(false)
+}
+
+fn catalog(unified: bool) -> Vec<ToolSpec> {
     let mut tools=vec![
         crate::mcp_tools::spec(),
         crate::job_tools::spec(),
         crate::remote_tool::spec(),
-        crate::file_tools::search_spec(),
-        crate::file_ops::spec(),
+        if unified { crate::file_tools::grep_spec() } else { crate::file_tools::search_spec() },
+        if unified { crate::file_ops::spec_for_actions(&["find","mkdir","move","delete","asset","upload","download"]) }
+        else { crate::file_ops::spec() },
         crate::git_tools::spec(),
         ToolSpec {name:"ask".into(),description:"Ask a substantive question and wait for the human reply. Use ordinary messages for nonblocking discoveries and explanations.".into(),input_schema:json!({"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}}},"required":["question"],"additionalProperties":false})},
         ToolSpec {name:"shell".into(),description:"Run a program. Local cwd is relative to the research directory. Remote cwd is relative to the selected server's workspace. Saved connections provide network access and login.".into(),input_schema:json!({"type":"object","properties":{"command":crate::job_tools::command_schema(),"cwd":{"type":"string","default":"."},"env":{"type":"object","additionalProperties":{"type":"string"}},"timeout_ms":{"type":"integer","minimum":1},"max_output_bytes":{"type":"integer","minimum":1}},"required":["command"],"additionalProperties":false})},
-        ToolSpec {name:"read_image".into(),description:"View an image with its original reference; requires a vision-capable model. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string"},"max_dimension":{"type":"integer","minimum":1,"default":1600},"max_bytes":{"type":"integer","minimum":1,"default":2097152}},"required":["path"],"additionalProperties":false})},
-        crate::file_tools::read_spec(),
+        if unified { crate::file_tools::glob_spec() } else { ToolSpec {name:"read_image".into(),description:"View an image with its original reference; requires a vision-capable model. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string"},"max_dimension":{"type":"integer","minimum":1,"default":1600},"max_bytes":{"type":"integer","minimum":1,"default":2097152}},"required":["path"],"additionalProperties":false})} },
+        if unified { crate::file_tools::reading::spec() } else { crate::file_tools::read_spec() },
         ToolSpec {name:"write_file".into(),description:"Write UTF-8 text atomically. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"expected_sha256":{"type":"string"}},"required":["path","content"],"additionalProperties":false})},
         ToolSpec {name:"edit_file".into(),description:"Replace one unique exact text occurrence. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"expected_sha256":{"type":"string"}},"required":["path","old","new"],"additionalProperties":false})},
         ToolSpec {name:"list_files".into(),description:"List directory entries; continue the same path using next_cursor as cursor. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string","default":"."},"max_entries":{"type":"integer","minimum":1},"cursor":{"type":"string"}},"additionalProperties":false})},
@@ -52,7 +57,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
 /// Existing explicit catalogs retain their schemas; both views reach the same
 /// handlers and execution ledger.
 pub(crate) fn default_tools() -> Vec<ToolSpec> {
-    builtin_tools().into_iter().filter(|tool| tool.name != "remote_compute").map(|mut tool| {
+    catalog(true).into_iter().filter(|tool| tool.name != "remote_compute").map(|mut tool| {
         if matches!(tool.name.as_str(), "write_file" | "edit_file") {
             tool.input_schema["properties"].as_object_mut()
                 .expect("builtin tool properties").remove("expected_sha256");
@@ -62,11 +67,9 @@ pub(crate) fn default_tools() -> Vec<ToolSpec> {
                 .expect("builtin tool properties").remove("expected_sha256");
         }
         tool.name = match tool.name.as_str() {
-            "read_file" => "read",
             "write_file" => "write",
             "edit_file" => "edit",
             "list_files" => "list",
-            "read_image" => "image",
             name => name,
         }.into();
         tool
@@ -136,6 +139,7 @@ pub(crate) fn builtin_name(name: &str) -> &str {
 
 pub(crate) fn file_preview(call: &ToolCall) -> bool {
     builtin_name(&call.name) == "read_image"
+        || (call.name == "read" && call.arguments.get("ref").is_none())
         || (call.name == "files" && call.arguments["action"] == "read_pdf")
 }
 
@@ -227,7 +231,11 @@ impl Harness {
                 return self.mcp_tool(id, call, &context.tools).await;
             }
         }
-        if context.external_tools.contains(&call.name) {
+        let unified = crate::file_tools::reading::schema(call, &context.tools);
+        if crate::file_tools::reading::external(call, &context.tools, &context.external_tools) {
+            if let Some(schema) = unified {
+                crate::file_tools::reading::validate_reference(&call.arguments, schema)?;
+            }
             let call = call.clone();
             self.blocking_run(id, move |harness, id| harness.defer_tool(id, &call, false)).await?;
             return Ok(ToolProgress::Deferred);
@@ -246,7 +254,10 @@ impl Harness {
             }
         }
         let directory=crate::scope_paths::directory(&context.working_directory)?;
-        let scoped_call=crate::scope_paths::call(&self.inner.executor,&directory,call)?;
+        let mut scoped_call=crate::scope_paths::call(&self.inner.executor,&directory,call)?;
+        if let Some(schema) = unified {
+            crate::file_tools::reading::prepare(&mut scoped_call, schema)?;
+        }
         let call=&scoped_call;
         let mut progress=match builtin_name(&call.name) {
             "mcp" => self.mcp_tool(id,call,&context.tools).await,
@@ -257,7 +268,7 @@ impl Harness {
                 Ok(ToolProgress::Deferred)
             }
             "shell" => self.shell_tool(id, call).await,
-            "search" => Ok(ToolProgress::Finished(crate::file_tools::search(self, id, call, stopped).await?)),
+            "search" | "grep" | "glob" => Ok(ToolProgress::Finished(crate::file_tools::search(self, id, call, stopped).await?)),
             "job" => Ok(ToolProgress::Finished(crate::job_tools::invoke(self,id,call).await?)),
             "remote_compute" => Ok(ToolProgress::Finished(crate::remote_tool::invoke(self, id, call).await?)),
             "files" => {
@@ -401,7 +412,7 @@ pub(crate) fn commit_result_recorded(
         message.provider_extensions.entry("aros".into()).or_default()["reconciled"] = json!(true);
     } else if !result.is_error
         && file_preview(call)
-        && !snapshot.spec.external_tools.contains(&call.name)
+        && !crate::file_tools::reading::external(call, &snapshot.spec.tools, &snapshot.spec.external_tools)
         && result.content.iter().any(|block| matches!(block, ContentBlock::Image { .. }))
     {
         message.provider_extensions.entry("aros".into()).or_default()["file_preview"] = json!(true);

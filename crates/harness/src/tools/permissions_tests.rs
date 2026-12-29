@@ -506,3 +506,51 @@ async fn restricted_files_actions_cannot_modify_a_writable_draft() {
     assert!(completed["remove"].is_error);
     assert!(executor.workspace().root().join("draft/note.txt").is_file());
 }
+
+#[tokio::test]
+async fn read_defers_only_source_references_and_search_uses_the_selected_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let executor = Arc::new(
+        LocalExecutor::open(root.path().join("workspace"), root.path().join("execution")).unwrap(),
+    );
+    let workspace = executor.workspace();
+    workspace.ensure_directory("work/data/deep").unwrap();
+    workspace.write("work/.gitignore", b"skip.md\n", None).unwrap();
+    workspace.write("work/data/deep/skip.md", b"needle", None).unwrap();
+    workspace.write("work/data/deep/keep.md", "α\nneedle".as_bytes(), None).unwrap();
+    workspace.write("work/data/other.md", b"needle", None).unwrap();
+    let harness = Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap();
+    let mut run = spec(&executor, "combined");
+    run.working_directory = "work".into();
+    assert!(!run.tools.iter().any(|tool| matches!(tool.name.as_str(), "search" | "image")));
+    let read = run.tools.iter_mut().find(|tool| tool.name == "read").unwrap();
+    read.input_schema["properties"]["ref"] = json!({"type":"object"});
+    run.external_tools.push("read".into());
+    harness.submit_run(run).unwrap();
+    let reference = call("source", "read", json!({"ref":{"step":2}}));
+    let text = call("local", "read", json!({"path":"data/deep/keep.md","offset":3,"limit":6}));
+    commit_calls(&harness, "combined", vec![
+        reference.clone(), text.clone(),
+        call("mixed", "read", json!({"ref":{"step":2},"path":"data/other.md"})),
+        call("null", "read", json!({"ref":null})),
+        call("duplicate", "read", json!({"path":"data/other.md","max_bytes":5,"limit":4})),
+        call("pages", "read", json!({"path":"bad.pdf","pages":"1-17"})),
+        call("unlisted", "image", json!({"path":"missing.png"})),
+        call("names", "glob", json!({"path":"data","pattern":"deep/*.md"})),
+        call("lines", "grep", json!({"path":"data","pattern":"needle","glob":"deep/*.md"})),
+        call("misuse", "glob", json!({"pattern":"*.md","regex":true})),
+    ]);
+    harness.process_pending_tools("combined").await.unwrap();
+    assert_eq!(harness.pending_tools("combined").unwrap(), [reference]);
+    let completed = results(&harness, "combined");
+    assert_eq!(completed.len(), 9);
+    for id in ["mixed", "null", "duplicate", "pages", "unlisted", "misuse"] {
+        assert!(completed[id].is_error, "{id}");
+    }
+    let output = |id: &str| serde_json::from_str::<Value>(&text_of(&completed[id])).unwrap();
+    assert_eq!(output("local")["text"], "needle");
+    assert_eq!(output("names")["entries"], json!([{"path":"data/deep/keep.md","kind":"file","size_bytes":9}]));
+    assert_eq!(output("lines")["matches"], json!([{"path":"data/deep/keep.md",
+        "line_number":2,"byte_offset":3,"text":"needle","text_truncated":false}]));
+    assert_eq!(harness.read_tool_call("combined", "local").unwrap().call, text);
+}

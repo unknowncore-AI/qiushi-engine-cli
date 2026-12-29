@@ -16,6 +16,25 @@ impl Workspace {
         request: &FileFindRequest,
         is_cancelled: F,
     ) -> Result<FileFindResult> {
+        self.match_entries(request, false, is_cancelled)
+    }
+
+    /// Apply a file pattern without opening the matched files. Ignore rules
+    /// and cancellation follow the same walk used by content search.
+    pub fn glob_with_cancel(
+        &self,
+        request: &FileFindRequest,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<FileFindResult> {
+        self.match_entries(request, true, is_cancelled)
+    }
+
+    fn match_entries(
+        &self,
+        request: &FileFindRequest,
+        glob: bool,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<FileFindResult> {
         if request.query.is_empty() {
             return Err(invalid("file query must not be empty"));
         }
@@ -23,7 +42,8 @@ impl Workspace {
             return Err(invalid("file result limit must be positive"));
         }
         let selected = self.resolve_existing(&request.path)?;
-        let query = if request.case_sensitive {
+        let filter = glob.then(|| super::path_filter(&selected, Some(&request.query))).transpose()?;
+        let query = if request.case_sensitive || glob {
             request.query.clone()
         } else {
             request.query.to_lowercase()
@@ -85,7 +105,9 @@ impl Workspace {
             if path == "." {
                 continue;
             }
-            let matched = if request.case_sensitive {
+            let matched = if let Some(filter) = &filter {
+                kind.is_file() && !filter.matched(&entry.path, false).is_ignore()
+            } else if request.case_sensitive {
                 path.contains(&query)
             } else {
                 path.to_lowercase().contains(&query)
