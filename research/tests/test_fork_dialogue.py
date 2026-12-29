@@ -5,6 +5,7 @@ import unittest
 
 from aros_research.context.conversation import goal_editor
 from aros_research.context.history_selection import select_history
+from aros_research.context.history_view import inherited
 from aros_research.core import ResearchService
 from aros_research.database import connect
 from aros_research.history import _step_dialogue
@@ -40,6 +41,12 @@ class ForkDialogueTests(unittest.TestCase):
         self.assertEqual(reply["in_reply_to"]["questions"][0]["selected_options"], choices[1:])
         self.assertIn("Only below 300 K.", prompt)
         self.assertNotIn("later correction", prompt)
+
+    def test_a_legacy_revision_number_has_no_meaning_outside_its_owner(self):
+        old = {"revision": 4, "content": {"understanding": "Use the slower scan."}}
+        self.assertEqual(inherited({"spirit_memory": old})["spirit_memory"], {"content": old["content"]})
+        saved = {**old, "session_id": "original"}
+        self.assertEqual(inherited({"spirit_memory": saved})["spirit_memory"], saved)
 
     def test_source_is_not_guessed_from_equal_goal_text(self):
         source = {"actor": None, "source_message_id": None}

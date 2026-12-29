@@ -36,8 +36,9 @@ def inherited(value, *, tools=None):
     if isinstance(value.get("conversation"), list):
         result["conversation"] = [_pick(message, ("actor", "kind", "content", "recipient", "human_user_id", "in_reply_to"))
                                   for message in value["conversation"]]
-    if value.get("spirit_memory"):
-        result["spirit_memory"] = _pick(value["spirit_memory"], ("session_id", "revision", "content"))
+    if memory := value.get("spirit_memory"):
+        fields = ("session_id", "revision", "content") if memory.get("session_id") else ("content",)
+        result["spirit_memory"] = _pick(memory, fields)
     return result
 
 
