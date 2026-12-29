@@ -148,7 +148,12 @@ fn path_request(executor: &LocalExecutor, call: &ToolCall) -> Result<ExecutionRe
             .map(crate::job_tools::command_arguments)
             .transpose()
             .map_err(|_| {
-                HarnessError::InvalidRequest("command must be a nonempty array of strings".into())
+                let message = if call.arguments["command"].is_string() {
+                    r#"command received a string. Send a JSON array with separate entries for the executable path and each argument, e.g. ["program","arg"]."#
+                } else {
+                    "command must be a nonempty array of strings"
+                };
+                HarnessError::InvalidRequest(message.into())
             })?
             .unwrap_or_default();
         let environment = call

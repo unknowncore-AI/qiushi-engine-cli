@@ -468,11 +468,19 @@ fn resolve_program(command: &Command) -> io::Result<PathBuf> {
         }
     }
     let mut shells = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for root in &roots {
         let root = if root.is_absolute() { root.to_owned() } else { cwd.join(root) };
         for name in ["cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", r"WindowsPowerShell\v1.0\powershell.exe"] {
             let path = executable(root.join(name));
-            if path.is_file() && !shells.contains(&path) { shells.push(path); }
+            if !path.is_file() || shells.contains(&path) {
+                continue;
+            }
+            // Keep the first PATH spelling. A failed identity lookup must not hide an option.
+            let identity = storage::FileTarget::ambient(&path).and_then(|file| file.identity());
+            if identity.map_or(true, |id| seen.insert(id)) {
+                shells.push(path);
+            }
         }
     }
     let available = if shells.is_empty() { "none found in this execution PATH or System32".into() }
@@ -618,14 +626,25 @@ mod environment_tests {
         let directory = temporary.path().join("shell programs");
         std::fs::create_dir(&directory).unwrap();
         for name in ["cmd.exe", "pwsh.exe"] { std::fs::write(directory.join(name), b"not launched").unwrap(); }
+        let alias = temporary.path().join("alias");
+        let other = temporary.path().join("other");
+        std::fs::create_dir(&alias).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::hard_link(directory.join("cmd.exe"), alias.join("cmd.exe")).unwrap();
+        std::fs::write(other.join("cmd.exe"), b"not launched").unwrap();
+        let spelling = temporary.path().join("Shell Programs");
+        let path = std::env::join_paths([&directory, &spelling, &alias, &other]).unwrap();
         let mut command = Command::new("bash");
-        command.env_clear().env("PATH", &directory);
+        command.env_clear().env("PATH", path);
         let error = resolve_program(&command).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         let message = error.to_string();
         assert!(message.contains("Program 'bash'"));
         assert!(message.contains(&directory.join("cmd.exe").display().to_string()));
         assert!(message.contains(&directory.join("pwsh.exe").display().to_string()));
+        assert!(message.contains(&other.join("cmd.exe").display().to_string()));
+        assert_eq!(message.matches("cmd.exe").count(), 2, "{message}");
+        assert_eq!(message.matches("pwsh.exe").count(), 1, "{message}");
         assert!(!message.contains("powershell.exe"));
         assert!(!message.contains("bash.exe"));
     }

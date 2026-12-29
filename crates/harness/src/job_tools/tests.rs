@@ -245,6 +245,7 @@ async fn invalid_execution_arguments_return_tool_errors_and_allow_corrected_call
     harness.submit_run(spec).unwrap();
     let mut invalid: Vec<_> = [
         json!("echo example"), json!("[\"example\""), json!(["example", 1]),
+        json!("[\"python3\",\"-c\",\"\nprint(2+2)\"]"),
         json!("[\"example\", 1]"), Value::Null, json!({"command":["example"]}),
         json!([]), json!("[]"), json!([""]),
         json!(serde_json::to_string(&serde_json::to_string(&command()).unwrap()).unwrap()),
@@ -283,6 +284,12 @@ async fn invalid_execution_arguments_return_tool_errors_and_allow_corrected_call
         let error = value(&result)["error"].as_str().unwrap().to_owned();
         assert!(error.starts_with("invalid request:"));
         let args = &calls.iter().find(|call| call.tool_call_id == result.tool_call_id).unwrap().arguments;
+        if let Some(text) = args["command"].as_str() {
+            if serde_json::from_str::<Vec<String>>(text).is_err() {
+                assert!(error.contains("JSON array") && error.contains("separate"), "{error}");
+                assert!(!error.contains(text), "{error}");
+            }
+        }
         if args.get("arguments").is_some() {
             assert!(error.contains("top level"), "{error}");
         }
