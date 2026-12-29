@@ -206,14 +206,31 @@ def _normalize_meta_trace(candidate: str):
     return record, info
 
 
+def _candidate(value, normalization=None):
+    # Only the parser can supply normalization metadata.
+    value.pop("_meta_trace_syntax_normalization", None)
+    value.pop("_meta_trace_field_normalization", None)
+    if normalization:
+        value["_meta_trace_syntax_normalization"] = normalization
+    return value
+
+
 def _output_object(text: str, *, normalize_meta_trace: bool, require_unique_keys=False) -> dict:
+    hook = _unique_object if normalize_meta_trace or require_unique_keys else None
+    stripped = text.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            return _candidate(json.loads(stripped, object_pairs_hook=hook))
+        except json.JSONDecodeError:
+            pass
+
     candidates = []
     syntax_error = None
     for start, end in _object_spans(text, joined_fields=normalize_meta_trace):
         source = text[start:end]
         normalization = None
         try:
-            value = json.loads(source, object_pairs_hook=_unique_object if normalize_meta_trace or require_unique_keys else None)
+            value = json.loads(source, object_pairs_hook=hook)
         except json.JSONDecodeError as error:
             repaired = _normalize_meta_trace(source) if normalize_meta_trace else None
             if repaired is None:
@@ -225,12 +242,7 @@ def _output_object(text: str, *, normalize_meta_trace: bool, require_unique_keys
             if "removed_closing_braces" in normalization:
                 normalization["removed_closing_braces"] = [start + offset for offset in normalization["removed_closing_braces"]]
         if isinstance(value, dict):
-            # This metadata describes our parser, never a model-authored claim.
-            value.pop("_meta_trace_syntax_normalization", None)
-            value.pop("_meta_trace_field_normalization", None)
-            if normalization:
-                value["_meta_trace_syntax_normalization"] = normalization
-            candidates.append(value)
+            candidates.append(_candidate(value, normalization))
     recognized = [item for item in candidates if is_meta_trace(item) or item.get("Method") in
                   ("Research-Decision", "Spirit-Response", "Main-Response")]
     if len(recognized) > 1 or (require_unique_keys and len(candidates) > 1):
