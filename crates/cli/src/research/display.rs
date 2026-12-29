@@ -223,6 +223,12 @@ fn render_message(message: &Value, skip_goal: bool, decisions: &Value) -> String
 
 pub(super) fn status(session: &Value) -> String {
     let mut text = format!("{} · {}", plain(field(session, "id")), progress(session));
+    if let Some(error) = super::wait::handoff_error(session) {
+        text.push_str(&format!("\nSpirit could not finish the handoff. {}", plain(field(error, "message"))));
+        if session["deleted_at"].is_null() {
+            text.push_str("\nThe step is saved. Use /retry-step in chat to retry the handoff.");
+        }
+    }
     if let Some(error) = super::wait::closing_conflict(session) {
         text.push_str(&format!(
             "\nRun {} is waiting for delegated Run {}. {}",

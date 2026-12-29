@@ -59,7 +59,7 @@ const CHAT: &[Entry] = &[
     ("/start", "Start a research loop"),
     ("/cancel", "Stop research"),
     ("/retry", "Continue the current reply"),
-    ("/retry-step", "Retry an interrupted step"),
+    ("/retry-step", "Retry an interrupted step or handoff"),
     ("/pending", "List unconfirmed messages"),
     ("/retry-send", "Resend a saved message"),
     ("/discard-send ", "Remove a saved message by ID"),

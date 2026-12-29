@@ -369,6 +369,14 @@ fn configuration_wait(session: &Value) -> bool {
         && !field(run, "id").is_empty()
 }
 
+pub(super) fn handoff_error(session: &Value) -> Option<&Value> {
+    let error = &session["handoff_error"];
+    (session["status"] == "needs_attention"
+        && outcome(session) == Some("needs_attention")
+        && !field(error, "message").is_empty())
+    .then_some(error)
+}
+
 fn retry_chat(api: &ResearchApi, session: &Value) -> Option<String> {
     let id = field(session, "id");
     if id.is_empty() || !session["deleted_at"].is_null()
@@ -483,6 +491,17 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         data["run_id"] = run["id"].clone();
         data["actor"] = run["actor"].clone();
         data["waiting_reason"] = run["waiting_reason"].clone();
+    } else if let Some(error) = handoff_error(session) {
+        data["run_id"] = error["run_id"].clone();
+        data["error"] = json!({
+            "code": "handoff_error", "message": error["message"],
+            "details": {"step_id": error["step_id"]}
+        });
+        if session["deleted_at"].is_null() {
+            let id = super::routing::shell_arg(field(session, "id"));
+            data["chat_command"] = json!(format!("{} chat --session {id}", api.command_prefix()));
+            data["retry_command"] = json!("/retry-step");
+        }
     } else if result == "needs_attention" && configuration_wait(session) {
         let error = &main["error"];
         data["run_id"] = main["id"].clone();
@@ -666,6 +685,9 @@ pub(super) fn finish(
             ("needs_attention", Some(error)) => {
                 let reason = display::plain(field(error, "message"));
                 format!("{reason}\nInspect with {command} session show {id}\nCheck the affected role and its model with {command} session models {id}")
+            }
+            ("needs_attention", _) if handoff_error(&session).is_some() && session["deleted_at"].is_null() => {
+                format!("To retry the handoff, use {command} session control {id} retry")
             }
             ("needs_attention", _) if configuration_wait(&session) => {
                 let run = &session["main_run"];
@@ -946,6 +968,31 @@ mod tests {
         session["execution_control"] = json!({"state":"running"});
         session["pending_work"]["runs"][1]["waiting_reason"] = json!("external_tools");
         assert_eq!(outcome(&session), None);
+    }
+
+    #[test]
+    fn a_committed_step_can_need_a_new_spirit_handoff() {
+        let base = "https://example.test/".parse().unwrap();
+        let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
+        let mut session = json!({
+            "id":"study", "status":"needs_attention", "main_run":null, "current_loop":"loop",
+            "steps":[{"status":"committed","loop_id":"loop","ordinal":2,"run_id":"core"}],
+            "handoff_error":{"step_id":"step","run_id":"spirit","message":"Missing handoff"}
+        });
+        let result = summary(&api, &session).unwrap();
+        assert_eq!(result["outcome"], "needs_attention");
+        assert_eq!(result["step"], 2);
+        assert_eq!(result["run_id"], "spirit");
+        assert_eq!(result["error"]["details"]["step_id"], "step");
+        assert_eq!(result["error"]["message"], "Missing handoff");
+        assert_eq!(result["retry_command"], "/retry-step");
+        let status = display::status(&session);
+        assert!(status.contains("Missing handoff") && status.contains("/retry-step"));
+        session["execution_control"] = json!({"state":"paused"});
+        let paused = summary(&api, &session).unwrap();
+        assert_eq!(paused["outcome"], "paused");
+        assert!(paused.get("retry_command").is_none());
+        assert!(!display::status(&session).contains("/retry-step"));
     }
 
     #[test]
