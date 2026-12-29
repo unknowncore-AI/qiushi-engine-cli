@@ -57,13 +57,15 @@ def history(value, *, tools=None):
 def retrieved(value):
     items = []
     for item in value.get("items", []):
-        view = _pick(item, ("ordinal", "complete", "excerpt", "excerpt_kind", "character_range"))
+        view = _pick(item, ("ordinal", "complete", "excerpt", "excerpt_kind", "character_range", "byte_range"))
         if isinstance(item.get("source"), dict) and item["source"].get("session_id"):
             view["source"] = {"session_id": item["source"]["session_id"]}
         if isinstance(item.get("record"), dict):
             view["record"] = step(item["record"])
         if item.get("ref") and (not item.get("complete") or "record" not in view):
-            view["ref"] = reading_reference(item["ref"])
+            # Ranges address the saved JSON. A projected reading can move every offset.
+            link = reference if "character_range" in item else reading_reference
+            view["ref"] = link(item["ref"])
         items.append(view)
     return {"items": items}
 

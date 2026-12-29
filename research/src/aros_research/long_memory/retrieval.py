@@ -144,6 +144,15 @@ def _main_reading(service, session_id):
         return bundle
 
 
+def _passage(item, text, start, end, fits):
+    excerpt = text[start:end]
+    first = len(text[:start].encode("utf-8"))
+    item.update(complete=False, excerpt=excerpt, excerpt_kind="source_range", character_range=[start, end],
+                byte_range=[first, first + len(excerpt.encode("utf-8"))])
+    if not fits(item):
+        del item["byte_range"]
+
+
 def select_memory(service, session_id, *, task, limit=6, max_tokens=4096, exclude_sources=(), history_state=None):
     """Return published interpretation and separately scoped original readings.
 
@@ -175,19 +184,20 @@ and freezes it in its checkpoint. Reading does not attest new Step coverage.
               "items": [], "max_tokens": max_tokens,
               "token_measure": "estimated" if service.count else "utf8_byte_estimate"}
 
-    def fits(items):
+    def fits(candidate=None):
+        items = result["items"] if candidate is None else [*result["items"], candidate]
         return service._tokens(encode({**result, "items": items})) <= max_tokens
 
     # The FTS current-head join excludes superseded records. Hydrate only bounded
     # ranked hits. Exclude already-rendered sources before limiting candidates,
     # so they cannot displace relevant originals absent from the current context.
-    hits = _hits(service, session_id, terms, min(100, limit * 4), excluded) if fits([]) else []
+    hits = _hits(service, session_id, terms, min(100, limit * 4), excluded) if fits() else []
     for hit in hits:
         source = service.read_source(session_id, hit["ref"])
         item = {"ref": source["ref"], "source": source["coverage"]["source"],
                 "step_id": source["coverage"]["step_id"], "ordinal": source["coverage"]["ordinal"],
                 "complete": True, "record": source["record"]}
-        if not fits([*result["items"], item]):
+        if not fits(item):
             # Use the matching passage, not an arbitrary prefix or another lossy
             # model summary. This is explicitly an excerpt, never full coverage.
             item = {key: value for key, value in item.items() if key != "record"}
@@ -197,9 +207,8 @@ and freezes it in its checkpoint. Reading does not attest new Step coverage.
                 text = encode(source["record"])
                 position = text.index(hit["pair"])
                 start, end = max(0, position - 120), min(len(text), position + 160)
-                item.update(complete=False, excerpt=text[start:end], excerpt_kind="source_range",
-                            character_range=[start, end])
-        if fits([*result["items"], item]):
+                _passage(item, text, start, end, fits)
+        if fits(item):
             result["items"].append(item)
             if len(result["items"]) == limit:
                 break
