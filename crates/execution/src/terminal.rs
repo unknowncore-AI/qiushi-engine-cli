@@ -565,7 +565,7 @@ fn supervise(
             ExecutionStatus::Failed
         });
     if !status.success() {
-        receipt.error = Some(status.to_string());
+        receipt.error = Some(crate::platform::exit_error(status, receipt.exit_code));
     }
     receipt.completed_at = Some(now());
     storage::write_json(&directory.join("receipt.json"), receipt)

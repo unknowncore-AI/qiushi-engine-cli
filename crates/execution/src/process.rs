@@ -907,7 +907,7 @@ pub(crate) fn supervise(
             ExecutionStatus::Failed
         });
     if !status.success() {
-        receipt.error = Some(status.to_string());
+        receipt.error = Some(platform::exit_error(status, receipt.exit_code));
     } else if let Some(error) = input_error {
         if receipt.status == ExecutionStatus::Completed {
             receipt.status = ExecutionStatus::Failed;

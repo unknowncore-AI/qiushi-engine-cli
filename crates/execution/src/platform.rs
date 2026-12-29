@@ -25,6 +25,17 @@ pub(crate) fn lock_is_contended(error: &std::io::Error) -> bool {
         || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
+pub(crate) fn exit_error(status: impl std::fmt::Display, _code: Option<i32>) -> String {
+    #[cfg(windows)]
+    if let Some(code @ windows_sys::Win32::Foundation::STATUS_DLL_NOT_FOUND) = _code {
+        return format!(
+            "exit code: {code:#x} (STATUS_DLL_NOT_FOUND). Check that the required DLLs \
+             are installed and readable in this execution environment."
+        );
+    }
+    status.to_string()
+}
+
 /// Convert internal filesystem identity to the platform spelling accepted by
 /// ordinary programs. This does not change stored workspace or request paths.
 pub(crate) fn command_path(path: &std::path::Path) -> std::path::PathBuf {

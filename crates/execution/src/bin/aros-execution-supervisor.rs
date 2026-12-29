@@ -1,6 +1,15 @@
 //! Product-owned detached execution supervisor. No shell, IPC domain state,
 //! credential output, or implicit replay is introduced here.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    unsafe {
+        // A detached child cannot acknowledge a Windows loader dialog.
+        // Keep other inherited error modes intact across supervisor launches.
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            GetErrorMode, SetErrorMode, SEM_FAILCRITICALERRORS,
+        };
+        SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS);
+    }
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     if first.as_deref() == Some(std::ffi::OsStr::new("--filesystem-access-probe")) {
