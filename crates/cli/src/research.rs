@@ -49,6 +49,16 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+// An omitted option preserves a limit. Only an explicit "none" sends JSON null.
+fn budget_limit(text: &str) -> std::result::Result<Value, &'static str> {
+    if text == "none" {
+        return Ok(Value::Null);
+    }
+    text.parse::<std::num::NonZeroU64>()
+        .map(|n| Value::from(n.get()))
+        .map_err(|_| "expected a positive integer or none")
+}
+
 const SESSION_TOKEN_HELP: &str = "Set the total token budget across runs in the same group.\n\
     Previous usage still counts when you change the limit.\n\n\
     Without a usage estimate, a run's first request can exceed the\n\
@@ -199,18 +209,18 @@ pub enum SessionCommand {
         #[arg(long, requires = "jsonl")]
         after: Option<u64>,
     },
-    /// Show or change total limits for an existing session.
+    /// View limits, set positive limits or use none to remove individual limits.
     Budget {
         session_id: String,
         /// New session-wide step limit, including steps already used.
-        #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
-        max_steps: Option<u64>,
+        #[arg(long, value_name = "N|none", value_parser = budget_limit)]
+        max_steps: Option<Value>,
         /// New session-wide token limit, including tokens already used.
-        #[arg(long, long_help = SESSION_TOKEN_HELP, value_parser=clap::value_parser!(u64).range(1..))]
-        max_total_tokens: Option<u64>,
+        #[arg(long, value_name = "N|none", long_help = SESSION_TOKEN_HELP, value_parser = budget_limit)]
+        max_total_tokens: Option<Value>,
         /// New step limit for the current unfinished loop.
-        #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
-        loop_max_steps: Option<u64>,
+        #[arg(long, value_name = "N|none", value_parser = budget_limit)]
+        loop_max_steps: Option<Value>,
         #[arg(long)]
         command_id: Option<String>,
         #[arg(long)]
@@ -1396,7 +1406,7 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
                 ("loop_max_steps", loop_max_steps),
             ] {
                 if let Some(limit) = value {
-                    body[key] = limit.into();
+                    body[key] = limit;
                 }
             }
             let session = if body == json!({}) {
@@ -1525,6 +1535,46 @@ pub fn chat_scoped(
 mod startup_tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn budget_removes_only_explicit_limits() {
+        let parse = |args: &[&str]| {
+            crate::Args::try_parse_from(
+                ["qiushi", "session", "budget", "study"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        let args = parse(&["--max-steps", "none", "--loop-max-steps", "5"]).unwrap();
+        let Some(crate::Command::Session {
+            command:
+                Some(SessionCommand::Budget {
+                    max_steps,
+                    max_total_tokens,
+                    loop_max_steps,
+                    ..
+                }),
+            ..
+        }) = args.command
+        else {
+            panic!("expected a session budget command")
+        };
+        assert_eq!(max_steps, Some(Value::Null));
+        assert_eq!(max_total_tokens, None);
+        assert_eq!(loop_max_steps, Some(json!(5)));
+        assert!(parse(&["--max-steps"]).is_err());
+        assert!(parse(&["--max-steps", "0"]).is_err());
+        assert!(parse(&["--max-total-tokens", "null"]).is_err());
+        assert!(crate::Args::try_parse_from([
+            "qiushi",
+            "session",
+            "create",
+            "Test",
+            "--max-steps",
+            "none"
+        ])
+        .is_err());
+    }
 
     #[test]
     fn interactive_goals_use_spirit_and_direct_runs_stay_direct() {
