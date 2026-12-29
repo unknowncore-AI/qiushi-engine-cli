@@ -12,15 +12,15 @@ use std::{
 };
 
 pub(super) fn relocate(selected: &Path, requested_destination: &Path) -> Result<ServiceReceipt> {
-    let root: &Path = &super::config::directory(selected)?;
+    let root: &Path = &super::product::directory(selected)?;
     let destination = absolute_destination(requested_destination)?;
     let previous = read_relocation(root)?.or(read_relocation(&destination)?);
     let source = previous
         .as_ref()
         .map(|record| record.source.clone())
         .unwrap_or_else(|| root.to_owned());
-    let binding =
-        super::Binding::for_paths(&[selected, &source, requested_destination, &destination])?;
+    let mut binding =
+        super::Binding::relocating(selected, &[&source, requested_destination, &destination])?;
     if let Some(record) = &previous {
         if (root != record.source && root != record.destination)
             || destination != record.destination
@@ -187,7 +187,7 @@ fn absolute_destination(path: &Path) -> Result<PathBuf> {
             "Choose an absolute control-state destination without parent components".into(),
         );
     }
-    super::config::directory(path)
+    super::config::directory_location(path)?.ok_or_else(|| "Invalid destination directory".into())
 }
 
 fn validate_trees(record: &StateRelocation) -> Result<()> {
@@ -433,7 +433,7 @@ mod tests {
             let config: Config = serde_json::from_value(serde_json::json!({
                 "personal_user_id":"scientist", "instance_id":"retained-instance", "data_dir":source,
                 "workspace":workspace, "host_binary":home.join("host"), "python":home.join("python"),
-                "python_paths":[], "universe":null,
+                "python_paths":[], "universe":null, "web_root":home.join("web"),
                 "host_port":0, "research_port":0, "startup_timeout_secs":60
             }))
             .unwrap();
@@ -519,6 +519,12 @@ mod tests {
             }
             let moved = relocate(&source, &destination).unwrap();
             assert_eq!(moved.state, "stopped");
+            let saved = Store::open(&destination)
+                .unwrap()
+                .config()
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.web_root, Some(home.join("web")));
             assert_eq!(Path::new(&moved.data_dir), destination);
             assert_eq!(resolve_state_directory(&source).unwrap(), destination);
             assert_eq!(

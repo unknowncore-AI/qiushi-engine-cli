@@ -13,7 +13,7 @@ pub(super) struct Binding {
 }
 
 impl Binding {
-    pub fn for_paths(paths: &[&Path]) -> Result<Self> {
+    pub fn selected(selected: &Path, aliases: &[&Path]) -> Result<Self> {
         let exe = std::env::current_exe()?;
         let Some(install) = exe
             .ancestors()
@@ -23,7 +23,7 @@ impl Binding {
             return Ok(Self::default());
         };
         let mut keys = Vec::new();
-        for path in paths {
+        for path in std::iter::once(selected).chain(aliases.iter().copied()) {
             let key = format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
             if !keys.contains(&key) {
                 keys.push(key);
@@ -73,7 +73,25 @@ impl Binding {
         Ok(missing)
     }
 
-    pub fn remember(&self, config: &Config) -> Result<()> {
+    pub fn relocating(selected: &Path, aliases: &[&Path]) -> Result<Self> {
+        Self::selected(selected, aliases)
+    }
+
+    pub fn open_for_start(&self, root: &Path) -> Result<store::Store> {
+        store::Store::open(root)
+    }
+
+    pub fn startup_config(&self, root: &Path, store: &store::Store) -> Result<Option<Config>> {
+        let config = store.config()?;
+        self.verify(root, config.as_ref())?;
+        Ok(config)
+    }
+
+    pub fn reconnect(&self, config: &Config) -> Result<()> {
+        self.verify(&config.data_dir, Some(config)).map(|_| ())
+    }
+
+    pub fn remember(&mut self, config: &Config) -> Result<()> {
         if let Some(id) = config.workspace_identity.as_deref() {
             self.write(id, &self.verify(&config.data_dir, Some(config))?)?;
         }

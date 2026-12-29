@@ -3,6 +3,7 @@ mod access;
 mod binding;
 mod config;
 mod platform;
+mod product;
 mod runtime;
 mod state_relocation;
 mod store;
@@ -10,6 +11,7 @@ mod supervisor;
 mod workspace;
 
 pub(crate) use platform::prepare_cli_stdio;
+pub(crate) use product::*;
 
 use aros_protocol::{ErrorInfo, ServiceReceipt};
 use binding::Binding;
@@ -27,14 +29,14 @@ use store::{Control, Store};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub(crate) fn client_state_dir(explicit: Option<&Path>) -> Result<PathBuf> {
-    let selected = config::selected_data_dir(explicit)?;
+    let selected = product::selected_data_dir(explicit)?;
     Ok(local_data(&selected)?.0.join("client"))
 }
 
 fn local_data(selected: &Path) -> Result<(PathBuf, Binding)> {
-    let source = config::directory(selected)?;
+    let source = product::directory(selected)?;
     let root = aros_state_layout::resolve_state_directory(&source)?;
-    let binding = Binding::for_paths(&[selected, &source, &root])?;
+    let binding = Binding::selected(selected, &[&source, &root])?;
     binding.open(&root)?;
     Ok((root, binding))
 }
@@ -82,11 +84,10 @@ pub enum ServiceCommand {
 #[derive(Args, Default)]
 pub struct UpArgs {
     /// Human identity for this personal installation's inbox and conversation attribution.
-    #[arg(long, env = "ORIGO_PERSONAL_USER_ID")]
+    #[arg(long, env = product::PERSONAL_USER_ID)]
     personal_user_id: Option<String>,
-    /// Qiushi Engine CLI installation directory.
-    #[arg(long)]
-    runtime: Option<PathBuf>,
+    #[command(flatten)]
+    installation: product::Installation,
     /// Choose the research directory on first start. Later starts reuse the saved workspace.
     #[arg(long)]
     workspace: Option<PathBuf>,
@@ -94,18 +95,18 @@ pub struct UpArgs {
     /// Omit to keep the saved mode (initially read_write).
     #[arg(long, value_name = "none|read|read_write")]
     external_access: Option<aros_protocol::ExternalAccess>,
-    #[arg(long, env = "ORIGO_HOST_BINARY")]
+    #[arg(long, env = product::HOST_BINARY)]
     host_binary: Option<PathBuf>,
     /// Independent background execution supervisor selected for this instance.
-    #[arg(long, env = "ORIGO_EXECUTION_SUPERVISOR")]
+    #[arg(long, env = product::EXECUTION_SUPERVISOR)]
     execution_supervisor: Option<PathBuf>,
-    #[arg(long, env = "ORIGO_PYTHON")]
+    #[arg(long, env = product::PYTHON)]
     python: Option<PathBuf>,
     /// Repository root, research package root, or source directory; otherwise use the installed module.
-    #[arg(long, env = "ORIGO_RESEARCH_ROOT")]
+    #[arg(long, env = product::RESEARCH_ROOT)]
     research_root: Option<PathBuf>,
     /// Optional Universe executable. It is invoked by research, not a resident service.
-    #[arg(long, env = "ORIGO_UNIVERSE_BINARY")]
+    #[arg(long, env = product::UNIVERSE_BINARY)]
     universe: Option<PathBuf>,
     /// Host loopback port; omit to retain the saved port, or use zero for a new available port.
     #[arg(long)]
@@ -164,49 +165,20 @@ fn observe(data_dir: &Path) -> Result<ServiceReceipt> {
     Ok(receipt)
 }
 
-pub fn local_host(data_dir: Option<&Path>) -> Result<(String, PathBuf)> {
-    let selected = config::selected_data_dir(data_dir)?;
-    let (root, binding) = local_data(&selected)?;
-    let current = observe(&root)?;
-    let ready = if current.state == "ready" {
-        current
-    } else {
-        up(
-            &root,
-            &binding,
-            &UpArgs {
-                startup_timeout: 60,
-                ..Default::default()
-            },
-        )?
-    };
-    if ready.state != "ready" {
-        return Err(ready
-            .error
-            .map(|err| err.message)
-            .unwrap_or_else(|| format!("Research service is {}", ready.state))
-            .into());
-    }
-    ready
-        .host_url
-        .map(|url| (url, selected))
-        .ok_or_else(|| "Local research address is missing".into())
-}
-
-fn up(data_dir: &Path, binding: &Binding, args: &UpArgs) -> Result<ServiceReceipt> {
-    let store = Store::open(data_dir)?;
+fn up(data_dir: &Path, mut binding: Binding, args: &UpArgs) -> Result<ServiceReceipt> {
+    let store = binding.open_for_start(data_dir)?;
     let operation = store.operation_lock()?;
     if aros_state_layout::resolve_state_directory(data_dir)? != data_dir {
         return Err("Control state moved while this command was waiting; repeat service up".into());
     }
-    let old = store.config()?;
-    binding.verify(data_dir, old.as_ref())?;
+    let old = binding.startup_config(data_dir, &store)?;
     let existing = observe(data_dir)?;
     if matches!(existing.state.as_str(), "ready" | "starting") {
         let config = old.ok_or("The running instance has no saved startup configuration")?;
         if !config::same_requested(args, &config)? {
             return Err("This data directory already has a running instance with different configuration; stop it explicitly before changing startup paths or ports.".into());
         }
+        binding.reconnect(&config)?;
         if existing.state == "ready" {
             return Ok(existing);
         }
@@ -255,7 +227,7 @@ fn up(data_dir: &Path, binding: &Binding, args: &UpArgs) -> Result<ServiceReceip
             .open(store.root.join("logs/supervisor.log"))?;
         let mut command = Command::new(std::env::current_exe()?);
         command
-            .env_remove("ORIGO_HOST")
+            .env_remove(product::HOST)
             .arg("--data-dir")
             .arg(&config.data_dir)
             .args(["service", "supervise", "--instance-id", &config.instance_id])
@@ -298,8 +270,6 @@ fn wait_for_startup(
             return Ok(receipt);
         }
         if receipt.state != "unknown" {
-            // The supervisor has accepted lifetime ownership. Do not hold the
-            // operation lock while waiting for readiness or a long migration.
             operation.take();
             last_contact = Instant::now();
         }
@@ -412,8 +382,6 @@ fn down(data_dir: &Path, binding: &Binding, timeout: u64, force: bool) -> Result
     let mut acknowledged = false;
     let mut contact_error = None;
     loop {
-        // A lost response does not establish whether the supervisor received the
-        // command. Shutdown is idempotent; retry it until acknowledged or timed out.
         if !acknowledged {
             match store::contact(&control, "shutdown", forced) {
                 Ok(_) => {
@@ -459,9 +427,15 @@ fn output(receipt: &ServiceReceipt, json: bool) -> Result<()> {
     } else {
         let mut output = io::stdout().lock();
         if receipt.instance_id.is_none() && receipt.state == "stopped" && receipt.error.is_none() {
-            writeln!(output, "No managed instance recorded.\nData: {}\nDefault workspace: {}",
-                receipt.data_dir, receipt.workspace_root)?;
-            writeln!(output, "If reopening existing work, check the selected directory and storage first.")?;
+            writeln!(
+                output,
+                "No managed instance recorded.\nData: {}\nDefault workspace: {}",
+                receipt.data_dir, receipt.workspace_root
+            )?;
+            writeln!(
+                output,
+                "If reopening existing work, check the selected directory and storage first."
+            )?;
             return Ok(());
         }
         writeln!(output, "Research service: {}", receipt.state)?;
@@ -477,7 +451,7 @@ fn output(receipt: &ServiceReceipt, json: bool) -> Result<()> {
             receipt.workspace_root, receipt.data_dir
         )?;
         if receipt.state == "stopped" && !Path::new(&receipt.workspace_root).is_dir() {
-            writeln!(output, "Cannot access the saved workspace. Check the mount and permissions before starting.")?;
+            writeln!(output, "{}", product::WORKSPACE_UNAVAILABLE)?;
         }
         for process in &receipt.processes {
             writeln!(
@@ -506,13 +480,13 @@ fn output(receipt: &ServiceReceipt, json: bool) -> Result<()> {
 }
 
 pub fn run(data_dir: Option<PathBuf>, command: ServiceCommand) -> Result<()> {
-    let selected = config::selected_data_dir(data_dir.as_deref())?;
+    let selected = product::selected_data_dir(data_dir.as_deref())?;
     if let ServiceCommand::AccessSupport(args) = command {
         return access::support(&selected, &args);
     }
     if let ServiceCommand::Supervise { instance_id } = command {
         return supervisor::run(
-            &aros_state_layout::resolve_state_directory(&config::directory(&selected)?)?,
+            &aros_state_layout::resolve_state_directory(&product::directory(&selected)?)?,
             &instance_id,
         );
     }
@@ -525,13 +499,13 @@ pub fn run(data_dir: Option<PathBuf>, command: ServiceCommand) -> Result<()> {
     };
     let stop_requested = matches!(&command, ServiceCommand::Down { .. });
     let start_requested = matches!(&command, ServiceCommand::Up(_));
-    let result = if let ServiceCommand::RelocateState { destination, .. } = command {
-        state_relocation::relocate(&selected, &destination)
+    let result = if let ServiceCommand::RelocateState { destination, .. } = &command {
+        state_relocation::relocate(&selected, destination)
     } else {
-        local_data(&selected).and_then(|(root, binding)| match command {
-            ServiceCommand::Up(args) => up(&root, &binding, &args),
+        local_data(&selected).and_then(|(root, binding)| match &command {
+            ServiceCommand::Up(args) => up(&root, binding, args),
             ServiceCommand::Status { .. } => observe(&root),
-            ServiceCommand::Down { timeout, force, .. } => down(&root, &binding, timeout, force),
+            ServiceCommand::Down { timeout, force, .. } => down(&root, &binding, *timeout, *force),
             _ => unreachable!(),
         })
     };
@@ -547,6 +521,11 @@ pub fn run(data_dir: Option<PathBuf>, command: ServiceCommand) -> Result<()> {
         receipt
     });
     output(&receipt, json)?;
+    if !command_failed && receipt.state == "ready" {
+        if let ServiceCommand::Up(args) = &command {
+            args.installation.on_ready(&receipt);
+        }
+    }
     if command_failed
         || (start_requested && receipt.state != "ready")
         || (stop_requested && receipt.state != "stopped")

@@ -13,7 +13,7 @@ pub(super) struct Runtime {
 }
 
 pub(super) fn selected(args: &UpArgs, discover: bool) -> Result<Option<Runtime>> {
-    selected_path(args.runtime.as_deref(), discover)
+    selected_path(args.installation.runtime.as_deref(), discover)
 }
 
 pub(super) fn selected_path(explicit: Option<&Path>, discover: bool) -> Result<Option<Runtime>> {

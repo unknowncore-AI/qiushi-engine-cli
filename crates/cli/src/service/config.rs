@@ -26,6 +26,8 @@ pub(super) struct Config {
     pub python: PathBuf,
     pub python_paths: Vec<PathBuf>,
     pub universe: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_root: Option<PathBuf>,
     pub host_port: u16,
     pub research_port: u16,
     pub startup_timeout_secs: u64,
@@ -35,66 +37,31 @@ fn personal_user_id() -> String {
     "local".into()
 }
 
-pub(super) fn selected_data_dir(explicit: Option<&Path>) -> Result<PathBuf> {
-    if let Some(path) = explicit {
-        return Ok(std::path::absolute(path)?);
-    }
-    let xdg = env::var_os("XDG_STATE_HOME").map(PathBuf::from);
-    if let Some(root) = xdg.as_ref().filter(|path| path.is_absolute()) {
-        return Ok(root.join("origo-cli"));
-    }
-    let default = env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .map(|home| home.join(".local/state/origo-cli"));
-    if let Some(relative) = xdg {
-        // Earlier releases resolved invalid XDG paths against the command's directory.
-        let old = std::path::absolute(relative.join("origo-cli"))?;
-        if old.join("service/config.json").try_exists()?
-            || old.join(aros_state_layout::RELOCATION_FILE).try_exists()?
-        {
-            if default.as_deref().map(directory).transpose()? != Some(directory(&old)?) {
-                return Err(format!(
-                    "Found earlier research data at {}. Use --data-dir with this path or set XDG_STATE_HOME to an absolute directory.",
-                    old.display()
-                ).into());
-            }
-        } else {
-            super::Binding::for_paths(&[&old])?.verify(&old, None)?;
+pub(super) fn directory_location(path: &Path) -> Result<Option<PathBuf>> {
+    for base in path.ancestors() {
+        if !base.try_exists()? {
+            continue;
         }
-    }
-    default.ok_or_else(|| "Set --data-dir to store research state.".into())
-}
-
-pub(super) fn directory(path: &Path) -> Result<PathBuf> {
-    for parent in path.ancestors() {
-        let mut resolved = match fs::canonicalize(parent) {
-            Ok(root) => root,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        for part in path.strip_prefix(parent)?.components() {
-            match part {
-                std::path::Component::ParentDir => {
-                    resolved.pop();
-                }
-                _ => {
-                    resolved.push(part);
-                    // A parent component can bring a missing suffix back onto an existing link.
-                    if resolved.try_exists()? {
-                        resolved = fs::canonicalize(&resolved)?;
-                    }
+        let mut resolved = fs::canonicalize(base)?;
+        for part in path.strip_prefix(base)?.components() {
+            if part == std::path::Component::ParentDir {
+                resolved.pop();
+            } else {
+                resolved.push(part);
+                if resolved.try_exists()? {
+                    resolved = fs::canonicalize(&resolved)?;
                 }
             }
         }
-        return Ok(resolved);
+        return Ok(Some(resolved));
     }
-    Err(format!("Could not open the parent directory of {}", path.display()).into())
+    Ok(None)
 }
 
 pub(super) fn default_workspace(data_dir: &Path) -> Result<PathBuf> {
-    // An existing standalone installation can predate the service config.
-    // Never split its Sessions and Knowledge across two roots on upgrade.
+    if let Some(root) = super::product::associated_workspace(data_dir)? {
+        return Ok(root);
+    }
     let previous = data_dir.join("workspace");
     if previous.try_exists()? {
         return Ok(previous);
@@ -214,7 +181,7 @@ pub(super) fn adjacent(name: &str) -> Option<PathBuf> {
         .find(|path| executable(path))
 }
 
-fn repository_roots() -> Vec<PathBuf> {
+pub(super) fn repository_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(exe) = env::current_exe() {
         roots.extend(exe.ancestors().skip(1).take(5).map(Path::to_owned));
@@ -261,7 +228,7 @@ fn research_paths(explicit: Option<&Path>) -> Result<Vec<PathBuf>> {
     if let Some(path) = explicit {
         return Err(format!("No aros_research package below {}", path.display()).into());
     }
-    Ok(Vec::new()) // An installed Python module needs no source path.
+    Ok(Vec::new())
 }
 
 pub(super) fn python_environment(command: &mut Command, paths: &[PathBuf]) -> Result<()> {
@@ -289,7 +256,11 @@ pub(super) fn software_read_roots(config: &Config) -> Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
-pub(super) fn resolve(data_dir: &Path, args: &UpArgs, old: Option<&Config>) -> Result<(Config, bool)> {
+pub(super) fn resolve(
+    data_dir: &Path,
+    args: &UpArgs,
+    old: Option<&Config>,
+) -> Result<(Config, bool)> {
     let personal_user_id = args
         .personal_user_id
         .as_ref()
@@ -306,6 +277,7 @@ pub(super) fn resolve(data_dir: &Path, args: &UpArgs, old: Option<&Config>) -> R
             && args.python.is_none()
             && args.research_root.is_none(),
     )?;
+    let web_root = args.installation.assets(runtime.as_ref(), old)?;
     fs::create_dir_all(data_dir)?;
     let data_dir = fs::canonicalize(data_dir)?;
     let workspace = args
@@ -316,7 +288,8 @@ pub(super) fn resolve(data_dir: &Path, args: &UpArgs, old: Option<&Config>) -> R
         Some(path) => path,
         None => default_workspace(&data_dir)?,
     };
-    let (workspace, workspace_identity, initial) = super::workspace::select(&workspace, &data_dir, old)?;
+    let (workspace, workspace_identity, initial) =
+        super::workspace::select(&workspace, &data_dir, old)?;
     let runtime_root = runtime
         .as_ref()
         .map(|r| r.root.clone())
@@ -327,7 +300,9 @@ pub(super) fn resolve(data_dir: &Path, args: &UpArgs, old: Option<&Config>) -> R
             .filter(|p| p.file_name().is_some_and(|name| name == "versions"))
             .unwrap_or(root);
         if data_dir.starts_with(versions) || workspace.starts_with(versions) {
-            return Err("Choose a workspace outside the Qiushi Engine CLI installation".into());
+            return Err(
+                "Research data and workspace must be outside installed Runtime versions".into(),
+            );
         }
     }
     let host = args
@@ -365,8 +340,6 @@ pub(super) fn resolve(data_dir: &Path, args: &UpArgs, old: Option<&Config>) -> R
         .or_else(|| runtime.as_ref().map(|r| &r.python))
         .or_else(|| old.map(|old| &old.python))
     {
-        // venv identity comes from the invocation path; following its symlink
-        // would accidentally execute the base interpreter without its packages.
         Some(path) => locate_program(path)?,
         None => {
             locate_program(Path::new("python3")).or_else(|_| locate_program(Path::new("python")))?
@@ -377,21 +350,15 @@ pub(super) fn resolve(data_dir: &Path, args: &UpArgs, old: Option<&Config>) -> R
     } else if runtime.is_some() {
         Vec::new()
     } else if let Some(source) = old.and_then(|old| old.python_paths.first()) {
-        // An explicitly selected source checkout persists across restarts and
-        // interpreter changes; its companion packages are resolved beside it.
         source_paths(source)?
     } else if args.python.is_some() || old.is_some_and(|old| old.python == python) {
-        // An explicit interpreter (including ORIGO_PYTHON) or a saved installed
-        // mode must stand on its installed dependencies. Nearby source must
-        // never make an incomplete installation appear usable.
         Vec::new()
     } else if python_probe(&python, &[])?.status.success() {
         Vec::new()
     } else {
         research_paths(None)?
     };
-    // Managed Runtime installation already imports these packages. Starting
-    // Research is the next import; do not load the entire service twice.
+
     if runtime.is_none() || args.python.is_some() || args.research_root.is_some() {
         let output = python_probe(&python, &python_paths)?;
         if !output.status.success() {
@@ -412,9 +379,7 @@ pub(super) fn resolve(data_dir: &Path, args: &UpArgs, old: Option<&Config>) -> R
         .or_else(|| adjacent("aros-universe"))
         .or_else(|| find_program(Path::new("aros-universe")).ok());
     let universe = universe.map(|path| find_program(&path)).transpose()?;
-    // Omitted options retain this service's endpoints across Runtime activation.
-    // An explicit zero still requests a fresh automatic port. Keep both
-    // reservations alive until the pair is selected, so auto ports differ.
+
     let host_port = TcpListener::bind((
         "127.0.0.1",
         args.port.or_else(|| old.map(|c| c.host_port)).unwrap_or(0),
@@ -440,6 +405,7 @@ pub(super) fn resolve(data_dir: &Path, args: &UpArgs, old: Option<&Config>) -> R
         python,
         python_paths,
         universe,
+        web_root,
         host_port: host_port.local_addr()?.port(),
         research_port: research_port.local_addr()?.port(),
         startup_timeout_secs: args.startup_timeout,
@@ -483,6 +449,10 @@ pub(super) fn same_requested(args: &UpArgs, config: &Config) -> Result<bool> {
             config.execution_supervisor.as_ref(),
         ),
         (args.universe.as_ref(), config.universe.as_ref()),
+        (
+            args.installation.requested_web_root(),
+            config.web_root.as_ref(),
+        ),
     ] {
         if let Some(requested) = requested {
             let resolved = if requested.components().count() == 1 && !requested.is_dir() {
@@ -512,7 +482,6 @@ pub(super) fn same_requested(args: &UpArgs, config: &Config) -> Result<bool> {
             .research_port
             .is_none_or(|port| port == 0 || port == config.research_port))
 }
-
 
 #[test]
 fn standalone_research_root_keeps_an_existing_installation() {

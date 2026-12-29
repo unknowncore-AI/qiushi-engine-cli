@@ -167,3 +167,83 @@ pub(super) fn force(child: &mut Child) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        path::PathBuf,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+
+    #[test]
+    #[ignore = "requires a native launch outside Cargo's process Job"]
+    fn background_console_has_no_window_and_preserves_child_interrupts() {
+        const ROLE: &str = "AROS_TEST_CONSOLE_ROLE";
+        const READY: &str = "AROS_TEST_CONSOLE_READY";
+        let role = std::env::var(ROLE).ok();
+        if role.is_some() {
+            prepare_supervisor().unwrap();
+            assert!(unsafe { GetConsoleWindow() }.is_null());
+            let mut members = [0; 8];
+            assert!(unsafe { GetConsoleProcessList(members.as_mut_ptr(), 8) } > 0);
+        }
+        if role.as_deref() == Some("child") {
+            fs::write(std::env::var_os(READY).unwrap(), b"ready").unwrap();
+            let started = Instant::now();
+            while !interrupted() && started.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(interrupted(), "The child did not receive CTRL_BREAK");
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let ready: PathBuf = directory.path().join("ready");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "service::platform::tests::background_console_has_no_window_and_preserves_child_interrupts",
+            "--nocapture",
+        ]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if role.as_deref() == Some("supervisor") {
+            command.env(ROLE, "child").env(READY, &ready);
+            service_child(&mut command);
+            let mut child = command.spawn().unwrap();
+            let started = Instant::now();
+            while !ready.exists() && started.elapsed() < Duration::from_secs(5) {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !ready.exists() {
+                let _ = child.kill();
+            }
+            assert!(ready.exists(), "The background child did not become ready");
+            interrupt(&mut child).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "Child failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!interrupted(), "Child interruption reached its supervisor");
+        } else {
+            command.env(ROLE, "supervisor");
+            detach(&mut command).unwrap();
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "Supervisor failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}

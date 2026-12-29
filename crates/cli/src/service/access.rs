@@ -25,7 +25,7 @@ pub struct AccessSupportArgs {
 }
 
 pub(super) fn support(selected: &Path, args: &AccessSupportArgs) -> Result<()> {
-    let source = config::directory(selected)?;
+    let source = super::product::directory(selected)?;
     let root = source.as_path();
     let relocation = read_relocation(root)?;
     let root = match &relocation {
@@ -41,12 +41,13 @@ pub(super) fn support(selected: &Path, args: &AccessSupportArgs) -> Result<()> {
         }
         None => root.to_owned(),
     };
+    let binding = super::Binding::relocating(selected, &[&source, &root])?;
     let saved =
         store::read::<config::Config>(&root.join("service/config.json"))?.or(match &relocation {
             Some(record) => store::read(&record.destination.join("service/config.json"))?,
             None => None,
         });
-    super::Binding::for_paths(&[selected, &source, &root])?.verify(&root, saved.as_ref())?;
+    binding.verify(&root, saved.as_ref())?;
     let selected = runtime::selected_path(
         args.runtime.as_deref(),
         args.host_binary.is_none() && saved.is_none(),
@@ -110,7 +111,7 @@ pub(super) fn support(selected: &Path, args: &AccessSupportArgs) -> Result<()> {
     let capabilities: Vec<FilesystemAccessSupport> = serde_json::from_slice(&output.stdout)?;
     let home = match &args.research_home {
         Some(home) => Some(config::absolute(home)?),
-        None => None,
+        None => super::product::research_home()?,
     };
     let destination = relocation
         .as_ref()

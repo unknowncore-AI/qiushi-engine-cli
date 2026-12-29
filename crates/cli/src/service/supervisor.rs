@@ -189,6 +189,9 @@ pub(super) fn initial(config: &Config) -> ServiceReceipt {
         instance_id: Some(config.instance_id.clone()),
         host_url: Some(format!("http://127.0.0.1:{}", config.host_port)),
         research_url: Some(format!("http://127.0.0.1:{}", config.research_port)),
+        web_root: config
+            .served_web_root()
+            .map(|path| path.to_string_lossy().into_owned()),
         universe_executable: config
             .universe
             .as_ref()
@@ -256,6 +259,9 @@ fn spawn(config: &Config, store: &Store, name: &'static str, control: &Control) 
                     command.arg("--software-read-root").arg(root);
                 }
             }
+        }
+        if let Some(root) = config.served_web_root() {
+            command.arg("--web-root").arg(root);
         }
         command
     } else {
