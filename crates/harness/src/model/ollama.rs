@@ -157,6 +157,7 @@ fn message_to_provider(message: &Message, calls: &BTreeMap<&str, &ToolCall>) -> 
         }),
     );
     if matches!(message.role, MessageRole::Tool) {
+        native.remove("is_error");
         let call = message
             .tool_call_id
             .as_deref()

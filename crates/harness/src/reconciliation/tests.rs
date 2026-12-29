@@ -466,3 +466,70 @@ async fn postgres_unknown_tool_page_and_confirmation_survive_reopen() {
         2
     );
 }
+
+#[test]
+fn a_reported_outcome_keeps_its_source_in_model_history_and_the_original_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    for (id, failed, expected) in [("yes", false, "a success"), ("no", true, "a failure")] {
+        let h = open(root.path());
+        let call = seed(&h, id, "write_file", None);
+        let mut report = confirmation(&call);
+        report.result.is_error = failed;
+        h.reconcile_tool_command(id, report.clone()).unwrap();
+        drop(h);
+
+        let h = open(root.path());
+        h.reconcile_tool_command(id, report.clone()).unwrap();
+        let events = h.read_events(id, 0, 100).unwrap();
+        let mut completed = events
+            .iter()
+            .filter(|e| e.kind == RunEventKind::ToolCompleted);
+        let event = completed.next().unwrap();
+        assert_eq!(event.data["result"], json!(report.result));
+        assert_eq!(
+            event.data["reconciliation"]["command_id"],
+            report.command_id
+        );
+        assert!(completed.next().is_none());
+
+        let snapshot = h.get_run(id).unwrap();
+        let body = crate::ModelClient::request_body(&snapshot.spec, &snapshot.messages).unwrap();
+        let reply = body["messages"].as_array().unwrap().last().unwrap();
+        let text = reply["content"].as_str().unwrap();
+        assert!(
+            text.starts_with(&format!(
+                "An unknown tool outcome was later reported as {expected}."
+            )),
+            "{text}"
+        );
+        assert!(text.ends_with("Confirmed from the original operation record."));
+        assert!(!text.contains(&report.command_id));
+        assert!(reply.get("aros").is_none());
+        assert!(reply.get("is_error").is_none());
+        assert_eq!(
+            snapshot.messages.last().unwrap().provider_extensions["aros"]["reconciled"],
+            true
+        );
+        let mut spec = snapshot.spec.clone();
+        spec.model.provider = "bedrock_converse".into();
+        let body = crate::ModelClient::request_body(&spec, &snapshot.messages).unwrap();
+        let block =
+            &body["messages"].as_array().unwrap().last().unwrap()["content"][0]["toolResult"];
+        assert!(block["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("An unknown tool outcome"));
+        assert_eq!(
+            block["content"][1]["text"],
+            "Confirmed from the original operation record."
+        );
+        // A later model can support native status even when the first one did not.
+        spec.model
+            .provider_options
+            .insert("tool_result_status".into(), json!(true));
+        let body = crate::ModelClient::request_body(&spec, &snapshot.messages).unwrap();
+        let block =
+            &body["messages"].as_array().unwrap().last().unwrap()["content"][0]["toolResult"];
+        assert_eq!(block["status"], if failed { "error" } else { "success" });
+    }
+}

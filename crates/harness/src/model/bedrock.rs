@@ -216,7 +216,9 @@ pub(super) fn request_body(spec: &RunSpec, messages: &[Message], tools: &[aros_p
                 blocks.push(json!({"text":""}));
             }
             let is_error = message.provider_extensions.get("is_error") == Some(&Value::Bool(true));
-            if is_error && !tool_result_status {
+            let reconciled = message.provider_extensions.get("aros")
+                .is_some_and(|source| source["reconciled"] == true);
+            if is_error && !tool_result_status && !reconciled {
                 blocks.insert(0, json!({"text":"Tool execution reported an error."}));
             }
             let mut result = json!({"toolUseId":id,"content":blocks});

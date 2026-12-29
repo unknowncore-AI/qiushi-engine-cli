@@ -216,6 +216,7 @@ fn message_to_provider(
         }).collect()));
     }
     if let Some(id) = &message.tool_call_id {
+        value.remove("is_error");
         value.insert(
             "tool_call_id".into(),
             call_ids.get(id.as_str()).copied().unwrap_or(id).into(),

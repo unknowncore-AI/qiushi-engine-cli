@@ -362,7 +362,7 @@ pub(crate) fn commit_result_recorded(
     } else {
         &snapshot.spec.fallback_models[(snapshot.model_index - 1) as usize].provider
     };
-    let message = Message {
+    let mut message = Message {
         message_id: Uuid::new_v4().to_string(),
         role: MessageRole::Tool,
         content: result.content.clone(),
@@ -370,6 +370,15 @@ pub(crate) fn commit_result_recorded(
         tool_call_id: Some(call.tool_call_id.clone()),
         provider_extensions: crate::model::tool_result_extensions(provider, result),
     };
+    if reconciliation.is_some() {
+        // Preserve the supplied payload for replay. Only the conversation needs
+        // the distinction between a later report and a tool observation.
+        let outcome = if result.is_error { "failure" } else { "success" };
+        message.content.insert(0, ContentBlock::Text {
+            text: format!("An unknown tool outcome was later reported as a {outcome}.\n"),
+        });
+        message.provider_extensions.entry("aros".into()).or_default()["reconciled"] = json!(true);
+    }
     snapshot.messages.push(message.clone());
     emit(
         transaction,

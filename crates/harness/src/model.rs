@@ -874,11 +874,13 @@ pub(crate) fn tool_result_extensions(
     provider: &str,
     result: &ToolResult,
 ) -> BTreeMap<String, Value> {
-    match Provider::resolve(provider) {
-        Ok(Provider::Anthropic | Provider::Gemini | Provider::Bedrock) => {
-            [("is_error".into(), json!(result.is_error))].into()
-        }
-        _ => BTreeMap::new(),
+    if result.is_error || matches!(
+        Provider::resolve(provider),
+        Ok(Provider::Anthropic | Provider::Gemini | Provider::Bedrock)
+    ) {
+        [("is_error".into(), json!(result.is_error))].into()
+    } else {
+        BTreeMap::new()
     }
 }
 
