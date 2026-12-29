@@ -93,6 +93,7 @@ def messages(service, session, step, prior, checkpoint):
     queued = []
     for item in inputs:
         message = json.loads(item["payload"])
+        message.pop("pending_reply_id", None)
         # Live deliveries have Run-scoped IDs. The outbox command binds them to
         # the original conversation without matching or rewriting their text.
         source_id = item["command_id"].removeprefix(f"input:{item['run_id']}:")

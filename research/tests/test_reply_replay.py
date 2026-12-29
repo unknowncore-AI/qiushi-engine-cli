@@ -94,3 +94,75 @@ class ReplyReplayTests(unittest.TestCase):
         self.assertEqual(dispatch(service, sid), set())
         self.assertEqual(state(), {**initial, "status": "running", "state": "done"})
         self.assertEqual([call.args[1] for call in gateway.create.call_args_list], [initial["command_id"]] * 2)
+
+    def test_waiting_reply_uses_the_owner_at_first_delivery_and_replays_the_same_input(self):
+        from unittest.mock import Mock
+        from aros_research.core.dispatch import admit_step, dispatch
+        from aros_research.spirit.replies import reconcile_replies, reply_record
+
+        for stage in ("ready", "in_flight", "applied", "unassigned"):
+            branch_expected = stage in {"in_flight", "unassigned"}
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "research.sqlite"
+                db = connect(path)
+                gateway = Mock(spec=["create", "domain_state", "get", "input"])
+                gateway.domain_state.side_effect = lambda scope, sid: {
+                    "scope": scope, "session_id": sid, "state": "running", "revision": 0, "interruption": None}
+                service = ResearchService(db, gateway)
+                sid = service.create_session(goal="Check the measurement.", scope={"user_id": "u", "workspace_id": "w"},
+                    workspace_root=root, model={"model": "fixture"}, sync_instruction_files=False)["id"]
+                service.start_loop(sid, include_snapshot=False)
+                run = admit_step(service, sid, execution_allowed=True)
+                question = "Which readings are valid?"
+                msg = service.message(sid, question, request_reply=True, command_id="ask")
+                if stage == "unassigned":
+                    from aros_research.core.continuation_context import messages as continuation_messages
+                    from aros_research.core.service import decoded
+
+                    db.close()
+                    db = connect(path)
+                    service = ResearchService(db, gateway)
+                    session = service.context_state(sid)
+                    prior = decoded(service.store.require("research_runs", run), "spec", "snapshot")
+                    history = continuation_messages(service, session, session["steps"][0], prior, {})
+                    retained, = [m for m in history if m["message_id"] == msg["id"] + ":" + run]
+                    self.assertEqual(retained["content"][1]["text"], question)
+                    self.assertNotIn("pending_reply_id", retained)
+                else:
+                    self.assertEqual(service.response_to_message(sid, msg["id"])["id"], run)
+                gateway.create.side_effect = lambda spec, cmd: {
+                    "spec": spec, "messages": spec["messages"], "revision": 1, "turn_count": 0,
+                    "last_event_seq": 1, "status": "ready"}
+                dispatch(service, sid, command_ids={"create:" + run})
+                spec = gateway.create.call_args.args[0]
+                command = "input:" + run + ":" + msg["id"]
+                messages = list(spec["messages"])
+                if stage == "applied":
+                    messages.append({"message_id": msg["id"] + ":" + run, "role": "user",
+                                     "content": [{"type": "text", "text": question}]})
+                gateway.get.return_value = {"spec": spec, "messages": messages, "revision": 3,
+                    "turn_count": int(stage != "ready"), "last_event_seq": 3,
+                    "status": "ready" if stage == "ready" else "running"}
+                gateway.input.side_effect = ConnectionError("lost receipt")
+                self.assertEqual(dispatch(service, sid, command_ids={command}), {run})
+                original = gateway.input.call_args.args
+                self.assertEqual((original[0], original[2]), (run, command))
+                self.assertNotIn("pending_reply_id", original[1])
+                self.assertEqual(original[1]["message_id"], msg["id"] + ":" + run)
+                self.assertEqual(original[1]["content"][1]["text"], question)
+                self.assertEqual("A dialogue branch handles" in original[1]["content"][0]["text"], branch_expected)
+                db.close()
+                db = connect(path)
+                try:
+                    service = ResearchService(db, gateway)
+                    gateway.input.side_effect = None
+                    gateway.input.return_value = gateway.get.return_value
+                    self.assertEqual(dispatch(service, sid, command_ids={command}), set())
+                    self.assertEqual(gateway.input.call_args.args, original)
+                    reconcile_replies(service, sid)
+                    owner = reply_record(service, msg["id"])["run_id"]
+                    self.assertEqual(owner == run, not branch_expected)
+                    self.assertEqual(service.response_to_message(sid, msg["id"])["id"], owner)
+                    self.assertEqual(len(service.store.all("SELECT id FROM research_branches")), int(branch_expected))
+                finally:
+                    db.close()

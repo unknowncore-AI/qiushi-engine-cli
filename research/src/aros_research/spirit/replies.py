@@ -10,6 +10,9 @@ from .dialogue import DialoguePreparationChanged, NativeBranchUnavailable, assoc
 from .routing import branch_plan, reply_route
 
 
+BRANCH_NOTICE = ". A dialogue branch handles the reply. Apply any corrections here without replying twice."
+
+
 def reply_record(service, message_id):
     return decoded(service.store.one("SELECT * FROM research_replies WHERE message_id=:message", {"message": message_id}), "plan", "result")
 
@@ -228,6 +231,9 @@ def assign_reply(service, message_id, *, prepare_paused=False):
         current = reply_record(service, message_id)
         if current["result"]:
             return current["result"]
+        if plan["kind"] == "reuse" and current["plan"] != plan:
+            # First delivery transferred this unanswered input while we were binding the Main.
+            return {"message_id": message_id, "status": "pending"}
         if plan["kind"] in {"spirit", "dialogue"}:
             delivered = decoded(service.store.one("SELECT payload FROM research_outbox WHERE command_id=:command",
                 {"command": f"input:{result['id']}:{message_id}"}), "payload")
@@ -248,6 +254,47 @@ def assign_reply(service, message_id, *, prepare_paused=False):
         service.store.event(reply["session_id"], "reply_assigned", {"message_id": message_id,
                             "run_id": result["id"], "generation": reply["generation"]})
     return result
+
+
+def _handoff_unread(service, reply, run_id, *, create):
+    plan = branch_plan(service, run_id, create=create)
+    if plan is None:
+        return False
+    service.db.execute("""UPDATE research_replies SET state='pending',plan=:plan,
+        run_id=NULL,input_id=NULL,result=NULL WHERE message_id=:message""",
+        {"plan": encode(plan), "message": reply["message_id"]})
+    if reply["run_id"]:
+        service.store.event(reply["session_id"], "reply_continuation_requested",
+            {"message_id": reply["message_id"], "previous_run_id": run_id})
+    return True
+
+
+def branch_handles_input(service, message_id, snapshot, input_id):
+    """An idle Main assigned the reply may have started a turn before the input was sent."""
+    reply = reply_record(service, message_id)
+    run_id = snapshot["spec"]["run_id"]
+    plan = reply["plan"] or {}
+    if reply["state"] not in {"pending", "awaiting"}:
+        return False
+    if plan.get("kind") == "branch":
+        return plan["source_run_id"] == run_id
+    if plan.get("branch_id"):
+        return service.store.require("research_branches", plan["branch_id"])["source_run_id"] == run_id
+    if plan and (plan["kind"] != "reuse" or plan["run_id"] != run_id):
+        return False
+    if reply["state"] == "awaiting" and (reply["run_id"], reply["input_id"]) != (run_id, input_id):
+        return False
+    session = service.store.require("research_sessions", reply["session_id"])
+    if session["paused"] or session["cancelled"]:
+        return False
+    if (snapshot["status"] not in {"running", "waiting"} or not snapshot.get("turn_count")
+            or any(m["message_id"] == input_id for m in snapshot["messages"])):
+        if not plan:
+            # A restart between message acceptance and assignment can leave the plan empty.
+            service.db.execute("UPDATE research_replies SET plan=:plan WHERE message_id=:message",
+                {"plan": encode({"kind": "reuse", "run_id": run_id}), "message": message_id})
+        return False
+    return _handoff_unread(service, reply, run_id, create=True)
 
 
 def reconcile_replies(service, session_id):
@@ -296,14 +343,8 @@ def reconcile_replies(service, session_id):
                     if (run["kind"] not in {"core", "spirit", "dialogue"}
                             or boundary is not None or (reply["plan"] or {}).get("kind") != "reuse"):
                         continue
-                    plan = branch_plan(service, run["id"], create=run["status"] in {"running", "waiting"})
-                    if plan is None:
+                    if not _handoff_unread(service, reply, run["id"], create=run["status"] in {"running", "waiting"}):
                         continue
-                    service.db.execute("""UPDATE research_replies SET state='pending',plan=:plan,
-                        run_id=NULL,input_id=NULL,result=NULL WHERE message_id=:message""",
-                        {"plan": encode(plan), "message": message_id})
-                    service.store.event(session_id, "reply_continuation_requested",
-                        {"message_id": message_id, "previous_run_id": run["id"]})
                     state = "pending"
                 elif run["status"] == "completed" and reply["generation"] == 0:
                     plan = {"kind": "spirit" if run["actor"] == "SessionSpirit" else "dialogue",

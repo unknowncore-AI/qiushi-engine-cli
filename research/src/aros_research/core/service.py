@@ -801,7 +801,7 @@ class ResearchService:
             else:
                 mid = self.store.message(session_id, actor, [{"type": "text", "text": text}], recipient=recipient,
                                          sources=verified)
-                self._deliver_message(mid)
+                self._deliver_message(mid, request_reply=request_reply)
                 self.store.remember(command_id, "message", request, {"id": mid})
                 if request_reply:
                     from aros_research.spirit.replies import record_reply
@@ -812,13 +812,13 @@ class ResearchService:
         return self.message(session_id, text, actor=actor, command_id=command_id)
 
     def _deliver_message(self, message_id, *, source_run_id=None, observations=None, observation_refs=None,
-                         exclude_run_ids=(), reuse=False, in_reply_to=None):
+                         exclude_run_ids=(), reuse=False, in_reply_to=None, request_reply=False):
         from aros_research.knowledge.human_sources import content as message_content
         message = decoded(self.store.require("research_messages", message_id), "content")
         delivery_id = f"{message_id}:result:{source_run_id}" if reuse else message_id
         condition = "session_id=:session AND consumed=0 AND kind IN ('core','spirit','branch','dialogue')"
         params = {"session": message["session_id"]}
-        parallel_source = None
+        parallel_source = pending_reply = None
         # A mode notice follows the same route as the selection that prompted it.
         # A revised goal still applies to every active Main.
         if message["kind"] == "mode_revision" or (message["actor"] == "human" and message["kind"] != "goal_revision"):
@@ -830,6 +830,8 @@ class ResearchService:
             params.update(main=current["id"], reply=plan.get("run_id"))
             if message["kind"] == "communication" and (plan["kind"] == "branch" or plan.get("branch_id")):
                 parallel_source = current["id"]
+            elif request_reply and plan["kind"] == "reuse":
+                pending_reply = current["id"]
         observation_text = {}
         for run in self.store.all(f"SELECT id,actor,status FROM research_runs WHERE {condition}", params):
             if run["status"] in TERMINAL or run["id"] == source_run_id or run["id"] in exclude_run_ids:
@@ -853,12 +855,16 @@ class ResearchService:
                 from .decisions import prompt
                 content[0]["text"] += f" in reply to #{short_ref(in_reply_to)} " + encode(prompt(in_reply_to))
             if run["id"] == parallel_source:
-                content[0]["text"] += ". A dialogue branch handles the reply. Apply any corrections here without replying twice."
+                from aros_research.spirit.replies import BRANCH_NOTICE
+                content[0]["text"] += BRANCH_NOTICE
             if (observations and message["kind"] == "branch_result"
                     and any(item["message_id"] == message["source_message_id"] for item in observations["messages"])):
                 # The branch's final message is already present in the observations below.
                 content = content[:1]
             wire = {"message_id": f"{delivery_id}:{run['id']}", "role": "user", "content": content}
+            if run["id"] == pending_reply:
+                # Resolve the owner once at first dispatch, before the Host can accept this input.
+                wire["pending_reply_id"] = message_id
             if source_run_id and observations is not None:
                 if not observation_text:
                     from aros_research.spirit.observations import model_messages, project

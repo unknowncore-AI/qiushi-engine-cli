@@ -49,8 +49,9 @@ def notice(messages, spec, session):
 
 def prepare_input(service, command, payload):
     """Freeze the added block before delivery so lost receipts replay exactly."""
-    if command["error"] or any(block.get("text", "").startswith(MARKER)
-                               for block in payload.get("content", [])):
+    pending = payload.get("pending_reply_id")
+    if not pending and (command["error"] or any(block.get("text", "").startswith(MARKER)
+                                                for block in payload.get("content", []))):
         return payload
     run = service.store.require("research_runs", command["run_id"])
     from . import ROLES
@@ -64,9 +65,17 @@ def prepare_input(service, command, payload):
         saved = service.store.one("SELECT payload,error FROM research_outbox WHERE command_id=:command",
                                   {"command": command["command_id"]})
         # Another dispatcher may already have frozen or delivered this input.
-        if saved["payload"] != command["payload"] or saved["error"] or update is None:
+        if saved["payload"] != command["payload"] or (not pending and (saved["error"] or update is None)):
             return json.loads(saved["payload"])
-        result = {**payload, "content": [*payload["content"], *update["content"]]}
+        result = dict(payload)
+        if pending:
+            from aros_research.spirit.replies import BRANCH_NOTICE, branch_handles_input
+            result.pop("pending_reply_id")
+            if branch_handles_input(service, pending, snapshot, payload["message_id"]):
+                first, *rest = payload["content"]
+                result["content"] = [{**first, "text": first["text"] + BRANCH_NOTICE}, *rest]
+        if update:
+            result["content"] = [*result["content"], *update["content"]]
         service.db.execute("UPDATE research_outbox SET payload=:payload WHERE command_id=:command",
                            {"payload": encode(result), "command": command["command_id"]})
     return result
