@@ -344,7 +344,7 @@ fn a_missing_execution_does_not_free_its_slot_or_block_other_users() {
     owner.lock_exclusive().unwrap();
     let lease = pool.enqueue("one", &request, &directory, &backend).unwrap();
     let mut receipt = crate::process::new_receipt(&request);
-    lease.acquire(&mut receipt, || Ok(Some(()))).unwrap().unwrap();
+    lease.acquire(&mut receipt, false, || Ok(Some(()))).unwrap().unwrap();
 
     fs::rename(&directory, &original).unwrap();
     let observer = LocalResourcePool::reopen(&root).unwrap();

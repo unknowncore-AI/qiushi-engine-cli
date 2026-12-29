@@ -7,6 +7,8 @@ pub(crate) mod native;
 mod scheduler;
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "linux")]
+mod wakeup;
 use crate::{process::open_lock, storage, BackendConfig, ExecutionError, Result};
 use aros_protocol::{
     ExecutionReceipt, ExecutionRequest, ExecutionResourceBinding, ExecutionResources,
@@ -24,6 +26,9 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+const LOCK_NAME: &str = "configuration.lock";
+const RECHECK: Duration = Duration::from_millis(250);
 
 fn invalid(message: impl Into<String>) -> ExecutionError {
     io::Error::new(io::ErrorKind::InvalidInput, message.into()).into()
@@ -217,7 +222,7 @@ impl LocalResourcePool {
             .as_deref()
             .unwrap_or(default_state_root.as_ref());
         let (root, mut db) = open_database(root)?;
-        let configuration = open_lock(&root.join("configuration.lock"))?;
+        let configuration = open_lock(&root.join(LOCK_NAME))?;
         let exclusive = match FileExt::try_lock_exclusive(&configuration) {
             Ok(()) => true,
             Err(error) if crate::platform::lock_is_contended(&error) => {
@@ -300,7 +305,7 @@ impl LocalResourcePool {
 
     fn reopen(root: &Path) -> Result<Self> {
         let (root, mut db) = open_database(root)?;
-        let configuration = open_lock(&root.join("configuration.lock"))?;
+        let configuration = open_lock(&root.join(LOCK_NAME))?;
         FileExt::lock_shared(&configuration)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         let settings: String = tx
@@ -661,7 +666,7 @@ impl LocalResourcePool {
             let _ = self
                 .signal
                 .1
-                .wait_timeout(epoch, Duration::from_millis(250))
+                .wait_timeout(epoch, RECHECK)
                 .unwrap();
         }
     }
@@ -781,11 +786,14 @@ impl ResourceLease {
     pub(crate) fn acquire<T>(
         &self,
         receipt: &mut ExecutionReceipt,
+        supervised: bool,
         mut acquire_slot: impl FnMut() -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         self.set_ready(true)?;
         let mut seen_revision = None;
         let mut detached = false;
+        #[cfg(target_os = "linux")]
+        let mut wakeup = wakeup::PoolWakeup::new(supervised);
         loop {
             let epoch = *self.pool.signal.0.lock().unwrap();
             if !self.connected()? {
@@ -826,10 +834,21 @@ impl ResourceLease {
                         self.pool.notify();
                         return Ok(Some(slot));
                     }
+                    // Two supervisors can compete for a grant at the same revision.
+                    // Drop the temporary slot and reassess before another wait.
+                    if cfg!(target_os = "linux") && supervised {
+                        seen_revision = None;
+                        continue;
+                    }
                 }
                 // Legacy owners may release a file slot without a pool revision.
-                // A competing allocation can also invalidate the initial plan.
                 seen_revision = None;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(revision) = seen_revision {
+                if wakeup.wait(&self.pool.root, revision) {
+                    continue;
+                }
             }
             self.pool.wait(epoch);
         }

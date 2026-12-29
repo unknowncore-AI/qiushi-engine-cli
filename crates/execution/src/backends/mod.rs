@@ -536,7 +536,7 @@ impl LocalExecutor {
             Ok(None)
         };
         let capacity = if let Some(resources) = &resources {
-            resources.acquire(receipt, acquire_slot)?
+            resources.acquire(receipt, self.process_owner.is_some(), acquire_slot)?
         } else {
             loop {
                 crate::job_control::await_admission(dir, receipt)?;
