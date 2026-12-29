@@ -1394,6 +1394,55 @@ async fn tool_images_use_legal_provider_content_and_chat_waits_for_all_parallel_
 }
 
 #[test]
+fn preview_references_keep_each_source_and_require_a_visible_matching_render() {
+    use aros_protocol::{AssetRef, ToolCall};
+    let model = ModelConfig::default();
+    let mut history = Vec::new();
+    for (id, name, detail, data) in [
+        ("left", "image", "low", "AQ=="),
+        ("same-thumbnail", "read_image", "low", "AQ=="),
+        ("high", "image", "high", "AQ=="),
+        ("resized", "image", "low", "Ag=="),
+        ("legacy", "image", "low", "AQ=="),
+        ("unrelated", "external", "low", "AQ=="),
+    ] {
+        history.push(Message {
+            role: MessageRole::Assistant,
+            tool_calls: vec![ToolCall {
+                tool_call_id: id.into(),
+                name: name.into(),
+                arguments: json!({"path":format!("{id}.png")}),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut observation = result(id, &format!("{id}.png"));
+        if id != "legacy" {
+            observation.provider_extensions.insert("aros".into(), json!({"file_preview":true}));
+        }
+        observation.content.push(ContentBlock::Image {
+            source: AssetRef {
+                asset_id: id.into(),
+                uri: format!("data:image/png;base64,{data}"),
+                media_type: "image/png".into(),
+                ..Default::default()
+            },
+            detail: Some(detail.into()),
+        });
+        observation.content.push(ContentBlock::Text { text: format!("Check {id}") });
+        history.push(observation);
+    }
+    let mut expected = history.clone();
+    expected[3].content[1] = ContentBlock::Text {
+        text: "[Same preview as tool batch 1, call 1, image 1.]".into(),
+    };
+    assert_eq!(super::input::for_request(&model, &history).as_ref(), expected);
+    assert!(matches!(history[3].content[1], ContentBlock::Image { .. }));
+    // After compaction the former duplicate may be the only remaining source.
+    assert_eq!(super::input::for_request(&model, &history[2..]).as_ref(), &history[2..]);
+}
+
+#[test]
 fn chat_tool_image_positions_follow_calls_across_reordered_results_and_batches() {
     use aros_protocol::{AssetRef, ToolCall};
     let mut run = spec("openai_compatible", "http://localhost/v1".into());

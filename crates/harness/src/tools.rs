@@ -134,6 +134,11 @@ pub(crate) fn builtin_name(name: &str) -> &str {
     }
 }
 
+pub(crate) fn file_preview(call: &ToolCall) -> bool {
+    builtin_name(&call.name) == "read_image"
+        || (call.name == "files" && call.arguments["action"] == "read_pdf")
+}
+
 pub(crate) fn execution_environment_schema()->Value {
     json!({"type":"object","properties":{"id":{"type":"string"},"version":{"type":"string"}},"required":["id","version"],"additionalProperties":false})
 }
@@ -378,6 +383,12 @@ pub(crate) fn commit_result_recorded(
             text: format!("An unknown tool outcome was later reported as a {outcome}.\n"),
         });
         message.provider_extensions.entry("aros".into()).or_default()["reconciled"] = json!(true);
+    } else if !result.is_error
+        && file_preview(call)
+        && !snapshot.spec.external_tools.contains(&call.name)
+        && result.content.iter().any(|block| matches!(block, ContentBlock::Image { .. }))
+    {
+        message.provider_extensions.entry("aros".into()).or_default()["file_preview"] = json!(true);
     }
     snapshot.messages.push(message.clone());
     emit(

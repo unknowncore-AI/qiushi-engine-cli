@@ -98,6 +98,71 @@ fn project_native(value: &mut Value, provider: &str, role: &MessageRole, text: &
     }
 }
 
+/// References are local to this provider request. The original tool results and
+/// all content positions, including separately appended observations, stay intact.
+pub(super) fn for_request<'a>(model: &ModelConfig, messages: &'a [Message]) -> Cow<'a, [Message]> {
+    if excludes_images(model) {
+        return project(model, messages);
+    }
+    let mut seen = std::collections::HashMap::new();
+    let mut projected = Vec::new();
+    let mut batch = 0;
+    let mut calls = &[][..];
+    for (index, message) in messages.iter().enumerate() {
+        if message.role == MessageRole::Assistant {
+            calls = message.tool_calls.as_slice();
+            if !calls.is_empty() { batch += 1; }
+        }
+        if message.role != MessageRole::Tool
+            || !message.provider_extensions.get("aros").is_some_and(|v| v["file_preview"] == true)
+        {
+            continue;
+        }
+        let Some(call) = calls.iter().position(|c| {
+            Some(&c.tool_call_id) == message.tool_call_id.as_ref() && crate::tools::file_preview(c)
+        }) else {
+            continue;
+        };
+        let mut content = Vec::new();
+        let mut image = 0;
+        for (block, item) in message.content.iter().enumerate() {
+            let ContentBlock::Image { source, detail } = item else { continue };
+            if !source.uri.starts_with("data:image/") {
+                image += 1;
+                continue;
+            }
+            let key = (&source.uri, &source.media_type, detail);
+            if let Some((group, position, number)) = seen.get(&key) {
+                content.extend_from_slice(&message.content[content.len()..block]);
+                content.push(ContentBlock::Text {
+                    text: format!("[Same preview as tool batch {group}, call {position}, image {number}.]"),
+                });
+            } else {
+                image += 1;
+                seen.insert(key, (batch, call + 1, image));
+            }
+        }
+        if !content.is_empty() {
+            // Copy only retained blocks. A duplicate can be several megabytes.
+            content.extend_from_slice(&message.content[content.len()..]);
+            projected.extend_from_slice(&messages[projected.len()..index]);
+            projected.push(Message {
+                message_id: message.message_id.clone(),
+                role: message.role,
+                content,
+                tool_calls: message.tool_calls.clone(),
+                tool_call_id: message.tool_call_id.clone(),
+                provider_extensions: message.provider_extensions.clone(),
+            });
+        }
+    }
+    if projected.is_empty() {
+        return Cow::Borrowed(messages);
+    }
+    projected.extend_from_slice(&messages[projected.len()..]);
+    Cow::Owned(projected)
+}
+
 pub(crate) fn project<'a>(model: &ModelConfig, messages: &'a [Message]) -> Cow<'a, [Message]> {
     if !excludes_images(model) || !contains_images(messages) {
         return Cow::Borrowed(messages);
