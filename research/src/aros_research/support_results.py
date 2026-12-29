@@ -402,12 +402,13 @@ def publish(service, kind, task_id, result, *, source_version, frozen_result=Non
             if old["result"] != payload:
                 previous = json.loads(old["result"])
                 if kind == "ttcs" and frozen_result is not None:
-                    from .ttcs.results import task_view
+                    from .ttcs.results import same_collection, task_view
                     if (result == task_view(frozen_result)
-                            and (previous == frozen_result or previous == _legacy_ttcs_result(frozen_result)
-                                 or previous == task_view(frozen_result, preserve_empty_text=True)
-                                 or previous == task_view(frozen_result, compact_assets=False)
-                                 or previous == task_view(frozen_result, preserve_empty_text=True, compact_assets=False))):
+                            and (same_collection(previous, result) or previous == frozen_result
+                                 or previous == _legacy_ttcs_result(frozen_result)
+                                 or any(same_collection(previous, task_view(frozen_result, **options)) for options in (
+                                     {"preserve_empty_text": True}, {"compact_assets": False},
+                                     {"preserve_empty_text": True, "compact_assets": False})))):
                         return old
                 added = {key for key in ("syntheses", "documents") if key not in previous and result.get(key)}
                 if (kind != "knowledge" or not added
@@ -600,6 +601,9 @@ def _tool_result_matches(kind, value, expected, directory, *, original=None, spe
             expected = model_result(kind, {key: item for key, item in original.items() if key != "catalog"},
                                     working_directory=directory, spec=spec)
     value = model_result(kind, value, working_directory=directory, spec=spec, service=service)
+    if kind == "ttcs" and "branches" in value and "task_id" in value:
+        from .ttcs.results import same_collection
+        return same_collection(value, expected)
     if value == expected:
         return True
     if kind == "knowledge":

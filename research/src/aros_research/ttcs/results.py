@@ -121,6 +121,8 @@ def result_view(task_id, value, *, preserve_empty_text=False, compact_assets=Tru
         "branch_id", "role", "stage", "status", "content", "preview", "error", "partial",
         "waiting_reason", "events_complete", "native_created", "working_directory",
     ) if key in value}
+    if value.get("logical_branch_id") and value["logical_branch_id"] != value.get("branch_id"):
+        result["logical_branch_id"] = value["logical_branch_id"]
     if not preserve_empty_text and "content" in result:
         result["content"] = [block for block in result["content"]
                              if block.get("type") != "text" or block.get("text") != ""]
@@ -266,6 +268,19 @@ def task_view(value, *, preserve_empty_text=False, compact_assets=True, director
                      for run in value.get("runs", [])]}
 
 
+def same_collection(left, right):
+    """Older views omitted the assignment of every physical partition."""
+    if left == right:
+        return True
+    if not left.get("runs") or not right.get("runs"):
+        return False
+    if any("logical_branch_id" in run for run in left["runs"]):
+        left, right = right, left
+    return left == {**right, "runs": [
+        {key: value for key, value in run.items() if key != "logical_branch_id"}
+        for run in right["runs"]]}
+
+
 def changes_since(task, previous):
     """Project additions for this recipient without changing either receipt."""
     def changed(key):
@@ -281,6 +296,8 @@ def changes_since(task, previous):
                 # then carry short links, while runs keep the exact observations.
                 if item.get("stage") == "answer" and old.get("stage") in (None, "integration"):
                     old = {**old, "stage": "answer"}
+                if key == "runs" and "logical_branch_id" not in old and "logical_branch_id" in item:
+                    old = {**old, "logical_branch_id": item["logical_branch_id"]}
                 if key == "branches" and ref.get("kind") == "run":
                     old = {**old, "trace_ref": ref}
             if old != item:

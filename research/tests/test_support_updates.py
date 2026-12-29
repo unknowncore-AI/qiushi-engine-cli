@@ -11,7 +11,7 @@ from aros_research.core.service import ResearchService
 from aros_research.database import connect
 from aros_research.support_results import deliver, register, report_ttcs, wait_notice
 from aros_research.ttcs._runs import digest
-from aros_research.ttcs.results import changes_since, result_view
+from aros_research.ttcs.results import changes_since, result_view, same_collection, task_view
 
 
 class SupportUpdates(TestCase):
@@ -135,6 +135,23 @@ class SupportUpdates(TestCase):
                        {"trace_ref": {"kind": "run", "run_id": "other"}}):
             changed = {**archived, **update}
             self.assertEqual(changes_since({**current, "branches": [changed]}, previous)["branches"], [changed])
+
+    def test_partitions_of_the_same_role_have_distinct_assignments(self):
+        runs = [{"branch_id": f"part-{i}", "run_id": f"run-{i}", "role": "Verifier",
+                 "logical_branch_id": condition} for i, condition in enumerate(("heated", "cooled"))]
+        task = {"task_id": "check", "branches": [], "integration": None, "runs": runs}
+        view = task_view(task)
+        self.assertEqual({r["trace_ref"]["run_id"]: r["logical_branch_id"] for r in view["runs"]},
+                         {"run-0": "heated", "run-1": "cooled"})
+        legacy = task_view(task)
+        for part in legacy["runs"]:
+            part.pop("logical_branch_id")
+        self.assertTrue(same_collection(view, legacy))
+        self.assertEqual(changes_since(view, legacy)["runs"], [])
+        swapped = task_view(task)
+        swapped["runs"][0]["logical_branch_id"] = "cooled"
+        self.assertFalse(same_collection(view, swapped))
+        self.assertEqual(changes_since(swapped, view)["runs"], swapped["runs"][:1])
 
     def test_branch_directory_preserves_reserved_characters(self):
         view = result_view("check", {"run_id": "first", "_working_directory": "data/#1%2F"})
