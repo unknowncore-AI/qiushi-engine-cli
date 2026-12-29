@@ -50,17 +50,19 @@ pub(crate) fn command_failure(
         summary["hint"] = json!(r#"A heredoc needs a shell. For inline Python use ["python3","-c","print(2+2)"]."#);
         return;
     }
+    // A program name can also be a file. Require both a misplaced option and
+    // a diagnostic for that operand before suggesting separate invocations.
     if receipt.exit_code.is_some_and(|code| code != 0)
-        && matches!(program.as_str(), "pwd" | "ls" | "cd" | "cat" | "head" | "tail")
-        && args.iter().any(|arg| matches!(arg.as_str(), "pwd" | "ls" | "cd" | "cat" | "head" | "tail"))
-        && (program == "pwd"
-            || text.contains("invalid option")
-            || args.iter().any(|arg| {
-                text.contains(&format!("'{arg}': No such file"))
-                    || text.contains(&format!("{arg}: No such file"))
-            }))
+        && !args.iter().any(|arg| arg == "--")
+        && args.windows(2).any(|pair| {
+            let operand = &pair[0];
+            pair[1].starts_with('-') && !operand.starts_with('-')
+                && ((program == "pwd" && text.contains("invalid option"))
+                    || (operand == program && (text.contains(&format!("'{operand}': No such file"))
+                        || text.contains(&format!("{operand}: No such file")))))
+        })
     {
-        summary["hint"] = json!(r#"Run one program per command array. Use separate calls or invoke a shell explicitly, e.g. ["sh","-c","pwd && ls -la"]."#);
+        summary["hint"] = json!(r#"If these are separate commands, run one program per array. Use separate calls or an explicit shell, e.g. ["sh","-c","pwd && ls -la"]."#);
         return;
     }
     if receipt.exit_code == Some(127)

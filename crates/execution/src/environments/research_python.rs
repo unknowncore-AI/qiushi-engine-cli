@@ -7,7 +7,7 @@ use crate::{
 };
 use aros_protocol::{ExecutionEnvironmentRef, ExecutionRequest};
 use serde_json::{json, Value};
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{fs, process::Command, time::Duration};
 
 const ID: &str = "qiushi-python";
 const PROBE: &str = "import json,sys,sysconfig,importlib.metadata as m;print(json.dumps({'prefix':sys.prefix,'python':sys.version,'implementation':sys.implementation.name,'abi':sysconfig.get_config_var('SOABI'),'platform':sysconfig.get_platform(),'packages':sorted((d.metadata['Name'],d.version) for d in m.distributions() if d.metadata['Name'])}))";
@@ -120,46 +120,44 @@ impl LocalExecutor {
     }
 }
 
-pub(super) fn is_python_program(program: &str) -> bool {
-    if cfg!(windows) {
-        ["python", "python.exe", "python3", "python3.exe"]
-            .iter()
-            .any(|name| program.eq_ignore_ascii_case(name))
-    } else {
-        matches!(program, "python" | "python3")
-    }
-}
-
+// Only the executable slot of a known launcher can select an interpreter.
+// Paths to other programs (including scripts named time or nice) stay literal.
 pub(super) fn python_command_index(command: &[String]) -> Option<usize> {
-    let first = command.first()?;
-    if is_python_program(first) {
-        return Some(0);
-    }
-    let wrapper = Path::new(first)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(first.as_str());
-    let takes_value: &[&str] = match wrapper {
-        "time" => &["-f", "-o", "--format", "--output"],
-        "nice" => &["-n", "--adjustment"],
-        "nohup" => &[],
-        _ => return None,
-    };
-    let mut index = 1;
-    while let Some(arg) = command.get(index) {
-        if arg == "--" {
-            index += 1;
-            break;
+    let mut index = 0;
+    while let Some(program) = command.get(index) {
+        if cfg!(windows) {
+            return ["python", "python.exe", "python3", "python3.exe"]
+                .iter()
+                .any(|name| program.eq_ignore_ascii_case(name))
+                .then_some(index);
         }
-        if !arg.starts_with('-') || arg == "-" {
-            break;
+        if matches!(program.as_str(), "python" | "python3") {
+            return Some(index);
         }
-        index += if takes_value.contains(&arg.as_str()) { 2 } else { 1 };
+        let wrapper = program.strip_prefix("/usr/bin/")
+            .or_else(|| program.strip_prefix("/bin/")).unwrap_or(program);
+        if !matches!(wrapper, "time" | "nice" | "nohup") {
+            return None;
+        }
+        index += 1;
+        while let Some(arg) = command.get(index) {
+            if arg == "--" {
+                index += 1;
+                break;
+            }
+            if !arg.starts_with('-') {
+                break;
+            }
+            index += match (wrapper, arg.as_str()) {
+                ("time", "-f" | "-o" | "--format" | "--output") | ("nice", "-n" | "--adjustment") => 2,
+                ("time", "-a" | "--append" | "-p" | "--portability" | "-v" | "--verbose" | "-q" | "--quiet") => 1,
+                ("time", value) if value.starts_with("--format=") || value.starts_with("--output=") => 1,
+                ("nice", value) if value.starts_with("--adjustment=") || value.starts_with("-n") => 1,
+                _ => return None,
+            };
+        }
     }
-    command
-        .get(index)
-        .filter(|target| is_python_program(target))
-        .map(|_| index)
+    None
 }
 
 #[cfg(test)]
@@ -174,12 +172,24 @@ mod tests {
     fn locates_direct_and_wrapped_default_python_invocations() {
         assert_eq!(python_command_index(&cmd(&["python", "-c", "pass"])), Some(0));
         assert_eq!(python_command_index(&cmd(&["python3", "solver.py"])), Some(0));
+        assert_eq!(python_command_index(&cmd(&["/usr/bin/python3", "-c", "pass"])), None);
+        if cfg!(windows) {
+            assert_eq!(python_command_index(&cmd(&["Python.EXE", "run.py"])), Some(0));
+            assert_eq!(python_command_index(&cmd(&["time", "python"])), None);
+            return;
+        }
         assert_eq!(python_command_index(&cmd(&["time", "python", "../deliverables/solver.py"])), Some(1));
         assert_eq!(python_command_index(&cmd(&["/usr/bin/time", "-p", "-o", "t.log", "python", "solver.py"])), Some(4));
         assert_eq!(python_command_index(&cmd(&["nice", "-n", "10", "python3", "solver.py"])), Some(3));
         assert_eq!(python_command_index(&cmd(&["nohup", "--", "python", "train.py"])), Some(2));
-        assert_eq!(python_command_index(&cmd(&["/usr/bin/python3", "-c", "pass"])), None);
         assert_eq!(python_command_index(&cmd(&["time", "/usr/bin/python3", "solver.py"])), None);
         assert_eq!(python_command_index(&cmd(&["sh", "-c", "python solver.py"])), None);
+        assert_eq!(python_command_index(&cmd(&["./time", "python", "raw"])), None);
+        assert_eq!(python_command_index(&cmd(&["/project/nice", "python"])), None);
+        assert_eq!(python_command_index(&cmd(&["time", "-o", "python", "printf", "ok"])), None);
+        assert_eq!(python_command_index(&cmd(&["time", "-o", "log", "--", "nice", "-n", "5", "python3"])), Some(7));
+        assert_eq!(python_command_index(&cmd(&["nohup", "time", "--format=%e", "python"])), Some(3));
+        assert_eq!(python_command_index(&cmd(&["nice", "--help", "python"])), None);
+        assert_eq!(python_command_index(&cmd(&["time", "--unknown", "python"])), None);
     }
 }

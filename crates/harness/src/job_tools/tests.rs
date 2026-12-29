@@ -427,6 +427,12 @@ fn failed_command_guidance_preserves_paths_and_program_diagnostics() {
     request.command = vec!["ls".into(), "missing.txt".into()];
     let missing_err = "ls: cannot access 'missing.txt': No such file or directory\n";
     assert_eq!(project(&request, missing_err, false), (false, json!(missing_err)));
+    request.command = vec!["ls".into(), "--".into(), "cat".into(), "missing.txt".into()];
+    assert_eq!(project(&request, missing_err, false), (false, json!(missing_err)));
+    request.command = vec!["ls".into(), "ls".into(), "missing.txt".into()];
+    assert_eq!(project(&request, missing_err, false), (false, json!(missing_err)));
+    request.command = vec!["ls".into(), "--".into(), "ls".into()];
+    assert_eq!(project(&request, ls_err, false), (false, json!(ls_err)));
     let mut missing_python = receipt.clone();
     missing_python.exit_code = Some(127);
     request.command = vec!["sh".into(), "-c".into(), "python solver.py".into()];
