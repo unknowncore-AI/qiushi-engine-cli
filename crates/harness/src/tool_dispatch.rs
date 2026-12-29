@@ -153,16 +153,15 @@ fn path_key(path: PathBuf) -> PathBuf {
     path
 }
 
-fn file_resource(path: &Path, write: bool, shell_roots: Option<&[PathBuf]>) -> Resource {
-    // A scoped process can still read the whole workspace. Only a direct,
-    // existing input outside every writable tree is independent of the shell.
-    let (resolved, direct) = canonical_prefix(path);
+fn file_claim(resolved: PathBuf, direct: bool, write: bool, shell_roots: Option<&[PathBuf]>) -> Claim {
+    // A scoped process can still read the whole workspace.
     let key = path_key(resolved);
-    if !write && direct && shell_roots.is_some_and(|roots| !roots.iter().any(|root| overlaps(root, &key))) {
+    let resource = if !write && direct && shell_roots.is_some_and(|roots| !roots.iter().any(|root| overlaps(root, &key))) {
         Resource::ReadOutsideScope(key)
     } else {
         Resource::File(key)
-    }
+    };
+    Claim { resource, write }
 }
 
 fn claims(
@@ -206,17 +205,32 @@ fn claims(
         return Ok(broad());
     };
     let args = &call.arguments;
+    let name = super::builtin_name(&call.name);
+    let reads_rules = (matches!(name, "glob" | "grep" | "search") || (name == "files" && action == Some("find")))
+        && args["respect_ignore"] != false;
     let file = |key: &str, write: bool| {
         let path = args.get(key).and_then(Value::as_str).unwrap_or(".");
         let Ok(path) = workspace.research_relative_path(path) else {
             return broad();
         };
-        vec![Claim {
-            resource: file_resource(&root.join(path), write, shell_roots),
-            write,
-        }]
+        let (selected, direct) = canonical_prefix(&root.join(path));
+        let mut claims = Vec::new();
+        if reads_rules {
+            // The selected tree covers its own rules. The walk also reads
+            // these exact names above it, including rules yet to be created.
+            for parent in selected.ancestors().skip(1).take_while(|dir| dir.starts_with(root)) {
+                for name in aros_execution::Workspace::SEARCH_IGNORE_FILES {
+                    let rule = parent.join(name);
+                    let resolved = canonical_prefix(&rule).0;
+                    let unaliased = resolved == rule;
+                    claims.push(file_claim(resolved, unaliased, false, shell_roots));
+                }
+            }
+        }
+        claims.push(file_claim(selected, direct, write, shell_roots));
+        claims
     };
-    Ok(match super::builtin_name(&call.name) {
+    Ok(match name {
         "read_file" | "read_image" | "list_files" | "glob" | "grep" | "search" => file("path", false),
         "write_file" | "edit_file" => file("path", true),
         "git" => vec![Claim {
@@ -293,6 +307,39 @@ mod tests {
         assert!(conflicts(&a, &claim("shell", json!({"command":["python","analysis.py"],"cwd":"other"}))));
     }
 
+    #[test]
+    fn searches_order_ancestor_rules_without_blocking_unrelated_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let executor = Arc::new(aros_execution::LocalExecutor::open(
+            temp.path().join("research"), temp.path().join("state"),
+        ).unwrap());
+        let root = executor.workspace().root().to_owned();
+        std::fs::create_dir_all(root.join("study/data")).unwrap();
+        let harness = Harness::open(temp.path().join("harness.sqlite"), executor).unwrap();
+        let roots = [path_key(root.join("out"))];
+        let claim = |name: &str, arguments: Value| claims(&harness, "unused", "study/data", &ToolCall {
+            name: name.into(), arguments, ..Default::default()
+        }, Some(&roots)).unwrap();
+        let conflicts = |a: &[Claim], b: &[Claim]| a.iter().any(|a| b.iter().any(|b| a.conflicts(b)));
+        let shell = claim("shell", json!({"command":["run"]}));
+        let unrelated = claim("write", json!({"path":"../other/.ignore"}));
+        for (name, mut args) in [
+            ("grep", json!({"pattern":"line"})), ("glob", json!({"pattern":"*.txt"})),
+            ("search", json!({"pattern":"line"})), ("files", json!({"action":"find","query":"txt"})),
+        ] {
+            let search = claim(name, args.clone());
+            args["respect_ignore"] = json!(false);
+            let raw = claim(name, args);
+            for path in ["../../.ignore", "../.gitignore", "../.git/info/exclude"] {
+                let rule = claim("write", json!({"path":path}));
+                assert!(conflicts(&rule, &search), "{name} missed {path}");
+                assert!(!conflicts(&rule, &raw), "{name} ignored respect_ignore=false");
+            }
+            assert!(!conflicts(&unrelated, &search));
+            assert!(!conflicts(&shell, &search));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn scoped_shell_orders_aliases_writes_and_other_processes() {
@@ -311,8 +358,9 @@ mod tests {
 
         let roots = [path_key(out.clone()), path_key(other)];
         let shell = Claim { resource: Resource::Shell, write: true };
-        let claim = |path: &Path, write| Claim {
-            resource: file_resource(path, write, Some(&roots)), write,
+        let claim = |path: &Path, write| {
+            let (resolved, direct) = canonical_prefix(path);
+            file_claim(resolved, direct, write, Some(&roots))
         };
         let read = claim(&input, false);
         assert!(!shell.conflicts(&read));

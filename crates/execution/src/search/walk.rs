@@ -37,9 +37,14 @@ struct Frame {
     rules: Arc<Rules>,
 }
 
+impl Workspace {
+    /// Read in precedence order at each directory from the workspace root.
+    pub const SEARCH_IGNORE_FILES: [&'static str; 3] = [".ignore", ".gitignore", ".git/info/exclude"];
+}
+
 struct Rules {
     parent: Option<Arc<Rules>>,
-    matchers: [Gitignore; 3],
+    matchers: [Gitignore; Workspace::SEARCH_IGNORE_FILES.len()],
 }
 
 impl Rules {
@@ -50,7 +55,7 @@ impl Rules {
         enabled: bool,
     ) -> (Arc<Self>, bool) {
         let mut failed = false;
-        let matchers = [".ignore", ".gitignore", ".git/info/exclude"].map(|name| {
+        let matchers = Workspace::SEARCH_IGNORE_FILES.map(|name| {
             if !enabled || workspace.is_private_path(&path.join(name)) {
                 return Gitignore::empty();
             }
@@ -97,7 +102,7 @@ impl Rules {
     }
 
     fn matched(&self, path: &Path, directory: bool) -> Match<()> {
-        for kind in 0..3 {
+        for kind in 0..self.matchers.len() {
             let mut rules = Some(self);
             while let Some(current) = rules {
                 let matched = current.matchers[kind].matched(path, directory);
