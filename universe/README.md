@@ -14,7 +14,7 @@ authenticate callers or scan for other nodes.
 ```sh
 cargo build --offline --manifest-path universe/Cargo.toml
 cargo test --offline --manifest-path universe/Cargo.toml
-PYTHONPATH=research/src:contracts/generated/python python3 -m unittest discover -s research/tests -p 'test_knowledge*.py'
+PYTHONPATH=research/src:protocol/generated/python python3 -m unittest discover -s research/tests -p 'test_knowledge*.py'
 ```
 
 The standalone binary is `universe/target/debug/aros-universe`. The crate also

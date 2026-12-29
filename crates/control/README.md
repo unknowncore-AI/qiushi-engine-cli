@@ -108,7 +108,7 @@ the arrangement does not cancel research that has already received it.
 
 ## HTTP contract
 
-Public types have one source in `contracts/schema.json`. Generated Rust,
+Public types have one source in `protocol/schema.json`. Generated Rust,
 TypeScript, Python and OpenAPI share the exact wire fields; this crate re-exports
 the Rust types. `ScheduleFiringExt` supplies command/Run identities without moving
 scheduler behavior into the generated contract. Import the trait when using

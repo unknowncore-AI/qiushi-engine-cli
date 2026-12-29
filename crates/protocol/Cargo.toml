@@ -3,7 +3,7 @@ name = "aros-protocol"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Generated shared Agentic Research OS wire contracts"
+description = "Shared data types for the Agentic Research OS protocol"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

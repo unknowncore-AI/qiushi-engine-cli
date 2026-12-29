@@ -19,7 +19,7 @@ cp -R examples sdk "$package/"
 cp tools/qiushi "$package/tools/"
 cp universe/vendor/hayagriva/{LICENSE-APACHE,LICENSE-MIT,NOTICE} "$package/notices/hayagriva/"
 "$python" -m pip wheel --disable-pip-version-check --quiet --no-deps --wheel-dir "$package/wheels" \
-    ./contracts/generated/python ./sdk/python ./extensions ./research
+    ./protocol/generated/python ./sdk/python ./extensions ./research
 stage_tokenizer "$python" "$package/tokenizer-cache"
 mkdir -p dist
 tar -C "$stage" -czf "dist/$name" package

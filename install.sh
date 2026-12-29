@@ -102,7 +102,7 @@ install_origo() (
             cd "$bundle"
             cargo build --release --locked --bins
             binaries="${CARGO_TARGET_DIR:-target}/release"
-            packages=(./contracts/generated/python ./extensions ./sdk/python)
+            packages=(./protocol/generated/python ./extensions ./sdk/python)
             research=(./research)
             ;;
         --npm|download|--local)

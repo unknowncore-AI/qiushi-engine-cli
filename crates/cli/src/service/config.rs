@@ -227,16 +227,18 @@ fn repository_roots() -> Vec<PathBuf> {
 
 fn source_paths(package_directory: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = vec![fs::canonicalize(package_directory)?];
-    for (directory, marker) in [
-        ("protocol/generated/python", "aros_protocol.py"),
-        ("contracts/generated/python", "aros_protocol.py"),
-        ("sdk/python", "aros_sdk/__init__.py"),
-        ("extensions", "aros_extensions/__init__.py"),
+    for (directories, marker) in [
+        (
+            &["protocol/generated/python", "contracts/generated/python"][..],
+            "aros_protocol.py",
+        ),
+        (&["sdk/python"][..], "aros_sdk/__init__.py"),
+        (&["extensions"][..], "aros_extensions/__init__.py"),
     ] {
         if let Some(companion) = package_directory
             .ancestors()
             .take(4)
-            .map(|ancestor| ancestor.join(directory))
+            .flat_map(|ancestor| directories.iter().map(move |path| ancestor.join(path)))
             .find(|candidate| candidate.join(marker).is_file())
         {
             paths.push(fs::canonicalize(companion)?);

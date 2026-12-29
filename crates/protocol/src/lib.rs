@@ -1,4 +1,4 @@
-//! Shared wire types generated from `contracts/schema.json`.
+//! Shared wire types generated from `protocol/schema.json`.
 //!
 //! Keep semantic transitions in their owning domain. This crate only carries
 //! identities and wire data; a completed Run never commits a research Step.
@@ -7,7 +7,7 @@ mod generated;
 pub use generated::*;
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub const SCHEMA_JSON: &str = include_str!("../../../contracts/schema.json");
+pub const SCHEMA_JSON: &str = include_str!("../../../protocol/schema.json");
 
 impl std::str::FromStr for ExternalAccess {
     type Err = String;

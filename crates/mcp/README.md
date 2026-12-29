@@ -6,7 +6,7 @@ evidence in a separate SQLite file beside that Harness database. Each Host's
 selected user/workspace gets its own registry. No global MCP configuration is
 shared between users.
 
-Public Rust, Python and TypeScript contracts come from `contracts/schema.json`.
+Shared wire types come from `protocol/schema.json`.
 This crate reexports the generated `Mcp*` types; it does not define another set.
 
 ## Configure and discover
