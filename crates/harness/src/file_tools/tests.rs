@@ -505,17 +505,14 @@ fn read_file_accepts_limit_alias_and_explains_unknown_sizing_parameters() {
     assert_eq!(page["text"], "abcdef");
     assert_eq!(page["truncated"], true);
 
-    let err = invoke(
-        &executor,
-        executor.workspace(),
-        &ToolCall {
-            tool_call_id: "read-max-chars".into(),
-            name: "read".into(),
-            arguments: json!({"path": "notes.txt", "max_chars": 100}),
-            ..Default::default()
-        },
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(err.contains("Unknown read parameter max_chars") && err.contains("max_bytes"));
+    for (arguments, message) in [
+        (json!({"path":"notes.txt","max_chars":100}), "Unknown read parameter max_chars; use max_bytes"),
+        (json!({"path":"notes.txt","limit":5,"max_bytes":6}), "one byte count"),
+        (json!({"path":"notes.txt","limit":0}), "limit must be positive"),
+        (json!({"path":"notes.txt","max_bytes":0}), "max_bytes must be positive"),
+    ] {
+        let call = ToolCall { name: "read".into(), arguments, ..Default::default() };
+        let error = invoke(&executor, executor.workspace(), &call).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
 }

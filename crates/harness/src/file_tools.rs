@@ -32,15 +32,27 @@ pub(crate) fn invoke(executor: &LocalExecutor, workspace: &Workspace, call: &Too
                 for key in map.keys() {
                     if !matches!(key.as_str(), "path" | "offset" | "max_bytes" | "limit") {
                         return Err(HarnessError::InvalidRequest(format!(
-                            "Unknown read parameter {key}; use max_bytes (bytes, up to 32768) with offset"
+                            "Unknown read parameter {key}; use max_bytes (bytes, up to {MAX_READ_BYTES}) with offset"
                         )));
                     }
                 }
             }
             let path = required_string(args, "path")?;
             let offset = optional_u64(args, "offset", 0)?;
-            let default_bytes = optional_u64(args, "limit", DEFAULT_READ_BYTES)?;
-            let limit = optional_u64(args, "max_bytes", default_bytes)?.min(MAX_READ_BYTES) as usize;
+            let size = if args.get("limit").is_some() {
+                if args.get("max_bytes").is_some() {
+                    return Err(HarnessError::InvalidRequest(
+                        "Supply one byte count using limit or max_bytes".into(),
+                    ));
+                }
+                "limit"
+            } else {
+                "max_bytes"
+            };
+            let limit = optional_u64(args, size, DEFAULT_READ_BYTES)?.min(MAX_READ_BYTES) as usize;
+            if limit == 0 {
+                return Err(HarnessError::InvalidRequest(format!("{size} must be positive")));
+            }
             let chunk = workspace
                 .read_text(path, offset, limit)
                 .map_err(execution)?;
