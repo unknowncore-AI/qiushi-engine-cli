@@ -6,5 +6,8 @@ resolver = "2"
 [patch.crates-io]
 hayagriva = { path = "universe/vendor/hayagriva" }
 
+[profile.dev.package.origo-cli]
+opt-level = 1
+
 [profile.release]
 strip = "debuginfo"
