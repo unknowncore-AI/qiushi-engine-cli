@@ -136,12 +136,16 @@ pub(crate) fn validate_write_tree(roots: &[PathBuf]) -> Result<()> {
 }
 
 #[cfg(any(unix, windows))]
-fn inspect_entry(path: &Path, pending: &mut Vec<PathBuf>) -> Result<Option<(u64, u64, u64)>> {
-    let metadata = fs::symlink_metadata(path)?;
+fn inspect_entry(child: &fs::DirEntry, pending: &mut Vec<PathBuf>) -> Result<Option<(u64, u64, u64)>> {
+    let path = child.path();
+    #[cfg(unix)]
+    let metadata = fs::symlink_metadata(&path)?;
+    #[cfg(windows)]
+    let metadata = child.metadata()?;
     if metadata.is_dir() {
-        pending.push(path.to_owned());
+        pending.push(path);
     } else if metadata.is_file() {
-        return file_identity(path, &metadata).map(Some);
+        return file_identity(&path, &metadata).map(Some);
     }
     Ok(None)
 }
@@ -149,10 +153,10 @@ fn inspect_entry(path: &Path, pending: &mut Vec<PathBuf>) -> Result<Option<(u64,
 #[cfg(any(unix, windows))]
 fn scan_write_roots(
     roots: &[PathBuf],
-    mut inspect: impl FnMut(&Path, &mut Vec<PathBuf>) -> Result<Option<(u64, u64, u64)>>,
+    mut inspect: impl FnMut(&fs::DirEntry, &mut Vec<PathBuf>) -> Result<Option<(u64, u64, u64)>>,
 ) -> Result<()> {
-    use std::collections::{BTreeSet, HashMap};
-    let mut retry = true;
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    let mut recount: Option<(PathBuf, HashSet<std::ffi::OsString>)> = None;
     'scan: loop {
         let mut pending = roots.to_vec();
         let mut seen = BTreeSet::new();
@@ -166,23 +170,41 @@ fn scan_write_roots(
             }
             // Only queue subdirectories. A temporary file may be gone by the
             // time the last entry of a large directory has been read.
-            for child in fs::read_dir(&directory)? {
-                let path = child?.path();
-                match inspect(&path, &mut pending) {
+            let mut listing = fs::read_dir(&directory)?.fuse();
+            let mut scanned = Vec::new();
+            let mut later = Vec::new();
+            while let Some(child) = listing.next().transpose()?.or_else(|| later.pop()) {
+                // Windows buffers a batch of directory entries. On a recount,
+                // open new names before probing the rest of that batch.
+                if let Some((dir, known)) = &mut recount {
+                    if cfg!(windows) && directory == *dir && known.remove(&child.file_name()) {
+                        later.push(child);
+                        continue;
+                    }
+                }
+                match inspect(&child, &mut pending) {
                     Ok(Some((device, inode, count))) if count > 1 => {
                         let (total, names) = links.entry((device, inode))
                             .or_insert_with(|| (count, BTreeSet::new()));
                         *total = (*total).max(count);
-                        names.insert(path);
+                        names.insert(child.path());
                     }
                     Ok(_) => {}
                     // Recount a renamed entry at its new location, even if
                     // the destination directory was already visited.
-                    Err(ExecutionError::Io(e)) if retry && e.kind() == std::io::ErrorKind::NotFound => {
-                        retry = false;
+                    Err(ExecutionError::Io(e)) if recount.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+                        if cfg!(windows) {
+                            for rest in listing {
+                                scanned.push(rest?.file_name());
+                            }
+                        }
+                        recount = Some((directory, scanned.into_iter().collect()));
                         continue 'scan;
                     }
                     Err(error) => return Err(error),
+                }
+                if cfg!(windows) && recount.is_none() {
+                    scanned.push(child.file_name());
                 }
             }
         }
@@ -208,11 +230,11 @@ fn a_renamed_entry_is_checked_at_its_new_location_before_launch() {
         } else {
             fs::write(&staging, b"one").unwrap();
         }
-        let result = scan_write_roots(std::slice::from_ref(&dir), |path, pending| {
-            if path == staging {
-                fs::rename(path, dir.join(if shared { "linked" } else { "published" }))?;
+        let result = scan_write_roots(std::slice::from_ref(&dir), |entry, pending| {
+            if entry.path() == staging {
+                fs::rename(&staging, dir.join(if shared { "linked" } else { "published" }))?;
             }
-            inspect_entry(path, pending)
+            inspect_entry(entry, pending)
         });
         if shared {
             assert!(result.unwrap_err().to_string().contains("hard-linked outside"));
@@ -222,6 +244,34 @@ fn a_renamed_entry_is_checked_at_its_new_location_before_launch() {
     }
 }
 
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn recount_inspects_replacements_even_when_the_name_was_already_seen() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("original");
+    let folder = temp.path().join("output");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&source, b"original").unwrap();
+    for name in ["left", "right"] {
+        fs::write(folder.join(name), b"local").unwrap();
+    }
+    let mut checked = None;
+    let result = scan_write_roots(&[folder], |entry, pending| {
+        let current = entry.path();
+        match &checked {
+            None => checked = Some(current),
+            Some(previous) if previous != &current => {
+                fs::remove_file(&current)?;
+                fs::hard_link(&source, &current)?;
+                fs::rename(&current, previous)?;
+            }
+            _ => {}
+        }
+        inspect_entry(entry, pending)
+    });
+    assert!(result.unwrap_err().to_string().contains("hard-linked outside"));
+}
+
 #[cfg(unix)]
 fn file_identity(_path: &Path, metadata: &fs::Metadata) -> Result<(u64, u64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -229,15 +279,29 @@ fn file_identity(_path: &Path, metadata: &fs::Metadata) -> Result<(u64, u64, u64
 }
 
 #[cfg(windows)]
-fn file_identity(path: &Path, _metadata: &fs::Metadata) -> Result<(u64, u64, u64)> {
+fn file_identity(path: &Path, listed: &fs::Metadata) -> Result<(u64, u64, u64)> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
     };
-    let file = fs::File::open(path)?;
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error().into());
+    }
+    // Use the opened object to check for a type change. Some regular
+    // files also carry a reparse tag.
+    let attributes = info.dwFileAttributes;
+    if attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        || (attributes ^ listed.file_attributes()) & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && !file.metadata()?.is_file())
+    {
+        return Err(invalid("write_scope entry changed type before launch"));
     }
     Ok((
         info.dwVolumeSerialNumber as u64,
