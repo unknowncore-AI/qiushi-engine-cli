@@ -11,7 +11,7 @@ from aros_research.core.service import ResearchService
 from aros_research.database import connect
 from aros_research.support_results import deliver, register, report_ttcs, wait_notice
 from aros_research.ttcs._runs import digest
-from aros_research.ttcs.results import result_view
+from aros_research.ttcs.results import changes_since, result_view
 
 
 class SupportUpdates(TestCase):
@@ -117,6 +117,24 @@ class SupportUpdates(TestCase):
         self.messages.extend([{"role": "tool", "tool_call_id": "open", "content": []},
                               {"role": "assistant", "tool_calls": [{**wait, "tool_call_id": "next"}]}])
         self.assertIsNone(self.wait())
+
+    def test_archived_integration_keeps_its_run_without_repeating_its_text(self):
+        ref = {"kind": "ttcs_run", "task_id": "t", "run_id": "joined", "revision": 4, "event_cursor": 5}
+        report = {"branch_id": "merge", "trace_ref": ref,
+                  "content": [{"type": "text", "text": "Valid below threshold"}]}
+        run = {"branch_id": "merge", "stage": "integration", "trace_ref": ref}
+        previous = {"integration": report, "branches": [], "runs": [run]}
+        archived = {**report, "stage": "answer", "trace_ref": {"kind": "run", "run_id": "joined"}}
+        current = {"integration": None, "branches": [archived], "runs": [{**run, "stage": "answer"}]}
+        delta = changes_since(current, previous)
+        self.assertEqual((delta["branches"], delta["runs"]), ([], []))
+        current["runs"][0]["trace_ref"] = {**ref, "revision": 5, "event_cursor": 6}
+        self.assertEqual(changes_since(current, previous)["runs"], current["runs"])
+        for update in ({"partial": True}, {"assets": [{"uri": "workspace:///raw"}]},
+                       {"content": [{"type": "text", "text": "Valid above threshold"}]},
+                       {"trace_ref": {"kind": "run", "run_id": "other"}}):
+            changed = {**archived, **update}
+            self.assertEqual(changes_since({**current, "branches": [changed]}, previous)["branches"], [changed])
 
     def test_branch_directory_preserves_reserved_characters(self):
         view = result_view("check", {"run_id": "first", "_working_directory": "data/#1%2F"})

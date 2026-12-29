@@ -270,7 +270,22 @@ def changes_since(task, previous):
     """Project additions for this recipient without changing either receipt."""
     def changed(key):
         earlier = {item["branch_id"]: item for item in previous.get(key, [])}
-        return [item for item in task.get(key, []) if earlier.get(item["branch_id"]) != item]
+        if key == "branches" and (integration := previous.get("integration")):
+            earlier[integration["branch_id"]] = integration
+        updates = []
+        for item in task.get(key, []):
+            old = earlier.get(item["branch_id"])
+            ref = item.get("trace_ref") or {}
+            if old and ref.get("run_id") and ref["run_id"] == (old.get("trace_ref") or {}).get("run_id"):
+                # Extending a task archives its integration as an answer. Branches
+                # then carry short links, while runs keep the exact observations.
+                if item.get("stage") == "answer" and old.get("stage") in (None, "integration"):
+                    old = {**old, "stage": "answer"}
+                if key == "branches" and ref.get("kind") == "run":
+                    old = {**old, "trace_ref": ref}
+            if old != item:
+                updates.append(item)
+        return updates
 
     return {**task, "branches": changed("branches"), "runs": changed("runs"),
             "integration": task["integration"] if task["integration"] != previous.get("integration") else None}
