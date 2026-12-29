@@ -102,10 +102,13 @@ def outcome(snapshot):
 
 def submit(service, row):
     spec = json.loads(row["spec"])
+    options = {}
     if row["role"] == "copilot":
         for root in spec["write_scope"]["roots"]:
             service.gateway.ensure_directory(root)
-    return service.gateway.create(spec, "observer-create:" + row["run_id"])
+        if json.loads(row["checkpoint"]).get("initial_context_refresh"):
+            options["initial_context_refresh"] = True
+    return service.gateway.create(spec, "observer-create:" + row["run_id"], **options)
 
 
 def advance(service, run_id, handlers):

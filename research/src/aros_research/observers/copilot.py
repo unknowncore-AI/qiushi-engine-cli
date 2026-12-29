@@ -9,7 +9,9 @@ from copy import deepcopy
 import json
 from pathlib import Path
 
+from aros_research.context.capacity import input_limit
 from aros_research.context.compiler import branch_prefix, text_message
+from aros_research.context.measurement import measure, needs_initial_refresh
 from aros_research.context.meta_trace import result_text
 from aros_research.context.native_source import reference
 from aros_research.client import HarnessError
@@ -305,6 +307,63 @@ def ask(service, session_id, text, *, refs=(), command_id):
     return {"question": _view(saved[0]), "answer": _view(saved[1])}
 
 
+def _add_question(messages, question, tail, pointed, checkpoint, model, tools, main):
+    """Keep the new question intact. A smaller Copilot can archive the inherited work first."""
+    def render():
+        selection = "The human selected these exact references:\n" + encode(pointed) + "\n" if pointed else ""
+        return text_message(question["id"], "user", tail + selection + "\nHuman question:\n" + question["content"])
+
+    messages.append(render())
+    request = {"model": model, "messages": messages, "tools": tools}
+    if not needs_initial_refresh(request):
+        return
+
+    # Only the initial Main prefix has this exact system message in its saved snapshot.
+    # Keep the side conversation's own assignment and a read of the frozen original.
+    if main and messages[0]["role"] == "system":
+        ref = reference({"run_id": main["spec"]["run_id"], "revision": main["revision"],
+                         "message_id": messages[0]["message_id"]})
+        messages[0] = text_message("copilot-system", "system", PROMPT + "\nMain instructions: "
+                                   + encode({"action": "source", "ref": ref}))
+        tail = tail.removeprefix(PROMPT + "\n\n")
+        messages[-1] = render()
+        if not needs_initial_refresh(request):
+            return
+
+    derived = checkpoint["derived_message_ids"]
+    known = set(derived)
+    protected = [m for m in messages[:-1] if m["role"] in {"system", "user"} and m["message_id"] not in known]
+
+    def cost():
+        return measure({"messages": [*protected, messages[-1]], "tools": tools})["tokens"]
+
+    limit, _ = input_limit(model)
+    required = cost()
+    if required >= limit:
+        # A frozen Main reply may have the user role. Distinguish those
+        # earlier records from the current goal and the new question.
+        history = {m["message_id"] for m in protected if m["role"] == "user" and m["message_id"] != "context-goal"}
+        if history:
+            derived.extend(sorted(history))
+            protected = [m for m in protected if m["message_id"] not in history]
+            required = cost()
+    if required >= limit and pointed:
+        # A selected Step can itself fill the model. Preserve the selection in the
+        # question and the entire captured record under its own readable message ID.
+        for index, item in enumerate(pointed):
+            if "record" in item:
+                key = f"{question['id']}:selection:{index}"
+                messages.insert(-1, text_message(key, "user", encode(item.pop("record"))))
+                item["record_message_id"] = key
+                derived.append(key)
+        messages[-1] = render()
+        required = cost()
+    if required >= limit:
+        return {"message": f"Copilot needs about {required} input tokens for this question and required "
+                f"context. The model allows {limit}. Choose a model with a larger context or ask a shorter question."}
+    checkpoint["initial_context_refresh"] = True
+
+
 def _prepare(service, answer):
     session_id = answer["session_id"]
     question = service.store.require("research_observer_copilot_messages", answer["question_id"])
@@ -363,10 +422,12 @@ def _prepare(service, answer):
                 + ". Earlier files remain at their recorded paths.\n")
     if continued is None and source and source.get("step_ordinal") is not None:
         tail += f"Current research Step: {source['step_ordinal']}.\n"
-    if pointed:
-        tail += "The human selected these exact references:\n" + encode(pointed) + "\n"
-    messages.append(text_message(question_id, "user", tail + "\nHuman question:\n" + question["content"]))
     checkpoint = {"source": source, "thread_id": first["id"], "derived_message_ids": derived}
+    tools = spec["tools"] if spec else [*native_tools, RESEARCH_READ]
+    error = _add_question(messages, question, tail, pointed, checkpoint, model, tools,
+                          main if continued is None else None)
+    if error:
+        return _finish(service, answer, "", "failed", error)
     with service.store.transaction(session_id):
         current = service.store.require("research_observer_copilot_messages", answer["id"])
         if current["state"] != "running" or current["run_id"] is not None:
@@ -418,7 +479,16 @@ def advance(service, message_id):
         _pending_error(service, message, getattr(exc, "error", None) or str(exc))
         raise
     if outcome["status"] not in TERMINAL:
-        error = (outcome.get("context_recovery") or {}).get("error") or outcome.get("error")
+        recovery = outcome.get("context_recovery") or {}
+        error = recovery.get("error") or outcome.get("error")
+        if recovery.get("status") == "needs_capacity":
+            from aros_research.auxiliary_recovery import at_capacity, route
+            limit = input_limit(route(outcome)[0])[0] if at_capacity(outcome) else None
+            if limit is not None:
+                detail = runs.error_view(error)
+                error = {"message": f"Copilot has {limit} input tokens available. Choose a larger context to "
+                         "continue, or stop this answer and ask a shorter question."
+                         + (" " + detail["message"] if detail else "")}
         return _pending_error(service, message, error)
     text = result_text(outcome)
     state = "complete" if outcome["status"] == "completed" and text.strip() else \

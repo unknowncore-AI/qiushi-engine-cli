@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock
 
+from aros_research.core.models import configure
 from aros_research.core.service import ResearchService
 from aros_research.database import connect
 from aros_research.human_identity import human_request
@@ -54,6 +55,63 @@ class CopilotReferenceTests(TestCase):
         wire = self.gateway.create.call_args.args[0]["messages"][-1]["content"][0]["text"]
         self.assertIn("What changed?", wire)
         self.assertIn("The slope changed.", wire)
+
+    def test_a_question_that_cannot_fit_keeps_its_receipt_and_does_not_block_the_next_one(self):
+        model = {"model": "small", "provider": "openai_compatible", "base_url": "http://127.0.0.1",
+                 "context_window": 8192, "max_output_tokens": 2048}
+        text = "Include both measurements. " * 3000
+        configure(self.service, self.sid, actor="Copilot", model=model, command_id="select")
+        self.gateway.create.side_effect = lambda spec, command, **options: {
+            "spec": spec, "status": "completed", "revision": 1, "messages": spec["messages"],
+            "result": {"content": [{"type": "text", "text": "The second sample."}]}}
+        asked = copilot.ask(self.service, self.sid, text, command_id="long")
+        answer = copilot.advance(self.service, asked["answer"]["id"])
+        self.assertEqual((answer["state"], answer["run_id"]), ("failed", None))
+        self.assertIn("6144", answer["error"]["message"])
+        self.gateway.create.assert_not_called()
+        service = self.open()
+        replay = copilot.ask(service, self.sid, text, command_id="long")
+        self.assertEqual(replay, {"question": asked["question"], "answer": answer})
+
+        follow = copilot.ask(service, self.sid, "Which sample?", command_id="short")
+        reply = self.gateway.create.side_effect
+        self.gateway.create.side_effect = OSError("Lost receipt")
+        with self.assertRaises(OSError):
+            copilot.advance(service, follow["answer"]["id"])
+        first = self.gateway.create.call_args
+        self.assertEqual(first.kwargs, {"initial_context_refresh": True})
+        self.assertTrue(first.args[0]["messages"][-1]["content"][0]["text"].endswith("Which sample?"))
+        self.gateway.create.side_effect = reply
+        completed = copilot.advance(self.open(), follow["answer"]["id"])
+        self.assertEqual(completed["state"], "complete")
+        self.assertEqual(self.gateway.create.call_args, first)
+
+    def test_selected_record_and_old_main_reply_are_separate_from_the_current_question(self):
+        selected = {"label": "Curve", "value": "cool", "description": "Below 270 K"}
+        request = self.service.request_decision(self.sid, "Select series.", [], actor="Agent3",
+            questions=[{"id": "series", "question": "Which curve?",
+                        "options": [{"label": "Curve", "value": "warm"}, selected]}])
+        note = "One reading. " * 3000 + "Exclude the endpoint."
+        self.service.resolve_decision(request["id"], answers=[{"question_id": "series",
+                                      "selected_options": ["cool"], "text": note}])
+        reply, = messages(self.service, self.sid, limit=1)
+        refs = [{"kind": "message", "seq": reply["seq"]}]
+        pointed = copilot._pointed(self.service, self.sid, refs, ".")
+        original = pointed[0]["record"]
+        question = {"id": "next", "content": "Where did this calculation change?"}
+        prefix = [copilot.text_message("context-goal", "user", "Only use corrected readings."),
+                  copilot.text_message("earlier", "user", "Another measurement. " * 4000)]
+        checkpoint = {"derived_message_ids": []}
+        error = copilot._add_question(prefix, question, "", pointed, checkpoint,
+                                      {"context_window": 8192, "max_output_tokens": 2048}, [], None)
+        self.assertIsNone(error)
+        self.assertTrue(checkpoint["initial_context_refresh"])
+        self.assertEqual(set(checkpoint["derived_message_ids"]), {"earlier", "next:selection:0"})
+        self.assertEqual(json.loads(prefix[-2]["content"][0]["text"]), original)
+        self.assertEqual(original["in_reply_to"]["questions"][0]["selected_options"], [selected])
+        wire = prefix[-1]["content"][0]["text"]
+        self.assertIn("next:selection:0", wire)
+        self.assertTrue(wire.endswith(question["content"]))
 
     def test_message_reference_and_page_retain_the_same_selected_value(self):
         chosen = {"label": "Series", "value": "warm", "description": "Above 300 K"}
