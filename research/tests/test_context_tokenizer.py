@@ -16,8 +16,6 @@ class ContextTokenizerTests(unittest.TestCase):
         self.addCleanup(measurement._encoding.cache_clear)
 
     def test_offline_history_estimate_does_not_relax_other_limits(self):
-        self.addCleanup(measurement._encoding.cache_clear)
-        measurement._encoding.cache_clear()
         tokenizer = Mock()
         tokenizer.get_encoding.side_effect = OSError("offline")
         with patch.dict(sys.modules, tiktoken=tokenizer), self.assertWarnsRegex(RuntimeWarning, "vocabulary"):
@@ -75,7 +73,8 @@ class ContextTokenizerTests(unittest.TestCase):
             check({"TIKTOKEN_CACHE_DIR": "missing"}, cache)
 
     def test_missing_source_dependency_warns_and_never_reports_bytes_as_summary_tokens(self):
-        with patch.dict(sys.modules, tiktoken=None), self.assertWarnsRegex(RuntimeWarning, "history"):
+        with patch.dict(sys.modules, tiktoken=None), self.assertWarnsRegex(RuntimeWarning, "history") as missing:
             self.assertEqual(measurement.text_size("温度"), 6)
             self.assertEqual(measurement.measure({})["measure"], "utf8_byte_estimate")
             self.assertIsNone(summary_counter())
+        self.assertIn("UTF-8", str(missing.warning))

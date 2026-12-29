@@ -25,7 +25,9 @@ class LostJobTests(unittest.TestCase):
             job["delivery"]["delivered_to_run_id"] = "origin"
             self.assertEqual(job_results.memory_children(service, binding, snapshot)["initial_job_deliveries"], [])
             receipt.pop("pid")
-            job["delivery"]["receipt"] = dict(receipt, execution_id="unrelated")
+            job["delivery"]["receipt"] = dict(receipt)
+            self.assertTrue(loop_work.can_review(service, "session"))
+            job["delivery"]["receipt"]["execution_id"] = "unrelated"
             self.assertFalse(loop_work.can_review(service, "session"))
             job["delivery"]["receipt"] = dict(receipt)
             self.assertTrue(loop_work.can_review(service, "session"))

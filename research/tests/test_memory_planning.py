@@ -10,16 +10,7 @@ from aros_research.database import connect
 from aros_research.spirit.memory import SpiritMemory
 
 
-class MemoryPlanningTests(TestCase):
-    def setUp(self):
-        root = Path(self.enterContext(TemporaryDirectory()))
-        db = connect(root / "study.sqlite")
-        self.addCleanup(db.close)
-        self.service = ResearchService(db, None)
-        self.sid = self.service.create_session("Study one interval.", workspace_root=str(root),
-            scope={"user_id": "owner", "workspace_id": "lab"}, model={"model": "fixture"},
-            sync_instruction_files=False)["id"]
-
+class GoalChangePlanning:
     def test_incremental_cut_matches_the_complete_request_at_a_goal_change(self):
         from unittest.mock import patch
         from aros_research.context.measurement import text_size
@@ -50,3 +41,14 @@ class MemoryPlanningTests(TestCase):
         self.assertEqual(updated["checkpoint_json"], complete["checkpoint_json"])
         self.assertEqual(updated["job"]["request"], complete["job"]["request"])
         self.assertEqual(len(json.loads(updated["job"]["request"])["goals"]), 2)
+
+
+class MemoryPlanningTests(GoalChangePlanning, TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        db = connect(root / "study.sqlite")
+        self.addCleanup(db.close)
+        self.service = ResearchService(db, None)
+        self.sid = self.service.create_session("Study one interval.", workspace_root=str(root),
+            scope={"user_id": "owner", "workspace_id": "lab"}, model={"model": "fixture"},
+            sync_instruction_files=False)["id"]
