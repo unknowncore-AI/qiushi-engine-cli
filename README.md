@@ -233,6 +233,8 @@ When a message stops the current research loop, `session wait --json` reports `"
 
 If the final step delivers files without an answer, `session wait --json` keeps `answer` null. When available, `last_communication` gives the latest public update from that same run, including its text and conversation sequence number. It may describe work in progress. Only a published answer goes to `--print`. A handoff that explicitly attaches files to a prior message returns that message as the answer with its own files.
 
+If the latest public message shares files outside a research step, `session wait --json` includes its `latest_publication.message_id` and `latest_publication.outputs`. Use that message ID to retrieve the files. This leaves the last completed answer and its own outputs together. A discussion can share files before research starts.
+
 `--max-total-tokens` counts usage across runs in the same budget group. If earlier runs used 80,000 tokens, `qiushi session budget "$ID" --max-total-tokens 100000` leaves 20,000. Requests wait when their estimated input alone exceeds the remaining balance. Reply length and provider accounting can still take usage over the limit. The token budget cannot enforce a hard spending cap.
 
 For a shared project, pass `--project-owner OWNER --shared-project PROJECT --model-file model.json`. The model configuration belongs to the project owner.

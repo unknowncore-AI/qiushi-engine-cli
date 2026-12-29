@@ -475,6 +475,27 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
             data["retry_command"] = json!("/retry");
         }
     }
+    // A discussion can publish new files after a Loop closes or before the first Step.
+    if let Some(message) = session["conversation"]
+        .as_array()
+        .and_then(|items| items.last())
+    {
+        let files = &message["outputs"];
+        if message["id"].is_string()
+            && message["actor"] != "human"
+            && message["recipient"].is_null()
+            && message["step_id"].is_null()
+            && matches!(field(message, "kind"), "communication" | "response")
+            && files["source_run_id"].is_string()
+            && has_outputs(files)
+            && files != &data["outputs"]
+        {
+            data["latest_publication"] = json!({
+                "message_id": message["id"], "seq": message["seq"], "actor": message["actor"],
+                "text": prose(message), "outputs": files
+            });
+        }
+    }
     Ok(data)
 }
 
@@ -734,6 +755,52 @@ pub(super) fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discussion_files_do_not_supersede_the_loop_or_imply_completion() {
+        let base = "https://example.test/".parse().unwrap();
+        let client = reqwest::blocking::Client::new();
+        let api = ResearchApi::new(&client, &base);
+        let mut study = json!({"id":"s", "status":"idle", "conversation":[
+            {"kind":"communication","seq":3,"id":"extra","actor":"SessionSpirit",
+             "content":[{"type":"text","text":"Additional data"}],
+             "outputs":{"source_run_id":"discussion","files":[{"mode":"current","path":"data.csv"}]}}
+        ]});
+        let initial = summary(&api, &study).unwrap();
+        assert_eq!(initial["outcome"], "idle");
+        assert!(initial["answer"].is_null());
+        assert_eq!(initial["latest_publication"]["message_id"], "extra");
+        assert_eq!(
+            initial["latest_publication"]["outputs"],
+            study["conversation"][0]["outputs"]
+        );
+        study["status"] = json!("completed");
+        study["current_loop"] = json!("a");
+        study["steps"] = json!([{"loop_id":"a","id":"s1","status":"committed","run_id":"r"}]);
+        study["conversation"].as_array_mut().unwrap().insert(
+            0,
+            json!({
+                "step_id":"s1","source_run_id":"r","seq":1,"kind":"response","actor":"Agent2",
+                "content":[{"type":"text","text":"Original result"}],
+                "outputs":{"files":[{"mode":"snapshot","path":"paper.pdf"}]}
+            }),
+        );
+        let complete = summary(&api, &study).unwrap();
+        assert_eq!(complete["answer"], "Original result");
+        assert_eq!(complete["outputs"]["files"][0]["path"], "paper.pdf");
+        assert_eq!(complete["latest_publication"]["text"], "Additional data");
+        study["conversation"][1]["recipient"] = json!("Agent1");
+        assert!(summary(&api, &study)
+            .unwrap()
+            .get("latest_publication")
+            .is_none());
+        study["conversation"][1]["recipient"] = Value::Null;
+        study["conversation"][1]["outputs"]["source_run_id"] = Value::Null;
+        assert!(summary(&api, &study)
+            .unwrap()
+            .get("latest_publication")
+            .is_none());
+    }
 
     #[test]
     fn queue_times_remain_attached_to_their_run_or_reported_step() {
