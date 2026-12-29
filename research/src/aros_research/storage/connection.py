@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 from threading import Lock
+from time import monotonic
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -17,8 +18,8 @@ from sqlalchemy.pool import NullPool, QueuePool
 from .config import DatabaseTarget, StorageConfigurationError
 from .source import initialize_wal
 from .sqlite import connect_sqlite
-from .sqlite_pool import (RetainedSQLitePool, begin_write, connection_lease, current_engine,
-                          leased_connect, observe_identity, write_slot)
+from .sqlite_pool import (RetainedSQLitePool, connection_lease, current_engine, leased_connect,
+                          observe_identity, writer_turn)
 
 
 OWNERS = sa.Table("aros_storage_owners", sa.MetaData(),
@@ -26,6 +27,7 @@ OWNERS = sa.Table("aros_storage_owners", sa.MetaData(),
 
 _POSTGRES_ENGINES = OrderedDict()
 _ENGINE_LOCK = Lock()
+POSTGRES_POOL_SIZE = 4
 
 
 def _dispose_postgres_engines():
@@ -114,9 +116,6 @@ def _sqlite_engine(target, *, pooled=False):
         isolation_level="AUTOCOMMIT", hide_parameters=True, creator=create,
         **({"poolclass": RetainedSQLitePool, "pool_size": 4, "max_overflow": -1} if pooled else {"poolclass": NullPool}))
 
-    if str(target.local_path) != ":memory:":
-        observe_identity(target.local_path, engine, pooled=pooled)
-
     @sa.event.listens_for(engine, "connect")
     def configure(dbapi, _):
         dbapi.execute("PRAGMA foreign_keys=ON")
@@ -124,6 +123,9 @@ def _sqlite_engine(target, *, pooled=False):
             with initialize_wal(target.local_path):
                 if dbapi.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                     dbapi.execute("PRAGMA journal_mode=WAL")
+
+    if str(target.local_path) != ":memory:":
+        observe_identity(target.local_path, engine, pooled=pooled)
     return engine
 
 
@@ -150,7 +152,7 @@ def _new_postgres_engine(config, value):
             raise StorageConfigurationError("Could not open the configured PostgreSQL connection") from None
 
     return sa.create_engine("postgresql+psycopg://", creator=create, isolation_level="AUTOCOMMIT",
-                            poolclass=QueuePool, pool_size=4, max_overflow=-1,
+                            poolclass=QueuePool, pool_size=POSTGRES_POOL_SIZE, max_overflow=-1,
                             hide_parameters=True)
 
 
@@ -318,6 +320,23 @@ class Connection:
                     self._source_lease.__exit__(None, None, None)
                     self._source_lease = None
 
+    def _begin_queued_write(self, turn):
+        # Share the configured busy timeout with SQLite if another process also writes.
+        raw = self.connection.connection.driver_connection
+        timeout = raw.execute("PRAGMA busy_timeout").fetchone()[0]
+        start = monotonic()
+        if not turn.wait(timeout / 1000):
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            error.sqlite_errorname = "SQLITE_BUSY"
+            raise error
+        remaining = max(0, timeout - int((monotonic() - start) * 1000))
+        raw.execute(f"PRAGMA busy_timeout={remaining}")
+        try:
+            self.execute("BEGIN IMMEDIATE")
+        finally:
+            raw.execute(f"PRAGMA busy_timeout={timeout}")
+
     @contextmanager
     def transaction(self, *, write=False, owner=None, owners=()):
         keys = tuple(sorted(set((*owners, *((owner,) if owner is not None else ())))))
@@ -339,13 +358,15 @@ class Connection:
             raise ValueError("An unmanaged transaction is already active")
         if write and self.dialect == "postgresql" and not keys:
             raise ValueError("A PostgreSQL write transaction needs its domain owner")
-        sqlite_writer = write and self.dialect == "sqlite"
-        slot = write_slot(self.connection) if sqlite_writer else nullcontext()
-        with self.session(), slot as ready:
+        sqlite_write = write and self.dialect == "sqlite"
+        writers = writer_turn(self.connection) if sqlite_write else nullcontext()
+        with self.session(), writers as turn:
             try:
-                if sqlite_writer:
-                    begin_write(self.connection, ready)
-                elif self.dialect == "postgresql" and not write:
+                if turn is not None:
+                    self._begin_queued_write(turn)
+                elif sqlite_write:
+                    self.execute("BEGIN IMMEDIATE")
+                elif not write and self.dialect == "postgresql":
                     self.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 else:
                     self.execute("BEGIN")
