@@ -19,7 +19,8 @@ from aros_research.purge_support import _owner_locks
 class ProjectLocks(unittest.TestCase):
     def setUp(self):
         bin_dir = Path(os.environ["AROS_TEST_PG_BIN"])
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # libpq needs the full socket pathname to fit in sockaddr_un.sun_path.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
         init = [bin_dir / "initdb", "-D", root, "-U", "fixture", "--no-sync", "--no-locale", "-E", "UTF8"]
         if share := os.environ.get("AROS_TEST_PG_SHARE"):
             init.extend(["-L", share])
