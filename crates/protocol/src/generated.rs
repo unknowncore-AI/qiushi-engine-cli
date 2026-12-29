@@ -2014,6 +2014,8 @@ pub struct ServiceReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub universe_executable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_pid: Option<u32>,
@@ -2040,6 +2042,7 @@ impl Default for ServiceReceipt {
             instance_id: Default::default(),
             host_url: Default::default(),
             research_url: Default::default(),
+            web_root: Default::default(),
             universe_executable: Default::default(),
             supervisor_pid: Default::default(),
             error: Default::default(),
@@ -5231,6 +5234,7 @@ pub enum NotificationKind {
     DecisionRequested,
     Reply,
     Communication,
+    NeedsAttention,
 }
 
 impl Default for NotificationKind {
@@ -5245,6 +5249,7 @@ impl NotificationKind {
             Self::DecisionRequested => "decision_requested",
             Self::Reply => "reply",
             Self::Communication => "communication",
+            Self::NeedsAttention => "needs_attention",
         }
     }
 }
@@ -7397,6 +7402,8 @@ pub struct ExtensionSourceEntry {
     pub entry_id: String,
     pub name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descriptions: Option<std::collections::BTreeMap<String, String>>,
     pub kind: ExtensionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -7422,6 +7429,7 @@ impl Default for ExtensionSourceEntry {
             entry_id: Default::default(),
             name: Default::default(),
             description: Default::default(),
+            descriptions: Default::default(),
             kind: Default::default(),
             version: Default::default(),
             url: Default::default(),
@@ -10344,6 +10352,8 @@ pub struct ResearchReply {
     pub generation: u64,
     #[serde(default)]
     pub waiting_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -10355,6 +10365,7 @@ impl Default for ResearchReply {
             run_id: Default::default(),
             generation: Default::default(),
             waiting_reason: Default::default(),
+            error_code: Default::default(),
             error: Default::default(),
         }
     }
@@ -10526,6 +10537,8 @@ impl Default for ResearchMessageSearchPage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResearchMessagePage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_run_id: Option<String>,
     pub items: Vec<ResearchMessage>,
     pub has_more: bool,
     #[serde(deserialize_with = "required_nullable")]
@@ -10537,6 +10550,7 @@ pub struct ResearchMessagePage {
 impl Default for ResearchMessagePage {
     fn default() -> Self {
         Self {
+            publication_run_id: Default::default(),
             items: Default::default(),
             has_more: Default::default(),
             next_before: Default::default(),
@@ -12240,6 +12254,7 @@ pub enum JobControlAction {
     Pause,
     Resume,
     Cancel,
+    ForceCancel,
 }
 
 impl Default for JobControlAction {
@@ -12254,6 +12269,7 @@ impl JobControlAction {
             Self::Pause => "pause",
             Self::Resume => "resume",
             Self::Cancel => "cancel",
+            Self::ForceCancel => "force_cancel",
         }
     }
 }
@@ -12298,6 +12314,8 @@ pub struct ExecutionControl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_action: Option<JobControlAction>,
     pub state: JobControlState,
+    #[serde(default = "execution_control_force_cancel_supported_default")]
+    pub force_cancel_supported: bool,
     #[serde(default = "execution_control_pause_supported_default")]
     pub pause_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -12309,10 +12327,15 @@ impl Default for ExecutionControl {
         Self {
             requested_action: Default::default(),
             state: Default::default(),
+            force_cancel_supported: false,
             pause_supported: false,
             error: Default::default(),
         }
     }
+}
+
+fn execution_control_force_cancel_supported_default() -> bool {
+    false
 }
 
 fn execution_control_pause_supported_default() -> bool {
@@ -12369,6 +12392,8 @@ pub struct JobPage {
     pub producer_runs: Vec<RunControlState>,
     #[serde(default = "job_page_active_executions_default")]
     pub active_executions: Vec<OwnedExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_details: Option<std::collections::BTreeMap<String, JobExecutionInfo>>,
 }
 
 impl Default for JobPage {
@@ -12379,6 +12404,7 @@ impl Default for JobPage {
             has_more: false,
             producer_runs: Default::default(),
             active_executions: Default::default(),
+            execution_details: Default::default(),
         }
     }
 }
@@ -17039,6 +17065,56 @@ impl Default for StepExplanationExport {
             original_goal: Default::default(),
             exported_at: Default::default(),
             steps: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobReservation {
+    Unallocated,
+    Reserved,
+    Uncertain,
+    Released,
+}
+
+impl Default for JobReservation {
+    fn default() -> Self {
+        Self::Unallocated
+    }
+}
+
+impl JobReservation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unallocated => "unallocated",
+            Self::Reserved => "reserved",
+            Self::Uncertain => "uncertain",
+            Self::Released => "released",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobExecutionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested: Option<ExecutionResources>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation: Option<JobReservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_memory_bytes: Option<u64>,
+}
+
+impl Default for JobExecutionInfo {
+    fn default() -> Self {
+        Self {
+            program: Default::default(),
+            requested: Default::default(),
+            reservation: Default::default(),
+            container_memory_bytes: Default::default(),
         }
     }
 }

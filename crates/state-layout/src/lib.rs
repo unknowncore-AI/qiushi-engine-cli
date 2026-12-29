@@ -9,6 +9,99 @@ type Result<T> = std::result::Result<T, String>;
 pub const RELOCATION_FILE: &str = ".control-state-relocation.json";
 pub const CONTROL_DIRECTORIES: [&str; 4] = ["host", "research", "client", "service"];
 
+const PRIVATE_STATE: &str = ".aros/state";
+const NESTED_STATE: &str = "Research/System/state";
+
+pub fn research_state_directory(home: &Path) -> PathBuf {
+    let private = home.join(PRIVATE_STATE);
+    let existing = home.join(NESTED_STATE);
+    if private.is_dir() || !existing.is_dir() {
+        private
+    } else {
+        existing
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+pub struct ResearchHome {
+    format_version: u32,
+    pub home: PathBuf,
+    pub data_dir: Option<PathBuf>,
+    pub workspace_identity: Option<String>,
+}
+
+impl ResearchHome {
+    pub fn read(root: &Path) -> Result<Option<Self>> {
+        let bytes = match fs::read(root.join("research-home.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
+        let record: Self = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        if record.format_version != 1 || !record.home.is_absolute() {
+            return Err("Research home must use format version 1 and an absolute directory".into());
+        }
+        if record.data_dir.as_deref().is_some_and(|path| {
+            path != Path::new(PRIVATE_STATE) && path != Path::new(NESTED_STATE)
+        }) {
+            return Err("Unknown control-state directory in research-home.json".into());
+        }
+        Ok(Some(record))
+    }
+
+    pub fn state_dir(&self) -> PathBuf {
+        match &self.data_dir {
+            Some(relative) => self.home.join(relative),
+            None => research_state_directory(&self.home),
+        }
+    }
+
+    pub fn resolve(root: &Path, home: Option<&Self>) -> Result<PathBuf> {
+        let data_dir = resolve_state_directory(root)?;
+        if let Some(expected) = home.and_then(|record| record.workspace_identity.as_deref()) {
+            workspace_identity(&data_dir, Some(expected))?;
+        }
+        Ok(data_dir)
+    }
+
+    pub fn relocation_source(root: &Path, home: Option<&Self>) -> Result<PathBuf> {
+        if let Some(expected) = home.and_then(|record| record.workspace_identity.as_deref()) {
+            let moving = read_relocation(root)?;
+            let mut owner = root;
+            if let Some(record) = &moving {
+                if !root.join("service/config.json").try_exists().map_err(|e| e.to_string())? {
+                    owner = if root == record.source { &record.destination } else { &record.source };
+                }
+            }
+            workspace_identity(owner, Some(expected))?;
+        }
+        Ok(root.to_owned())
+    }
+}
+
+pub fn workspace_identity(directory: &Path, expected: Option<&str>) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Service {
+        workspace_identity: Option<String>,
+    }
+
+    let path = directory.join("service/config.json");
+    let identity = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Service>(&bytes)
+            .map_err(|error| format!("Reading {}: {error}", path.display()))?
+            .workspace_identity,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("Reading {}: {error}", path.display())),
+    };
+    if expected.is_some() && identity.as_deref() != expected {
+        return Err(format!(
+            "Cannot reopen the saved research space with the control state at {}. Reconnect its original storage or choose a different research home.",
+            directory.display()
+        ));
+    }
+    Ok(identity)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct StateRelocation {

@@ -31,6 +31,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, Weak},
+    time::Duration,
 };
 use store::{Invocation, Store};
 use transport::{Connection, MODERN};
@@ -41,6 +42,12 @@ struct ConnectionLease<'a> {
     registry: &'a McpRegistry,
     server_id: String,
     connection: Option<Arc<Connection>>,
+    timeout: Duration,
+}
+impl ConnectionLease<'_> {
+    async fn rpc(&self, method: &str, params: Value, schema: Option<&Value>) -> Result<Value> {
+        self.rpc_with_timeout(method, params, schema, self.timeout).await
+    }
 }
 impl Deref for ConnectionLease<'_> {
     type Target = Arc<Connection>;
@@ -229,8 +236,13 @@ impl McpRegistry {
     fn connections(&self) -> Result<MutexGuard<'_, ConnectionMap>> {
         self.connections.lock().map_err(|_| McpError::Conflict("connection lock poisoned".into()))
     }
-    fn lease(&self, server: &str, connection: Arc<Connection>) -> ConnectionLease<'_> {
-        ConnectionLease { registry: self, server_id: server.into(), connection: Some(connection) }
+    fn lease(&self, config: &McpServerConfig, connection: Arc<Connection>) -> ConnectionLease<'_> {
+        ConnectionLease {
+            registry: self,
+            server_id: config.server_id.clone(),
+            connection: Some(connection),
+            timeout: Duration::from_millis(config.timeout_ms),
+        }
     }
     async fn connection(&self, config: &McpServerConfig) -> Result<ConnectionLease<'_>> {
         if !config.enabled {
@@ -247,27 +259,27 @@ impl McpRegistry {
         let resolved = self.resolve_config(config)?;
         let binding = config::fingerprint(config)?;
         let credentials = resolved.credential_fingerprint();
-        let retired = {
-            let mut pool = self.connections()?;
-            if let Some((bound, peer)) = pool.get(&config.server_id).filter(|(_, peer)| peer.alive()) {
-                if bound == &binding && peer.credentials == credentials {
-                    return Ok(self.lease(&config.server_id, peer.clone()));
-                }
-                if Arc::strong_count(peer) > 1
-                    || self.store.connection_work(&config.server_id, &peer.connection_id)?
-                {
-                    return Err(McpError::Conflict(
-                        "MCP connection still owns unfinished work".into(),
-                    ));
+        let previous = {
+            let mut connections = self.connections()?;
+            if let Some((bound, connection)) = connections.get(&config.server_id) {
+                if connection.alive() {
+                    if bound == &binding && connection.credentials == credentials {
+                        return Ok(self.lease(config, connection.clone()));
+                    }
+                    if Arc::strong_count(connection) > 1
+                        || self.store.connection_work(&config.server_id, &connection.connection_id)?
+                    {
+                        return Err(McpError::Conflict(
+                            "MCP connection still owns unfinished work".into(),
+                        ));
+                    }
                 }
             }
-            pool.remove(&config.server_id)
+            connections.remove(&config.server_id)
         };
-        // The previous stdio peer may own the only available process slot.
-        if let Some((_, peer)) = retired {
-            if peer.alive() {
-                peer.close().await;
-            }
+        // A replacement can need the very slot held by the retired process.
+        if let Some((_, old)) = previous {
+            if old.alive() { old.close().await; }
         }
         let authority = format!("{binding}:{credentials}");
         let saved = if config.transport == "stdio" {
@@ -301,7 +313,7 @@ impl McpRegistry {
             )?;
         }
         self.connections()?.insert(config.server_id.clone(), (binding, connection.clone()));
-        Ok(self.lease(&config.server_id, connection))
+        Ok(self.lease(config, connection))
     }
     fn invocation_lock(&self, id: &str) -> Result<Arc<tokio::sync::Mutex<()>>> {
         let mut invocations = self.invocations.lock()
@@ -324,17 +336,15 @@ impl McpRegistry {
         released?;
         Ok(discovery)
     }
-    fn detach_idle_connection(
-        &self, id: &str, released: Option<Arc<Connection>>,
-    ) -> Result<Option<Arc<Connection>>> {
+    fn detach_idle_connection(&self, id: &str, lease: Option<Arc<Connection>>) -> Result<Option<Arc<Connection>>> {
         let mut connections = self.connections()?;
-        let Some((binding, peer)) = connections.get(id) else { return Ok(None) };
-        if released.is_some_and(|lease| !Arc::ptr_eq(peer, &lease)) {
-            return Ok(None);
+        let Some((binding, connection)) = connections.get(id) else { return Ok(None); };
+        if let Some(lease) = lease {
+            if !Arc::ptr_eq(connection, &lease) { return Ok(None); }
         }
-        if Arc::strong_count(peer) == 1
-            && (peer.releasable_when_idle() || !self.store.enabled_binding(id, binding)?)
-            && !self.store.connection_work(id, &peer.connection_id)?
+        if Arc::strong_count(connection) == 1
+            && (connection.releasable_when_idle() || !self.store.connection_enabled(id, binding)?)
+            && !self.store.connection_work(id, &connection.connection_id)?
         {
             return Ok(connections.remove(id).map(|(_, connection)| connection));
         }
@@ -346,13 +356,7 @@ impl McpRegistry {
         }
         Ok(())
     }
-    async fn close_idle(&self, id: &str) -> Result<()> {
-        if let Some(connection) = self.detach_idle_connection(id, None)? {
-            connection.close().await;
-        }
-        Ok(())
-    }
-    async fn discover_on(&self, config: &McpServerConfig, connection: &Connection) -> Result<McpDiscovery> {
+    async fn discover_on(&self, config: &McpServerConfig, connection: &ConnectionLease<'_>) -> Result<McpDiscovery> {
         let id = &config.server_id;
         let mut discovery = McpDiscovery {
             server_id: id.clone(),
@@ -510,7 +514,7 @@ impl McpRegistry {
         server: &str,
         request: McpRequest,
         config: &McpServerConfig,
-        connection: &Arc<Connection>,
+        connection: &ConnectionLease<'_>,
         resume_authorization: Option<String>,
     ) -> Result<McpReceipt> {
         let mut params = json!(request.params);
@@ -857,6 +861,7 @@ impl McpRegistry {
         if needs_result {
             self.retrieve_task_result(&mut invocation, &connection).await?;
             self.release_idle_connection(&invocation.receipt.server_id, connection).await?;
+            self.close_disabled_idle(&invocation.receipt.server_id).await?;
             return Ok(invocation.receipt);
         }
         let task_id = invocation.receipt.task_id.clone().unwrap();
@@ -872,12 +877,14 @@ impl McpRegistry {
                 self.retrieve_task_result(&mut invocation, &connection).await?;
                 self.fulfill_roots(&mut invocation).await?;
                 self.release_idle_connection(&invocation.receipt.server_id, connection).await?;
+                self.close_disabled_idle(&invocation.receipt.server_id)
+                    .await?;
                 Ok(invocation.receipt)
             }
             Err(error) => self.observation_error(invocation, error),
         }
     }
-    async fn retrieve_task_result(&self, invocation: &mut Invocation, connection: &Connection) -> Result<()> {
+    async fn retrieve_task_result(&self, invocation: &mut Invocation, connection: &ConnectionLease<'_>) -> Result<()> {
         if !pending_legacy_result(&invocation.receipt) {
             return Ok(());
         }
@@ -969,7 +976,9 @@ impl McpRegistry {
         responses.extend(self.root_inputs(&invocation)?);
         self.send_inputs(&mut invocation, responses).await?;
         self.fulfill_roots(&mut invocation).await?;
-        self.close_idle(&invocation.receipt.server_id).await?;
+        if let Some(connection) = self.detach_idle_connection(&invocation.receipt.server_id, None)? {
+            connection.close().await;
+        }
         Ok(invocation.receipt)
     }
 
@@ -1006,7 +1015,7 @@ impl McpRegistry {
         {
             return Ok(());
         }
-        let timeout = std::time::Duration::from_millis(
+        let timeout = Duration::from_millis(
             self.store.config(&invocation.receipt.server_id)?.timeout_ms,
         );
         // A peer may request several MRTR rounds. Use the configured request
@@ -1227,7 +1236,7 @@ fn validate_request(request: &McpRequest) -> Result<()> {
     }
     Ok(())
 }
-async fn list_all(connection: &Connection, method: &str, key: &str) -> Result<Vec<Value>> {
+async fn list_all(connection: &ConnectionLease<'_>, method: &str, key: &str) -> Result<Vec<Value>> {
     let mut result = vec![];
     let mut cursor = None::<String>;
     let mut seen = BTreeSet::new();

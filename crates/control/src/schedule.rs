@@ -7,6 +7,8 @@ use aros_protocol::{DomainKind, Scope};
 use aros_storage::{params, Connection, OptionalExtension, Sql, StoreConfig};
 use serde_json::Value;
 use std::{path::Path, sync::Arc};
+#[cfg(feature = "licensing")]
+use std::sync::OnceLock;
 
 #[path = "schedule_calendar.rs"]
 mod calendar;
@@ -31,6 +33,8 @@ impl ScheduleFiringExt for ScheduleFiring {
 #[derive(Clone)]
 pub struct ScheduleStore {
     store: Store,
+    #[cfg(feature = "licensing")]
+    license: Arc<OnceLock<aros_licensing::License>>,
 }
 
 impl ScheduleStore {
@@ -43,7 +47,15 @@ impl ScheduleStore {
         config: StoreConfig,
     ) -> Result<Self> {
         let store = Store::open_with_storage(path, owner, config)?;
-        Ok(Self { store })
+        Ok(Self {
+            store,
+            #[cfg(feature = "licensing")]
+            license: Arc::new(OnceLock::new()),
+        })
+    }
+    #[cfg(feature = "licensing")]
+    pub fn bind_license(&self, license: aros_licensing::License) -> Result<()> {
+        self.license.set(license).map_err(|_| ControlError::Conflict("product license is already configured".into()))
     }
     pub fn owner(&self) -> &Scope {
         &self.store.owner
@@ -54,7 +66,19 @@ impl ScheduleStore {
     pub fn observes_external_changes(&self) -> bool {
         self.store.changes.observes_external_changes()
     }
+    #[cfg(feature = "licensing")]
+    fn can_start(&self) -> bool {
+        self.license.get().map_or_else(
+            || aros_licensing::Policy::compiled().mode == aros_protocol::LicenseMode::Unrestricted,
+            aros_licensing::License::can_start,
+        )
+    }
+    #[cfg(not(feature = "licensing"))]
+    fn can_start(&self) -> bool {
+        true
+    }
     pub fn next_wake_at_ms(&self) -> Result<Option<u64>> {
+        if !self.can_start() { return Ok(None); }
         let db = self.store.connect()?;
         Ok(db.query_row(Sql {
             name: "schedule_next_wake",
@@ -379,6 +403,13 @@ impl ScheduleStore {
     pub fn claim_due(&self, now: u64, limit: usize) -> Result<Vec<ScheduleFiring>> {
         timestamp(now)?;
         page_limit(limit)?;
+        let allowed = self.can_start();
+        #[cfg(feature = "licensing")]
+        let skip_before = if allowed {
+            self.license.get().and_then(aros_licensing::License::schedule_skip_before_ms).map(|v| v.min(now))
+        } else { Some(now) };
+        #[cfg(not(feature = "licensing"))]
+        let skip_before: Option<u64> = if allowed { None } else { Some(now) };
         let lease_end = now
             .checked_add(LEASE_MS)
             .filter(|n| *n <= i64::MAX as u64)
@@ -394,7 +425,12 @@ impl ScheduleStore {
         };
         for raw in due {
             let mut value: ScheduleSnapshot = decode(raw)?;
-            if value.next_due_ms.is_none_or(|due| due > now) { continue; }
+            if let Some(cutoff) = skip_before.filter(|cutoff| value.next_due_ms.is_some_and(|due| due <= *cutoff)) {
+                value.next_due_ms = advance_due(&value.spec.trigger, value.next_due_ms.unwrap(), cutoff)?.1;
+                value.updated_at_ms = now;
+                save(&tx, &value)?;
+            }
+            if !allowed || value.next_due_ms.is_none_or(|due| due > now) { continue; }
             let due = value.next_due_ms.unwrap();
             let (missed, next) = advance_due(&value.spec.trigger, due, now)?;
             let id = identity(&(&value.spec.id, value.revision, due))?;
@@ -424,6 +460,7 @@ impl ScheduleStore {
         }
         // An already admitted delivery retains its frozen target/command and
         // lease. Renewal resumes it; expired periods create no new firings.
+        if !allowed { tx.commit()?; return Ok(Vec::new()); }
         let pending = {
             let mut q=tx.prepare(Sql {name:"schedule_select_schedule_firings_2",sqlite:"SELECT f.snapshot FROM schedule_firings f JOIN schedules s ON s.id=f.schedule_id WHERE s.enabled=1 AND ((f.state='pending' AND f.retry_at_ms<=?1) OR (f.state='dispatching' AND f.lease_until_ms<=?1)) ORDER BY f.seq LIMIT ?2",postgres:"SELECT f.snapshot FROM schedule_firings f JOIN schedules s ON s.id=f.schedule_id WHERE s.enabled=TRUE AND ((f.state='pending' AND f.retry_at_ms<=$1) OR (f.state='dispatching' AND f.lease_until_ms<=$1)) ORDER BY f.seq LIMIT $2"})?;
             let rows = q

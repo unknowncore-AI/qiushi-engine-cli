@@ -123,9 +123,13 @@ mod tests {
             Arc::new(|_| Ok(String::new())),
         )
         .unwrap();
+        registry.store.save_config(&crate::McpServerConfig {
+            server_id: "fixture".into(), ..Default::default()
+        }, "authority").unwrap();
         let mut queued = Invocation {
             receipt: McpReceipt {
                 invocation_id: "queued".into(),
+                server_id: "fixture".into(),
                 run_id: Some("run".into()),
                 status: "authorization_required".into(),
                 ..Default::default()
@@ -135,7 +139,7 @@ mod tests {
                 run_id: Some("run".into()),
                 ..Default::default()
             },
-            authority: String::new(),
+            authority: "authority".into(),
             credentials: String::new(),
             input_sent: BTreeSet::new(),
             next_poll_ms: 0,

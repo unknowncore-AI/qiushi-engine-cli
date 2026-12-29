@@ -195,7 +195,58 @@ impl Connection {
                 }
                 Ok(values)
             }
-            Driver::Postgres(worker) => worker.query(sql, parameters),
+            Driver::Postgres(worker) => worker.query(sql, parameters, false),
+        }
+    }
+    pub fn query_repeated(&self, sql: Sql<'static>, parameters: impl Params) -> Result<Vec<Row>> {
+        match &self.driver {
+            Driver::Sqlite(_) => self.query(sql, parameters),
+            Driver::Postgres(worker) => worker.query(sql, parameters.values()?, true),
+        }
+    }
+    /// Read an ordered page of complete text values. SQLite stops its cursor
+    /// locally. A bounded PostgreSQL statement gets the byte limit as its last
+    /// parameter so it can enforce the same first-row exception before transfer.
+    pub fn query_text_page(
+        &self,
+        sql: Sql<'static>,
+        parameters: impl Params,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<String>> {
+        let mut parameters = parameters.values()?;
+        match &self.driver {
+            Driver::Sqlite(db) => {
+                let mut statement = db.prepare_cached(sql.sqlite)?;
+                let mut rows = statement.query(rusqlite::params_from_iter(parameters))?;
+                let Some(mut remaining) = max_bytes else {
+                    return Ok(rows.mapped(|row| row.get(0)).collect::<rusqlite::Result<_>>()?);
+                };
+                let mut page = Vec::new();
+                while let Some(row) = rows.next()? {
+                    if !page.is_empty()
+                        && matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Text(b) if b.len() > remaining)
+                    {
+                        break;
+                    }
+                    let text: String = row.get(0)?;
+                    remaining = remaining.saturating_sub(text.len());
+                    page.push(text);
+                    if remaining == 0 { break; }
+                }
+                Ok(page)
+            }
+            Driver::Postgres(worker) => {
+                if let Some(bytes) = max_bytes {
+                    parameters.push(Cell::Integer(bytes.min(i64::MAX as usize) as i64));
+                }
+                worker.query(sql, parameters, true)?
+                    .into_iter()
+                    .map(|row| match row.into_values().into_iter().next() {
+                        Some(Cell::Text(text)) => Ok(text),
+                        _ => Err(Error::Configuration("text page requires a text column")),
+                    })
+                    .collect()
+            }
         }
     }
     pub fn query_row<T>(

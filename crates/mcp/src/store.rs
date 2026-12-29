@@ -209,18 +209,10 @@ impl Store {
         serde_json::from_str(&body.ok_or_else(|| McpError::NotFound(format!("server {id}")))?)
             .map_err(Into::into)
     }
-    pub(crate) fn enabled_binding(&self, id: &str, binding: &str) -> Result<bool> {
+    pub(crate) fn connection_enabled(&self, server: &str, binding: &str) -> Result<bool> {
         Ok(self.db()?.query_row(
             "SELECT authority=?2 AND COALESCE(json_extract(config,'$.enabled'),1)
              FROM mcp_servers WHERE id=?1",
-            params![id, binding], |row| row.get(0),
-        )?)
-    }
-    // Check under the same store lock as the write. Disabling admission
-    // preserves the binding, but a replacement must not inherit late work.
-    fn replaced(db: &Connection, server: &str, binding: &str) -> Result<bool> {
-        Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE id=?1 AND authority<>?2)",
             params![server, binding], |row| row.get(0),
         )?)
     }
@@ -296,17 +288,20 @@ impl Store {
     pub fn reserve(&self, invocation: &Invocation) -> Result<bool> {
         let db = self.db()?;
         crate::purge::check_request(&db, &invocation.request)?;
-        if Self::replaced(&db, &invocation.receipt.server_id, &invocation.authority)? {
+        // Configuration may have changed during connection setup or discovery.
+        // Once reserved, save_config_in keeps this authority until completion.
+        let id = &invocation.receipt.invocation_id;
+        let inserted = db.execute(
+            "INSERT OR IGNORE INTO mcp_invocations(id,server_id,body)
+             SELECT ?1,id,?3 FROM mcp_servers WHERE id=?2 AND authority=?4",
+            params![id, invocation.receipt.server_id, serde_json::to_string(invocation)?, invocation.authority],
+        )?;
+        if inserted == 0 && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mcp_invocations WHERE id=?1)", [id], |row| row.get::<_, bool>(0),
+        )? {
             return Err(McpError::Conflict("MCP server changed before dispatch".into()));
         }
-        Ok(db.execute(
-            "INSERT OR IGNORE INTO mcp_invocations(id,server_id,body) VALUES (?1,?2,?3)",
-            params![
-                invocation.receipt.invocation_id,
-                invocation.receipt.server_id,
-                serde_json::to_string(invocation)?
-            ],
-        )? == 1)
+        Ok(inserted == 1)
     }
     pub fn save(&self, invocation: &mut Invocation) -> Result<()> {
         invocation.receipt.updated_at = now();
@@ -378,11 +373,11 @@ impl Store {
         authority: &str,
         session: &Session,
     ) -> Result<()> {
-        let db = self.db()?;
-        if Self::replaced(&db, id, binding)? {
-            return Ok(());
-        }
-        db.execute("INSERT INTO mcp_sessions VALUES (?1,?2,?3) ON CONFLICT(server_id) DO UPDATE SET authority=excluded.authority,body=excluded.body",params![id,authority,serde_json::to_string(session)?])?;
+        self.db()?.execute(
+            "INSERT INTO mcp_sessions SELECT id,?2,?3 FROM mcp_servers WHERE id=?1 AND authority=?4
+             ON CONFLICT(server_id) DO UPDATE SET authority=excluded.authority,body=excluded.body",
+            params![id, authority, serde_json::to_string(session)?, binding],
+        )?;
         Ok(())
     }
     pub fn discovery(&self, id: &str) -> Result<Option<crate::McpDiscovery>> {
@@ -397,11 +392,11 @@ impl Store {
         row.map(|v| Ok(serde_json::from_str(&v)?)).transpose()
     }
     pub fn save_discovery(&self, value: &crate::McpDiscovery, binding: &str) -> Result<()> {
-        let db = self.db()?;
-        if Self::replaced(&db, &value.server_id, binding)? {
-            return Ok(());
-        }
-        db.execute("INSERT INTO mcp_discovery VALUES (?1,?2) ON CONFLICT(server_id) DO UPDATE SET body=excluded.body",params![value.server_id,serde_json::to_string(value)?])?;
+        self.db()?.execute(
+            "INSERT INTO mcp_discovery SELECT id,?2 FROM mcp_servers WHERE id=?1 AND authority=?3
+             ON CONFLICT(server_id) DO UPDATE SET body=excluded.body",
+            params![value.server_id, serde_json::to_string(value)?, binding],
+        )?;
         Ok(())
     }
 }
@@ -414,6 +409,14 @@ mod tests {
     use super::*;
     use crate::McpPackageState;
     use std::time::Instant;
+
+    fn open_fixture(path: &Path) -> Store {
+        let store = Store::open(path).unwrap();
+        store.save_config(&McpServerConfig {
+            server_id: "server".into(), ..Default::default()
+        }, "authority").unwrap();
+        store
+    }
 
     fn invocation(id: &str, status: &str) -> Invocation {
         Invocation {
@@ -443,7 +446,7 @@ mod tests {
     fn reopen_uses_saved_read_semantics_and_preserves_uncertain_tasks_and_writes() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("mcp.sqlite");
-        let store = Store::open(&path).unwrap();
+        let store = open_fixture(&path);
         for (id, read_only, task_capable, task_id) in [
             ("read", true, false, None),
             ("write", false, false, None),
@@ -474,7 +477,7 @@ mod tests {
     fn reopen_recovers_dispatches_without_loading_completed_history() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("mcp.sqlite");
-        let store = Store::open(&path).unwrap();
+        let store = open_fixture(&path);
         let payload = "x".repeat(128 * 1024);
         let mut completed = invocation("completed-0", "completed");
         completed.receipt.result = Some(serde_json::json!({

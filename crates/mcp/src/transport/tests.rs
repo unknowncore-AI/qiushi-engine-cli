@@ -17,7 +17,7 @@ async fn unread_stdio(root: &std::path::Path) -> Connection {
         transport: Transport::Stdio(stdio), version: MODERN.into(), info: json!({}),
         connection_id: uuid::Uuid::new_v4().to_string(),
         capabilities: json!({}), secrets: Vec::new(), credentials: String::new(),
-        session_root_uri: None, timeout: Duration::from_secs(5), invoked: AtomicBool::new(false),
+        session_root_uri: None, invoked: AtomicBool::new(false),
     }
 }
 
@@ -39,8 +39,8 @@ async fn stdio_request_timeout_does_not_wait_for_a_blocked_cancellation_notifica
 async fn cancelling_a_partial_stdio_frame_retires_the_connection() {
     let root = tempfile::tempdir().unwrap();
     let connection = unread_stdio(root.path()).await;
-    let mut request = Box::pin(connection.rpc("tools/call",
-        json!({"name":"echo","data":"x".repeat(256 * 1024)}), None));
+    let mut request = Box::pin(connection.rpc_with_timeout("tools/call",
+        json!({"name":"echo","data":"x".repeat(256 * 1024)}), None, Duration::from_secs(5)));
     tokio::select! {
         result = &mut request => panic!("unread pipe unexpectedly accepted the frame: {result:?}"),
         _ = tokio::time::sleep(Duration::from_millis(50)) => {},
@@ -72,7 +72,9 @@ async fn cancelling_an_unsent_stdio_frame_keeps_the_connection() {
     let framing = serde_json::to_vec(&body).unwrap().len() + 1;
     body["padding"] = json!("x".repeat(capacity - framing));
     stdio.send(&body).await.unwrap();
-    let mut request = Box::pin(connection.rpc("tools/call", json!({"name":"echo"}), None));
+    let mut request = Box::pin(connection.rpc_with_timeout(
+        "tools/call", json!({"name":"echo"}), None, Duration::from_secs(5),
+    ));
     tokio::select! {
         result = &mut request => panic!("full pipe unexpectedly accepted another request: {result:?}"),
         _ = tokio::time::sleep(Duration::from_millis(50)) => {},

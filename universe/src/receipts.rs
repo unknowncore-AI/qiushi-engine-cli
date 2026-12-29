@@ -15,7 +15,12 @@ impl Store {
             .query_row(Q::Replay.sql(), [command_id], |row| row.get(1))
             .optional()?;
         let Some(saved) = saved else { return Ok(None) };
-        let receipt: Value = serde_json::from_str(&saved)?;
+        let mut receipt: Value = serde_json::from_str(&saved)?;
+        // Collection saves store the collection entry, including its original
+        // counts and parent, around the published object.
+        if receipt["object"]["kind"] == super::library_collections::KIND {
+            receipt = receipt["object"].take();
+        }
         // Publication commands belong to the exact original owner. A project
         // inheriting readable user material does not inherit that command.
         let owner: Scope =

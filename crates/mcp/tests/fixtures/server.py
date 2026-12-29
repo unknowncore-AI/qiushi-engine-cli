@@ -70,14 +70,16 @@ def response(message, headers=None):
             return error(-32022, "expected modern version metadata")
     else:
         caps["tasks"] = {"requests": {"tools": {"call": {}}}, "list": {}, "cancel": {}}
+    if method in ("server/discover", "initialize") and args.request_scope:
+        client = params.get("capabilities") or params.get("_meta", {}).get("io.modelcontextprotocol/clientCapabilities", {})
+        if client.get("experimental", {}).get("io.envfoundry/connection-lifecycle", {}).get("scope") == "request":
+            caps["experimental"] = {"io.envfoundry/connection-lifecycle": {"scope": "request"}}
     if method == "server/discover":
         if args.era == "legacy":
             return error(-32601, "initialize first")
         return ok({"supportedVersions": ["2026-07-28"], "capabilities": caps,
                    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "fixture", "version": "1"}}})
     if method == "initialize":
-        if args.request_scope and params.get("capabilities", {}).get("experimental", {}).get("io.envfoundry/connection-lifecycle", {}).get("scope") == "request":
-            caps["experimental"] = {"io.envfoundry/connection-lifecycle": {"scope": "request"}}
         return ok({"protocolVersion": "2025-11-25", "capabilities": caps, "serverInfo": {"name": "fixture", "version": "1"}})
     if args.era == "modern" and headers is not None:
         if headers.get("Mcp-Method") != method:

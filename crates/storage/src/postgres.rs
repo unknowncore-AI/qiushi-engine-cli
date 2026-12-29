@@ -15,7 +15,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio_postgres::{
     config::SslMode,
     types::{IsNull, ToSql, Type},
-    Client, Config, NoTls,
+    Client, Config, NoTls, Statement,
 };
 
 enum Response {
@@ -24,7 +24,7 @@ enum Response {
     Unit,
 }
 enum Operation {
-    Query(Vec<Cell>),
+    Query { parameters: Vec<Cell>, repeated: bool },
     Execute(Vec<Cell>),
     Batch,
     Stop,
@@ -204,8 +204,13 @@ impl Worker {
             _ => Err(Error::Configuration("unexpected database response")),
         }
     }
-    pub(crate) fn query(&self, sql: Sql<'_>, parameters: Vec<Cell>) -> Result<Vec<Row>> {
-        match self.request(sql, Operation::Query(parameters))? {
+    pub(crate) fn query(
+        &self,
+        sql: Sql<'_>,
+        parameters: Vec<Cell>,
+        repeated: bool,
+    ) -> Result<Vec<Row>> {
+        match self.request(sql, Operation::Query { parameters, repeated })? {
             Response::Rows(rows) => Ok(rows),
             _ => Err(Error::Configuration("unexpected database response")),
         }
@@ -216,7 +221,7 @@ impl Worker {
             "",
             "SELECT pg_try_advisory_lock(hashtextextended(current_schema(),$1))",
         );
-        let rows = self.query(sql, vec![Cell::Integer(key)])?;
+        let rows = self.query(sql, vec![Cell::Integer(key)], false)?;
         if rows.first().ok_or(Error::NoRows)?.get::<_, bool>(0)? {
             Ok(())
         } else {
@@ -239,6 +244,7 @@ async fn execute_commands(
     duration: Duration,
     alive: Arc<AtomicBool>,
 ) -> bool {
+    let mut last_query = None;
     while let Some(command) = receiver.recv().await {
         if matches!(command.operation, Operation::Stop) {
             alive.store(false, Ordering::Release);
@@ -250,7 +256,8 @@ async fn execute_commands(
             let _ = command.reply.send(Err(Error::Unavailable(command.name)));
             return false;
         }
-        let (result, fence) = match tokio::time::timeout(duration, perform(&client, &command)).await {
+        let request = perform(&client, &command, &mut last_query);
+        let (result, fence) = match tokio::time::timeout(duration, request).await {
             Ok(result) => {
                 let fence = matches!(result, Err(Error::Unavailable(_) | Error::Timeout(_)));
                 (result, fence)
@@ -348,7 +355,12 @@ async fn prepare_tls(settings: &PostgresConfig) -> Result<MakeTlsConnector> {
     }).await.map_err(|_| Error::Unavailable("PostgreSQL TLS preparation"))?
 }
 
-async fn perform(client: &Client, command: &Command) -> Result<Response> {
+async fn perform(
+    client: &Client,
+    command: &Command,
+    last_query: &mut Option<(String, Statement)>,
+) -> Result<Response> {
+    let previous = last_query.take();
     let parameters = match &command.operation {
         Operation::Batch => {
             client
@@ -357,7 +369,7 @@ async fn perform(client: &Client, command: &Command) -> Result<Response> {
                 .map_err(|e| failure(command.name, e))?;
             return Ok(Response::Unit);
         }
-        Operation::Query(parameters) | Operation::Execute(parameters) => parameters,
+        Operation::Query { parameters, .. } | Operation::Execute(parameters) => parameters,
         Operation::Stop => return Ok(Response::Unit),
     };
     let parameters = parameters.iter().map(Parameter).collect::<Vec<_>>();
@@ -366,11 +378,22 @@ async fn perform(client: &Client, command: &Command) -> Result<Response> {
         .map(|p| p as &(dyn ToSql + Sync))
         .collect::<Vec<_>>();
     match command.operation {
-        Operation::Query(_) => {
-            let rows = client
-                .query(&command.sql, &arguments)
-                .await
-                .map_err(|e| failure(command.name, e))?;
+        Operation::Query { repeated, .. } => {
+            let statement = if repeated {
+                Some(match previous {
+                    Some(pair) if pair.0 == command.sql => pair,
+                    _ => {
+                        let plan = client.prepare(&command.sql).await.map_err(|e| failure(command.name, e))?;
+                        (command.sql.clone(), plan)
+                    }
+                })
+            } else {
+                None
+            };
+            let rows = match &statement {
+                Some((_, prepared)) => client.query(prepared, &arguments).await,
+                None => client.query(&command.sql, &arguments).await,
+            }.map_err(|e| failure(command.name, e))?;
             let rows = rows
                 .into_iter()
                 .map(|row| {
@@ -383,6 +406,7 @@ async fn perform(client: &Client, command: &Command) -> Result<Response> {
                     Ok(Row { columns, values })
                 })
                 .collect::<Result<Vec<_>>>()?;
+            *last_query = statement;
             Ok(Response::Rows(rows))
         }
         Operation::Execute(_) => Ok(Response::Count(

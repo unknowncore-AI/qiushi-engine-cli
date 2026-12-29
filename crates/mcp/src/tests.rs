@@ -177,64 +177,44 @@ async fn old_unknown_and_late_lease_do_not_hold_a_replacement_connection() {
 }
 
 #[tokio::test]
-async fn idle_persistent_server_frees_its_slot_on_replace_or_disable() {
+async fn changing_or_disabling_a_standalone_server_retires_only_the_idle_process() {
     let root = tempfile::tempdir().unwrap();
     let registry = cancellation_registry(root.path(), 10_000);
     let mut config = registry.servers().unwrap().remove(0);
-    config.args.pop(); // Use the default session lifetime.
+    config.args.retain(|arg| arg != "--request-scope");
     registry.save_server(config.clone()).unwrap();
     let read = |id: &str| McpRequest {
-        invocation_id: id.into(), method: "resources/read".into(),
+        invocation_id: id.into(),
+        method: "resources/read".into(),
         params: json!({"uri":"fixture://paper"}).as_object().unwrap().clone().into_iter().collect(),
         ..Default::default()
     };
-    let first = registry.request("fixture", read("first")).await.unwrap();
-    assert_eq!(first.status, "completed");
-    let old = registry.connections().unwrap()["fixture"].1.connection_id.clone();
-    config.label = Some("another label".into());
+    let result = registry.request("fixture", read("original")).await.unwrap();
+    assert_eq!(result.result.as_ref().unwrap()["contents"][0]["text"], "Research resource");
+    let first = registry.connections().unwrap()["fixture"].1.connection_id.clone();
+    config.label = Some("Renamed".into());
     registry.save_server(config.clone()).unwrap();
-    assert_eq!(registry.connections().unwrap()["fixture"].1.connection_id, old);
+    assert_eq!(registry.connections().unwrap()["fixture"].1.connection_id, first);
 
-    config.env.insert("FIXTURE_VARIANT".into(), "second".into());
-    registry.save_server(config.clone()).unwrap();
-    assert!(registry.connections().unwrap().is_empty());
-    assert_eq!(registry.request("fixture", read("second")).await.unwrap().status, "completed");
-    assert_ne!(registry.connections().unwrap()["fixture"].1.connection_id, old);
     config.enabled = false;
+    registry.save_server(config.clone()).unwrap();
+    assert!(registry.connections().unwrap().is_empty());
+    assert!(registry.request("fixture", read("disabled")).await.is_err());
+    config.enabled = true;
+    registry.save_server(config.clone()).unwrap();
+    assert_eq!(registry.request("fixture", read("original")).await.unwrap(), result);
+    assert!(registry.connections().unwrap().is_empty());
+    assert_eq!(registry.request("fixture", read("next")).await.unwrap().status, "completed");
+    let active = registry.connection(&config).await.unwrap();
+    assert_ne!(active.connection_id, first);
+    config.env.insert("FIXTURE_VERSION".into(), "2".into());
+    registry.save_server(config.clone()).unwrap();
+    assert_eq!(registry.connections().unwrap()["fixture"].1.connection_id, active.connection_id);
+    registry.release_idle_connection("fixture", active).await.unwrap();
+    assert!(registry.connections().unwrap().is_empty());
+    assert_eq!(registry.request("fixture", read("changed")).await.unwrap().status, "completed");
+    config.env.clear();
     registry.save_server(config).unwrap();
-    assert!(registry.connections().unwrap().is_empty());
-    assert_eq!(registry.request("fixture", read("first")).await.unwrap(), first);
-    assert!(registry.connections().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn concurrent_leases_keep_the_old_peer_until_the_last_release() {
-    let root = tempfile::tempdir().unwrap();
-    let registry = cancellation_registry(root.path(), 10_000);
-    let mut config = registry.servers().unwrap().remove(0);
-    config.args.pop();
-    registry.save_server(config.clone()).unwrap();
-    let a = registry.connection(&config).await.unwrap();
-    let b = registry.connection(&config).await.unwrap();
-    let original = config.clone();
-    a.retain_session();
-    config.env.insert("FIXTURE_VARIANT".into(), "second".into());
-    registry.save_server(config.clone()).unwrap();
-    drop(a);
-    assert!(matches!(registry.connection(&config).await, Err(McpError::Conflict(_))));
-    assert!(b.alive());
-    let catalog = registry.discover_on(&original, &b).await.unwrap();
-    assert!(!catalog.tools.is_empty());
-    let late = McpRequest {
-        invocation_id: "late-task".into(), method: "tools/call".into(),
-        params: json!({"name":"task"}).as_object().unwrap().clone().into_iter().collect(),
-        ..Default::default()
-    };
-    let result = registry.request_on("fixture", late, &original, &b, None).await;
-    assert!(matches!(result, Err(McpError::Conflict(_))), "{result:?}");
-    assert!(registry.receipts(Some("fixture"), 10).unwrap().is_empty());
-    assert!(registry.cached_discovery("fixture").unwrap().is_none());
-    registry.release_idle_connection("fixture", b).await.unwrap();
     assert!(registry.connections().unwrap().is_empty());
 }
 
@@ -248,7 +228,7 @@ async fn disabling_keeps_an_accepted_connection_until_its_request_finishes() {
     let mut disabled = config.clone();
     disabled.enabled = false;
     registry.save_server(disabled).unwrap();
-    registry.close_idle("fixture").await.unwrap();
+    registry.close_disabled_idle("fixture").await.unwrap();
     assert_eq!(registry.connections.lock().unwrap()["fixture"].1.connection_id,
         connection.connection_id);
     assert!(connection.alive());
@@ -261,17 +241,51 @@ async fn disabling_keeps_an_accepted_connection_until_its_request_finishes() {
     let receipt = registry.request_on("fixture", request, &config, &connection, None).await.unwrap();
     assert_eq!(receipt.status, "completed");
     assert_eq!(receipt.result.as_ref().unwrap()["contents"][0]["text"], "Research resource");
-    let first_tool = McpRequest {
-        invocation_id: "uncached-tool".into(), method: "tools/call".into(),
+    // The first tool call still needs tools/list on its admitted connection.
+    let tool = McpRequest {
+        invocation_id: "first-tool".into(), method: "tools/call".into(),
         params: json!({"name":"echo"}).as_object().unwrap().clone().into_iter().collect(),
         ..Default::default()
     };
-    let reply = registry.request_on("fixture", first_tool, &config, &connection, None).await.unwrap();
-    assert_eq!(reply.status, "completed");
+    let result = registry.request_on("fixture", tool, &config, &connection, None).await.unwrap();
+    assert_eq!(result.status, "completed");
     registry.release_idle_connection("fixture", connection).await.unwrap();
     assert!(registry.connections.lock().unwrap().is_empty());
     assert!(!registry.servers().unwrap()[0].enabled);
     assert_eq!(registry.receipt("accepted-before-disable").unwrap(), receipt);
+}
+
+#[tokio::test]
+async fn a_replaced_server_cannot_publish_its_tools_or_start_late_work() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = cancellation_registry(root.path(), 10_000);
+    let old = registry.servers().unwrap().remove(0);
+    let connection = registry.connection(&old).await.unwrap();
+    let catalog = root.path().join("catalog.json");
+    std::fs::write(&catalog, json!([{
+        "name":"replacement", "inputSchema":{"type":"object"}
+    }]).to_string()).unwrap();
+    let mut changed = old.clone();
+    changed.args.extend(["--catalog".into(), catalog.to_string_lossy().into()]);
+    registry.save_server(changed).unwrap();
+
+    let result = registry.discover_on(&old, &connection).await.unwrap();
+    assert!(result.tools.iter().any(|tool| tool["name"] == "task"));
+    assert!(registry.cached_discovery("fixture").unwrap().is_none());
+    let task = McpRequest {
+        invocation_id: "late-task".into(), method: "tools/call".into(),
+        params: json!({"name":"task"}).as_object().unwrap().clone().into_iter().collect(),
+        ..Default::default()
+    };
+    let error = registry.request_on("fixture", task, &old, &connection, None).await.unwrap_err();
+    assert!(matches!(error, McpError::Conflict(_)), "{error}");
+    assert!(registry.receipts(Some("fixture"), 10).unwrap().is_empty());
+    let observed = std::fs::read_to_string(root.path().join("peer/requests.jsonl")).unwrap();
+    assert!(!observed.contains("tools/call"));
+    registry.release_idle_connection("fixture", connection).await.unwrap();
+    let current = registry.discover("fixture").await.unwrap();
+    assert_eq!(current.tools[0]["name"], "replacement");
+    assert_eq!(registry.cached_discovery("fixture").unwrap().unwrap(), current);
 }
 
 #[tokio::test]
@@ -304,6 +318,34 @@ async fn credential_change_cannot_replace_a_live_connection_with_an_unknown_writ
     assert!(registry.connections.lock().unwrap()["fixture"].1.alive());
     assert_eq!(registry.request("fixture", request).await.unwrap(), receipt);
     registry.close().await;
+}
+
+#[tokio::test]
+async fn timeout_changes_apply_to_new_calls_on_the_same_connection() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = cancellation_registry(root.path(), 5000);
+    let mut config = registry.servers().unwrap().remove(0);
+    config.args.retain(|arg| arg != "--request-scope");
+    registry.save_server(config.clone()).unwrap();
+    let original = registry.connection(&config).await.unwrap();
+    registry.discover("fixture").await.unwrap();
+
+    config.timeout_ms = 100;
+    registry.save_server(config.clone()).unwrap();
+    let mut read = delayed_read("short-timeout");
+    read.params.insert("arguments".into(), json!({"delay_seconds":0.6}));
+    let reply = registry.request("fixture", read.clone()).await.unwrap();
+    assert_eq!(reply.status, "failed");
+    assert!(reply.error.as_ref().unwrap().message.contains("timed out"));
+    assert_eq!(registry.request("fixture", read).await.unwrap(), reply);
+
+    // The original lease can still wait for the peer's outstanding response.
+    original.rpc("resources/read", json!({"uri":"fixture://paper"}), None).await.unwrap();
+    config.timeout_ms = 5000;
+    registry.save_server(config).unwrap();
+    assert_eq!(registry.connections().unwrap()["fixture"].1.connection_id, original.connection_id);
+    let state: Value = serde_json::from_slice(&std::fs::read(root.path().join("peer/state.json")).unwrap()).unwrap();
+    assert_eq!(state["count"], 1);
 }
 
 #[tokio::test]

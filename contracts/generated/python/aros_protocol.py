@@ -509,6 +509,7 @@ class ServiceReceipt(TypedDict):
     instance_id: NotRequired[str]
     host_url: NotRequired[str]
     research_url: NotRequired[str]
+    web_root: NotRequired[str]
     universe_executable: NotRequired[str]
     supervisor_pid: NotRequired[int]
     error: NotRequired[ErrorInfo]
@@ -1332,7 +1333,7 @@ class SharedProjectMemberUpdate(TypedDict):
     expected_revision: int
     role: SharedProjectRole | None
 
-NotificationKind = Literal["decision_requested", "reply", "communication"]
+NotificationKind = Literal["decision_requested", "reply", "communication", "needs_attention"]
 
 class ResearchNotification(TypedDict):
     id: str
@@ -1936,6 +1937,7 @@ class ExtensionSourceEntry(TypedDict):
     entry_id: str
     name: str
     description: str
+    descriptions: NotRequired[dict[str, str]]
     kind: ExtensionKind
     version: NotRequired[str]
     url: str
@@ -2710,6 +2712,7 @@ class ResearchReply(TypedDict):
     run_id: str | None
     generation: int
     waiting_reason: NotRequired[str | None]
+    error_code: NotRequired[str]
     error: NotRequired[str | None]
 
 class ResearchReplyRetryRequest(TypedDict):
@@ -2763,6 +2766,7 @@ class ResearchMessageSearchPage(TypedDict):
     next_cursor: str | None
 
 class ResearchMessagePage(TypedDict):
+    publication_run_id: NotRequired[str]
     items: list[ResearchMessage]
     has_more: bool
     next_before: int | None
@@ -3248,13 +3252,14 @@ KnowledgeCategory = Literal["papers", "books", "data", "code", "web", "materials
 class WorkspaceWriteScope(TypedDict):
     roots: list[str]
 
-JobControlAction = Literal["pause", "resume", "cancel"]
+JobControlAction = Literal["pause", "resume", "cancel", "force_cancel"]
 
 JobControlState = Literal["running", "pausing", "paused", "resuming", "cancelling", "terminal", "unknown", "unsupported"]
 
 class ExecutionControl(TypedDict):
     requested_action: NotRequired[JobControlAction]
     state: JobControlState
+    force_cancel_supported: NotRequired[bool]
     pause_supported: NotRequired[bool]
     error: NotRequired[str]
 
@@ -3275,6 +3280,7 @@ class JobPage(TypedDict):
     has_more: NotRequired[bool]
     producer_runs: NotRequired[list[RunControlState]]
     active_executions: NotRequired[list[OwnedExecution]]
+    execution_details: NotRequired[dict[str, JobExecutionInfo]]
 
 class JobControlRequest(TypedDict):
     scope: Scope
@@ -4548,3 +4554,11 @@ class StepExplanationExport(TypedDict):
     original_goal: str
     exported_at: str
     steps: list[StepExplanationExportStep]
+
+JobReservation = Literal["unallocated", "reserved", "uncertain", "released"]
+
+class JobExecutionInfo(TypedDict):
+    program: NotRequired[str]
+    requested: NotRequired[ExecutionResources]
+    reservation: NotRequired[JobReservation]
+    container_memory_bytes: NotRequired[int]

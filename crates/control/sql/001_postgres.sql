@@ -7,4 +7,5 @@ CREATE INDEX IF NOT EXISTS firing_pending ON schedule_firings(state,retry_at_ms,
 CREATE TABLE IF NOT EXISTS agent_loops(id TEXT PRIMARY KEY,record TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS loop_inputs(sequence BIGSERIAL PRIMARY KEY,id TEXT NOT NULL UNIQUE,loop_id TEXT NOT NULL REFERENCES agent_loops(id),state TEXT NOT NULL,record TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS loop_inputs_pending ON loop_inputs(loop_id,state,sequence);
+CREATE INDEX IF NOT EXISTS loop_inputs_active ON loop_inputs(loop_id) WHERE state IN ('queued','dispatching','running');
 CREATE TABLE IF NOT EXISTS control_storage_migration(id INTEGER PRIMARY KEY CHECK(id=1),target_namespace TEXT NOT NULL,source_sha256 TEXT NOT NULL,receipt TEXT NOT NULL);

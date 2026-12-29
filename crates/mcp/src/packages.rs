@@ -20,6 +20,10 @@ struct Package {
     state: McpPackageState,
     root: PathBuf,
 }
+struct ActivationPlan {
+    retired: Vec<String>,
+    discover: Vec<McpServerConfig>,
+}
 struct ActivationGuard {
     store: Arc<Store>,
     request: McpPackageRequest,
@@ -75,7 +79,7 @@ impl McpRegistry {
         let guard = lock.try_lock_owned().map_err(|_| {
             McpError::Conflict("another operation is changing this package; read its current state".into())
         })?;
-        let (state, configs) = self.prepare_activation(&request, research_python)?;
+        let (state, plan) = self.prepare_activation(&request, research_python)?;
         let accepted = state.clone();
         let registry = self.clone();
         let activation = self.activation_guard(&request, &state);
@@ -85,7 +89,7 @@ impl McpRegistry {
         let task_reference = reference.clone();
         let task = tokio::spawn(async move {
             let _guard = guard;
-            if let Err(error) = registry.complete_activation(&request, state, configs, activation).await {
+            if let Err(error) = registry.complete_activation(&request, state, plan, activation).await {
                 tracing::error!(package=%reference, error=%error, "MCP package activation failed");
             }
         });
@@ -102,9 +106,9 @@ impl McpRegistry {
         if let Some(result) = self.store.package_command(&request, "activate", false)? {
             return Ok(result);
         }
-        let (state, configs) = self.prepare_activation(&request, research_python)?;
+        let (state, plan) = self.prepare_activation(&request, research_python)?;
         let activation = self.activation_guard(&request, &state);
-        self.complete_activation(&request, state, configs, activation).await
+        self.complete_activation(&request, state, plan, activation).await
     }
     fn activation_guard(&self, request: &McpPackageRequest, state: &McpPackageState) -> ActivationGuard {
         ActivationGuard {
@@ -118,7 +122,7 @@ impl McpRegistry {
         &self,
         request: &McpPackageRequest,
         research_python: Option<&Path>,
-    ) -> Result<(McpPackageState, Vec<McpServerConfig>)> {
+    ) -> Result<(McpPackageState, ActivationPlan)> {
         let package = read_package(&self.workspace, request)?;
         let mut state = package.state.clone();
         let configs = contributions(&self.workspace, &package, research_python)?;
@@ -128,8 +132,8 @@ impl McpRegistry {
             ));
         }
         state.server_ids = configs.iter().map(|c| c.server_id.clone()).collect();
-        let mut pending = Vec::new();
-        for config in &configs {
+        let mut discover = Vec::new();
+        for config in configs.iter().filter(|config| config.enabled) {
             let retained = match self.store.config(&config.server_id) {
                 Ok(previous) => previous.enabled
                     && config::fingerprint(&previous)? == config::fingerprint(config)?
@@ -137,19 +141,19 @@ impl McpRegistry {
                 Err(McpError::NotFound(_)) => false,
                 Err(error) => return Err(error),
             };
-            if !retained { pending.push(config.clone()); }
+            if !retained { discover.push(config.clone()); }
         }
-        self.store.prepare_package(request, &state, &configs)?;
-        Ok((state, pending))
+        let retired = self.store.prepare_package(request, &state, &configs)?;
+        Ok((state, ActivationPlan { retired, discover }))
     }
     async fn complete_activation(
         &self,
         request: &McpPackageRequest,
         mut state: McpPackageState,
-        configs: Vec<McpServerConfig>,
+        plan: ActivationPlan,
         mut activation: ActivationGuard,
     ) -> Result<McpPackageState> {
-        if let Err(error) = self.connect_package(&mut state, configs).await {
+        if let Err(error) = self.connect_package(&mut state, plan).await {
             state.state = "failed".into();
             state.errors.insert("activation".into(), error.info());
             self.store.package_state(&mut state, false)?;
@@ -165,31 +169,32 @@ impl McpRegistry {
     async fn connect_package(
         &self,
         state: &mut McpPackageState,
-        configs: Vec<McpServerConfig>,
+        plan: ActivationPlan,
     ) -> Result<()> {
-        for package in self.store.packages()? {
-            if package.kind == state.kind && package.name == state.name {
-                for server in &package.server_ids {
-                    self.close_idle(server).await?;
-                }
+        // An idle process from the previous revision can hold the last slot
+        // needed to start its replacement. Admitted tasks keep their connection.
+        for server in plan.retired {
+            if let Some(connection) = self.detach_idle_connection(&server, None)? {
+                connection.close().await;
             }
         }
-        for mut config in configs {
-            if !config.enabled {
-                continue;
-            }
+        for mut config in plan.discover {
             if let Err(error) = self.discover(&config.server_id).await {
                 state.errors.insert(config.server_id.clone(), error.info());
                 config.enabled = false;
-                self.save_server(config)?;
+                self.store
+                    .save_config(&config, &config::fingerprint(&config)?)?;
+                self.close_disabled_idle(&config.server_id).await?;
             }
         }
-        let enabled = state
-            .server_ids
-            .iter()
-            .filter(|id| self.store.config(id).is_ok_and(|config| config.enabled))
-            .count();
-        state.state = if enabled == 0 {
+        let mut enabled = false;
+        for id in &state.server_ids {
+            if self.store.config(id)?.enabled {
+                enabled = true;
+                break;
+            }
+        }
+        state.state = if !enabled {
             if state.errors.is_empty() {
                 "disabled"
             } else {
@@ -238,13 +243,23 @@ impl McpRegistry {
         self.store.package_command(&request, action, true)?;
         self.store.package_state(&mut state, false)?;
         for server in &state.server_ids {
-            self.close_idle(server).await?;
+            self.close_disabled_idle(server).await?;
         }
         // Keep configuration and the pinned archive identity for existing Tasks.
         // Future invocations are refused; disabling does not cancel admitted work.
         self.store.finish_package_command(&request, &state)?;
         Ok(state)
     }
+    pub(crate) async fn close_disabled_idle(&self, server: &str) -> Result<()> {
+        if self.store.config(server)?.enabled {
+            return Ok(());
+        }
+        if let Some(connection) = self.detach_idle_connection(server, None)? {
+            connection.close().await;
+        }
+        Ok(())
+    }
+
     /// Installation owns admission; retained archives only sustain admitted Tasks.
     pub(crate) fn package_admission(&self, server: &str) -> Result<()> {
         let package: Option<(String, String)> = self.store.db()?.query_row(
@@ -347,7 +362,7 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    fn prepare_package(&self, request: &McpPackageRequest, state: &McpPackageState, configs: &[McpServerConfig]) -> Result<()> {
+    fn prepare_package(&self, request: &McpPackageRequest, state: &McpPackageState, configs: &[McpServerConfig]) -> Result<Vec<String>> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         if let Some(id) = request.command_id.as_deref() {
@@ -365,6 +380,7 @@ impl Store {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             values
         };
+        let mut retired = Vec::new();
         for value in old {
             let mut previous: McpPackageState = serde_json::from_str(&value)?;
             if previous.state == "unregistered" {
@@ -379,13 +395,17 @@ impl Store {
                 "UPDATE mcp_packages SET body=?2 WHERE package_ref=?1",
                 params![previous.package_ref, serde_json::to_string(&previous)?],
             )?;
+            retired.extend(previous.server_ids);
         }
         for config in configs {
             Self::save_config_in(&tx, config, &config::fingerprint(config)?)?;
+            if !config.enabled {
+                retired.push(config.server_id.clone());
+            }
         }
         tx.execute("INSERT INTO mcp_packages VALUES (?1,?2,?3,?4) ON CONFLICT(package_ref) DO UPDATE SET body=excluded.body",params![state.package_ref,state.kind,state.name,serde_json::to_string(state)?])?;
         tx.commit()?;
-        Ok(())
+        Ok(retired)
     }
 }
 

@@ -281,10 +281,12 @@ pub(crate) fn expression(pg: bool, owner: &str, version: &str, identity: &str) -
     }
     format.push_str(&format!(" WHEN {media} LIKE 'image/%' OR {media} LIKE 'audio/%' OR {media} LIKE 'video/%' THEN 'media' ELSE 'materials' END"));
     candidates.push(format);
-    // Original kinds are explicit. A synthesis/representation cannot enter the
-    // material catalog by mentioning a paper in metadata or using its MIME type.
+    // Metadata on a synthesis may describe its sources. The synthesis itself
+    // remains a topic, even when every cited source is a paper.
+    let record_kind = normalized(&format!("{owner}.kind"));
     format!(
-        "CASE WHEN {kind} IS NOT NULL THEN COALESCE({}) END",
+        "CASE WHEN {record_kind}='knowledge-synthesis' THEN 'topics'
+              WHEN {kind} IS NOT NULL THEN COALESCE({}) END",
         candidates.join(",")
     )
 }

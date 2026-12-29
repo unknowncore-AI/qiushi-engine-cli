@@ -1340,7 +1340,7 @@
         "extension_services": {
           "type": "boolean",
           "default": false,
-          "description": "Supports native service calls and receipts through the extensions tool."
+          "description": "The native registry can execute service actions through the extensions tool."
         },
         "model_dependencies": {
           "type": "boolean",
@@ -2290,6 +2290,9 @@
           "type": "string"
         },
         "research_url": {
+          "type": "string"
+        },
+        "web_root": {
           "type": "string"
         },
         "universe_executable": {
@@ -6078,7 +6081,8 @@
       "enum": [
         "decision_requested",
         "reply",
-        "communication"
+        "communication",
+        "needs_attention"
       ]
     },
     "ResearchNotification": {
@@ -9297,6 +9301,13 @@
         },
         "description": {
           "type": "string"
+        },
+        "descriptions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Descriptions keyed by language tag; description remains the default."
         },
         "kind": {
           "$ref": "#/$defs/ExtensionKind"
@@ -12970,6 +12981,10 @@
             }
           ]
         },
+        "error_code": {
+          "type": "string",
+          "description": "Native reason for a current budget wait on this reply."
+        },
         "error": {
           "description": "Current reply delivery or recovery error, when present; reading it does not retry the operation.",
           "anyOf": [
@@ -13297,6 +13312,10 @@
         "next_after"
       ],
       "properties": {
+        "publication_run_id": {
+          "type": "string",
+          "description": "Present only when the service applied a Run-scoped publication lookup, including a lookup with no matching message."
+        },
         "items": {
           "type": "array",
           "items": {
@@ -15670,7 +15689,8 @@
       "enum": [
         "pause",
         "resume",
-        "cancel"
+        "cancel",
+        "force_cancel"
       ]
     },
     "JobControlState": {
@@ -15698,6 +15718,10 @@
         },
         "state": {
           "$ref": "#/$defs/JobControlState"
+        },
+        "force_cancel_supported": {
+          "type": "boolean",
+          "default": false
         },
         "pause_supported": {
           "type": "boolean",
@@ -15782,6 +15806,12 @@
             "$ref": "#/$defs/OwnedExecution"
           },
           "default": []
+        },
+        "execution_details": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/JobExecutionInfo"
+          }
         }
       }
     },
@@ -22302,6 +22332,36 @@
           "items": {
             "$ref": "#/$defs/StepExplanationExportStep"
           }
+        }
+      }
+    },
+    "JobReservation": {
+      "type": "string",
+      "enum": [
+        "unallocated",
+        "reserved",
+        "uncertain",
+        "released"
+      ]
+    },
+    "JobExecutionInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "program": {
+          "type": "string"
+        },
+        "requested": {
+          "$ref": "#/$defs/ExecutionResources"
+        },
+        "reservation": {
+          "$ref": "#/$defs/JobReservation"
+        },
+        "container_memory_bytes": {
+          "description": "Current memory charged to this container, including cache. Absent when no per-container reading is available.",
+          "type": "integer",
+          "minimum": 0
         }
       }
     }

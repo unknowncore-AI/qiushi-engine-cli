@@ -9,6 +9,8 @@ use aros_protocol::{ExecutionRequest, ExecutionStatus, Scope};
 use aros_storage::{params, Connection, OptionalExtension, Sql, StoreConfig};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
+#[cfg(feature = "licensing")]
+use std::sync::OnceLock;
 
 const PARSE_PAGE: usize = 256 * 1024;
 
@@ -51,6 +53,8 @@ pub struct AgentLoopStore {
     executor: Arc<LocalExecutor>,
     profiles: Arc<BTreeMap<String, LoopProfile>>,
     executor_id: String,
+    #[cfg(feature = "licensing")]
+    license: Arc<OnceLock<aros_licensing::License>>,
 }
 
 impl AgentLoopStore {
@@ -116,7 +120,24 @@ impl AgentLoopStore {
             executor,
             profiles: Arc::new(configured),
             executor_id,
+            #[cfg(feature = "licensing")]
+            license: Arc::new(OnceLock::new()),
         })
+    }
+    #[cfg(feature = "licensing")]
+    pub fn bind_license(&self, license: aros_licensing::License) -> Result<()> {
+        self.license.set(license).map_err(|_| ControlError::Conflict("product license is already configured".into()))
+    }
+    #[cfg(feature = "licensing")]
+    fn license_allows_start(&self) -> bool {
+        self.license.get().map_or_else(
+            || aros_licensing::Policy::compiled().mode == aros_protocol::LicenseMode::Unrestricted,
+            aros_licensing::License::can_start,
+        )
+    }
+    #[cfg(not(feature = "licensing"))]
+    fn license_allows_start(&self) -> bool {
+        true
     }
     pub fn owner(&self) -> &Scope {
         &self.store.owner
@@ -326,18 +347,17 @@ impl AgentLoopStore {
     pub fn pending_after(&self, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
         page_limit(limit)?;
         let db = self.store.connect()?;
-        let mut query = db.prepare(Sql {
+        let rows = db.query_repeated(Sql {
             name: "agent_loop_pending_after",
             sqlite: "SELECT l.id FROM agent_loops l WHERE l.id > ?1 AND json_extract(l.record,'$.executor_id')=?2 AND EXISTS(SELECT 1 FROM loop_inputs i WHERE i.loop_id=l.id AND i.state IN ('queued','dispatching','running')) AND NOT EXISTS(SELECT 1 FROM loop_inputs u WHERE u.loop_id=l.id AND u.state='uncertain') ORDER BY l.id LIMIT ?3",
-            postgres: "SELECT l.id FROM agent_loops l WHERE l.id > $1 AND (l.record::jsonb #>> '{executor_id}')=$2 AND EXISTS(SELECT 1 FROM loop_inputs i WHERE i.loop_id=l.id AND i.state IN ('queued','dispatching','running')) AND NOT EXISTS(SELECT 1 FROM loop_inputs u WHERE u.loop_id=l.id AND u.state='uncertain') ORDER BY l.id LIMIT $3",
-        })?;
-        let rows = query
-            .query_map(
-                params![after.unwrap_or(""), self.executor_id, limit as i64],
-                |row| row.get(0),
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+            postgres: "SELECT i.loop_id FROM loop_inputs i
+                WHERE i.loop_id > $1 AND i.state IN ('queued','dispatching','running')
+                GROUP BY i.loop_id
+                HAVING NOT EXISTS(SELECT 1 FROM loop_inputs u WHERE u.loop_id=i.loop_id AND u.state='uncertain')
+                   AND (SELECT l.record::jsonb #>> '{executor_id}' FROM agent_loops l WHERE l.id=i.loop_id)=$2
+                ORDER BY i.loop_id LIMIT $3",
+        }, params![after.unwrap_or(""), self.executor_id, limit as i64])?;
+        Ok(rows.iter().map(|row| row.get(0)).collect::<aros_storage::Result<_>>()?)
     }
     /// Advance one native turn and dispatch at most one explicitly queued input.
     /// Reopen calls this same method. Dispatching intents call start_background
@@ -374,7 +394,7 @@ impl AgentLoopStore {
         let tx = write_transaction(&mut db)?;
         let row = require_loop(&tx, id)?;
         let active:bool=tx.query_row(Sql {name:"agent_loop_select_loop_inputs_7",sqlite:"SELECT EXISTS(SELECT 1 FROM loop_inputs WHERE loop_id=?1 AND state IN ('dispatching','running','uncertain'))",postgres:"SELECT EXISTS(SELECT 1 FROM loop_inputs WHERE loop_id=$1 AND state IN ('dispatching','running','uncertain'))"},[id],|r|r.get(0))?;
-        if row.cancelled || active {
+        if row.cancelled || active || !self.license_allows_start() {
             tx.commit()?;
             return Ok(());
         }
@@ -423,6 +443,10 @@ impl AgentLoopStore {
             ControlError::Conflict("dispatch intent has no execution request".into())
         })?;
         let cancelled = row.cancelled || input.cancel_requested;
+        let existing = self.executor.receipt_snapshot(&input.input.execution_id)?;
+        // A retained intent is not evidence that its process was launched.
+        // Keep that identity queued across a license gap; observe real receipts.
+        if !cancelled && existing.is_none() && !self.license_allows_start() { return Ok(()); }
         // The original intent and execution ID are already durable. Execution
         // orders registration against cancellation without holding this user's
         // control writer while a native supervisor acknowledges ownership.

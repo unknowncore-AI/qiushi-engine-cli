@@ -3,6 +3,10 @@ name = "aros-control"
 version = "0.1.0"
 edition = "2021"
 
+# Product builds may supply the optional licensing dependency.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("licensing"))'] }
+
 [dependencies]
 aros-protocol = { path = "../protocol" }
 aros-execution = { path = "../execution" }

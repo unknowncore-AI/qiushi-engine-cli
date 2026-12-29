@@ -28,6 +28,10 @@ pub(crate) const MODERN: &str = "2026-07-28";
 const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 type Pending = Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;
 
+fn request_lifecycle() -> Value {
+    json!({"io.envfoundry/connection-lifecycle": {"scope": "request"}})
+}
+
 struct ResponseWaiter<'a> {
     pending: &'a Pending,
     id: &'a str,
@@ -48,7 +52,6 @@ pub(crate) struct Connection {
     pub secrets: Vec<String>,
     pub credentials: String,
     pub session_root_uri: Option<String>,
-    timeout: Duration,
     invoked: AtomicBool,
 }
 enum Transport {
@@ -129,6 +132,7 @@ impl Connection {
             })
         };
         let credentials = resolved.credential_fingerprint();
+        let timeout = Duration::from_millis(config.timeout_ms);
         let mut connection = Self {
             transport,
             connection_id: uuid::Uuid::new_v4().to_string(),
@@ -138,7 +142,6 @@ impl Connection {
             secrets: resolved.secrets,
             credentials,
             session_root_uri: Some(roots.uri.clone()),
-            timeout: Duration::from_millis(config.timeout_ms),
             invoked: AtomicBool::new(false),
         };
         // A retained legacy HTTP session is the task's authority. Reinitializing
@@ -152,7 +155,7 @@ impl Connection {
             // initialized with roots/listChanged receive this notification.
             if session.last_root_uri.as_ref().is_some_and(|uri| uri != &roots.uri) {
                 tokio::time::timeout(
-                    connection.timeout,
+                    timeout,
                     connection.notify("notifications/roots/list_changed", json!({})),
                 )
                 .await
@@ -173,7 +176,7 @@ impl Connection {
                     "server/discover",
                     json!({}),
                     None,
-                    connection.timeout.min(Duration::from_secs(5)),
+                    timeout.min(Duration::from_secs(5)),
                 )
                 .await;
             match probe {
@@ -220,7 +223,11 @@ impl Connection {
             .protocol_version
             .clone()
             .unwrap_or_else(|| "2025-11-25".into());
-        let response=connection.rpc("initialize",json!({"protocolVersion":connection.version,"capabilities":{"roots":{"listChanged":true},"experimental":{"io.envfoundry/connection-lifecycle":{"scope":"request"}}},"clientInfo":{"name":"aros","version":env!("CARGO_PKG_VERSION")}}),None).await?;
+        let response = connection.rpc_with_timeout("initialize", json!({
+            "protocolVersion": connection.version,
+            "capabilities": {"roots": {"listChanged": true}, "experimental": request_lifecycle()},
+            "clientInfo": {"name": "aros", "version": env!("CARGO_PKG_VERSION")}
+        }), None, timeout).await?;
         let version = response
             .get("protocolVersion")
             .and_then(Value::as_str)
@@ -299,15 +306,17 @@ impl Connection {
                 "io.modelcontextprotocol/clientInfo".into(),
                 json!({"name":"aros","version":env!("CARGO_PKG_VERSION")}),
             );
-            meta.insert("io.modelcontextprotocol/clientCapabilities".into(),json!({"roots":{},"elicitation":{"form":{}},"extensions":{"io.modelcontextprotocol/tasks":{}}}));
+            let mut capabilities = json!({
+                "roots": {}, "elicitation": {"form": {}}, "extensions": {"io.modelcontextprotocol/tasks": {}}
+            });
+            if matches!(self.transport, Transport::Stdio(_)) {
+                capabilities["experimental"] = request_lifecycle();
+            }
+            meta.insert("io.modelcontextprotocol/clientCapabilities".into(), capabilities);
         }
         Ok(params)
     }
-    pub async fn rpc(&self, method: &str, params: Value, schema: Option<&Value>) -> Result<Value> {
-        self.rpc_with_timeout(method, params, schema, self.timeout)
-            .await
-    }
-    async fn rpc_with_timeout(
+    pub(super) async fn rpc_with_timeout(
         &self,
         method: &str,
         params: Value,
