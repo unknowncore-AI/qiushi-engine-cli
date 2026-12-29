@@ -754,6 +754,15 @@ async fn recover_queued_shell(watch_present: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn branch_correction_resumes_main_while_the_original_shell_keeps_running() {
+    correct_during_shell(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_correction_reaches_main_without_resuming_a_paused_shell() {
+    correct_during_shell(true).await;
+}
+
+async fn correct_during_shell(pause_job: bool) {
     let fixture = Fixture::new();
     let harness = fixture.open();
     let mut model = Model::serve(2, |turn, _| {
@@ -784,6 +793,10 @@ async fn branch_correction_resumes_main_while_the_original_shell_keeps_running()
     }).await.unwrap();
     let id = format!("exec-{}", shell_call(&harness).tool_call_id);
     fixture.wait_status(&id, ExecutionStatus::Running).await;
+    if pause_job {
+        fixture.executor.control_job(&id, JobControlAction::Pause, 1).unwrap();
+        fixture.wait_status(&id, ExecutionStatus::Paused).await;
+    }
     harness.send_input(RUN, Message::text("human", MessageRole::User, "Change the parameters.")).unwrap();
     let mut reply = Message::text("answer", MessageRole::User, "The old parameters no longer apply.");
     reply.provider_extensions.insert("aros".into(), json!({"reconsider_for":"human"}));
@@ -791,7 +804,7 @@ async fn branch_correction_resumes_main_while_the_original_shell_keeps_running()
     let requests = model.finish().await;
     let handle = model_tool_value(&requests[1], "work");
     assert_eq!(handle["execution_id"], id);
-    assert_eq!(handle["status"], "running");
+    assert_eq!(handle["status"], if pause_job { "paused" } else { "running" });
     let later = model_tool_value(&requests[1], "later");
     assert_eq!(later["error"]["code"], "input_correction");
     assert_eq!(later["executed"], false);
@@ -802,6 +815,10 @@ async fn branch_correction_resumes_main_while_the_original_shell_keeps_running()
     let finished = timeout(WAIT, driving).await.unwrap().unwrap();
     assert_eq!(finished.status, RunStatus::Completed);
     fs::write(fixture.file("done"), "").unwrap();
+    if pause_job {
+        assert_eq!(fixture.executor.receipt_snapshot(&id).unwrap().unwrap().status, ExecutionStatus::Paused);
+        fixture.executor.control_job(&id, JobControlAction::Resume, 2).unwrap();
+    }
     fixture.wait_status(&id, ExecutionStatus::Completed).await;
     harness.refresh_jobs().unwrap();
     harness.refresh_jobs().unwrap();

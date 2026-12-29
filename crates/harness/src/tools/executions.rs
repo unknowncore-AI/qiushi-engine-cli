@@ -248,12 +248,23 @@ impl Harness {
         )?;
         let waiting_for_resources = receipt.status == ExecutionStatus::Queued
             && self.inner.executor.execution_waiting_for_resources(&receipt.execution_id)?;
-        if !watched {
-            if !waiting_for_resources && (receipt.status != ExecutionStatus::Running
-                || !super::pending_correction(&*self.inner.store.reader()?, id)?)
+        let latest;
+        let receipt = if watched || waiting_for_resources {
+            receipt
+        } else {
+            if !matches!(receipt.status, ExecutionStatus::Running | ExecutionStatus::Paused)
+                || !super::pending_correction(&*self.inner.store.reader()?, id)?
             {
                 return Ok(None);
             }
+            // The input notification may precede the next observation of a pause or exit.
+            latest = self.inner.executor.listed_receipt(&receipt.execution_id)?;
+            match &latest {
+                Some(job) if matches!(job.status, ExecutionStatus::Running | ExecutionStatus::Paused) => job,
+                _ => return Ok(None),
+            }
+        };
+        if !watched {
             self.watch_job(id, call, &receipt.execution_id)?;
         }
         let mut value = crate::job_tools::model_receipt(receipt);
