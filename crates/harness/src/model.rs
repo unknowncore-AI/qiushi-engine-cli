@@ -178,7 +178,7 @@ impl ModelClient {
 
     pub fn request_body(spec: &RunSpec, messages: &[Message]) -> Result<Value> {
         capabilities::validate(&spec.model)?;
-        let messages = input::for_request(&spec.model, messages);
+        let messages = input::for_request(spec, messages);
         let messages = messages.as_ref();
         let tools = crate::tools::model_tools(spec);
         capabilities::assess(&spec.model, &spec.model, messages, &tools, None).check()?;

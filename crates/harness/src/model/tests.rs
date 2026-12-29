@@ -1396,7 +1396,7 @@ async fn tool_images_use_legal_provider_content_and_chat_waits_for_all_parallel_
 #[test]
 fn preview_references_keep_each_source_and_require_a_visible_matching_render() {
     use aros_protocol::{AssetRef, ToolCall};
-    let model = ModelConfig::default();
+    let run = RunSpec::default();
     let mut history = Vec::new();
     for (id, name, detail, data) in [
         ("left", "image", "low", "AQ=="),
@@ -1436,10 +1436,10 @@ fn preview_references_keep_each_source_and_require_a_visible_matching_render() {
     expected[3].content[1] = ContentBlock::Text {
         text: "[Same preview as tool batch 1, call 1, image 1.]".into(),
     };
-    assert_eq!(super::input::for_request(&model, &history).as_ref(), expected);
+    assert_eq!(super::input::for_request(&run, &history).as_ref(), expected);
     assert!(matches!(history[3].content[1], ContentBlock::Image { .. }));
     // After compaction the former duplicate may be the only remaining source.
-    assert_eq!(super::input::for_request(&model, &history[2..]).as_ref(), &history[2..]);
+    assert_eq!(super::input::for_request(&run, &history[2..]).as_ref(), &history[2..]);
 }
 
 #[test]

@@ -1,8 +1,10 @@
 //! Adapt a request view without changing saved messages or tool associations.
 use std::borrow::Cow;
 
-use aros_protocol::{ContentBlock, Message, MessageRole, ModelConfig};
+use aros_protocol::{ContentBlock, Message, MessageRole, ModelConfig, RunSpec};
 use serde_json::{json, Value};
+
+mod worksheet;
 
 pub(crate) fn excludes_images(model: &ModelConfig) -> bool {
     model.capabilities.as_ref().is_some_and(|caps|
@@ -100,10 +102,9 @@ fn project_native(value: &mut Value, provider: &str, role: &MessageRole, text: &
 
 /// References are local to this provider request. The original tool results and
 /// all content positions, including separately appended observations, stay intact.
-pub(super) fn for_request<'a>(model: &ModelConfig, messages: &'a [Message]) -> Cow<'a, [Message]> {
-    if excludes_images(model) {
-        return project(model, messages);
-    }
+pub(super) fn for_request<'a>(spec: &RunSpec, messages: &'a [Message]) -> Cow<'a, [Message]> {
+    let base = project(&spec.model, messages);
+    let messages = base.as_ref();
     let mut seen = std::collections::HashMap::new();
     let mut projected = Vec::new();
     let mut batch = 0;
@@ -113,9 +114,15 @@ pub(super) fn for_request<'a>(model: &ModelConfig, messages: &'a [Message]) -> C
             calls = message.tool_calls.as_slice();
             if !calls.is_empty() { batch += 1; }
         }
-        if message.role != MessageRole::Tool
-            || !message.provider_extensions.get("aros").is_some_and(|v| v["file_preview"] == true)
-        {
+        if message.role != MessageRole::Tool {
+            continue;
+        }
+        if let Some(rendered) = worksheet::render(spec, calls, message) {
+            projected.extend_from_slice(&messages[projected.len()..index]);
+            projected.push(rendered);
+            continue;
+        }
+        if !message.provider_extensions.get("aros").is_some_and(|v| v["file_preview"] == true) {
             continue;
         }
         let Some(call) = calls.iter().position(|c| {
@@ -157,7 +164,7 @@ pub(super) fn for_request<'a>(model: &ModelConfig, messages: &'a [Message]) -> C
         }
     }
     if projected.is_empty() {
-        return Cow::Borrowed(messages);
+        return base;
     }
     projected.extend_from_slice(&messages[projected.len()..]);
     Cow::Owned(projected)
