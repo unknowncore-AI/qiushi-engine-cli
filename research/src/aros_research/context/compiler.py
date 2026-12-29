@@ -202,8 +202,9 @@ class ContextCompiler:
         links = list(delivered_files(session, actor, conversation, history.checkpoint["retained"], message_output_source))
         if links:
             messages.append(text_message("context-delivered-files", "user",
-                "Previously shared workspace files. Snapshot paths refer to the published version in order. "
-                "Current files may have changed.\n" + json.dumps(links, ensure_ascii=False)))
+                "Use current links as written to read live files. Snapshot names are relative to the research root. "
+                "Where available, snapshot_id and snapshot_paths identify the published copies in order.\n"
+                + json.dumps(links, ensure_ascii=False)))
         conversation_start = len(messages)
         revision = None
         if not authored_goal and session["goal_revision"] > 1:

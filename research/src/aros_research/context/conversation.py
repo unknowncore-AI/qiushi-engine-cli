@@ -2,6 +2,7 @@
 
 from aros_research.human_identity import attributed
 from aros_research.spirit.communication import MAIN_ACTORS
+from aros_research.workspace_layout import tool_location
 
 
 def goal_editor(session):
@@ -77,8 +78,11 @@ def delivered_files(session, actor, conversation, retained, load_outputs):
         if row.get("active_number"):
             entry["active_number"] = row["active_number"]
         for file in files:
-            entry.setdefault(file["mode"], []).append(file["path"])
-            if file["mode"] == "snapshot" and file.get("snapshot_id") and file.get("snapshot_path"):
+            if file["mode"] == "current":
+                entry.setdefault("current", []).append(tool_location(file["path"]))
+                continue
+            entry.setdefault("snapshot", []).append(file["path"])
+            if file.get("snapshot_id") and file.get("snapshot_path"):
                 entry["snapshot_id"] = file["snapshot_id"]
                 entry.setdefault("snapshot_paths", []).append(file["snapshot_path"])
         yield entry

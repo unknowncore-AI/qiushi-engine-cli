@@ -22,7 +22,7 @@ class OutputLocationTests(unittest.TestCase):
             self.assertEqual([row["id"] for row in selected], ["first", "second"])
             return [dict(row, outputs=outputs.authored(
                 {"id": row["id"], "kind": "core", "spec": {"working_directory": "Project/work"}},
-                {"artifacts": [{"path": "model.md"}, {"path": "../live.csv"}]},
+                {"artifacts": [{"path": "model.md"}, {"path": "../新 图%20.csv"}]},
                 checkpoint={"workspace_snapshot": {"snapshot_id": version, "relative_path": "Project/work"}}))
                 for row, version in zip(selected, ("snapshot-a", "snapshot-b"))]
 
@@ -31,7 +31,7 @@ class OutputLocationTests(unittest.TestCase):
         files = json.loads(note["content"][0]["text"].split("\n", 1)[1])
         self.assertEqual(files, [{"actor": "Agent3", "snapshot": ["Project/work/model.md"],
                                   "snapshot_id": version, "snapshot_paths": ["model.md"],
-                                  "current": ["Project/live.csv"]} for version in ("snapshot-a", "snapshot-b")])
+                                  "current": ["workspace:///Project/%E6%96%B0%20%E5%9B%BE%2520.csv"]} for version in ("snapshot-a", "snapshot-b")])
         self.assertEqual(checkpoint["conversation_message_ids"], ["first", "second"])
 
     def test_working_file_and_sibling_delivery_share_the_capture_root(self):
