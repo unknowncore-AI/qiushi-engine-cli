@@ -501,6 +501,7 @@ fn conversation(
         while let Some(completed) = actions.next_result()? {
             match completed {
                 Completion::Text(text) => console.inspect(&text)?,
+                Completion::Progress(text) => console.inspect_progress(&text)?,
                 Completion::Sent(request, mut value) => {
                     let summary = display::status(&value);
                     if value["id"] == args.session

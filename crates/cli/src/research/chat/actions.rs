@@ -20,12 +20,13 @@ pub(super) enum Completion {
     Rejected(String),
     Failed(Pending, String),
     Text(String),
+    Progress(String),
 }
 
 pub(super) struct Actions {
     sender: mpsc::Sender<Action>,
     commands: mpsc::Receiver<Completion>,
-    views: mpsc::Receiver<String>,
+    views: mpsc::Receiver<Completion>,
     pending_commands: VecDeque<&'static str>,
     loading: usize,
     outbox: Outbox,
@@ -44,6 +45,7 @@ impl Actions {
         thread::spawn(move || {
             let mut branches = super::overview::Branches::default();
             for (dispatched, view, decisions) in requests {
+                let progress = matches!(view, View::Progress);
                 let mut result =
                     view.clone()
                         .read(&read_api, &read_session, &decisions, &mut branches);
@@ -53,8 +55,12 @@ impl Actions {
                 {
                     result = view.read(&read_api, &read_session, &decisions, &mut branches);
                 }
-                let text = result.unwrap_or_else(|error| error.to_string());
-                if texts.send(text).is_err() {
+                let completion = match result {
+                    Ok(text) if progress => Completion::Progress(text),
+                    Ok(text) => Completion::Text(text),
+                    Err(error) => Completion::Text(error.to_string()),
+                };
+                if texts.send(completion).is_err() {
                     break;
                 }
             }
@@ -160,9 +166,9 @@ impl Actions {
             }
         }
         match self.views.try_recv() {
-            Ok(text) => {
+            Ok(completion) => {
                 self.loading -= 1;
-                Ok(Some(Completion::Text(text)))
+                Ok(Some(completion))
             }
             Err(mpsc::TryRecvError::Empty) => Ok(None),
             Err(mpsc::TryRecvError::Disconnected) => {

@@ -22,6 +22,9 @@ pub(super) fn status_line(session: &Value, status: &str) -> String {
     {
         line.push_str(&format!(" · {}", display::actor(actor)));
     }
+    if session["deleted_at"].is_null() && super::super::wait::handoff_error(session).is_some() {
+        line.push_str(" · /retry-step");
+    }
     line
 }
 
@@ -731,6 +734,20 @@ fn files(api: &ResearchApi, session: &Value, root: FileRoot, subdir: &str) -> Re
 mod tests {
     use super::*;
     use crate::research::SharedProjectRoute;
+
+    #[test]
+    fn retry_hint_requires_an_actionable_handoff() {
+        let mut session = serde_json::json!({"id":"S", "status":"needs_attention"});
+        let status = |s: &Value| status_line(s, "S · Research needs attention\nMore");
+        assert_eq!(status(&session), "Research needs attention");
+        session["handoff_error"] = serde_json::json!({"message":"Missing handoff"});
+        assert_eq!(status(&session), "Research needs attention · /retry-step");
+        session["execution_control"] = serde_json::json!({"state":"paused"});
+        assert!(!status(&session).contains("/retry-step"));
+        session["execution_control"] = Value::Null;
+        session["deleted_at"] = serde_json::json!("yesterday");
+        assert!(!status(&session).contains("/retry-step"));
+    }
 
     #[test]
     fn outputs_selects_committed_steps_by_number_independently_of_messages() {

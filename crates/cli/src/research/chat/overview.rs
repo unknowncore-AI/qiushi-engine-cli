@@ -67,7 +67,7 @@ pub(super) fn progress_view(data: &Value) -> String {
         let rev = data["record"]["revision"]
             .as_u64()
             .map_or_else(String::new, |r| format!(" · rev {r}"));
-        lines.push(format!("Research progress{rev}"));
+        lines.push(format!("Tracer overview{rev}"));
         if let Some(summary) = landscape
             .get("summary")
             .and_then(Value::as_str)
@@ -321,7 +321,7 @@ mod tests {
             "update": {"state": "running"}
         });
         let formatted = progress_view(&progress);
-        assert!(formatted.contains("Research progress · rev 3"));
+        assert!(formatted.contains("Tracer overview · rev 3"));
         assert!(formatted.contains("Focus · Check sensitivity"));
         assert!(formatted.contains("✓ Derived analytical dispersion relation"));
         assert!(formatted.contains("› Sweep +/-5 nm grating depth"));

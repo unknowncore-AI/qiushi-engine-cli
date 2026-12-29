@@ -307,6 +307,16 @@ impl Console {
         self.dirty |= handled;
         handled
     }
+    pub(super) fn inspect_progress(&mut self, text: &str) -> Result<()> {
+        // Full-screen inspection opens at the top. Inline terminals leave the tail in view.
+        let block = if self.workspace.is_some() {
+            format!("Session · {}\n{text}", self.status)
+        } else {
+            format!("{text}\nSession · {}", self.status)
+        };
+        self.inspect(&block)
+    }
+
     pub(super) fn inspect(&mut self, text: &str) -> Result<()> {
         if let Some(workspace) = &mut self.workspace {
             workspace.transcript.inspect(&display::plain(text));
