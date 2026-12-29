@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 const HELP: &str = "Sessions   /new  /switch  /exit   (other studies keep running)
 Study      /study  /goal  /status  /budget  /steps [count]  /decisions
-Files      /files [directory]  /results [directory]
+Files      /files [directory]  /results [directory]  /outputs [step]
 Chat       /history [before]  /answer <number> <text>  /choose <number>  /to <recipient>
 Research   /start [steps]  /pause  /resume  /cancel  /retry-step
 Commands   /jobs lists executions   /pause and /cancel affect the whole study

@@ -32,6 +32,7 @@ const CHAT: &[Entry] = &[
     ("/activity", "Expand or fold completed tools (F5)"),
     ("/decisions", "See questions awaiting your answer"),
     ("/results", "Open the results browser"),
+    ("/outputs", "List files from the latest or a numbered step"),
     ("/files", "Browse this study's files"),
     ("/budget", "Check steps and token use"),
     ("/history", "Read earlier messages"),

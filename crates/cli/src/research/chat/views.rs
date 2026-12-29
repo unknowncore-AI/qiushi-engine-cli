@@ -46,6 +46,7 @@ pub(super) enum View {
     Goal,
     Budget,
     Steps(usize),
+    Outputs(Option<u64>),
     Decisions,
     History(Option<u64>),
     Jobs,
@@ -63,6 +64,8 @@ impl View {
             "/goal" if arg.is_empty() => Self::Goal,
             "/budget" if arg.is_empty() => Self::Budget,
             "/decisions" if arg.is_empty() => Self::Decisions,
+            "/outputs" if arg.is_empty() => Self::Outputs(None),
+            "/outputs" => Self::Outputs(Some(arg.parse().map_err(|_| "Use /outputs [step number].")?)),
             "/steps" => Self::Steps(if arg.is_empty() {
                 8
             } else {
@@ -160,6 +163,15 @@ impl View {
                     format!("Original objective\n{original}\n\nCurrent objective\n{current}")
                 }
             }
+            Self::Outputs(number) => {
+                let step = output_step(&session, number)?;
+                let record = api.step_record(
+                    id,
+                    step["id"].as_str().ok_or("Missing step ID.")?,
+                    step["run_id"].as_str().ok_or("Missing step run ID.")?,
+                )?;
+                step_files(&record)?
+            }
             Self::Steps(count) => {
                 let steps = session["steps"].as_array().ok_or("Missing steps.")?;
                 let mut rows = Vec::new();
@@ -224,6 +236,51 @@ impl View {
             Self::History(_) | Self::Trace(_) | Self::Tool(_) | Self::Jobs => unreachable!(),
         })
     }
+}
+
+fn output_step(session: &Value, number: Option<u64>) -> Result<&Value> {
+    if number == Some(0) {
+        return Err("Step 0 is research preparation. Use /history for attachments.".into());
+    }
+    let steps = session["steps"].as_array().ok_or("Missing steps.")?;
+    match number {
+        None => steps.iter().rev().find(|s| s["status"] == "committed")
+            .ok_or_else(|| "No completed steps yet. Use /history for attachments.".into()),
+        Some(n) => {
+            let step = steps.iter().find(|s| s["ordinal"] == n)
+                .ok_or("Step not found. Use /steps to see recent steps.")?;
+            if step["status"] != "committed" {
+                return Err(format!("Step {n} has no committed result.").into());
+            }
+            Ok(step)
+        }
+    }
+}
+
+fn step_files(record: &Value) -> Result<String> {
+    let number = record["ordinal"].as_u64().ok_or("Missing step number.")?;
+    let files: Vec<_> = display::file_references(record).collect();
+    let declared = &record["outputs"]["files"];
+    let incomplete = !declared.is_null() && declared.as_array().map(Vec::len) != Some(files.len());
+    if files.is_empty() && !incomplete {
+        return Ok(format!("Step {number} lists no files. Use /history for message attachments."));
+    }
+    let mut lines = vec![format!("Step {number} · Published files")];
+    let mut previous = None;
+    for (path, snapshot) in files {
+        if previous != Some(snapshot) {
+            lines.push(match snapshot {
+                Some(id) => format!("Snapshot {id}"),
+                None => "Current files".into(),
+            });
+            previous = Some(snapshot);
+        }
+        lines.push(format!("  {path}"));
+    }
+    if incomplete {
+        lines.push("Some file references are incomplete and could not be listed.".into());
+    }
+    Ok(display::plain(&lines.join("\n")))
 }
 
 // A watched job can also be an active execution. Read the session's current
@@ -414,7 +471,7 @@ impl SessionFiles {
 
     pub fn empty_folder(&self, relative: &str) -> &'static str {
         if self.results_at == Some(relative) {
-            "Empty folder\n/history for attachments"
+            "Empty folder\n/outputs for step files\n/history for attachments"
         } else {
             "Empty folder"
         }
@@ -500,6 +557,42 @@ fn files(api: &ResearchApi, session: &Value, root: FileRoot, subdir: &str) -> Re
 mod tests {
     use super::*;
     use crate::research::SharedProjectRoute;
+
+    #[test]
+    fn outputs_selects_committed_steps_by_number_independently_of_messages() {
+        let session = serde_json::json!({"steps": [
+            {"ordinal": 2, "status": "committed"},
+            {"ordinal": 5, "status": "committed"},
+            {"ordinal": 6, "status": "prepared"}
+        ]});
+        let select = |line| {
+            let Some(View::Outputs(number)) = View::parse(line)? else { panic!() };
+            output_step(&session, number)
+        };
+        assert_eq!(select("/outputs").unwrap()["ordinal"], 5);
+        assert_eq!(select("/outputs 2").unwrap()["ordinal"], 2);
+        for line in ["/outputs 0", "/outputs 1", "/outputs 6", "/outputs bad"] {
+            assert!(select(line).is_err());
+        }
+        assert!(output_step(&serde_json::json!({"steps":[]}), None).is_err());
+    }
+
+    #[test]
+    fn outputs_preserves_snapshot_paths_and_never_substitutes_the_current_file() {
+        let mut record = serde_json::json!({"ordinal": 5, "outputs": {"files": [
+            {"mode": "snapshot", "path": "current.csv", "snapshot_id": "v2", "snapshot_path": "work/光.csv"},
+            {"mode": "snapshot", "snapshot_id": "v2", "snapshot_path": "work/figure.svg"},
+            {"mode": "current", "path": "live.csv"}
+        ]}});
+        assert_eq!(step_files(&record).unwrap(),
+            "Step 5 · Published files\nSnapshot v2\n  work/光.csv\n  work/figure.svg\nCurrent files\n  live.csv");
+        record["outputs"]["files"][0]["snapshot_path"] = Value::Null;
+        let partial = step_files(&record).unwrap();
+        assert!(partial.contains("incomplete") && partial.contains("work/figure.svg"));
+        assert!(!partial.contains("current.csv"));
+        record["outputs"] = Value::Null;
+        assert!(step_files(&record).unwrap().contains("/history"));
+    }
 
     #[test]
     fn listing_paths_start_at_the_root_selected_by_the_service() {

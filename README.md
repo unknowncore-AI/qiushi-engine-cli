@@ -150,6 +150,7 @@ The conversation shows live tool activity alongside replies. A running call (›
 | Activity, steps and limits | `/study`, `/status`, `/steps 5`, `/budget` |
 | Questions awaiting your input | `/decisions`, `/answer ID text` |
 | Study files and deliverables | `/files`, `/results` |
+| Files declared by the latest completed step or step 2 | `/outputs`, `/outputs 2` |
 | Outstanding calculations and execution IDs | `/jobs` |
 | Earlier messages | `/history` |
 
@@ -272,7 +273,7 @@ Research/
 └── Universe/
 ```
 
-F3 or `/files` opens the study root. `/files scripts` lists the scripts in the working directory. F4 opens deliverables. A reply can also attach a file from another folder or a saved snapshot. Use `/history` to find the attachment path and version, even when the deliverables folder is empty.
+F3 or `/files` opens the study root. `/files scripts` lists the scripts in the working directory. F4 opens the deliverables folder. Use `/outputs` to list the latest completed step’s files, even if the closing message had no attachments. Use `/outputs 2` for step 2 or `/history` for files attached to messages, including preparation before step 1. A snapshot path belongs to the snapshot ID above it. Current files can change.
 
 Opening an older study fills in missing standard work folders. If a file already uses one of those names, it stays in place. Move it to another name if you want the folder created the next time you open the study. A custom working directory keeps its own layout.
 

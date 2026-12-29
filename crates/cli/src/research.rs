@@ -600,6 +600,18 @@ impl ResearchApi {
         self.request(&["sessions", session], &[], None)
     }
 
+    fn step_record(&self, session: &str, step: &str, run: &str) -> Result<Value> {
+        let record = self.request(
+            &["sessions", session, "steps", step],
+            &[("view", "record".into())],
+            None,
+        )?;
+        if record["run_id"] != run || record["id"] != step || record["session_id"] != session {
+            return Err("The step changed while reading its publication.".into());
+        }
+        Ok(record)
+    }
+
     fn workspace(&self, session: &str) -> Result<Value> {
         let mut snapshot = self.request(
             &["sessions", session],

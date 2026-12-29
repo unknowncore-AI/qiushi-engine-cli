@@ -214,14 +214,7 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
     }
     let run = step["run_id"].as_str();
     let record = if let Some(run) = run {
-        let record = api.request(
-            &["sessions", sid, "steps", id],
-            &[("view", "record".into())],
-            None,
-        )?;
-        if record["run_id"] != run || record["id"] != id || record["session_id"] != sid {
-            return Err("The closing Step changed while reading its publication.".into());
-        }
+        let record = api.step_record(sid, id, run)?;
         set_outputs(result, &record["outputs"]);
         Some(record)
     } else {
