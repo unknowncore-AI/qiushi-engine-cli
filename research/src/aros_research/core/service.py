@@ -634,8 +634,8 @@ class ResearchService:
                            conversation=conversation, decisions=decisions, spirit_memory=memory, usage=usage,
                            status=self._status(session_id),
                            last_event_seq=self.db.execute("SELECT COALESCE(MAX(seq),0) FROM research_events WHERE session_id=:session", {"session": session_id}).fetchone()[0])
-            from .status import activity
-            session.update(activity(self, [session_id])[session_id])
+            from .status import update_activity
+            update_activity(self, [session])
             session["budget"] = self._budget(session)
             session.update(self.metadata.get(session_id))
             session["lifecycle"] = self.lifecycle.get("session", session_id)
@@ -680,7 +680,7 @@ class ResearchService:
             term = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             conditions.append(f"(LOWER(s.id) LIKE LOWER(:term) ESCAPE '\\' OR LOWER(s.original_goal) LIKE LOWER(:term) ESCAPE '\\' OR LOWER(g.goal) LIKE LOWER(:term) ESCAPE '\\' OR LOWER({TITLE_SQL}) LIKE LOWER(:term) ESCAPE '\\')")
             values["term"] = term
-        from .status import session_status_sql, activity
+        from .status import session_status_sql, update_activity
         sql = f"""SELECT s.id,s.original_goal,s.goal_revision,s.scope,s.mode,s.created_at,s.current_loop,
           g.goal, s.max_steps, {LIST_COLUMNS}, ld.deleted_at, COALESCE(ld.revision,0) AS lifecycle_revision,
           (SELECT COUNT(*) FROM research_steps st WHERE st.session_id=s.id) AS steps_used,
@@ -702,10 +702,9 @@ class ResearchService:
             if len(items) > limit:
                 items = items[:limit]
                 next_cursor = base64.urlsafe_b64encode(encode([items[-1]["created_at"], items[-1]["id"]]).encode()).decode()
-            current = activity(self, [item["id"] for item in items])
+            update_activity(self, items)
             for item in items:
                 item["archived"] = bool(item["archived"])
-                item.update(current[item["id"]])
         from .execution_control import details
         details(self, items)
         return {"items": items, "next_cursor": next_cursor} if page else items

@@ -138,6 +138,31 @@ def _run_error(row):
         return json.loads(row["run_error"])
 
 
+def update_activity(service, sessions):
+    from aros_research.spirit.boundary import current_step_sql, latest_review_sql, retry_condition_sql
+
+    current = activity(service, [item["id"] for item in sessions])
+    blocked = {}
+    for item in sessions:
+        item.update(current[item["id"]])
+        if item["status"] == "needs_attention" and item["loop_status"] == "active":
+            blocked[item["id"]] = item
+    if not blocked:
+        return
+    # A consumed Spirit is no longer the live Main. Its handoff owns the error.
+    values = {f"session_{i}": sid for i, sid in enumerate(blocked)}
+    placeholders = ",".join(f":{name}" for name in values)
+    message = json_text(service.db.dialect, "review.result", "error")
+    for row in service.store.all(f"""SELECT s.id AS session_id,t.id AS step_id,r.id AS run_id,{message} AS message
+            FROM research_sessions s JOIN research_steps t ON {current_step_sql("s")}
+            JOIN research_runs r ON r.id=({latest_review_sql("t.id")})
+            JOIN research_commands review ON {retry_condition_sql(service.db.dialect, "r.id")}
+            WHERE s.id IN ({placeholders}) AND t.status='committed' AND r.session_id=s.id
+            AND r.consumed=1 AND review.operation='spirit_completion'""", values):
+        if row["message"]:
+            blocked[row.pop("session_id")]["handoff_error"] = row
+
+
 def activity(service, session_ids):
     if not session_ids:
         return {}

@@ -49,6 +49,45 @@ class StepResponseTests(unittest.TestCase):
                  "handoff": {"state": "End"}, **fields})
         return step_view(self.service, self.sid, self.step, view="record")["trace"].get("reused_publication")
 
+    def test_failed_handoff_reports_only_the_current_unretried_review(self):
+        from aros_research.core.dispatch import consume
+        from aros_research.spirit.boundary import prepare
+        from aros_research.views import progress, session_view
+
+        service, sid = self.service, self.sid
+        review = self._closing_run()
+        end = {"state": "End", "next_loop": {"stage": "delivery", "mode": "writing"}}
+        for attempt, record in enumerate((end, {"Method": "Spirit-Response", "handoff": end}, end)):
+            spec = json.loads(review["spec"])
+            content = [{"type": "text", "text": json.dumps(record)}]
+            snapshot = {"revision": 1, "spec": spec, "result": {"content": content},
+                        "messages": [*spec["messages"], {"role": "assistant", "message_id": review["id"] + ":end",
+                                                         "content": content}]}
+            with service.store.transaction(sid):
+                service.db.execute("UPDATE research_runs SET status='completed',snapshot=:value WHERE id=:run",
+                                   {"value": json.dumps(snapshot), "run": review["id"]})
+            consume(service, review["id"])
+            if attempt < 2:
+                self.assertNotIn("handoff_error", progress(service, sid))
+                prepare(service, sid)
+                review = service.store.one("SELECT * FROM research_runs WHERE parent_run_id=:run",
+                                           {"run": review["id"]})
+
+        receipt = service.store.require("research_commands", "spirit-completion:" + review["id"])
+        reason = json.loads(receipt["result"])["error"]
+        expected = {"run_id": review["id"], "step_id": self.step, "message": reason}
+        for view in (service.snapshot(sid), session_view(service, sid, view="workspace"),
+                     progress(service, sid), service.list_sessions()[0]):
+            self.assertEqual(view["status"], "needs_attention")
+            self.assertEqual(view["handoff_error"], expected)
+            self.assertIsNone(view["main_run"])
+        self.assertIn("handoff", reason)
+        self.assertIn("understanding", reason)
+        service.retry_step(sid, command_id="retry", include_snapshot=False)
+        resumed = progress(service, sid)
+        self.assertEqual(resumed["status"], "running")
+        self.assertNotIn("handoff_error", resumed)
+
     def test_final_handoff_can_cite_a_core_answer_without_replacing_its_files(self):
         service, sid = self.service, self.sid
         core = service.store.require("research_runs", self.run)

@@ -117,13 +117,16 @@ def _retry_requested(service, run, step):
         "SELECT id FROM research_commands WHERE id=:id", {"id": "spirit-completion-retry:" + run["id"]}) is not None
 
 
-def awaiting_retry_sql(dialect, run_id):
+def retry_condition_sql(dialect, run_id):
     from aros_research.storage.sql import json_text
     status = json_text(dialect, "review.result", "status")
-    return f"""EXISTS(SELECT 1 FROM research_commands review
-        WHERE review.id={outcome_id_sql(run_id)} AND {status}='needs_attention'
+    return f"""review.id={outcome_id_sql(run_id)} AND {status}='needs_attention'
         AND NOT EXISTS(SELECT 1 FROM research_commands retry
-            WHERE retry.id='spirit-completion-retry:' || {run_id}))"""
+            WHERE retry.id='spirit-completion-retry:' || {run_id})"""
+
+
+def awaiting_retry_sql(dialect, run_id):
+    return f"EXISTS(SELECT 1 FROM research_commands review WHERE {retry_condition_sql(dialect, run_id)})"
 
 
 def attention_sql(service):
@@ -254,12 +257,15 @@ def _handoff_error(review, record):
 
     handoff = record.get("handoff")
     if not isinstance(handoff, dict):
-        return "handoff must be a top-level JSON object alongside Method"
+        return ("Missing handoff object. Return one top-level JSON object with Method=Spirit-Response "
+                "and handoff. Put state and any next_loop inside handoff. For End, explain the decision "
+                "in understanding alongside handoff.")
     decision = completion_decision(review, record)
     if record.get("Method") != "Spirit-Response" or decision is None:
         return "Step handoff requires Spirit-Response and handoff.state=Continue|End"
     if decision != "continue" and not record.get("understanding"):
-        return "Explain the basis for ending the Loop in understanding"
+        return ("Explain the basis for ending the Loop in understanding. Return one JSON object with "
+                "Method=Spirit-Response, understanding and handoff at the top level.")
     if decision == "continue" and (handoff.get("agent") not in ROLES or handoff.get("phase") not in PHASES):
         return "A Continue handoff requires agent=Agent1|Agent2|Agent3|Agent4 and phase=Explore|Execute|Express"
     next_loop = handoff.get("next_loop")

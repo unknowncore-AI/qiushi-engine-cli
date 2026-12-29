@@ -157,7 +157,7 @@ def conversation_outline(service, session_id, *, before=None, limit=80):
 
 def progress(service, session_id):
     """Read current work without loading the conversation or past runs."""
-    from .core.status import activity
+    from .core.status import update_activity
     with read_snapshot(service.db):
         row = service.store.one("""SELECT id,scope,current_loop,goal_revision,max_steps
             FROM research_sessions WHERE id=:id""", {"id": session_id})
@@ -165,7 +165,7 @@ def progress(service, session_id):
             raise KeyError(session_id)
         session = decode(row, "scope")
         session["status"] = service._status(session_id)
-        session.update(activity(service, [session_id])[session_id])
+        update_activity(service, [session])
         return session
 
 
@@ -202,8 +202,8 @@ def session_view(service, session_id, *, view="full"):
                        conversation_before=page["next_before"], decisions=decisions,
                        status=service._status(session_id),
                        last_event_seq=watermark, usage=usage)
-        from .core.status import activity
-        session.update(activity(service, [session_id])[session_id])
+        from .core.status import update_activity
+        update_activity(service, [session])
         session["budget"] = service._budget(session)
         session.update(service.metadata.get(session_id))
         session["lifecycle"] = service.lifecycle.get("session", session_id)
