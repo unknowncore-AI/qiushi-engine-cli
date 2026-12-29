@@ -33,6 +33,34 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _receipt(event):
+    blocks = event.get("content", [])
+    if (event.get("is_error") or len(blocks) != 1 or blocks[0].get("type") != "text"
+            or blocks[0].keys() - {"type", "text"}
+            or not isinstance(blocks[0].get("text"), str)):
+        return None
+    try:
+        data = json.loads(blocks[0]["text"])
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _goal_edit(event, request):
+    receipt = _receipt(event)
+    args = request["arguments"]
+    if (not receipt or type(receipt.get("revision")) is not int or receipt["revision"] < 1
+            or "source_message_id" not in receipt or not isinstance(args.get("goal"), str)
+            or receipt.get("goal") != args["goal"]
+            or receipt.keys() - {"session_id", "revision", "goal", "reason", "source_message_id", "created_at", "rowid"}):
+        return event
+    # The projected request is shared with its result. Only a confirmed edit
+    # can stand for both texts. The source Run keeps both native messages.
+    del args["goal"]
+    request["goal_revision"] = receipt["revision"]
+    return dict(_reference(event), goal_revision=receipt["revision"])
+
+
 def _ref(run, snapshot, message, index, origin):
     result = {"run_id": run["id"], "revision": snapshot["revision"],
               "message_id": message["message_id"], "message_index": index, **origin}
@@ -99,13 +127,15 @@ def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=No
                     event["call"] = call
                     request = call["request"]
                     args = request.get("arguments")
-                    if (request.get("name") == "session" and not event.get("is_error")
-                            and isinstance(args, dict) and args.get("action") in
-                            {"methods", "set_methods", "read_instructions", "revise_instructions"}):
-                        # The next actor receives its own selected methods. Keep
-                        # old versions and Spirit-only notes in the original.
-                        args.pop("content", None)
-                        event = _reference(event)
+                    if request.get("name") == "session" and not event.get("is_error") and isinstance(args, dict):
+                        action = args.get("action")
+                        if action in {"methods", "set_methods", "read_instructions", "revise_instructions"}:
+                            # The next actor receives its own selected methods. Keep
+                            # old versions and Spirit-only notes in the original.
+                            args.pop("content", None)
+                            event = _reference(event)
+                        elif action in {"revise_goal", "align_goal"}:
+                            event = _goal_edit(event, request)
                 else:
                     event["call_unavailable"] = True
             elif message["role"] == "assistant" and message.get("tool_calls"):
@@ -304,6 +334,48 @@ def _repeated_arguments(event, requests):
     return requests.get(key) == (saved["source"], saved["request"])
 
 
+def _session_read(event, session, humans):
+    request = event.get("call", {}).get("request", {})
+    args = request.get("arguments")
+    if request.get("name") != "session" or not isinstance(args, dict) or args.get("action") != "read":
+        return event
+    data = _receipt(event)
+    if (not data or type(data.get("goal_revision")) is not int
+            or data.get("session_id", session["id"]) != session["id"]
+            or not isinstance(data.get("human_messages", []), list)):
+        return event
+    revision = data["goal_revision"]
+    current = revision == session["goal_revision"] and data.get("goal") == session["goal"]
+    if not current and not (0 < revision < session["goal_revision"]):
+        return event
+    original = None
+    changed = False
+    for entry in data.get("human_messages", []):
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            continue
+        row = humans.get(entry["id"])
+        if (not row or not entry.get("content") or row["content"] != entry["content"]
+                or any(entry[k] != row.get(k) for k in ("kind", "seq", "recipient", "human_user_id") if k in entry)):
+            continue
+        if row["kind"] == "original_goal":
+            original = row["content"][0]
+        del entry["content"]
+        entry["content_reference"] = "Session conversation"
+        changed = True
+    if original and original == {"type": "text", "text": data.get("original_goal")}:
+        del data["original_goal"]
+        data["original_goal_reference"] = "Session conversation"
+    if current:
+        del data["goal"]
+        data["goal_reference"] = "current Session goal"
+    elif revision == 1 and original == {"type": "text", "text": data.get("goal")}:
+        del data["goal"]
+        data["goal_reference"] = "original goal in Session conversation"
+    elif not changed:
+        return event
+    return {**event, "content": [{"type": "text", "text": _json(data)}]}
+
+
 def select_events(session, messages, history, source, *, actor):
     """Select observations within working input space; keep originals expandable."""
     from aros_research.source_tools import available
@@ -362,8 +434,10 @@ def select_events(session, messages, history, source, *, actor):
 
     if fits("", wire_size("")):
         inherited_view = history.payload.get("inherited_context") or {}
-        visible = ({m["message_id"] for m in messages}
-                   | {m["id"] for m in inherited_view.get("conversation", [])})
+        visible = {m["message_id"] for m in messages}
+        humans = {row["id"]: row for row in session["conversation"]
+                  if row["id"] in visible and message_author(row) == "human"}
+        visible.update(m["id"] for m in inherited_view.get("conversation", []))
         options = {"recent_limit": policy["recent_full_steps"]} if dialogue_count and limit is None else {}
         iterator = iter(source(visible_conversation_ids=visible, **options))
         while len(selected) < count + dialogue_count:
@@ -386,7 +460,10 @@ def select_events(session, messages, history, source, *, actor):
                         key = (event["source"].get("run_id"), call["tool_call_id"])
                         call_ids.setdefault(key, f"call-{len(call_ids) + 1}")
             for index in range(len(events) - 1, -1, -1):
-                for event in _candidates(events[index]):
+                item = events[index]
+                if header.get("session_id") == session["id"] and item.get("call"):
+                    item = _session_read(item, session, humans)
+                for event in _candidates(item):
                     view = _model_event(event, call_ids)
                     text, size = line(view)
                     if fits(text, size):
