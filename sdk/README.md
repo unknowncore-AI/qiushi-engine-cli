@@ -47,3 +47,14 @@ From a source checkout or the unpacked release, run the [download example](pytho
 ```
 
 Choose a new output directory. The example prefixes each file with its original artifact index, so matching names from different folders stay separate. It keeps completed downloads and reports individual failures with a nonzero exit status.
+
+### Keep a multi-file project usable
+
+Add `--tree` when a manuscript, script or notebook refers to its other files by name.
+
+```sh
+"${PREFIX:-$HOME/.local}/share/origo-cli/venv/bin/python" sdk/python/fetch.py \
+    "$HOST_URL" "$SESSION_ID" "$MESSAGE_ID" ./project --tree
+```
+
+A file published at `Sessions/S1/workspace/paper/main.tex` will appear at `./project/Sessions/S1/workspace/paper/main.tex` alongside its declared dependencies. Only files in the message are downloaded. If two versions use the same path, the command keeps the first file, reports the conflict and exits with an error. Use the indexed download in a new directory to retrieve both versions.

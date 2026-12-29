@@ -21,7 +21,7 @@ def download(results, file, target):
         partial.replace(target)
 
 
-def fetch(results, session_id, message_id, destination):
+def fetch(results, session_id, message_id, destination, *, tree=False):
     message = results.message(session_id, message_id)
     files = (message.get("outputs") or {}).get("files", [])
     if not files:
@@ -29,9 +29,17 @@ def fetch(results, session_id, message_id, destination):
     destination.mkdir()
     failures = 0
     for file in files:
-        name = Path(file["path"]).name
-        target = destination / f"{file['artifact_index']}-{name}"
         try:
+            path = Path(file["path"])
+            if tree:
+                if path.anchor or ".." in path.parts or not path.name:
+                    raise ValueError("Expected a workspace-relative filename")
+                target = destination / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    raise FileExistsError("Multiple declarations use this path. Use the indexed download instead.")
+            else:
+                target = destination / f"{file['artifact_index']}-{path.name}"
             download(results, file, target)
         except (HarnessError, HTTPException, OSError, ValueError) as error:
             failures += 1
@@ -47,10 +55,11 @@ def main():
     parser.add_argument("session_id")
     parser.add_argument("message_id")
     parser.add_argument("destination", type=Path, help="New directory for this publication")
+    parser.add_argument("--tree", action="store_true", help="Preserve workspace-relative paths for project files")
     args = parser.parse_args()
     host = HttpHarnessClient(args.host_url, bearer_token=os.getenv("QIUSHI_TOKEN", ""))
     try:
-        failures = fetch(ResearchResults(host), args.session_id, args.message_id, args.destination)
+        failures = fetch(ResearchResults(host), args.session_id, args.message_id, args.destination, tree=args.tree)
     except (HarnessError, HTTPException, OSError, LookupError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     if failures:
