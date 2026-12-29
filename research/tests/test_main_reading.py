@@ -59,6 +59,27 @@ class MainReading(TestCase):
         self.memory.revise(self.sid, expected_ref=self.memory.context(self.sid)["ref"],
                            modules=modules, source=source or {"kind": "human"}, command_id=str(number))
 
+    def test_feedback_recovers_an_interrupted_edit_before_a_later_file_edit(self):
+        from aros_research.long_memory_access import _revision_feedback
+        scope = self.memory.configuration(self.sid)["scope"]
+        root = self.memory.path.parent
+        db = connect(root / "research.sqlite")
+        self.addCleanup(db.close)
+        service = ResearchService(db, None)
+        service.create_session("Revisit", session_id=self.sid, scope=scope, workspace_root=str(root),
+                               model={"model": "fixture"}, sync_instruction_files=False)
+        run = service.spirit(self.sid, "Compare readings")
+        self.save("sparse", 3)
+        self.edit(1, history="Reject sensor C.")
+        self.edit(2, source={"kind": "file"}, evidence="Use sensor D.")
+        for _ in range(2):
+            _revision_feedback(service, self.memory, self.sid)
+        rows = service.store.all("""SELECT payload FROM research_outbox WHERE run_id=:run
+            AND operation='input' ORDER BY rowid""", {"run": run["id"]})
+        changes = [json.loads(json.loads(r["payload"])["content"][0]["text"].split("\n", 1)[1]) for r in rows]
+        self.assertEqual([(change["source"]["kind"], change["read"]["ref"]["version_id"])
+                          for change in changes], [("human", "1"), ("file", "2")])
+
     def test_project_changes_keep_each_revision_chain_and_the_forks_selected_edits(self):
         self.save("sparse", 3)
         base = self.memory.configuration(self.sid)["scope"]

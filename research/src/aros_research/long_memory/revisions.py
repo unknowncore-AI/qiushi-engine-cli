@@ -23,6 +23,27 @@ def latest(memory, session_id):
                                  {"session": session_id}).fetchone())
 
 
+def pending_feedback(memory, session_id, received):
+    """Publication and notification use separate stores. Recover the unacknowledged tail in order."""
+    pending = []
+    with transaction(memory.path) as db:
+        row = db.execute("""SELECT revision,ref FROM long_memory_revisions
+            WHERE session_id=:session AND status='published' ORDER BY revision DESC LIMIT 1""",
+            {"session": session_id}).fetchone()
+        while row:
+            revision, ref = row["revision"], json.loads(row["ref"])
+            if received(revision, ref):
+                break
+            request = db.execute("""SELECT request FROM long_memory_revisions
+                WHERE session_id=:session AND revision=:revision""",
+                {"session": session_id, "revision": revision}).fetchone()
+            pending.append({"revision": revision, "ref": ref, "request": json.loads(request["request"])})
+            row = db.execute("""SELECT revision,ref FROM long_memory_revisions
+                WHERE session_id=:session AND status='published' AND revision=:previous""",
+                {"session": session_id, "previous": revision - 1}).fetchone()
+    return reversed(pending)
+
+
 def read(memory, session_id, revision):
     with transaction(memory.path) as db:
         row = db.execute("SELECT * FROM long_memory_revisions WHERE session_id=:session AND revision=:revision",

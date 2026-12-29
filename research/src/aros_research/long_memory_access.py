@@ -252,13 +252,19 @@ def _author():
 
 
 def _revision_feedback(research, memory, session_id):
+    from .long_memory.revisions import pending_feedback
+    prefix = f"memory-revision-feedback:{session_id}:"
+
+    def received(revision, ref):
+        return research.store.replay(prefix + str(revision), "memory_revision_feedback", {"ref": ref})
+
+    for record in pending_feedback(memory, session_id, received):
+        _notify_revision(research, session_id, prefix + str(record["revision"]), record)
+
+
+def _notify_revision(research, session_id, command, record):
     from .context.compiler import text_message
     from .core.store import encode
-    from .long_memory.revisions import latest
-    record = latest(memory, session_id)
-    if not record or record["status"] != "published":
-        return
-    command = f"memory-revision-feedback:{session_id}:{record['revision']}"
     request = {"ref": record["ref"]}
     with research.store.transaction(session_id, command_id=command):
         if research.store.replay(command, "memory_revision_feedback", request):
