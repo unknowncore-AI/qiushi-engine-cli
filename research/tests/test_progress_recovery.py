@@ -7,10 +7,11 @@ from unittest import TestCase
 from aros_research import spectrum_sources
 from aros_research.core.dispatch import admit_step, prepare_run
 from aros_research.core.service import ResearchService
+from aros_research.core.store import encode
 from aros_research.database import connect
 from aros_research.observers import copilot, runs
 from aros_research.observers.lineage import lineage
-from aros_research.progress import context, spectrum
+from aros_research.progress import context, sources, spectrum
 
 
 class ProgressRecovery(TestCase):
@@ -40,6 +41,31 @@ class ProgressRecovery(TestCase):
             current = review(original, "completed", "2026-01-01T00:00:00Z")
         self.assertTrue(spectrum_sources.Ownership(service, sid).complete(step_id))
         self.assertEqual(lineage(service, sid)["steps"][0]["guidance"]["run_id"], current)
+
+    def test_narrow_rewrite_keeps_the_latest_correction_and_every_source(self):
+        notes = "Calibration run. " * 160
+        change = notes + "Do not subtract the reference. Use 0.33 s instead of 1 s." + notes
+        records = [("human_message", 9, change), ("spirit_record", 12, notes * 4),
+                   ("human_message", 2, "Early estimate. " * 420)]
+        originals = {str(seq): {"id": str(seq), "kind": kind, "text": text, "event_seq": seq, "ref": {}}
+                     for kind, seq, text in records}
+        session_goal = {"text": "Measure drift."}
+        request = {"session_id": self.sid, "previous": None, "explanations_only": True,
+                   "goal": {"revision": 1, "original": session_goal, "current": session_goal},
+                   "step_explanations": [{"ordinal": 0, "source_id": "9", "source_ids": list(originals),
+                                          "languages": ["en"]}],
+                   "fresh": [sources.queue_item(item) for item in originals.values()]}
+        self.assertNotIn("0.33", request["fresh"][0]["text"])
+        sample = {**request, "fresh": [{**originals["9"], "excerpt": False},
+            *({**item, "text": notes[:110], "excerpt": True} for item in request["fresh"][1:])]}
+        tools = [{"name": "research_read"}]
+        limit = context.text_size(encode(context.messages_for(sample))) + context.text_size(encode(tools))
+        messages = context.rewrite_messages(request, tools, originals, {}, trace_capacity=limit)
+        wire = json.loads(next(m["content"][0]["text"] for m in messages if m["message_id"] == "progress-update"))
+        self.assertEqual(wire["fresh"][0]["text"], change)
+        self.assertTrue(all(item["text"] for item in wire["fresh"]))
+        self.assertEqual(request["source_refs"], sample["source_refs"])
+        self.assertLessEqual(context.text_size(encode(messages)) + context.text_size(encode(tools)), limit)
 
     def pages(self, *, correcting=False):
         service, sid = self.service, self.sid

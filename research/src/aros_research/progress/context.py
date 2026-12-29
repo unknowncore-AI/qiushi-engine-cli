@@ -175,8 +175,9 @@ def _fit(upper, capacity, render):
     return best
 
 
-def rewrite_messages(request, tools, originals, previews):
-    capacity = INPUT_TOKENS - text_size(encode(list(tools)))
+def rewrite_messages(request, tools, originals, previews, *, trace_capacity=None):
+    window = INPUT_TOKENS if trace_capacity is None else trace_capacity
+    capacity = window - text_size(encode(list(tools)))
 
     def read(item):
         return originals[item["id"]]["text"]
@@ -205,23 +206,40 @@ def rewrite_messages(request, tools, originals, previews):
         return _fit(len(text), SOURCE_TOKENS, trial)[0]
 
     items = [bounded(item) for item in request["fresh"]]
-    request["fresh"] = items
+    latest = max((i for i, item in enumerate(items) if item["kind"] == "human_message"
+                  and item["ref"].get("field") != "original_goal" and not originals[item["id"]].get("excerpt")),
+                 key=lambda i: items[i]["event_seq"], default=None)
+    request["fresh"] = items.copy()
     messages = messages_for(request)
-    if text_size(encode(messages)) <= capacity:
-        return expand_traces(request, messages, tools, read, capacity=capacity)
+    fits = text_size(encode(messages)) <= capacity
+    if fits:
+        messages = expand_traces(request, messages, tools, read, capacity=capacity)
+        if latest is None or not request["fresh"][latest].get("excerpt"):
+            return messages
 
     prompt = messages[0]["content"][0]["text"]
     primary = {}
-    base = {**request, "fresh": [item if item["kind"] in STEP_RECORDS else shorten(item, 0) for item in items]}
-    baseline = messages_for(base, prompt=prompt)
-    if text_size(encode(baseline)) <= capacity:
-        expand_traces(base, baseline, tools, read, capacity=capacity)
-        primary = {item["id"]: item for item in base["fresh"] if item["kind"] in STEP_RECORDS}
 
     def render(length):
         fresh = [primary.get(item["id"]) or shorten(item, length) for item in items]
         trial = messages_for({**request, "fresh": fresh}, prompt=prompt)
         return fresh, trial, text_size(encode(trial))
+
+    if latest is not None:
+        # A short preview can omit the only changed condition. Keep the bound
+        # message intact if it fits with every source reference.
+        item = items[latest]
+        primary[item["id"]] = {**originals[item["id"]], "excerpt": False}
+        if render(0)[-1] > capacity:
+            if fits:
+                return messages
+            primary.clear()
+    else:
+        base = {**request, "fresh": [item if item["kind"] in STEP_RECORDS else shorten(item, 0) for item in items]}
+        baseline = messages_for(base, prompt=prompt)
+        if text_size(encode(baseline)) <= capacity:
+            expand_traces(base, baseline, tools, read, capacity=capacity)
+            primary = {item["id"]: item for item in base["fresh"] if item["kind"] in STEP_RECORDS}
 
     request["fresh"], messages, _ = _fit(max(len(item["text"]) for item in items), capacity, render)
     return messages

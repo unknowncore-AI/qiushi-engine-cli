@@ -115,7 +115,7 @@ def _source_input(service, source, previews):
     return request, target, payload.get("previous_source_version")
 
 
-def _input(service, source, language, *, tools=()):
+def _input(service, source, language, *, tools=(), trace_capacity=None):
     """Reuse the original observation cuts, not previous rewrites or the current Run."""
     previews = {}
     request, target, previous = _source_input(service, source, previews)
@@ -143,7 +143,7 @@ def _input(service, source, language, *, tools=()):
     request["explanations_only"] = True
     request.pop("overview_only", None)
     request.pop("name_session", None)
-    messages = context.rewrite_messages(request, tools, fresh, previews)
+    messages = context.rewrite_messages(request, tools, fresh, previews, trace_capacity=trace_capacity)
     return request, messages
 
 
@@ -167,8 +167,9 @@ def refresh(service, session_id, step_id, *, language="auto", command_id):
     source, state = target
     from aros_research.observers import runs
     native_tools = runs.read_tools(service)
-    request, messages = _input(service, source, language, tools=[*native_tools, RESEARCH_READ])
     model, fallbacks, selection = models.select(service, session_id)
+    request, messages = _input(service, source, language, tools=[*native_tools, RESEARCH_READ],
+                               trace_capacity=models.trace_capacity(model, *fallbacks, selection=selection))
     with service.store.transaction(session_id, command_id=command_id):
         current = _target(service, session_id, step_id, language, command_id)
         if isinstance(current, str):

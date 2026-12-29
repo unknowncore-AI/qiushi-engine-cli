@@ -10,7 +10,7 @@ from aros_research.core import models
 from aros_research.core.store import encode, identity
 from aros_research.observers.runs import with_output_limit
 from aros_research.storage.sql import json_int, json_text
-from .context import INPUT_TOKENS, OUTPUT_TOKENS, RUN_TOKENS
+from . import context
 
 ACTOR = "Memory/Progress"
 ROUTE_FIELDS = ("provider", "base_url", "api_key_env", "credential_ref",
@@ -34,23 +34,23 @@ def explanation_output_tokens(*choices):
     limits = [value for choice in choices for value in (
         output_limit(choice), (choice.get("capabilities") or {}).get("max_output_tokens"))
         if type(value) is int and value > 0]
-    return min([OUTPUT_TOKENS, *limits])
+    return min([context.OUTPUT_TOKENS, *limits])
 
 
 def trace_capacity(*choices, selection=None):
     """Use the smallest usable input window across routes for this progress update."""
-    room = RUN_TOKENS - OUTPUT_TOKENS
+    room = context.RUN_TOKENS - context.OUTPUT_TOKENS
     if selection and selection.get("input_token_limit"):
         room = min(room, selection["input_token_limit"])
     for choice in choices:
         window = choice.get("context_window")
         declared = choice.get("input_token_limit")
         if window:
-            room = min(room, window - (output_limit(for_run(choice)) or OUTPUT_TOKENS))
+            room = min(room, window - (output_limit(for_run(choice)) or context.OUTPUT_TOKENS))
         if declared:
             room = min(room, declared)
         elif not window:
-            room = min(room, INPUT_TOKENS)
+            room = min(room, context.INPUT_TOKENS)
     return max(room, 0)
 
 
@@ -60,15 +60,15 @@ def _price(metadata):
     if (not value.get("currency") or any(type(cost) not in {int, float} or
             not math.isfinite(cost) or cost < 0 for cost in costs)):
         return None
-    return value["currency"], costs[0] * INPUT_TOKENS + costs[1] * OUTPUT_TOKENS
+    return value["currency"], costs[0] * context.INPUT_TOKENS + costs[1] * context.OUTPUT_TOKENS
 
 
 def _eligible(metadata):
     caps = metadata.get("capabilities") or {}
     return (caps.get("tool_use") is True and
-            (metadata.get("context_window") or 0) >= INPUT_TOKENS + OUTPUT_TOKENS and
-            (metadata.get("input_token_limit") or INPUT_TOKENS) >= INPUT_TOKENS and
-            (metadata.get("max_output_tokens") or caps.get("max_output_tokens") or OUTPUT_TOKENS) >= OUTPUT_TOKENS)
+            (metadata.get("context_window") or 0) >= context.INPUT_TOKENS + context.OUTPUT_TOKENS and
+            (metadata.get("input_token_limit") or context.INPUT_TOKENS) >= context.INPUT_TOKENS and
+            (metadata.get("max_output_tokens") or caps.get("max_output_tokens") or context.OUTPUT_TOKENS) >= context.OUTPUT_TOKENS)
 
 
 def _configuration(service, session_id):
