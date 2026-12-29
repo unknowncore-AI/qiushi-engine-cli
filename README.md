@@ -270,7 +270,11 @@ Research/
 └── Universe/
 ```
 
-F3 or `/files` opens the study root. `/files scripts` lists the scripts in the working directory. F4 opens deliverables. Explicit working directories keep their own layout. New studies use `trace/Step_0/` for preparation, `trace/Step_1/` onward for research and `trace/Activity/` for work outside a step. Older studies keep their existing paths, including `trace/Step-000001/` and `trace/Session/`.
+F3 or `/files` opens the study root. `/files scripts` lists the scripts in the working directory. F4 opens deliverables.
+
+Opening an older study fills in missing standard work folders. If a file already uses one of those names, it stays in place. Move it to another name if you want the folder created the next time you open the study. A custom working directory keeps its own layout.
+
+New studies use `trace/Step_0/` for preparation, `trace/Step_1/` onward for research and `trace/Activity/` for work outside a step. Older studies keep their existing paths, including `trace/Step-000001/` and `trace/Session/`.
 
 For a **new** service on a mounted data disk, substitute a writable directory on that disk. Use the same absolute `ORIGO_DATA_DIR` in every terminal that should attach to it.
 
