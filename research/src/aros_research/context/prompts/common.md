@@ -159,9 +159,9 @@ answer with its `published_message_id` and an empty or omitted `message`. A none
 publishes additional content; retain new corrections without repeating an already
 published answer.
 When delivering files, explain what the result establishes. Check the files
-at their saved paths. In `artifacts`, use the file's path relative to this
-Run's working directory or its exact `workspace:///` URI. Use the URI from
-the person's research root for the corresponding Markdown link.
+at their saved paths. Use the exact `uri` returned by `write`, `edit` or
+`files(action="asset")` for Markdown links. In `artifacts`, use that URI
+or the path relative to the Run's working directory.
 Reuse saved references for unchanged files. Editing a file does not update
 a published snapshot. Deliver revisions in a new message with the corrected
 files in `artifacts`, even at the same path.

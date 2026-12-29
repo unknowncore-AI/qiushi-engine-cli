@@ -376,6 +376,10 @@ fn default_write_edit_hide_hashes_while_legacy_version_checks_still_work() {
         call.tool_call_id.push_str("-corrected");
         let result = invoke(&executor, workspace, &call).unwrap();
         assert!(result.assets[0].sha256.is_some());
+        let ContentBlock::Text { text } = &result.content[0] else { panic!("text result expected") };
+        let view: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(view["uri"], "workspace:///note.txt");
+        assert_eq!(view["uri"], result.assets[0].uri);
         assert_eq!(
             workspace.read_text("note.txt", 0, 100).unwrap().text,
             "accepted"

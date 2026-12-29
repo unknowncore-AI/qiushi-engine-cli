@@ -193,7 +193,7 @@ fn invoke_in_workspace(executor: &LocalExecutor, workspace: &aros_execution::Wor
             let asset = workspace
                 .file_asset(&request.path)
                 .map_err(execution)?;
-            let mut result = tool_value(call, json!({"path":request.path,"asset":asset_view(&asset)}));
+            let mut result = tool_value(call, json!({"path":request.path,"uri":asset.uri,"asset":asset_view(&asset)}));
             result.assets.push(asset);
             Ok(result)
         }

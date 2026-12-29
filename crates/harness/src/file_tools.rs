@@ -191,13 +191,14 @@ pub(crate) fn outcome_unknown(executor: &LocalExecutor, call: &ToolCall) -> Resu
 }
 
 fn written(call: &ToolCall, receipt: FileWriteReceipt) -> ToolResult {
+    let uri = aros_execution::workspace_uri(&receipt.path);
     let mut result = tool_value(
         call,
-        json!({"path":receipt.path,"size_bytes":receipt.size_bytes}),
+        json!({"path":receipt.path,"uri":uri,"size_bytes":receipt.size_bytes}),
     );
     result.assets.push(AssetRef {
         asset_id: format!("file-{}", call.tool_call_id),
-        uri: aros_execution::workspace_uri(&receipt.path),
+        uri,
         media_type: "text/plain; charset=utf-8".into(),
         sha256: Some(receipt.sha256),
         size_bytes: Some(receipt.size_bytes),
