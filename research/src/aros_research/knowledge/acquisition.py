@@ -42,6 +42,16 @@ _ACQUISITION_WORK = "control_state='active' AND (result_json IS NULL OR interpre
 _PENDING_ACQUISITIONS = f"(({_ACQUISITION_WORK}) OR {_ACQUISITION_CONTROLS})"
 
 
+def item_work_pending(dialect, *, publish_files):
+    if not publish_files:
+        return "done=0"
+    missing_files = " OR ".join(
+        f"({json_text(dialect, 'result_json', name)} IS NOT NULL AND "
+        f"{json_text(dialect, 'result_json', name, 'file')} IS NULL)"
+        for name in ("material", "representation"))
+    error = json_text(dialect, "result_json", "error", "code")
+    return f"(done=0 OR (COALESCE({error},'')<>'file_conflict' AND ({missing_files})))"
+
 def transfer_ready(dialect):
     retry_at = json_text(dialect, "result_json", "error", "retry_at")
     return f"(done<>0 OR COALESCE(CAST({retry_at} AS DOUBLE PRECISION), 0)<=:at)"
@@ -234,23 +244,13 @@ class AcquisitionService:
                      interpretation_required=interpretation_required)
         return self.resume(operation_id, scope=scope, max_workers=max_workers)
 
-    def _work_pending(self, dialect, *, publish_files=None):
-        if not (self.workspace_root if publish_files is None else publish_files):
-            return "done=0"
-        missing_files = " OR ".join(
-            f"({json_text(dialect, 'result_json', name)} IS NOT NULL AND "
-            f"{json_text(dialect, 'result_json', name, 'file')} IS NULL)"
-            for name in ("material", "representation"))
-        error = json_text(dialect, "result_json", "error", "code")
-        return f"(done=0 OR (COALESCE({error},'')<>'file_conflict' AND ({missing_files})))"
-
     def _pending_ordinals(self, key, *, item_limit, batch_size):
         after, submitted = -1, 0
         while item_limit is None or submitted < item_limit:
             limit = batch_size if item_limit is None else min(batch_size, item_limit - submitted)
             with self._db() as db:
                 rows = db.execute(f"""SELECT ordinal FROM knowledge_acquisition_items
-                    WHERE task_key=:key AND ordinal>:after AND {self._work_pending(db.dialect)}
+                    WHERE task_key=:key AND ordinal>:after AND {item_work_pending(db.dialect, publish_files=bool(self.workspace_root))}
                     AND {transfer_ready(db.dialect)}
                     ORDER BY ordinal LIMIT :limit""", dict(key=key, after=after, limit=limit, at=time.time())).fetchall()
             if not rows:
@@ -309,7 +309,7 @@ class AcquisitionService:
                 return self._header(operation_id, scope, db)
             ready = db.execute(f"""UPDATE knowledge_acquisitions SET files_ready=1 WHERE key=:key
                 AND NOT EXISTS(SELECT 1 FROM knowledge_acquisition_items
-                    WHERE task_key=:key AND {self._work_pending(db.dialect)})""", {"key": key}).rowcount
+                    WHERE task_key=:key AND {item_work_pending(db.dialect, publish_files=bool(self.workspace_root))})""", {"key": key}).rowcount
             if not ready:
                 return pending
             header = self._header(operation_id, scope, db)

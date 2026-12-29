@@ -76,16 +76,15 @@ class AcquisitionDiscovery:
 
     def pending(self, knowledge, *, preferred=()):
         """Prefer finite (operation_id, scope) pairs without replacing admitted work."""
-        with self.lock:
-            return self._pending(knowledge, preferred)
+        with self.lock, knowledge.db.session() as db:
+            return self._pending(db, preferred)
 
     def release(self, ident):
         with self.lock:
             self.selected.discard(ident)
 
-    def _pending(self, knowledge, preferred=()):
+    def _pending(self, db, preferred):
         from .acquisition import _ACQUISITION_WORK
-        db = knowledge.db
         pending = _ACQUISITION_WORK
         for positions, field in ((self.task_after, "scope_json"), (self.item_after, "key")):
             _prune_positions(db, positions, "knowledge_acquisitions", field, pending, self.limit)
@@ -106,7 +105,7 @@ class AcquisitionDiscovery:
                                "ordinal": row["ordinal"]}, sort_keys=True) for row in running} | self.selected
         remaining = max(0, self.limit - len(admitted))
         if remaining:
-            streams = {True: self._preferred(knowledge, preferred, remaining), False: self._new(knowledge, remaining)}
+            streams = {True: self._preferred(db, preferred, remaining), False: self._new(db, remaining)}
             while len(admitted) < self.limit:
                 found = False
                 for priority in (self.prefer_next, not self.prefer_next):
@@ -149,23 +148,18 @@ class AcquisitionDiscovery:
             self.control_page = (0, None)
         return rows[:self.limit]
 
-    def _preferred(self, knowledge, preferred, capacity):
+    def _preferred(self, db, preferred, capacity):
         from .acquisition import _ACQUISITION_WORK
-        db = knowledge.db
-        acquirer = None
         for operation_id, scope in preferred:
             scope = normalize_scope(scope)
             task = db.execute(f"""SELECT key,rowid,operation_id,workspace_root,control_state
                 FROM knowledge_acquisitions WHERE key=:key AND {_ACQUISITION_WORK}""",
                 {"key": identity([scope, operation_id])}).fetchone()
             if task is not None:
-                if acquirer is None:
-                    acquirer = knowledge._acquirer()
-                yield from self._items(db, acquirer, task, scope, capacity)
+                yield from self._items(db, task, scope, capacity)
 
-    def _new(self, knowledge, capacity):
+    def _new(self, db, capacity):
         from .acquisition import _ACQUISITION_WORK
-        db = knowledge.db
         pending = _ACQUISITION_WORK
         scopes, self.scope_through = _scope_page(db, "knowledge_acquisitions", "scope_json", pending,
             self.scope_after, self.scope_through, capacity, sequence=("knowledge_acquisitions", "rowid"))
@@ -175,7 +169,6 @@ class AcquisitionDiscovery:
             self.task_after.clear()
             self.item_after.clear()
             return
-        acquirer = knowledge._acquirer()
 
         def last_task(scope):
             row = db.execute(f"""SELECT rowid FROM knowledge_acquisitions
@@ -205,17 +198,17 @@ class AcquisitionDiscovery:
                     break
                 visited.add(task["rowid"])
                 self.task_after[scope_json] = (task["rowid"], through)
-                for item in self._items(db, acquirer, task, json.loads(scope_json), limit):
+                for item in self._items(db, task, json.loads(scope_json), limit):
                     limit -= 1
                     yield item
 
-    def _items(self, db, acquirer, task, scope, capacity):
-        from .acquisition import transfer_ready
+    def _items(self, db, task, scope, capacity):
+        from .acquisition import item_work_pending, transfer_ready
         request = {"scope": scope, "operation_id": task["operation_id"]}
         if task["control_state"] != "active":
             yield "acquisition", json.dumps({**request, "ordinal": None}, sort_keys=True)
             return
-        eligible = acquirer._work_pending(db.dialect, publish_files=bool(task["workspace_root"]))
+        eligible = item_work_pending(db.dialect, publish_files=bool(task["workspace_root"]))
         eligible += f" AND (done<>0 OR {json_text(db.dialect, 'progress_json', 'parser_execution')} IS NULL)"
         query = f"""SELECT ordinal FROM knowledge_acquisition_items
             WHERE task_key=:key AND ordinal>:after AND {eligible} AND {transfer_ready(db.dialect)}
@@ -377,11 +370,8 @@ class KnowledgeDiscovery:
     def pending(self, knowledge, *, scopes=None, acquisitions=None, active=(), retained=()):
         from .work_sources import sources
         work, seen, locations, counts = [], set(), {}, {}
-        definitions = sources(knowledge.db.dialect)
-        for source in definitions:
-            if source.scope is not None:
-                _prune_positions(knowledge.db, self.item_after.get(source.name, {}),
-                                 source.table, source.scope, source.pending, self.capacity)
+        db = knowledge.db
+        definitions = sources(db.dialect)
 
         def append(source, rows, excluded):
             for key, scope, _ in _records(knowledge, source, rows, excluded=excluded):
@@ -393,14 +383,24 @@ class KnowledgeDiscovery:
                 if key[0] in {"knowledge", "knowledge_trace"} and scope is not None:
                     locations[key] = scope
 
-        for source in definitions:
-            append(source, self._retained(knowledge.db, source, retained), active)
+        if retained:
+            with db.session():
+                retained_pages = [(source, self._retained(db, source, retained)) for source in definitions]
+            for source, rows in retained_pages:
+                append(source, rows, active)
+
         reserved = set(active) | set(retained)
-        for source in definitions:
-            allowance = self.capacity - counts.get(source.name, 0)
-            if allowance > 0:
-                rows = self._rows(knowledge.db, source, allowance, reserved=reserved)
-                append(source, rows, reserved)
+        pages = []
+        with db.session():
+            for source in definitions:
+                if source.scope is not None:
+                    _prune_positions(db, self.item_after.get(source.name, {}),
+                                     source.table, source.scope, source.pending, self.capacity)
+                allowance = self.capacity - counts.get(source.name, 0)
+                if allowance > 0:
+                    pages.append((source, self._rows(db, source, allowance, reserved=reserved)))
+        for source, rows in pages:
+            append(source, rows, reserved)
         if acquisitions is not None:
             work.extend(acquisitions.pending(knowledge))
         if scopes is not None:
