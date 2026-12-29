@@ -1,4 +1,5 @@
 """An answered question and its original reply identify one Session instruction."""
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -60,3 +61,36 @@ class PreparationDecisionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.invoke("late", **source)
         self.assertFalse(self.service.snapshot(self.sid)["loops"])
+
+    def test_edit_and_human_answer_keep_their_own_authors_after_reopening(self):
+        change = dict(goal="Study candidate B at two scales", reason="Narrow the scope", expected_revision=1)
+        edit = self.invoke("correct", "revise_goal", decision_id="1", **change)
+        self.reopen()
+        self.assertEqual(edit, self.invoke("correct", "revise_goal", source_message_id=self.reply, **change))
+        state = self.service.context_state(self.sid)
+        self.assertEqual(state["goal_source"]["source_message_id"], self.reply)
+        inputs, _ = self.service.compiler.compile(state, actor="Agent3")
+        view = {m["message_id"]: m["content"] for m in inputs}
+        source = json.loads(view["context-goal"][0]["text"])["source"]
+        self.assertEqual((source["actor"], source["source_actor"]), ("SessionSpirit", "human"))
+        self.assertIn("Include B only and proceed.", str(view[self.reply]))
+        self.assertEqual(json.dumps(inputs).count(change["goal"]), 1)
+        self.service.revise_goal(self.sid, "Study C instead", expected_revision=2, reason="New measurement")
+        state = self.service.context_state(self.sid)
+        current, _ = self.service.compiler.compile(state, actor="Agent1")
+        self.assertNotIn(change["goal"], str(current))
+        self.assertIn(change["goal"], str(state["conversation"]))
+
+    def test_late_reply_cannot_replace_an_intervening_goal_by_either_reference(self):
+        question = self.service.request_decision(self.sid, "Keep B?", ["Yes", "No"],
+            actor="SessionSpirit", run_id=self.run)
+        self.service.revise_goal(self.sid, "Only C", expected_revision=1, reason="New requirement")
+        self.service.resolve_decision(question["id"], "Yes")
+        answer = self.service.store.one("""SELECT id FROM research_messages WHERE kind='decision_reply'
+                                            ORDER BY seq DESC LIMIT 1""")["id"]
+        for key, value in (("source_message_id", answer), ("decision_id", question["id"])):
+            with self.assertRaisesRegex(ValueError, "stale"):
+                self.invoke(key, "revise_goal", **{key: value}, expected_revision=2, goal="Only B", reason="Yes")
+            with self.assertRaisesRegex(ValueError, "stale"):
+                self.invoke("start-" + key, **{key: value})
+        self.assertEqual(self.service.context_state(self.sid)["goal"], "Only C")

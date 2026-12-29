@@ -294,11 +294,12 @@ class _Sources:
                 text or {"content_types": [block.get("type") for block in content], "sources": sources},
                 {"kind": "research_message", "session_id": self.session_id, "message_id": row["id"]})
         if kind == "goal_revised":
+            from aros_research.goal_access import goal_record
             row = self.one("SELECT * FROM research_goals WHERE session_id=:session AND revision=:revision",
                            revision=data.get("revision"))
             if row:
                 return self.item(event, "goal_revision", f"e{event['seq']}",
-                    {key: row[key] for key in ("goal", "reason")},
+                    goal_record(row, data),
                     {"kind": "goal_revision", "session_id": self.session_id, "revision": row["revision"],
                      "message_id": row["source_message_id"]})
         if kind == "step_committed":

@@ -118,8 +118,8 @@ class ContextCompiler:
             goal["original_goal"] = session["original_goal"]
         goal["goal"] = session["goal"]
         goal_source = session.get("goal_source") or {}
-        if goal_source.get("actor") == "SessionSpirit":
-            goal["source"] = {key: goal_source[key] for key in ("actor", "reason")}
+        if goal_source.get("actor") in (*ROLES, "SessionSpirit"):
+            goal["source"] = {key: goal_source[key] for key in ("actor", "source_actor", "reason") if key in goal_source}
         messages.append(text_message("context-goal", "user", json.dumps(goal, ensure_ascii=False)))
         if notes:
             messages.append(text_message("context-instructions", "user",
@@ -199,7 +199,7 @@ class ContextCompiler:
             conversation = [row for row in conversation if row["id"] != authored_goal["id"]]
         conversation_start = len(messages)
         revision = None
-        if session["goal_revision"] > 1:
+        if not authored_goal and session["goal_revision"] > 1:
             revision = next((item for item in reversed(session["conversation"]) if item["kind"] == "goal_revision"), None)
         for row in conversation:
             field = None

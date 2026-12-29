@@ -198,6 +198,22 @@ def records(service, rows):
     return result
 
 
+def resolved_decision(service, session_id, *, reply=None, decision=None):
+    """Resolve the two references from the recorded answer, never from matching text."""
+    from aros_research.storage.sql import json_text
+    message_id = json_text(service.db.dialect, "e.data", "message_id")
+    key = "d.id" if decision else message_id
+    row = service.store.one(f"""SELECT d.id,d.goal_revision,d.resolved_at,{message_id} AS reply_id
+        FROM research_decisions d LEFT JOIN research_events e
+          ON e.session_id=d.session_id AND e.kind='decision_resolved'
+          AND {json_text(service.db.dialect, 'e.data', 'decision_id')}=d.id
+        WHERE d.session_id=:session AND d.status='resolved' AND {key}=:id""",
+        {"session": session_id, "id": decision or reply})
+    if not row:
+        raise ValueError("The decision is pending or is not a resolved decision in this Session")
+    return row
+
+
 def resolve_reference(service, sid, ref):
     if type(ref) is not int and not (isinstance(ref, str) and ref.isdecimal()):
         return ref

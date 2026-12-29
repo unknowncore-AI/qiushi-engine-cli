@@ -125,15 +125,12 @@ def _source_context(service, run_id):
     return (saved or {}).get("checkpoint") or {}
 
 
-def _goal_update(service, session, previous, messages):
+def _goal_update(session, previous, messages):
     """Append a changed goal without altering the native context that preceded it."""
     if (previous.get("goal_revision") == session["goal_revision"]
             and previous.get("goal") == session["goal"]):
         return {}
-    from aros_research.core.service import decoded
-    latest = decoded(service.store.one("""SELECT id,content FROM research_messages
-        WHERE session_id=:session AND kind='goal_revision' ORDER BY seq DESC LIMIT 1""",
-        {"session": session["id"]}), "content")
+    latest = next((row for row in reversed(session["conversation"]) if row["kind"] == "goal_revision"), None)
     if latest and latest["content"] == [{"type": "text", "text": session["goal"]}]:
         # Only a retained original or its actual live-delivery representation
         # establishes coverage; a pending outbox entry does not.
@@ -141,12 +138,8 @@ def _goal_update(service, session, previous, messages):
                and (item["message_id"] == latest["id"] or item["message_id"].startswith(latest["id"] + ":"))
                and all(block in item["content"] for block in latest["content"]) for item in messages):
             return {}
-    goal = service.store.one("""SELECT g.reason,g.source_message_id,m.actor FROM research_goals g
-        LEFT JOIN research_messages m ON m.id=g.source_message_id
-        WHERE g.session_id=:session AND g.revision=:revision""",
-        {"session": session["id"], "revision": session["goal_revision"]})
     return {"goal": session["goal"], "goal_revision": session["goal_revision"],
-            "goal_source": {**goal, "actor": goal["actor"] or "human"}}
+            "goal_source": session["goal_source"]}
 
 
 def _dialogue_source(service, session, actor, kind, parent):
@@ -220,7 +213,7 @@ def _dialogue_run(service, session_id, task, *, actor, kind, command_id, input_i
                                                       if identifier in retained_ids]
             from .continuity import append_human_inputs
             append_human_inputs(service, session, source_run_id, messages, actor=actor)
-            updates = _goal_update(service, session, previous, messages)
+            updates = _goal_update(session, previous, messages)
             messages.append(text_message(identity("dialogue-source"), "user",
                 "Continue the human conversation from the saved Main context above. "
                 "Its operations are historical evidence, not requests to execute again. "
@@ -454,7 +447,7 @@ def branch(service, session_id, run_id, prompt, *, command_id=None, input_id=Non
             {"session": session_id, "run": run_id, "command": f"input:{run_id}:{source_message_id}"}), "payload") if source_message_id else None
         if delivered and any(message["message_id"] == delivered["payload"]["message_id"] for message in messages):
             prompt = "Respond to the human message already in this context:\n" + encode({"source_message_id": source_message_id})
-        goal_update = _goal_update(service, session, _source_context(service, run_id), messages)
+        goal_update = _goal_update(session, _source_context(service, run_id), messages)
         if goal_update:
             messages.append(text_message(identity("branch-goal"), "user",
                 "Current Session working goal for this exchange:\n" + encode(goal_update)))

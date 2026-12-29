@@ -1,19 +1,43 @@
 """Select original dialogue not yet represented by published working memory."""
 
 from aros_research.human_identity import attributed
+from aros_research.spirit.communication import MAIN_ACTORS
+
+
+def goal_editor(session):
+    """The source of an instruction and the editor of its wording can differ."""
+    source = session["goal_source"]
+    if source.get("actor") == "human" and source.get("source_message_id") and session["goal_revision"] > 1:
+        edit = next((m for m in reversed(session["conversation"]) if m["kind"] == "goal_revision"), None)
+        if (edit and edit["actor"] in MAIN_ACTORS and edit["source_message_id"] == source["source_message_id"]
+                and edit["content"] == [{"type": "text", "text": session["goal"]}]):
+            return dict(source, actor=edit["actor"], revision_message_id=edit["id"], source_actor="human")
+    return source
 
 
 def authored_goal_revision(session, conversation):
     source = session.get("goal_source") or {}
-    if source.get("actor") != "SessionSpirit":
+    if source.get("actor") not in MAIN_ACTORS:
         return None
-    return next((row for row in conversation if row["id"] == source.get("source_message_id")
-                 and row["actor"] == "SessionSpirit" and row["kind"] == "goal_revision"
+    current = source.get("revision_message_id") or source.get("source_message_id")
+    return next((row for row in conversation if row["id"] == current
+                 and row["actor"] == source["actor"] and row["kind"] == "goal_revision"
                  and row["content"] == [{"type": "text", "text": session["goal"]}]), None)
 
 
 def select_conversation(session, actor, published=None):
-    rows = [attributed(row) for row in session["conversation"] if row.get("recipient") in (None, actor)]
+    source = session.get("goal_source") or {}
+    current = source.get("revision_message_id") or source.get("source_message_id")
+    rows = []
+    for row in session["conversation"]:
+        if row.get("recipient") not in (None, actor):
+            continue
+        # A superseded, standalone Main rewrite remains in the Session archive.
+        if (row["kind"] == "goal_revision" and row["actor"] in MAIN_ACTORS and row["id"] != current
+                and (row.get("source_message_id") or row.get("source_run_id"))
+                and not row.get("sources") and len(row["content"]) == 1 and row["content"][0].get("type") == "text"):
+            continue
+        rows.append(attributed(row))
     latest = next((row["id"] for row in reversed(rows) if row["actor"] == "human"), None)
     pending = set(session.get("pending_human_message_ids", []))
     through = (published.get("source_cut") or {}).get("through_message", 0) if published else 0

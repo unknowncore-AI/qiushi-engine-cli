@@ -4,25 +4,10 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 
+from aros_research.core.decisions import resolved_decision
 from aros_research.human_identity import message_author
 from aros_research.loop_compat import LOOP_STARTED_KINDS, metadata, start_fields
 from .communication import MAIN_ACTORS, tool_result
-
-
-def _resolved_decision(service, session_id, *, reply=None, decision=None):
-    """Resolve the two references from the recorded answer, never from matching text."""
-    from aros_research.storage.sql import json_text
-    message_id = json_text(service.db.dialect, "e.data", "message_id")
-    key = "d.id" if decision else message_id
-    row = service.store.one(f"""SELECT d.id,d.goal_revision,d.resolved_at,{message_id} AS reply_id
-        FROM research_decisions d LEFT JOIN research_events e
-          ON e.session_id=d.session_id AND e.kind='decision_resolved'
-          AND {json_text(service.db.dialect, 'e.data', 'decision_id')}=d.id
-        WHERE d.session_id=:session AND d.status='resolved' AND {key}=:id""",
-        {"session": session_id, "id": decision or reply})
-    if not row:
-        raise ValueError("Cite a resolved decision in this Session")
-    return row
 
 
 def current_loop_instruction(service, session, *, message=None, decision=None):
@@ -31,7 +16,7 @@ def current_loop_instruction(service, session, *, message=None, decision=None):
     if message and message["kind"] == "goal_revision":
         raise ValueError("Cite the original human instruction rather than a derived goal record")
     if message and message["kind"] == "decision_reply" and not decision:
-        decision = _resolved_decision(service, session["id"], reply=message["id"])
+        decision = resolved_decision(service, session["id"], reply=message["id"])
     # A late answer cannot apply an earlier Loop's question to new work.
     key, identifier, kind = (("message_id", message["id"], "message") if decision is None else
                              ("decision_id", decision["id"], "decision_requested"))
@@ -49,11 +34,12 @@ def current_loop_instruction(service, session, *, message=None, decision=None):
     if decision and not same_goal_source:
         from aros_research.goal_access import decision_matches_goal
         if not decision_matches_goal(service, session["id"], decision["goal_revision"], session["goal_revision"]):
-            raise ValueError("The human decision belongs to an earlier goal revision")
+            raise ValueError("The human decision is stale after a goal change")
     boundary = service.store.one(f"""SELECT COALESCE(MAX(seq),0) AS seq FROM research_events
         WHERE session_id=:session AND (
             (kind='goal_revised' AND :same_goal_source=0
-                AND COALESCE({json_text(service.db.dialect, 'data', 'actor')},'human')!='SessionSpirit') OR kind='cancel'
+                AND COALESCE({json_text(service.db.dialect, 'data', 'source_actor')},
+                             {json_text(service.db.dialect, 'data', 'actor')},'human')!='SessionSpirit') OR kind='cancel'
             OR (kind IN {LOOP_STARTED_KINDS} AND {json_text(service.db.dialect, 'data', 'loop_id')}=:loop)
             OR (kind='spirit_completion_reviewed'
                 AND {json_text(service.db.dialect, 'data', 'loop_id')}=:loop
@@ -305,12 +291,12 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
         if message["session_id"] != session_id or message_author(message) != "human":
             raise ValueError("The cited instruction must be a human message in this Session")
         if message["kind"] == "decision_reply":
-            decision = _resolved_decision(service, session_id, reply=source_message)
+            decision = resolved_decision(service, session_id, reply=source_message)
         if decision_id and (not decision or decision["id"] != decision_id):
             raise ValueError("source_message_id and decision_id must identify the same human reply")
         authorization = f"human-message:{source_message}"
     elif decision_id:
-        decision = _resolved_decision(service, session_id, decision=decision_id)
+        decision = resolved_decision(service, session_id, decision=decision_id)
         authorization = f"human-decision:{decision_id}"
     else:
         _check_agreed_delivery_start(service, session_id, arguments)

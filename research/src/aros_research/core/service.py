@@ -462,18 +462,21 @@ class ResearchService:
             current_loop = self.store.require("research_sessions", session_id)["current_loop"]
         return {"id": session_id, "current_loop": current_loop}
 
-    def _revise_goal(self, session, goal, reason, source_message_id, *, actor="human"):
+    def _revise_goal(self, session, goal, reason, source_message_id, *, actor="human", source_actor=None):
         revision = session["goal_revision"] + 1
         if source_message_id:
             message = self.store.require("research_messages", source_message_id)
-            if message["session_id"] != session["id"] or message["actor"] != actor:
-                raise ValueError("A goal revision must cite its author in this Session")
+            if message["session_id"] != session["id"] or message["actor"] != (source_actor or actor):
+                raise ValueError("A goal revision must cite its source in this Session")
         self.db.execute("""INSERT INTO research_goals(session_id,revision,goal,reason,source_message_id,created_at)
             VALUES(:session,:revision,:goal,:reason,:source,:created)""",
             {"session": session["id"], "revision": revision, "goal": goal, "reason": reason,
              "source": source_message_id, "created": now()})
         self.db.execute("UPDATE research_sessions SET goal_revision=:revision WHERE id=:session", {"revision": revision, "session": session["id"]})
-        self.store.event(session["id"], "goal_revised", {"revision": revision, "reason": reason, "actor": actor})
+        data = {"revision": revision, "reason": reason, "actor": actor}
+        if source_actor and source_actor != actor:
+            data["source_actor"] = source_actor
+        self.store.event(session["id"], "goal_revised", data)
         from aros_research.guidance_trace import enqueue_goal
         enqueue_goal(self, session["id"], revision)
 
@@ -487,7 +490,7 @@ class ResearchService:
                 session = self.store.require("research_sessions", session_id)
                 if expected_revision != session["goal_revision"]:
                     raise ValueError("Goal changed; read its current revision")
-                self._revise_goal(session, goal, reason, source_message_id)
+                self._revise_goal(session, goal, reason, source_message_id, actor=author, source_actor="human")
                 mid = self.store.message(session_id, author, [{"type": "text", "text": goal}],
                                          kind="goal_revision", source_message_id=source_message_id)
                 self._deliver_message(mid)
@@ -588,6 +591,8 @@ class ResearchService:
             "SELECT id,loop_id,ordinal,role,phase,status,run_id,meta_trace,artifacts,created_at,committed_at FROM research_steps WHERE session_id=:session ORDER BY ordinal", {"session": session_id})]
         session["conversation"] = [decoded(row, "content") for row in self.store.all(
             "SELECT * FROM research_messages WHERE session_id=:session ORDER BY seq", {"session": session_id})]
+        from aros_research.context.conversation import goal_editor
+        session["goal_source"] = goal_editor(session)
         from .decisions import annotate
         annotate(self, session_id, session["conversation"], for_model=True)
         session["pending_human_message_ids"] = [row["message_id"] for row in self.store.all(

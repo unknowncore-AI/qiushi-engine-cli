@@ -41,8 +41,10 @@ def _event_record(service, session_id, source):
                        {**values, "id": data["message_id"]})
         return json.loads(row["content"])
     if kind == "goal_revised":
-        return required("SELECT goal,reason FROM research_goals WHERE session_id=:session AND revision=:revision",
+        from aros_research.goal_access import goal_record
+        goal = required("SELECT goal,reason FROM research_goals WHERE session_id=:session AND revision=:revision",
                         {**values, "revision": data["revision"]})
+        return goal_record(goal, data)
     if kind == "step_committed":
         row = required("SELECT meta_trace FROM research_steps WHERE session_id=:session AND id=:id",
                        {**values, "id": data["step_id"]})
