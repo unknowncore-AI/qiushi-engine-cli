@@ -50,6 +50,8 @@ To fetch a specific step from the shell, run
 aros-fetch "$HOST_URL" "$SESSION_ID" --step 2 ./step-files --tree
 ```
 
+If you omit `step`, `download_step` selects the latest completed step. When it has no files, the SDK raises `ValueError` before creating the destination. A service that knows of an earlier publication can suggest a step number. Pass that number explicitly to download its files.
+
 Only the files declared by that step are included. A link from a report to another file does not add the linked file to the download. For a complete project, use a project archive when one was provided.
 
 If a report links to a figure that the author left off the list, try the same snapshot ID shown by `/outputs`. Resolve the link relative to the report inside that snapshot. For example, `figures/profile.png` in `deliverables/report.md` points to `deliverables/figures/profile.png`. These commands use the local service that owns the study.
