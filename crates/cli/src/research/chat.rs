@@ -524,7 +524,7 @@ fn conversation(
             }
         }
         if closing.is_some() {
-            if actions.activity().is_none() {
+            if actions.can_leave(full) {
                 break;
             }
             thread::sleep(Duration::from_millis(30));
@@ -567,7 +567,7 @@ fn conversation(
         };
         if line == "/exit" || line == "/quit" {
             closing = Some(Navigation::Exit);
-            if actions.activity().is_some() {
+            if !actions.can_leave(full) {
                 console.write("Finishing submitted commands before disconnecting…")?;
             }
             continue;

@@ -114,6 +114,11 @@ impl Actions {
         Ok(())
     }
 
+    pub fn can_leave(&self, full_screen: bool) -> bool {
+        // Inline clients still need the requested output, even after stdin closes.
+        self.pending_commands.is_empty() && (full_screen || self.loading == 0)
+    }
+
     pub fn activity(&self) -> Option<&'static str> {
         self.pending_commands
             .front()
@@ -259,6 +264,7 @@ fn blocked_history_allows_correction_then_pause() -> super::Result<()> {
             None,
         )?))?;
     }
+    assert!(!actions.can_leave(true));
     let next = |actions: &mut Actions| -> super::Result<Completion> {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
@@ -274,10 +280,13 @@ fn blocked_history_allows_correction_then_pause() -> super::Result<()> {
     }
     assert!(outbox.pending()?.is_empty());
     assert_eq!(actions.activity(), Some("loading"));
+    assert!(actions.can_leave(true));
+    assert!(!actions.can_leave(false));
     release.notify_one();
     assert!(
         matches!(next(&mut actions)?, Completion::Text(text) if text == "No earlier messages.")
     );
     assert_eq!(actions.activity(), None);
+    assert!(actions.can_leave(false));
     Ok(())
 }
