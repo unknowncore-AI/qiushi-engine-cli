@@ -130,39 +130,96 @@ impl Workspace {
 /// whose entire set of names is inside the allowed roots remain valid.
 pub(crate) fn validate_write_tree(roots: &[PathBuf]) -> Result<()> {
     #[cfg(any(unix, windows))]
-    {
-        use std::collections::{BTreeSet, HashMap};
+    return scan_write_roots(roots, inspect_entry);
+    #[cfg(not(any(unix, windows)))]
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn inspect_entry(path: &Path, pending: &mut Vec<PathBuf>) -> Result<Option<(u64, u64, u64)>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        pending.push(path.to_owned());
+    } else if metadata.is_file() {
+        return file_identity(path, &metadata).map(Some);
+    }
+    Ok(None)
+}
+
+#[cfg(any(unix, windows))]
+fn scan_write_roots(
+    roots: &[PathBuf],
+    mut inspect: impl FnMut(&Path, &mut Vec<PathBuf>) -> Result<Option<(u64, u64, u64)>>,
+) -> Result<()> {
+    use std::collections::{BTreeSet, HashMap};
+    let mut retry = true;
+    'scan: loop {
         let mut pending = roots.to_vec();
         let mut seen = BTreeSet::new();
-        let mut inodes = HashMap::<(u64, u64), (u64, u64, PathBuf)>::new();
-        while let Some(path) = pending.pop() {
-            if !seen.insert(path.clone()) {
+        let mut links = HashMap::new();
+        while let Some(directory) = pending.pop() {
+            if !seen.insert(directory.clone()) {
                 continue;
             }
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() {
-                continue;
+            if !fs::symlink_metadata(&directory)?.is_dir() {
+                return Err(invalid("write_scope directory changed during inspection"));
             }
-            if metadata.is_dir() {
-                for entry in fs::read_dir(path)? {
-                    pending.push(entry?.path());
+            // Only queue subdirectories. A temporary file may be gone by the
+            // time the last entry of a large directory has been read.
+            for child in fs::read_dir(&directory)? {
+                let path = child?.path();
+                match inspect(&path, &mut pending) {
+                    Ok(Some((device, inode, count))) if count > 1 => {
+                        let (total, names) = links.entry((device, inode))
+                            .or_insert_with(|| (count, BTreeSet::new()));
+                        *total = (*total).max(count);
+                        names.insert(path);
+                    }
+                    Ok(_) => {}
+                    // Recount a renamed entry at its new location, even if
+                    // the destination directory was already visited.
+                    Err(ExecutionError::Io(e)) if retry && e.kind() == std::io::ErrorKind::NotFound => {
+                        retry = false;
+                        continue 'scan;
+                    }
+                    Err(error) => return Err(error),
                 }
-            } else if metadata.is_file() {
-                let (device, inode, links) = file_identity(&path, &metadata)?;
-                if links <= 1 {
-                    continue;
-                }
-                let value = inodes.entry((device, inode)).or_insert((links, 0, path));
-                value.1 += 1;
             }
         }
-        if inodes.values().any(|(links, names, _)| links > names) {
+        if links.values().any(|(count, names)| *count > names.len() as u64) {
             return Err(invalid("write_scope contains a file hard-linked outside its roots; copy the file into the writable tree before process execution"));
         }
+        return Ok(());
     }
-    #[cfg(not(any(unix, windows)))]
-    let _ = roots;
-    Ok(())
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn a_renamed_entry_is_checked_at_its_new_location_before_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("branch");
+    let source = temp.path().join("input");
+    fs::create_dir(&dir).unwrap();
+    fs::write(&source, b"data").unwrap();
+    let staging = dir.join("pending");
+    for shared in [false, true] {
+        if shared {
+            fs::hard_link(&source, &staging).unwrap();
+        } else {
+            fs::write(&staging, b"one").unwrap();
+        }
+        let result = scan_write_roots(std::slice::from_ref(&dir), |path, pending| {
+            if path == staging {
+                fs::rename(path, dir.join(if shared { "linked" } else { "published" }))?;
+            }
+            inspect_entry(path, pending)
+        });
+        if shared {
+            assert!(result.unwrap_err().to_string().contains("hard-linked outside"));
+        } else {
+            result.unwrap();
+        }
+    }
 }
 
 #[cfg(unix)]
