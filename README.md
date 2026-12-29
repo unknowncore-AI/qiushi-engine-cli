@@ -71,6 +71,8 @@ In the interactive terminal, Spirit opens **Step 0** with your objective and mat
 
 Type `/` for commands, use ↑ and ↓ to choose, **Tab** to complete and **Esc** to return to the draft. From the shell, `qiushi -h` gives a short guide and `qiushi --help` lists every command.
 
+Use `/trace` to find a tool call, then `/tool N` to see its arguments, result blocks and errors. The number belongs to that study. Inspecting a call does not run it again.
+
 ### Use existing research material
 
 Keep shared datasets and code in place. Reference each location the service can read, or copy local files into the session.
@@ -225,6 +227,8 @@ The CLI prints a continuation command if the connection drops. When there are no
 
 `--print` and `--wait --json` follow scheduled report writing through completion. The JSON summary separates required `pending_decisions` from optional `open_inquiries`. Use `qiushi status "$ID" --json` to see why a study paused and `qiushi session budget "$ID" --max-steps N` to change its step limit.
 
+When a message stops the current research loop, `session wait --json` reports `"outcome": "stopped"`, the stopping message ID and a null `answer`. It keeps any delivered files. The command exits with a nonzero status and `--print` leaves standard output empty. A subsequent loop can finish normally.
+
 If the final step delivers files without an answer, `session wait --json` keeps `answer` null. When available, `last_communication` gives the latest public update from that same run, including its text and conversation sequence number. It may describe work in progress. Only a published answer goes to `--print`. A handoff that explicitly attaches files to a prior message returns that message as the answer with its own files.
 
 `--max-total-tokens` counts usage across runs in the same budget group. If earlier runs used 80,000 tokens, `qiushi session budget "$ID" --max-total-tokens 100000` leaves 20,000. Requests wait when their estimated input alone exceeds the remaining balance. Reply length and provider accounting can still take usage over the limit. The token budget cannot enforce a hard spending cap.
@@ -310,6 +314,21 @@ Run `qiushi update` to check for published Linux packages, including updates wit
 If an earlier installer reports that an older version is current after a reinstall, repeat the [install command](#install) once with the latest package. Starting with preview.12, updates compare published versions first. Reinstalling an older archive no longer hides a newer release. Existing installations keep the `origo` command. Both commands use the same workspace.
 
 For a custom installation, use the same prefix as before, for example `PREFIX=/path/to/prefix qiushi update`.
+
+### How a study runs
+
+The CLI sends the objective and material references to the research service. The service persists the study before scheduling a discussion or starting a research loop. You can close the terminal and resume the same study later.
+
+| Source | Responsibility |
+| --- | --- |
+| [crates/cli](crates/cli) | Terminal, scripts and the local service lifecycle |
+| [research/src/aros_research](research/src/aros_research) | Spirit, the research loop, delegation, progress, memory and knowledge |
+| [crates/host](crates/host) and [crates/harness](crates/harness) | HTTP requests, model turns, tool calls and recovery |
+| [crates/execution](crates/execution) and [crates/storage](crates/storage) | Files and processes on the selected backend, SQLite and PostgreSQL access |
+| [universe](universe) and [extensions](extensions) | Retained research materials and installed research tools |
+| [contracts/schema.json](contracts/schema.json) | Shared data definitions. [The generator](tools/generate_contracts.py) writes the Rust and Python types. |
+
+For example, a model can read the current workbook by path or use a saved reference to check the version it saw in an earlier step. To inspect a worksheet from the terminal, run `qiushi files document PATH --sheet 'Trial 2' --json` with a path relative to the service workspace. Continue with `qiushi files document --cursor CURSOR --json` to read the next page of that same version.
 
 ### Build from source
 
