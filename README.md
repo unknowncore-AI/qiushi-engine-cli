@@ -147,7 +147,8 @@ The conversation shows live tool activity alongside replies. A running call (›
 | Original and current objectives | `/goal` |
 | Activity, steps and limits | `/study`, `/status`, `/steps 5`, `/budget` |
 | Questions awaiting your input | `/decisions`, `/answer ID text` |
-| Working files and deliverables | `/files`, `/results` |
+| Study files and deliverables | `/files`, `/results` |
+| Outstanding calculations and execution IDs | `/jobs` |
 | Earlier messages | `/history` |
 
 Questions keep their numbers within a session. When a single question is open, type `/answer` and press **Tab** to fill in its number. A required decision pauses the study until you reply. Optional questions leave it running.
@@ -172,6 +173,10 @@ Use a file path instead of `-` to read the array from disk. Plain-text answers s
 **Ctrl+P** and **Ctrl+N** recall earlier inputs. Start a message with `//` to send a literal leading slash. For terminal scrollback, use `qiushi chat --session ID --inline`.
 
 </details>
+
+Use `qiushi exec show ID` to inspect a command listed by `/jobs`. To stop only that calculation, request `qiushi exec cancel ID` and check its final status. In the terminal UI, `/cancel` applies to the whole study.
+
+To remove a token limit, use `qiushi session budget ID --max-total-tokens none`. The same command accepts `--max-steps none` for the study and `--loop-max-steps none` for an unfinished loop. Omitted limits stay unchanged.
 
 ## Run from a script
 
@@ -240,11 +245,26 @@ Terminal on the client                         Research service
                                                     └─ Backend    runs programs where the data is accessible
 ```
 
-Changing directories affects relative filenames you supply to the CLI. It does not select a different study or load a local AGENTS.md. Use `qiushi resume --session ID` to choose a study. Pass methods explicitly with `--instructions-file`.
+Changing directories affects relative filenames you supply to the CLI. It does not select a different study or load a local AGENTS.md. Use `qiushi resume --session ID` to choose a study. Pass methods explicitly with `--instructions-file`. Session methods live in `trace/AGENTS.md` and apply to newly assembled contexts. Send a message to correct work already underway.
 
 ### Choose storage
 
-The installed executable and Python environment stay in the installation prefix. Data defaults to `$XDG_STATE_HOME/origo-cli` when `XDG_STATE_HOME` is absolute, otherwise `~/.local/state/origo-cli`. Workspace defaults to `workspace/` inside Data.
+The installed executable and Python environment stay in the installation prefix. Data defaults to `$XDG_STATE_HOME/origo-cli` when `XDG_STATE_HOME` is absolute, otherwise `~/.local/state/origo-cli`. New installations store research files in `Research/` inside Data. Upgrades keep existing storage, including `workspace/` and explicit paths. Run `qiushi service status` to find the active location.
+
+```text
+Research/
+├── Knowledge/
+├── Sessions/<id>/
+│   ├── workspace/{briefing,resources,notes,scripts,data,figures,plans,drafts}/
+│   ├── deliverables/
+│   ├── trace/
+│   ├── memory/
+│   └── scaling/
+├── System/
+└── Universe/
+```
+
+F3 or `/files` opens the study root. `/files scripts` lists the scripts in the working directory. F4 opens deliverables. Explicit working directories keep their own layout. New activity outside a numbered step, such as progress updates, goes under `trace/Activity/`. Existing exports stay at their original paths, including `trace/Session/`.
 
 For a **new** service on a mounted data disk, substitute a writable directory on that disk. Use the same absolute `ORIGO_DATA_DIR` in every terminal that should attach to it.
 
