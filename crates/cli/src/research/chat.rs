@@ -492,8 +492,7 @@ fn conversation(
                 Observation::StreamEnd(id) => console.finish_stream(&id)?,
             }
         }
-        for completed in actions.receiver.try_iter().collect::<Vec<_>>() {
-            actions.outstanding -= 1;
+        while let Some(completed) = actions.next_result()? {
             match completed {
                 Completion::Text(text) => console.inspect(&text)?,
                 Completion::Sent(request, value) => {
@@ -522,7 +521,7 @@ fn conversation(
             }
         }
         if closing.is_some() {
-            if actions.outstanding == 0 {
+            if actions.activity().is_none() {
                 break;
             }
             thread::sleep(Duration::from_millis(30));
@@ -534,8 +533,8 @@ fn conversation(
             .unwrap_or_else(|| "You".into());
         let prompt = if console.form.is_some() {
             " Answer › ".to_owned()
-        } else if actions.outstanding > 0 {
-            format!(" {label} (sending) › ")
+        } else if let Some(activity) = actions.activity() {
+            format!(" {label} ({activity}) › ")
         } else if full && continuation.is_some() {
             format!(" {label} (send & resume) › ")
         } else {
@@ -557,7 +556,7 @@ fn conversation(
         };
         if line == "/exit" || line == "/quit" {
             closing = Some(Navigation::Exit);
-            if actions.outstanding > 0 {
+            if actions.activity().is_some() {
                 console.write("Finishing submitted commands before disconnecting…")?;
             }
             continue;

@@ -1,6 +1,7 @@
 use super::super::{field, reply};
 use super::{Outbox, Pending, ResearchApi, Value};
 use std::{
+    collections::VecDeque,
     sync::{mpsc, Arc},
     thread,
 };
@@ -20,8 +21,8 @@ pub(super) enum Completion {
 
 pub(super) struct Actions {
     sender: mpsc::Sender<Action>,
-    pub receiver: mpsc::Receiver<Completion>,
-    pub outstanding: usize,
+    receiver: mpsc::Receiver<Completion>,
+    pending: VecDeque<&'static str>,
     outbox: Outbox,
 }
 
@@ -66,20 +67,42 @@ impl Actions {
         Self {
             sender,
             receiver,
-            outstanding: 0,
+            pending: VecDeque::new(),
             outbox,
         }
     }
 
     pub fn submit(&mut self, action: Action) -> super::Result<()> {
-        if let Action::Send(request) = &action {
-            self.outbox.retain(request)?;
-        }
+        let activity = match &action {
+            Action::Send(request) => {
+                self.outbox.retain(request)?;
+                "sending"
+            }
+            Action::Retry(_) => "retrying",
+            Action::Inspect(..) => "loading",
+        };
         self.sender
             .send(action)
             .map_err(|_| "Conversation command delivery stopped")?;
-        self.outstanding += 1;
+        self.pending.push_back(activity);
         Ok(())
+    }
+
+    pub fn activity(&self) -> Option<&'static str> {
+        self.pending.front().copied()
+    }
+
+    pub fn next_result(&mut self) -> super::Result<Option<Completion>> {
+        match self.receiver.try_recv() {
+            Ok(result) => {
+                self.pending.pop_front();
+                Ok(Some(result))
+            }
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("Conversation command delivery stopped".into())
+            }
+        }
     }
 }
 
