@@ -385,6 +385,7 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         "phase": if active { &main["phase"] } else { &step["phase"] },
         "actor": main["actor"], "waiting_reason": main["waiting_reason"],
         "last_event_seq": session["last_event_seq"], "last_message_seq": super::last_message_seq(session),
+        "working_directory": session["working_directory"],
         "results_directory": display::results_directory(session),
         "pending_decisions": decisions, "open_inquiries": inquiries, "answer": null
     });
@@ -599,7 +600,13 @@ pub(super) fn finish(
                          or read the conversation with {command} session history {id}."
                     )
                 } else {
-                    format!("No closing text was recorded. Inspect {command} session history {id}.")
+                    let mut hint = format!(
+                        "No closing text was recorded. Inspect {command} session history {id}."
+                    );
+                    if let Some(path) = data["working_directory"].as_str() {
+                        hint.push_str(&format!("\nWorking files: {}", display::plain(path)));
+                    }
+                    hint
                 }
             })?;
             writeln!(io::stdout().lock(), "{}", display::plain(text))?;
@@ -748,6 +755,26 @@ pub(super) fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_does_not_publish_a_file_mentioned_in_a_progress_message() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://127.0.0.1/".parse().unwrap(),
+        );
+        let session = json!({
+            "id":"s", "status":"completed", "current_loop":"l",
+            "working_directory":"Projects/Trial 50%", "session_directory":"Sessions/s",
+            "steps":[{"id":"step","loop_id":"l","status":"committed","ordinal":1}],
+            "conversation":[{"kind":"communication","step_id":"step","actor":"SessionSpirit",
+                "content":[{"type":"text","text":"I wrote report.txt"}]}]
+        });
+        let data = summary(&api, &session).unwrap();
+        assert_eq!(data["working_directory"], "Projects/Trial 50%");
+        assert_eq!(data["results_directory"], "Sessions/s/deliverables");
+        assert!(data["answer"].is_null());
+        assert!(data["outputs"].is_null() && data["latest_publication"].is_null());
+    }
 
     #[test]
     fn discussion_files_do_not_supersede_the_loop_or_imply_completion() {

@@ -328,7 +328,7 @@ fn step_files(record: &Value) -> Result<String> {
     let incomplete = !declared.is_null() && declared.as_array().map(Vec::len) != Some(files.len());
     if files.is_empty() && !incomplete {
         return Ok(format!(
-            "Step {number} lists no files. Use /history for message attachments."
+            "Step {number} lists no files. Use /history for attachments or /files to browse the session."
         ));
     }
     let mut lines = vec![format!("Step {number} · Published files")];
@@ -578,7 +578,7 @@ impl SessionFiles {
 
     pub fn empty_folder(&self, relative: &str) -> &'static str {
         if self.results_at == Some(relative) {
-            "Empty folder\n/outputs for step files\n/history for attachments"
+            "Empty folder\n/outputs for step files\n/history for attachments\n/files to browse the session"
         } else {
             "Empty folder"
         }
@@ -771,7 +771,8 @@ mod tests {
         assert!(partial.contains("incomplete") && partial.contains("work/figure.svg"));
         assert!(!partial.contains("current.csv"));
         record["outputs"] = Value::Null;
-        assert!(step_files(&record).unwrap().contains("/history"));
+        let empty = step_files(&record).unwrap();
+        assert!(empty.contains("/history") && empty.contains("/files"));
     }
 
     #[test]

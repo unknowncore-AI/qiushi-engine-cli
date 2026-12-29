@@ -238,6 +238,8 @@ The CLI prints a continuation command if the connection drops. When there are no
 
 When a message stops the current research loop, `session wait --json` reports `"outcome": "stopped"`, the stopping message ID and a null `answer`. It keeps any delivered files. The command exits with a nonzero status and `--print` leaves standard output empty. A subsequent loop can finish normally.
 
+`session wait --json` reports the working directory in `working_directory` and the session’s delivery folder in `results_directory`. Either can be empty. Use `/files` to browse the session, `/outputs` to see files listed by a step, and `/history` for message attachments. A filename in a progress message alone does not publish a file.
+
 If the final step delivers files without an answer, `session wait --json` keeps `answer` null. When available, `last_communication` gives the latest public update from that same run, including its text and conversation sequence number. It may describe work in progress. Only a published answer goes to `--print`. A handoff that explicitly attaches files to a prior message returns that message as the answer with its own files.
 
 If the latest public message shares files outside a research step, `session wait --json` includes its `latest_publication.message_id` and `latest_publication.outputs`. Use that message ID to retrieve the files. This leaves the last completed answer and its own outputs together. A discussion can share files before research starts.
