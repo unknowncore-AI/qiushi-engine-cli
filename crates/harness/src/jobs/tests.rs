@@ -444,12 +444,24 @@ fn manual_job_pause_survives_session_resume_and_an_old_job_resume() {
         .submit_run(spec(&executor, "foreign", "agent_loop-two", "other-project"))
         .unwrap();
     let _jobs = CancelOnPanic(&executor, &["owned", "foreign"]);
+    // The supervisor can still drain stdout written before the stop. Observe
+    // the command's own writes so a late pipe read cannot look like a new tick.
+    let ticks = executor.workspace().root().join("owned.ticks");
+    std::fs::File::create(&ticks).unwrap();
+    let progress = || std::fs::metadata(&ticks).unwrap().len();
+    let wait_for_tick = |after| {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while progress() <= after {
+            assert!(Instant::now() < limit, "owned job made no progress");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
     watch(
         &harness,
         &executor,
         "owner",
         "owned",
-        "while :; do echo tick; sleep 0.02; done",
+        "while :; do echo tick >> owned.ticks; echo tick; sleep 0.02; done",
     );
     watch(
         &harness,
@@ -460,6 +472,7 @@ fn manual_job_pause_survives_session_resume_and_an_old_job_resume() {
     );
     wait_status(&executor, "owned", ExecutionStatus::Running);
     wait_status(&executor, "foreign", ExecutionStatus::Running);
+    wait_for_tick(0);
     let domain = |id: &str, action| RunDomainControlRequest {
         command_id: id.into(),
         scope: scope.clone(),
@@ -483,18 +496,9 @@ fn manual_job_pause_survives_session_resume_and_an_old_job_resume() {
         executor.receipt("foreign").unwrap().unwrap().status,
         ExecutionStatus::Running
     );
-    let before = executor
-        .read_output("owned", OutputStream::Stdout, 0, 65536)
-        .unwrap()
-        .total_bytes;
+    let before = progress();
     std::thread::sleep(Duration::from_millis(120));
-    assert_eq!(
-        executor
-            .read_output("owned", OutputStream::Stdout, 0, 65536)
-            .unwrap()
-            .total_bytes,
-        before
-    );
+    assert_eq!(progress(), before);
     let pid = executor.receipt("owned").unwrap().unwrap().pid;
     harness.control_domain(domain("session-pause", RunDomainAction::Pause)).unwrap();
     harness.control_domain(domain("session-resume", RunDomainAction::Resume)).unwrap();
@@ -505,6 +509,7 @@ fn manual_job_pause_survives_session_resume_and_an_old_job_resume() {
         .control_jobs(manual("resume-one", JobControlAction::Resume))
         .unwrap();
     wait_status(&executor, "owned", ExecutionStatus::Running);
+    wait_for_tick(before);
     harness
         .control_jobs(manual("pause-two", JobControlAction::Pause))
         .unwrap();
