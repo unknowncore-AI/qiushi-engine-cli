@@ -166,3 +166,22 @@ class StepResponseTests(unittest.TestCase):
         handoff = conversation(service, sid, response_step_id=step, limit=1)
         self.assertEqual([item["id"] for item in handoff["items"]], [published])
         self.assertEqual(handoff["items"][0]["outputs"]["artifacts"], [{"path": "final.csv"}])
+
+    def test_handoff_receipt_distinguishes_message_from_published_files(self):
+        review = self._closing_run()
+
+        def send():
+            value = self.service.handle_active(
+                self.sid, {"mode": "communication", "message": "[Fit](workspace:///fit.csv)"},
+                actor=review["actor"], run_id=review["id"], tool_call_id="notice",
+            )
+            return json.loads(value["result"]["content"][0]["text"])
+
+        receipt = send()
+        self.assertEqual(send(), receipt)
+        self.assertNotIn("final_response", receipt)
+        self.assertIn("artifacts", receipt["instruction"])
+        publication = self._finish(review, published_message_id=receipt["published_message_id"])
+        row, = conversation(self.service, self.sid, response_step_id=self.step)["items"]
+        self.assertEqual(publication["published_message_id"], row["id"])
+        self.assertIsNone(row["outputs"])

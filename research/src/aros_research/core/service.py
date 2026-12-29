@@ -1022,7 +1022,10 @@ class ResearchService:
                 from aros_research.spirit.boundary import _review
                 if (_review(self, run_id) or {}).get("routing"):
                     return {"status": "completed", "result": tool_result(tool_call_id, {
-                        "status": "recorded", "published_message_id": ref})}
+                        "status": "recorded", "published_message_id": ref,
+                        "instruction": "Only the message was published. To use it as the closing reply, "
+                            "include published_message_id alongside handoff. List files in artifacts "
+                            "to publish their saved versions. Links alone open working copies."})}
             return {"status": "completed", "result": tool_result(tool_call_id, {
                 "status": "recorded", "published_message_id": ref,
                 "final_response": {
