@@ -164,8 +164,11 @@ class HttpHarnessClient:
         with self.open_file(path) as response:
             return response.read().decode("utf-8")
 
-    def open_file(self, path):
-        return self._open("/v1/files/content?" + urlencode({"path": path}))
+    def open_file(self, path, *, snapshot_id=None):
+        query = {"path": path}
+        if snapshot_id is not None:
+            query["snapshot_id"] = snapshot_id
+        return self._open("/v1/files/content?" + urlencode(query))
 
     def file_stat(self, path):
         return self._json("/v1/files/stat?" + urlencode({"path": path}))

@@ -220,6 +220,8 @@ qiushi files download --snapshot-id "$SNAPSHOT_ID" "$SNAPSHOT_PATH" result.csv
 
 `files list`, `files read` and `files url` also accept `--snapshot-id`. Paths inside a snapshot start at its captured directory. Without a snapshot pair, use `path` without the flag to read the current workspace file, which may have changed.
 
+The [Python SDK](sdk/README.md) reads publications by message ID and downloads their declared files, including replies from the initial discussion before any research step. Use `qiushi session history "$ID" --json` to find the original message.
+
 <details>
 <summary>Session state, budgets and shared projects</summary>
 

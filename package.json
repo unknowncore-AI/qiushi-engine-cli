@@ -12,6 +12,7 @@
   "files": [
     "bin",
     "examples",
+    "sdk",
     "wheels",
     "tokenizer-cache",
     "notices",

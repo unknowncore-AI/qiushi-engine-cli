@@ -1,0 +1,49 @@
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from aros_research.client import HttpHarnessClient
+from aros_research.results import ResearchResults
+
+
+class PublishedResultsTests(unittest.TestCase):
+    def setUp(self):
+        self.host = HttpHarnessClient(bearer_token="")
+        self.results = ResearchResults(self.host)
+
+    def test_publication_identity_and_page_continuation(self):
+        first = {"session_id": "s", "id": "message+1", "seq": 2}
+        last = {"session_id": "s", "id": "message+2", "seq": 7}
+        with patch.object(self.host, "_json", side_effect=[
+            {"items": [first], "has_more": True, "next_after": 2},
+            {"items": [last], "has_more": False},
+            {"items": [first]}, {"items": []}
+        ]) as request:
+            self.assertEqual(list(self.results.messages("s", page_size=1)), [first, last])
+            self.assertEqual(self.results.message("s", "message+1"), first)
+            with self.assertRaises(LookupError):
+                self.results.message("s", "missing")
+        targets = [urlsplit(call.args[0]) for call in request.call_args_list]
+        self.assertEqual({target.path for target in targets}, {"/v1/research/sessions/s/messages"})
+        self.assertEqual([parse_qs(t.query) for t in targets], [
+            {"after": ["0"], "limit": ["1"]}, {"after": ["2"], "limit": ["1"]},
+            {"message_ids": ["message+1"]}, {"message_ids": ["missing"]}])
+
+    def test_unavailable_snapshot_does_not_read_the_current_file(self):
+        current = {"mode": "current", "path": "Runs/current/试验 %20.csv"}
+        saved = dict(current, mode="snapshot", snapshot_id="version A+B", snapshot_path="试验 %20.csv")
+        with patch.object(self.host, "_open", side_effect=OSError("unavailable")) as stream:
+            with self.assertRaises(ValueError):
+                self.results.open_file(dict(saved, snapshot_path=None))
+            with self.assertRaises(OSError):
+                self.results.open_file(saved)
+            stream.assert_called_once()
+            with self.assertRaises(OSError):
+                self.results.open_file(current)
+        self.assertEqual([parse_qs(urlsplit(c.args[0]).query) for c in stream.call_args_list], [
+            {"snapshot_id": ["version A+B"], "path": ["试验 %20.csv"]},
+            {"path": ["Runs/current/试验 %20.csv"]}])
+
+
+if __name__ == "__main__":
+    unittest.main()
