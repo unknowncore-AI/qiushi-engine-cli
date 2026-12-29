@@ -25,7 +25,7 @@ const MAX_PAGE: usize = 65_536;
 const MAX_WAIT_MS: u64 = 30_000;
 const WAIT_SLICE: Duration = Duration::from_millis(100);
 
-pub(crate) fn command_schema() -> Value {
+fn command_schema() -> Value {
     json!({
         "type": "array", "items": {"type": "string"}, "minItems": 1,
         "description": r#"Pass the program first, then one string per argument, e.g. ["python3","-c","print(2+2)"]. No implicit shell. For pipes, redirects or heredocs, invoke an installed shell explicitly, e.g. ["sh","-c","printf x | wc -c"] on POSIX or ["powershell.exe","-NoProfile","-Command","1..3 | Measure-Object"] on Windows."#
@@ -55,7 +55,43 @@ pub(crate) fn action_schema(actions: &[&str], required: &[&str], optional: &[&st
     json!({"properties":properties,"required":required,"additionalProperties":false})
 }
 
+fn launch_properties() -> Value {
+    let protocol = crate::tools::protocol_schema();
+    let mut fields = json!({
+        "command":command_schema(),
+        "cwd":{"type":"string","default":".","description":"Relative to the research directory or the selected server's workspace."},
+        "backend_id":{"type":"string","description":"Omit for the assigned backend. Use a server ID from job backends for remote execution."},
+        "environment_ref":crate::tools::execution_environment_schema(),
+        "environment_scope":{"type":"string","description":"Writable toolchain directory relative to the research working directory. Defaults to cwd."},
+        "limits":protocol["$defs"]["ExecutionLimits"],
+        "resources":protocol["$defs"]["ExecutionResources"],
+        "env":{"type":"object","additionalProperties":{"type":"string"}},
+        "timeout_ms":{"type":"integer","minimum":1,"description":"Optional running time, excluding queueing and confirmed pauses."},
+        "max_output_bytes":protocol["$defs"]["ExecutionRequest"]["properties"]["max_output_bytes"]
+    });
+    fields["resources"]["description"] = json!("Reserve CPU, memory and GPUs. CPU and memory reservations also cap container jobs. GPUs default to zero.");
+    fields["limits"]["description"] = json!("OS restrictions. Lower container limits still apply.");
+    fields["environment_ref"]["description"] = json!("Select {id,version} from job environments and use its backend_id.");
+    fields
+}
+
+pub(crate) fn shell_spec() -> ToolSpec {
+    ToolSpec {
+        name: "shell".into(),
+        description: "Run a program. Save files for other tools in the workspace. Temporary directories may be private to this command. A queued command returns its execution_id and delivers the result through the job inbox. Continue independent work or use job to control that execution without resubmitting it.".into(),
+        input_schema: json!({
+            "type":"object", "properties":launch_properties(),
+            "required":["command"], "additionalProperties":false
+        }),
+    }
+}
+
 pub(crate) fn spec() -> ToolSpec {
+    let mut launch = launch_properties();
+    launch["timeout_ms"]["description"] = json!("Running time excluding queueing and confirmed pauses. Extend sets a new total without restarting.");
+    launch["backend_id"]["description"] = json!("Execution target or environment filter. Defaults to the assigned backend.");
+    let launch = launch.as_object_mut().expect("launch properties");
+    let options: Vec<_> = launch.keys().map(String::as_str).filter(|&key| key != "command").collect();
     let mut spec = ToolSpec {
         name: "job".into(),
         description: "Start or observe background commands. software finds installed tools by name or domain; query an exact ID or program for its command. environments lists dependency sets and commands. backends/resources describe execution locations and capacity. Use help for job control and result delivery.".into(),
@@ -63,17 +99,7 @@ pub(crate) fn spec() -> ToolSpec {
             "type":"object", "properties":{
                 "action":{"type":"string"},
                 "query":{"type":"string","description":"For software: an installed program, capability or domain. Omit for domains."},
-                "command":command_schema(),
-                "cwd":{"type":"string","default":".","description":"Local research directory, or the selected server's remote workspace."},
-                "backend_id":{"type":"string","description":"Omit to use the assigned execution backend. Use the backend returned with a software/environment selection; environments also accepts it as a filter."},
                 "include_unavailable":{"type":"boolean","default":false,"description":"For environments: include disabled or unavailable registered versions. By default, list currently executable environments."},
-                "environment_ref":crate::tools::execution_environment_schema(),
-                "environment_scope":{"type":"string","description":"Toolchain writable scope relative to the current research directory; defaults to cwd. Use ../ to reach shared files."},
-                "limits":crate::tools::execution_limits_schema(),
-                "resources":serde_json::from_str::<Value>(aros_protocol::SCHEMA_JSON).expect("bundled protocol schema")["$defs"]["ExecutionResources"].clone(),
-                "env":{"type":"object","additionalProperties":{"type":"string"}},
-                "timeout_ms":{"type":"integer","minimum":1,"description":"Optional total execution deadline; extend sets a new total without restarting."},
-                "max_output_bytes":{"type":"integer","minimum":0,"description":"Optional retained bytes per stream. Omit to keep complete output on disk."},
                 "execution_id":{"type":"string","description":"Existing job for status/output/wait/collect/extend/cancel."},
                 "stream":{"type":"string","enum":["stdout","stderr"],"default":"stdout"},
                 "offset":{"type":"integer","minimum":0,"default":0},
@@ -84,7 +110,7 @@ pub(crate) fn spec() -> ToolSpec {
                 action_schema(&["help","backends","resources"], &[], &[]),
                 action_schema(&["software"], &[], &["query"]),
                 action_schema(&["environments"], &[], &["refresh","include_unavailable","environment_ref","backend_id"]),
-                action_schema(&["start"], &["command"], &["cwd","env","timeout_ms","max_output_bytes","backend_id","environment_ref","environment_scope","limits","resources"]),
+                action_schema(&["start"], &["command"], &options),
                 action_schema(&["status","collect","cancel"], &["execution_id"], &[]),
                 action_schema(&["output"], &["execution_id"], &["stream","offset","max_bytes"]),
                 action_schema(&["wait"], &["execution_id"], &["wait_ms"]),
@@ -92,9 +118,9 @@ pub(crate) fn spec() -> ToolSpec {
             ]
         }),
     };
-    spec.input_schema["properties"]["resources"]["description"] = json!("CPU/memory/GPU reservation. Explicit CPU/memory amounts also cap this job on container backends. job resources shows capacity and defaults; GPUs default to zero.");
-    spec.input_schema["properties"]["refresh"] = serde_json::from_str::<Value>(aros_protocol::SCHEMA_JSON)
-        .expect("bundled protocol schema")["$defs"]["ExecutionEnvironmentQuery"]["properties"]["refresh"].clone();
+    spec.input_schema["properties"].as_object_mut().expect("job properties").append(launch);
+    spec.input_schema["properties"]["refresh"] =
+        crate::tools::protocol_schema()["$defs"]["ExecutionEnvironmentQuery"]["properties"]["refresh"].clone();
     let refresh = &mut spec.input_schema["properties"]["refresh"];
     refresh["description"] = format!("Only for action=environments: {}",
         refresh["description"].as_str().unwrap_or("Refresh the registered environment list.")).into();

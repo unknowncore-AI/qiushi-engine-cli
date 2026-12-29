@@ -4,7 +4,7 @@ use crate::{file_tools::asset_view, tools::tool_value, HarnessError, Result};
 use aros_execution::LocalExecutor;
 use aros_protocol::{
     DirectoryCreateRequest, DirectoryEntry, EntryKind, FileDeleteRequest, FileMoveRequest,
-    FileOperationReceipt, ToolCall, ToolResult, ToolSpec, SCHEMA_JSON,
+    FileOperationReceipt, ToolCall, ToolResult, ToolSpec,
 };
 use serde_json::{json, Value};
 
@@ -15,8 +15,7 @@ pub(crate) fn spec() -> ToolSpec {
 }
 
 pub(crate) fn spec_for_actions(actions: &[&str]) -> ToolSpec {
-    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    let schema = SCHEMA.get_or_init(|| serde_json::from_str(SCHEMA_JSON).expect("bundled protocol schema"));
+    let schema = crate::tools::protocol_schema();
     let selected: Vec<_> = ACTIONS.iter().copied().filter(|action| actions.contains(action)).collect();
     let mut fields = std::collections::BTreeSet::from(["action"]);
     let mut properties = json!({"action":{"type":"string","enum":selected}});

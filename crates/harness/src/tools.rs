@@ -21,7 +21,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
 }
 
 fn catalog(unified: bool) -> Vec<ToolSpec> {
-    let mut tools=vec![
+    vec![
         crate::mcp_tools::spec(),
         crate::job_tools::spec(),
         crate::remote_tool::spec(),
@@ -30,27 +30,13 @@ fn catalog(unified: bool) -> Vec<ToolSpec> {
         else { crate::file_ops::spec() },
         crate::git_tools::spec(),
         ToolSpec {name:"ask".into(),description:"Ask a substantive question and wait for the human reply. Use ordinary messages for nonblocking discoveries and explanations.".into(),input_schema:json!({"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}}},"required":["question"],"additionalProperties":false})},
-        ToolSpec {name:"shell".into(),description:"Run a program. Local cwd is relative to the research directory. Remote cwd is relative to the selected server's workspace. Saved connections provide network access and login.".into(),input_schema:json!({"type":"object","properties":{"command":crate::job_tools::command_schema(),"cwd":{"type":"string","default":"."},"env":{"type":"object","additionalProperties":{"type":"string"}},"timeout_ms":{"type":"integer","minimum":1},"max_output_bytes":{"type":"integer","minimum":1}},"required":["command"],"additionalProperties":false})},
+        crate::job_tools::shell_spec(),
         if unified { crate::file_tools::glob_spec() } else { ToolSpec {name:"read_image".into(),description:"View an image with its original reference; requires a vision-capable model. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string"},"max_dimension":{"type":"integer","minimum":1,"default":1600},"max_bytes":{"type":"integer","minimum":1,"default":2097152}},"required":["path"],"additionalProperties":false})} },
         if unified { crate::file_tools::reading::spec() } else { crate::file_tools::read_spec() },
         ToolSpec {name:"write_file".into(),description:"Write UTF-8 text atomically. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"expected_sha256":{"type":"string"}},"required":["path","content"],"additionalProperties":false})},
         ToolSpec {name:"edit_file".into(),description:"Replace one unique exact text occurrence. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"expected_sha256":{"type":"string"}},"required":["path","old","new"],"additionalProperties":false})},
         ToolSpec {name:"list_files".into(),description:"List directory entries; continue the same path using next_cursor as cursor. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string","default":"."},"max_entries":{"type":"integer","minimum":1},"cursor":{"type":"string"}},"additionalProperties":false})},
-    ];
-    if let Some(shell)=tools.iter_mut().find(|tool|tool.name=="shell") {
-        shell.input_schema["properties"]["backend_id"]=json!({"type":"string","description":"Omit for local research. Use a registered server ID from the connections guide or job backends for remote execution."});
-        shell.input_schema["properties"]["environment_ref"]=execution_environment_schema();
-        shell.input_schema["properties"]["environment_scope"]=json!({"type":"string","description":"Toolchain writable scope, relative to the research working directory; defaults to cwd. Use the research root for shared state or the project directory for project-specific state."});
-        shell.input_schema["properties"]["limits"]=execution_limits_schema();
-        shell.input_schema["properties"]["resources"]=serde_json::from_str::<Value>(SCHEMA_JSON).expect("bundled protocol schema")["$defs"]["ExecutionResources"].clone();
-        shell.input_schema["properties"]["resources"]["description"]=json!("CPU/memory/GPU reservation. Explicit CPU/memory amounts also cap this job on container backends. job resources shows capacity and defaults; GPUs default to zero.");
-        shell.input_schema["properties"]["limits"]["description"]=json!("OS restrictions; lower CPU/memory limits still apply on containers.");
-        shell.input_schema["properties"]["environment_ref"]["description"]=json!("Select {id,version} from job environments; use backend_id if the same version exists on multiple backends.");
-        shell.input_schema["properties"]["timeout_ms"]["description"]=json!("Optional running-time limit, excluding admission wait and confirmed pauses; omitted means no fixed deadline.");
-        shell.description.push_str(" A command waiting for resource capacity returns its queued execution_id; its final output arrives through the job inbox. Continue other work or control that same execution with job; do not resubmit it.");
-        shell.input_schema["properties"]["max_output_bytes"]["description"]=json!("Optional retained bytes per stream; omit to keep complete output on disk.");
-    }
-    tools
+    ]
 }
 
 /// New model catalogs use short names and omit caller-computed write hashes.
@@ -147,8 +133,13 @@ pub(crate) fn execution_environment_schema()->Value {
     json!({"type":"object","properties":{"id":{"type":"string"},"version":{"type":"string"}},"required":["id","version"],"additionalProperties":false})
 }
 
+pub(crate) fn protocol_schema() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| serde_json::from_str(SCHEMA_JSON).expect("bundled protocol schema"))
+}
+
 pub(crate) fn execution_limits_schema()->Value {
-    serde_json::from_str::<Value>(SCHEMA_JSON).expect("bundled protocol schema")["$defs"]["ExecutionLimits"].clone()
+    protocol_schema()["$defs"]["ExecutionLimits"].clone()
 }
 
 pub(crate) enum ToolProgress {

@@ -1109,8 +1109,8 @@
         },
         "max_output_bytes": {
           "type": "integer",
-          "minimum": 1,
-          "description": "Optional retained bytes per output stream. Omit to retain complete output on disk for a new execution, or keep an existing execution's accepted retention. Response pages remain bounded."
+          "minimum": 0,
+          "description": "Bytes to retain per stream. Zero discards output. Omit to keep complete output or preserve the retention of an existing execution."
         },
         "backend_id": {
           "type": "string",

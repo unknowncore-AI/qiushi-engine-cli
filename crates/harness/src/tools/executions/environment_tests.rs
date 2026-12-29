@@ -66,11 +66,9 @@ async fn selection_survives_restart(tool: &str) {
     let harness = Harness::open(root.join("harness.sqlite"), executor.clone()).unwrap();
     let tools = super::super::default_tools();
     for name in ["shell", "job"] {
-        let schema = &tools
-            .iter()
-            .find(|tool| tool.name == name)
-            .unwrap()
-            .input_schema["properties"]["environment_ref"];
+        let properties = &tools.iter().find(|tool| tool.name == name).unwrap().input_schema["properties"];
+        assert_eq!(properties["max_output_bytes"]["minimum"], 0);
+        let schema = &properties["environment_ref"];
         assert_eq!(schema["required"], json!(["id", "version"]));
         assert!(schema["properties"].get("manifest_sha256").is_none());
     }
