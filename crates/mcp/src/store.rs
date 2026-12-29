@@ -216,6 +216,14 @@ impl Store {
             params![id, binding], |row| row.get(0),
         )?)
     }
+    // Check under the same store lock as the write. Disabling admission
+    // preserves the binding, but a replacement must not inherit late work.
+    fn replaced(db: &Connection, server: &str, binding: &str) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE id=?1 AND authority<>?2)",
+            params![server, binding], |row| row.get(0),
+        )?)
+    }
     pub(crate) fn connection_work(&self, server: &str, connection: &str) -> Result<bool> {
         Ok(self.db()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM mcp_invocations
@@ -288,6 +296,9 @@ impl Store {
     pub fn reserve(&self, invocation: &Invocation) -> Result<bool> {
         let db = self.db()?;
         crate::purge::check_request(&db, &invocation.request)?;
+        if Self::replaced(&db, &invocation.receipt.server_id, &invocation.authority)? {
+            return Err(McpError::Conflict("MCP server changed before dispatch".into()));
+        }
         Ok(db.execute(
             "INSERT OR IGNORE INTO mcp_invocations(id,server_id,body) VALUES (?1,?2,?3)",
             params![
@@ -363,10 +374,15 @@ impl Store {
     pub fn save_session(
         &self,
         id: &str,
+        binding: &str,
         authority: &str,
         session: &Session,
     ) -> Result<()> {
-        self.db()?.execute("INSERT INTO mcp_sessions VALUES (?1,?2,?3) ON CONFLICT(server_id) DO UPDATE SET authority=excluded.authority,body=excluded.body",params![id,authority,serde_json::to_string(session)?])?;
+        let db = self.db()?;
+        if Self::replaced(&db, id, binding)? {
+            return Ok(());
+        }
+        db.execute("INSERT INTO mcp_sessions VALUES (?1,?2,?3) ON CONFLICT(server_id) DO UPDATE SET authority=excluded.authority,body=excluded.body",params![id,authority,serde_json::to_string(session)?])?;
         Ok(())
     }
     pub fn discovery(&self, id: &str) -> Result<Option<crate::McpDiscovery>> {
@@ -380,8 +396,12 @@ impl Store {
             .optional()?;
         row.map(|v| Ok(serde_json::from_str(&v)?)).transpose()
     }
-    pub fn save_discovery(&self, value: &crate::McpDiscovery) -> Result<()> {
-        self.db()?.execute("INSERT INTO mcp_discovery VALUES (?1,?2) ON CONFLICT(server_id) DO UPDATE SET body=excluded.body",params![value.server_id,serde_json::to_string(value)?])?;
+    pub fn save_discovery(&self, value: &crate::McpDiscovery, binding: &str) -> Result<()> {
+        let db = self.db()?;
+        if Self::replaced(&db, &value.server_id, binding)? {
+            return Ok(());
+        }
+        db.execute("INSERT INTO mcp_discovery VALUES (?1,?2) ON CONFLICT(server_id) DO UPDATE SET body=excluded.body",params![value.server_id,serde_json::to_string(value)?])?;
         Ok(())
     }
 }

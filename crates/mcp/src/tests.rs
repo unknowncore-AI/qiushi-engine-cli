@@ -216,12 +216,24 @@ async fn concurrent_leases_keep_the_old_peer_until_the_last_release() {
     registry.save_server(config.clone()).unwrap();
     let a = registry.connection(&config).await.unwrap();
     let b = registry.connection(&config).await.unwrap();
+    let original = config.clone();
     a.retain_session();
     config.env.insert("FIXTURE_VARIANT".into(), "second".into());
     registry.save_server(config.clone()).unwrap();
     drop(a);
     assert!(matches!(registry.connection(&config).await, Err(McpError::Conflict(_))));
     assert!(b.alive());
+    let catalog = registry.discover_on(&original, &b).await.unwrap();
+    assert!(!catalog.tools.is_empty());
+    let late = McpRequest {
+        invocation_id: "late-task".into(), method: "tools/call".into(),
+        params: json!({"name":"task"}).as_object().unwrap().clone().into_iter().collect(),
+        ..Default::default()
+    };
+    let result = registry.request_on("fixture", late, &original, &b, None).await;
+    assert!(matches!(result, Err(McpError::Conflict(_))), "{result:?}");
+    assert!(registry.receipts(Some("fixture"), 10).unwrap().is_empty());
+    assert!(registry.cached_discovery("fixture").unwrap().is_none());
     registry.release_idle_connection("fixture", b).await.unwrap();
     assert!(registry.connections().unwrap().is_empty());
 }
@@ -249,6 +261,13 @@ async fn disabling_keeps_an_accepted_connection_until_its_request_finishes() {
     let receipt = registry.request_on("fixture", request, &config, &connection, None).await.unwrap();
     assert_eq!(receipt.status, "completed");
     assert_eq!(receipt.result.as_ref().unwrap()["contents"][0]["text"], "Research resource");
+    let first_tool = McpRequest {
+        invocation_id: "uncached-tool".into(), method: "tools/call".into(),
+        params: json!({"name":"echo"}).as_object().unwrap().clone().into_iter().collect(),
+        ..Default::default()
+    };
+    let reply = registry.request_on("fixture", first_tool, &config, &connection, None).await.unwrap();
+    assert_eq!(reply.status, "completed");
     registry.release_idle_connection("fixture", connection).await.unwrap();
     assert!(registry.connections.lock().unwrap().is_empty());
     assert!(!registry.servers().unwrap()[0].enabled);

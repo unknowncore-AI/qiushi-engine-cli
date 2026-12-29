@@ -289,6 +289,7 @@ impl McpRegistry {
         if let Some(session) = connection.session() {
             self.store.save_session(
                 &config.server_id,
+                &binding,
                 &authority,
                 &store::Session {
                     version: connection.version.clone(),
@@ -416,7 +417,7 @@ impl McpRegistry {
                 input_schema: tool["inputSchema"].clone(),
             });
         }
-        self.store.save_discovery(&discovery)?;
+        self.store.save_discovery(&discovery, &config::fingerprint(config)?)?;
         Ok(discovery)
     }
     /// Read the one retained discovery catalog without contacting the server.
@@ -519,7 +520,7 @@ impl McpRegistry {
                 .ok_or_else(|| McpError::Configuration("tools/call requires name".into()))?;
             let discovery = match self.store.discovery(server)? {
                 Some(d) => d,
-                None => match self.discover(server).await {
+                None => match self.discover_on(config, connection).await {
                     Ok(discovery) => discovery,
                     Err(error @ (McpError::AuthorizationRequired { .. } | McpError::OAuth(_))) => {
                         return self.await_authorization(
