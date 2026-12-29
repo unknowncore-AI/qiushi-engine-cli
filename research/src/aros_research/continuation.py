@@ -287,6 +287,12 @@ class ContinuationService:
             return []
         return identifiers
 
+    @staticmethod
+    def _pending_job(db, run_id):
+        return db.execute("""SELECT job_id,request FROM continuation_jobs
+            WHERE run_id=:run_id AND status IN ('running','ready','publishing','applying')""",
+            {"run_id": run_id}).fetchone()
+
     def submit(self, job_id: str, *, run_id: str, model: dict, budget: dict,
                memory_target_tokens: int, source_message_ids=None,
                derived_message_ids=(), continuation_reserve: int = 0, start: bool = True,
@@ -340,8 +346,7 @@ class ContinuationService:
                 if old["request"] != encode(request):
                     raise Conflict("job_id already identifies a different continuation")
             else:
-                if db.execute("""SELECT 1 FROM continuation_jobs WHERE run_id=:run_id
-                    AND status IN ('running','ready','publishing','applying')""", {"run_id": run_id}).fetchone():
+                if self._pending_job(db, run_id):
                     raise Conflict("this Run already has an unfinished continuation")
                 db.execute("""INSERT INTO continuation_jobs(job_id,run_id,request,status,record)
                     VALUES(:job_id,:run_id,:request,:status,:record)""",
@@ -616,6 +621,7 @@ class ContinuationService:
             if error is None and run["status"] == "waiting":
                 error = run["error"]
         return {"job_id": job_id, "run_id": row["run_id"], "status": row["status"],
+            "retained_context": record.get("retained_context", False),
             "ready_for_apply": row["status"] in {"ready", "publishing", "applying"},
             "scope": deepcopy(source["spec"]["scope"]), "budget_group_id": source["spec"].get("budget_group_id"),
             "source_cursor": {"context_version": source.get("context_version", 0),
