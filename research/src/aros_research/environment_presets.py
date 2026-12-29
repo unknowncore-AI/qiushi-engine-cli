@@ -1,7 +1,6 @@
 """On-demand scientific software using the existing environment preparer."""
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import platform
@@ -14,7 +13,7 @@ from zipfile import BadZipFile, ZipFile
 from .environment_download import download as _download
 from .environments import (
     PreparationError, _REQUEST_FIELDS, _installation_lock, _preparation_signature,
-    _prepare_python, _run, _strings, _text, _write_json,
+    _prepare_python, _prepared_version, _run, _strings, _text, _write_json,
 )
 from .toolchain_environments import prepare_toolchain
 
@@ -213,14 +212,15 @@ def prepare_preset(request: Mapping[str, Any]) -> dict:
         python_request["requirements"] = [*SCIENCE_REQUIREMENTS, *_strings(request, "requirements")]
         return _prepare_python(python_request, preparation_request=request)
     signature = _preparation_signature(request)
-    saved_request = destination / "preparation-request.json"
+    existing = _prepared_version(destination, signature)
+    if existing is not None:
+        return existing
     with _installation_lock(destination.parent / (destination.name + ".lock")):
-        if saved_request.is_file():
-            if json.loads(saved_request.read_text(encoding="utf-8")) != signature:
-                raise ValueError("This destination was prepared with a different request; select a new version and destination")
-            return json.loads((destination / "environment-config.json").read_text(encoding="utf-8"))
+        existing = _prepared_version(destination, signature)
+        if existing is not None:
+            return existing
         if destination.exists():
             raise FileExistsError(f"The environment destination already exists without a completed preset: {destination}")
         definition = _prepare_tex(request)
-        _write_json(saved_request, signature)
+        _write_json(destination / "preparation-request.json", signature)
         return definition

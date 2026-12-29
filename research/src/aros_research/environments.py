@@ -88,6 +88,29 @@ def _preparation_signature(request: Mapping[str, Any]) -> dict:
     return signature
 
 
+def _prepared_version(destination: Path, signature: dict) -> dict | None:
+    """Python and TeX publish in opposite order. Both files must be present."""
+    request = destination / "preparation-request.json"
+    config = destination / "environment-config.json"
+    if not request.is_file():
+        return None
+    with request.open(encoding="utf-8") as saved:
+        if json.load(saved) != signature:
+            raise ValueError("This destination was prepared with a different request; select a new version and destination")
+        if not config.is_file():
+            return None
+        with config.open(encoding="utf-8") as published:
+            definition = json.load(published)
+            for path, handle in ((request, saved), (config, published)):
+                if not os.path.samefile(path, handle.fileno()):
+                    raise PreparationError("Published environment changed while being read")
+        if not isinstance(definition, dict) or any(
+            definition.get(field) != signature[field] for field in ("id", "version")
+        ):
+            raise PreparationError("Mismatched environment configuration")
+        return definition
+
+
 def _run(
     command: list[str], stage: str, *, capture: bool = False,
     env: dict[str, str] | None = None, cwd: Path | None = None,
@@ -277,8 +300,7 @@ def _prepare_python(
     find_links = _strings(request, "find_links")
     cache_dir = None
     if request.get("cache_dir") is not None:
-        cache_dir = Path(_text(request["cache_dir"], "cache_dir")).resolve()
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_dir = Path(_text(request["cache_dir"], "cache_dir"))
     no_index = request.get("no_index", False)
     if not isinstance(no_index, bool):
         raise ValueError("no_index must be a boolean")
@@ -291,19 +313,19 @@ def _prepare_python(
             _text(shared["id"], "shared_base.id"),
             Path(_text(shared["lock_path"], "shared_base.lock_path")),
         )
-    requirement_sources = [
-        {"path": str(path), "sha256": _sha256(path)} for path in requirements_files
-    ]
     signature = _preparation_signature(preparation_request or request)
-    saved_request = destination / "preparation-request.json"
+    existing = _prepared_version(destination, signature)
+    if existing is not None:
+        return existing
+    requirement_sources = signature.get("requirements_files", [])
     with _installation_lock(destination.parent / (destination.name + ".lock")):
-        resume = saved_request.is_file()
-        if resume:
-            if json.loads(saved_request.read_text(encoding="utf-8")) != signature:
-                raise ValueError("This destination was prepared with a different request; select a new version and destination")
-            completed = destination / "environment-config.json"
-            if completed.is_file():
-                return json.loads(completed.read_text(encoding="utf-8"))
+        existing = _prepared_version(destination, signature)
+        if existing is not None:
+            return existing
+        resume = (destination / "preparation-request.json").is_file()
+        if cache_dir is not None:
+            cache_dir = cache_dir.resolve()
+            cache_dir.mkdir(parents=True, exist_ok=True)
         receipt = _create_environment(
             base_python, destination, shared_base=shared_base,
             preparation_request=signature, resume=resume,
