@@ -23,7 +23,7 @@ use std::{
 use uuid::Uuid;
 
 const HELP: &str = "Sessions   /new  /switch  /exit   (other studies keep running)
-Study      /study  /goal  /status  /budget  /steps [count]  /decisions
+Study      /study  /goal  /revise  /status  /budget  /steps [count]  /decisions
 Files      /files [directory]  /results [directory]  /outputs [step]
 Chat       /history [before]  /answer <number> <text>  /choose <number>  /to <recipient>
 Research   /start [steps]  /pause  /resume  /cancel  /retry-step
@@ -31,7 +31,7 @@ Commands   /jobs lists executions   /pause and /cancel affect the whole study
 Delivery   /retry (reply)  /pending  /retry-send [id]  /discard-send <id>
 Recipients Agent1, Agent2, Agent3, Agent4, Spirit or all
 
-Panel      Tab focus   F2 study   F3 files   F4 results   Esc return\nPlots      ↑↓ point   PgUp / PgDn jump   p data or plot\nReading    PgUp / PgDn scroll   End follow   Ctrl+B sidebar\nActivity   F5 or /activity folds successes   /trace [before]   /tool <number>\nType / for commands. Use ↑↓ to select, Tab to complete or Esc to close.\nEnter sends. Alt+Enter adds a line.
+Panel      Tab focus   F2 study   F3 files   F4 results   Esc return\nPlots      ↑↓ point   PgUp / PgDn jump   p data or plot\nReading    PgUp / PgDn scroll   End follow   Ctrl+B sidebar\nActivity   F5 fold successes   F6 inspect calls   Enter details   Esc back\nTrace      /trace [before]   /tool <number>\nType / for commands. Use ↑↓ to select, Tab to complete or Esc to close.\nEnter sends. Alt+Enter adds a line.
 Sending a message in a paused workspace also requests continuation.
 Use // to send a leading slash. /exit or Ctrl+C detaches.";
 
@@ -172,6 +172,7 @@ impl Pending {
                 Some(steps) => format!("/start {steps}"),
                 None => "/start".into(),
             },
+            Some("goals") => format!("/revise · {}", field(&self.body, "goal")),
             Some("messages") => {
                 let text = field(&self.body, "text");
                 let action = if self.resume_revision.is_some() {
@@ -319,6 +320,7 @@ fn conversation(
     let mut snapshot = api.workspace(&args.session)?;
     let scope = snapshot["scope"].clone();
     let mut continuation = resume_revision(&snapshot);
+    let mut goal = (snapshot["goal_revision"].as_u64(), snapshot["goal"].clone());
     let outbox = Outbox::open(api, &snapshot, state)?;
     let status = api.conversation_status(&snapshot);
     let mut cursor = Cursor {
@@ -470,6 +472,7 @@ fn conversation(
                 Observation::Workspace(mut snapshot) => {
                     continuation = resume_revision(&snapshot);
                     console.update(&snapshot);
+                    goal = (snapshot["goal_revision"].as_u64(), snapshot["goal"].take());
                     execution = snapshot.get_mut("execution_control").map(Value::take);
                     decisions = Arc::new(snapshot["decisions"].take());
                 }
@@ -546,6 +549,14 @@ fn conversation(
                 closing = Some(Navigation::Exit);
                 continue;
             }
+            Input::Line(line) if console.editing_goal() => {
+                if let Some(request) = console.finish_goal(&args.session, &line) {
+                    actions.submit(Action::Send(request))?;
+                } else {
+                    console.write("Objective unchanged.")?;
+                }
+                continue;
+            }
             Input::Line(line) if line.trim().is_empty() => continue,
             Input::Line(line) => line,
         };
@@ -593,6 +604,14 @@ fn conversation(
             match form::Form::open(&decisions, reference) {
                 Ok(form) => console.open_form(form)?,
                 Err(error) => console.write(&error.to_string())?,
+            }
+            continue;
+        }
+        if line == "/revise" {
+            match (full, goal.0, goal.1.as_str()) {
+                (true, Some(revision), Some(text)) => console.edit_goal(revision, text),
+                (false, _, _) => console.write("Open the terminal workspace to edit the objective.")?,
+                _ => console.write("Current objective unavailable. Check /goal and reconnect.")?,
             }
             continue;
         }

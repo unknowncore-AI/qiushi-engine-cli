@@ -165,6 +165,9 @@ fn render_message(message: &Value, skip_goal: bool, decisions: &Value) -> String
     if let Some(number) = message["active_number"].as_u64() {
         actor.push_str(&format!(" · #{number}"));
     }
+    if message["kind"] == "goal_revision" {
+        actor.push_str(" · Objective updated");
+    }
     let question = published_question(decisions, message)
         .filter(|item| matches!(field(item, "status"), "resolved" | "withdrawn"));
     let mut content: Vec<_> = message["content"]
@@ -1047,6 +1050,30 @@ mod status_tests {
         session["steps"][1]["status"] = json!("committed");
         session["budget"]["known_tokens_used"] = json!(300);
         assert!(step_limit(&session).is_none());
+    }
+
+    #[test]
+    fn objective_changes_keep_the_author_in_live_chat_and_history() {
+        let mut update = json!({
+            "kind":"goal_revision", "actor":"human",
+            "content":[{"type":"text","text":"Measure both bands."}]
+        });
+        assert_eq!(
+            message(&update),
+            "You · Objective updated\nMeasure both bands."
+        );
+        update["human_user_id"] = json!("Lin");
+        assert_eq!(
+            history_message(&update, &Value::Null),
+            "Human · Lin · Objective updated\nMeasure both bands."
+        );
+        update["actor"] = json!("SessionSpirit");
+        assert_eq!(
+            message(&update),
+            "Spirit · Objective updated\nMeasure both bands."
+        );
+        update["kind"] = json!("response");
+        assert_eq!(message(&update), "Spirit\nMeasure both bands.");
     }
 
     #[test]

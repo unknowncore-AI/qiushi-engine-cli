@@ -1,4 +1,5 @@
 use super::super::{display, field, ResearchApi, Value};
+use super::trace::Trace;
 use super::{browser::Browser, clip, paint, study::Study, transcript::Transcript, Tone};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -24,6 +25,7 @@ pub(super) struct Workspace {
     title: String,
     pub transcript: Transcript,
     study: Study,
+    trace: Option<Trace>,
     offset: usize,
     page: usize,
     tab: Pane,
@@ -47,6 +49,7 @@ impl Workspace {
             title: display::subject(session),
             transcript: Transcript::open(session),
             study: Study::new(session),
+            trace: None,
             offset: 0,
             page: 1,
             tab: Pane::Study,
@@ -87,7 +90,17 @@ impl Workspace {
         }
     }
     pub(super) fn poll(&mut self) -> bool {
-        self.browser().is_some_and(Browser::poll)
+        self.trace.as_mut().is_some_and(Trace::poll) || self.browser().is_some_and(Browser::poll)
+    }
+
+    pub(super) fn message_focus(&mut self) {
+        self.focused = false;
+        self.trace = None;
+    }
+
+    fn inspect_calls(&mut self) {
+        self.trace = Some(Trace::open(&self.api, field(&self.roots, "id")));
+        self.focused = true;
     }
     fn select(&mut self, tab: Pane) {
         self.tab = tab;
@@ -122,6 +135,7 @@ impl Workspace {
     pub(super) fn command(&mut self, line: &str) -> bool {
         match line {
             "/study" => self.select(Pane::Study),
+            "/trace" => self.inspect_calls(),
             "/activity" => self.transcript.toggle_tools(),
             "/files" => self.select(Pane::Files),
             "/results" => self.select(Pane::Results),
@@ -134,7 +148,24 @@ impl Workspace {
     }
     pub(super) fn key(&mut self, key: KeyEvent, menu: bool) -> bool {
         use KeyCode::*;
+        if let Some(trace) = &mut self.trace {
+            if key.code == Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                return false;
+            }
+            if matches!(key.code, F(2..=6) | Tab) {
+                self.message_focus();
+                if matches!(key.code, F(6) | Tab) {
+                    return true;
+                }
+            } else {
+                if !trace.key(key.code, &self.api, field(&self.roots, "id")) {
+                    self.message_focus();
+                }
+                return true;
+            }
+        }
         match key.code {
+            F(6) => self.inspect_calls(),
             F(2) => self.select(Pane::Study),
             F(3) => self.select(Pane::Files),
             F(4) => self.select(Pane::Results),
@@ -312,6 +343,9 @@ impl Workspace {
     }
 
     pub(super) fn hint(&self, width: usize) -> &'static str {
+        if let Some(trace) = &self.trace {
+            return trace.hint(width);
+        }
         if self.focused {
             let plot = match self.tab {
                 Pane::Study => false,
@@ -328,11 +362,11 @@ impl Workspace {
         } else if self.transcript.scrolled() {
             "PgUp / PgDn scroll    End follow latest"
         } else if self.pinned && width >= 99 {
-            "Tab panel    F5 activity    PgUp history    /to recipient    /switch study    /exit detach"
+            "Tab panel    F5 activity    F6 inspect    PgUp history    /to recipient    /switch study"
         } else if width >= 63 {
-            "F2 study   F3 files   F4 results   F5 activity   PgUp history"
+            "F2 study   F3 files   F4 results   F5 activity   F6 inspect"
         } else if width >= 36 {
-            "Tab panel   F5 tools   / commands"
+            "Tab panel   F5 tools   F6 inspect"
         } else {
             "Tab panel  / commands"
         }
@@ -367,7 +401,12 @@ impl Workspace {
             frame.push(paint(Tone::Muted, rule));
         }
         let body = h.saturating_sub(frame.len());
-        if body > 0 {
+        if let Some(trace) = &mut self.trace {
+            for row in trace.rows(inner, body).into_iter().take(body) {
+                frame.push(format!("{margin}{row}"));
+            }
+            frame.resize(h, String::new());
+        } else if body > 0 {
             let split = self.pinned && width >= 100;
             let single = self.focused && !split;
             let sidebar = if split {

@@ -76,6 +76,82 @@ fn text(out: &mut String, s: &str) {
     }
 }
 
+// Only an explicit inspection shows the saved output. Keep launch arguments
+// out of the transcript and distinguish a read failure from a process error.
+pub(super) fn execution(out: &mut String, call: &Value, body: &Value, failed: bool) {
+    let mut note = |label: &str, value: &Value| {
+        if let Some(message) = value
+            .as_str()
+            .or_else(|| value["message"].as_str())
+            .or_else(|| value["code"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let _ = write!(out, "\n{label}: ");
+            text(out, message);
+        }
+    };
+    // A launch can fail before an execution ID is assigned.
+    note("Error", &body["error"]);
+    note("Hint", &body["hint"]);
+    note("stdout unavailable", &body["output_errors"]["stdout"]);
+    note("stderr unavailable", &body["output_errors"]["stderr"]);
+
+    // Keep a failure visible above a long log when the detail opens.
+    let streams = if failed {
+        ["stderr", "stdout"]
+    } else {
+        ["stdout", "stderr"]
+    };
+    match (field(call, "name"), field(&call["arguments"], "action")) {
+        ("shell", _) => {
+            for stream in streams {
+                if let Some(output) = body[stream].as_str().filter(|s| !s.is_empty()) {
+                    let _ = write!(out, "\n{stream}\n");
+                    text(out, output.trim_end_matches(['\r', '\n']));
+                }
+                if body[format!("{stream}_truncated")] == true {
+                    let _ = write!(out, "\n… (partial output · {stream})");
+                }
+            }
+        }
+        ("job", "output") => output_page(out, &body["output"]),
+        ("job", "collect") => {
+            for stream in streams {
+                output_page(out, &body[format!("{stream}_output")]);
+            }
+        }
+        _ => (),
+    }
+    if out.len() >= MAX_PREVIEW {
+        out.push_str("\n… (partial output)");
+    }
+}
+
+fn output_page(out: &mut String, page: &Value) {
+    let Some(content) = page["text"].as_str() else {
+        return;
+    };
+    let _ = write!(out, "\n{}", field(page, "stream"));
+    if let (Some(start), Some(end)) = (page["offset"].as_u64(), page["next_offset"].as_u64()) {
+        let _ = write!(out, " · bytes [{start}, {end})");
+        if page["more_available"] == true {
+            let _ = write!(out, " · more at offset {end}");
+        }
+    }
+    if page["capture_truncated"] == true {
+        out.push_str(" · capture truncated");
+    }
+    if page["lossy"] == true {
+        out.push_str(" · lossy decoding");
+    }
+    if content.is_empty() {
+        out.push_str(" · empty");
+    } else {
+        out.push('\n');
+        text(out, content.trim_end_matches(['\r', '\n']));
+    }
+}
+
 fn fields(out: &mut String, value: &Value, name: &str) {
     let Some(object) = value.as_object().filter(|o| !o.is_empty()) else {
         text(out, &value.to_string());

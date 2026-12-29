@@ -1,0 +1,267 @@
+//! Inspect one saved call without scrolling the conversation or losing the draft.
+use super::super::{
+    field,
+    views::{self, Calls},
+    ResearchApi,
+};
+use super::{clip, display, paint, Tone, View};
+use crossterm::event::KeyCode;
+use std::{sync::mpsc, thread};
+
+enum Read {
+    Page(Calls),
+    Detail(String),
+}
+
+#[derive(Default)]
+pub(super) struct Trace {
+    page: Calls,
+    // The first page has no cursor. Save only the cursors of older pages.
+    cursors: Vec<u64>,
+    selected: usize,
+    height: usize,
+    detail: Option<Detail>,
+    pending: Option<mpsc::Receiver<Result<Read, String>>>,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct Detail {
+    text: Vec<char>,
+    view: View,
+    width: usize,
+    top: usize,
+}
+
+impl Trace {
+    pub(super) fn open(api: &ResearchApi, id: &str) -> Self {
+        let mut trace = Self::default();
+        trace.load(api, id);
+        trace
+    }
+
+    fn load(&mut self, api: &ResearchApi, id: &str) {
+        let api = api.clone();
+        let session = id.to_owned();
+        let before = self.cursors.last().copied();
+        let item = self
+            .detail
+            .as_ref()
+            .map(|_| self.page.items[self.selected].clone());
+        let (send, receive) = mpsc::channel();
+        self.error = None;
+        self.pending = Some(receive);
+        thread::spawn(move || {
+            let result = match item {
+                Some(call) => views::call_detail(&api, &session, &call).map(Read::Detail),
+                None => views::calls(&api, &session, before, 32).map(Read::Page),
+            };
+            let _ = send.send(result.map_err(|e| e.to_string()));
+        });
+    }
+
+    pub(super) fn poll(&mut self) -> bool {
+        let Some(receive) = &self.pending else {
+            return false;
+        };
+        match receive.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(_) => self.error = Some("Read interrupted".into()),
+            Ok(Err(error)) => self.error = Some(error),
+            Ok(Ok(Read::Page(page))) => {
+                self.selected = self
+                    .page
+                    .items
+                    .get(self.selected)
+                    .and_then(|old| {
+                        page.items
+                            .iter()
+                            .position(|i| i["sequence"] == old["sequence"])
+                    })
+                    .unwrap_or(0);
+                self.page = page;
+            }
+            Ok(Ok(Read::Detail(text))) => {
+                self.detail = Some(Detail {
+                    text: display::plain(&text)
+                        .replace('\t', "    ")
+                        .chars()
+                        .collect(),
+                    ..Default::default()
+                });
+            }
+        }
+        self.pending = None;
+        true
+    }
+
+    pub(super) fn key(&mut self, key: KeyCode, api: &ResearchApi, id: &str) -> bool {
+        use KeyCode::*;
+        if matches!(key, Esc | Backspace) {
+            // Dropping the receiver also discards any late response.
+            self.pending = None;
+            self.error = None;
+            return self.detail.take().is_some();
+        }
+        if self.pending.is_some() || self.error.is_some() && key != Char('r') {
+            return true;
+        }
+        let stride = self.height.saturating_sub(1).max(1);
+        let (pos, last) = match &mut self.detail {
+            Some(d) => (&mut d.top, d.view.rows.len().saturating_sub(self.height)),
+            None => (&mut self.selected, self.page.items.len().saturating_sub(1)),
+        };
+        match key {
+            Up => *pos = pos.saturating_sub(1),
+            Down => *pos = (*pos + 1).min(last),
+            PageUp => *pos = pos.saturating_sub(stride),
+            PageDown => *pos = (*pos + stride).min(last),
+            Home => *pos = 0,
+            End => *pos = last,
+            Char('r') => self.load(api, id),
+            Enter if self.detail.is_none() && !self.page.items.is_empty() => {
+                self.detail = Some(Detail::default());
+                self.load(api, id);
+            }
+            Left | Right if self.detail.is_none() => {
+                if key == Left {
+                    if self.cursors.pop().is_none() {
+                        return true;
+                    }
+                } else if let Some(next) = self.page.next {
+                    self.cursors.push(next);
+                } else {
+                    return true;
+                }
+                self.page = Calls::default();
+                self.selected = 0;
+                self.load(api, id);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub(super) fn hint(&self, width: usize) -> &'static str {
+        match (self.detail.is_some(), width >= 66) {
+            (true, true) => "↑↓ scroll   PgUp PgDn jump   r refresh   Esc calls   F6 close",
+            (true, false) => "Esc calls   ↑↓ scroll   r refresh",
+            (false, true) => {
+                "↑↓ select   Enter inspect   ← newer   → older   r refresh   Esc close"
+            }
+            (false, false) => "Enter read   Esc back   ← → pages   r refresh",
+        }
+    }
+
+    pub(super) fn rows(&mut self, width: usize, height: usize) -> Vec<String> {
+        self.height = height.saturating_sub(1).max(1);
+        if self.pending.is_some() {
+            return vec![paint(Tone::Muted, clip("Loading saved calls…", width))];
+        }
+        if let Some(e) = &self.error {
+            return vec![paint(Tone::Star, clip(&format!("r retry · {e}"), width))];
+        }
+        if let Some(d) = &mut self.detail {
+            if d.width != width {
+                let anchor = d.view.rows.get(d.top).map_or(0, |r| r.start);
+                d.view.layout(&d.text, anchor, width, self.height);
+                d.top = d.view.row;
+                d.width = width;
+            }
+            d.top = d.top.min(d.view.rows.len().saturating_sub(self.height));
+            let mut rows = vec![paint(
+                Tone::Muted,
+                clip(
+                    &format!(
+                        "Call details   {}–{} / {}",
+                        d.top + 1,
+                        (d.top + self.height).min(d.view.rows.len()),
+                        d.view.rows.len()
+                    ),
+                    width,
+                ),
+            )];
+            rows.extend(
+                d.view
+                    .rows
+                    .iter()
+                    .skip(d.top)
+                    .take(self.height)
+                    .map(|r| clip(&d.text[r.clone()].iter().collect::<String>(), width)),
+            );
+            return rows;
+        }
+        let len = self.page.items.len();
+        let top = self
+            .selected
+            .saturating_sub(self.height / 2)
+            .min(len.saturating_sub(self.height));
+        let page = self.cursors.len() + 1;
+        let more = if self.page.next.is_some() {
+            "   → older"
+        } else {
+            ""
+        };
+        let mut rows = vec![paint(
+            Tone::Title,
+            clip(
+                &format!(
+                    "Saved calls   Page {page}   {} / {len}{more}",
+                    (self.selected + 1).min(len)
+                ),
+                width,
+            ),
+        )];
+        if len == 0 {
+            rows.push(paint(Tone::Muted, clip("No calls on this page.", width)));
+        }
+        for (i, item) in self
+            .page
+            .items
+            .iter()
+            .enumerate()
+            .skip(top)
+            .take(self.height)
+        {
+            let (prefix, tone) = if i == self.selected {
+                ("› ", Tone::Selected)
+            } else if item["is_error"] == true || field(item, "status") == "failed" {
+                ("! ", Tone::Star)
+            } else {
+                ("  ", Tone::Normal)
+            };
+            rows.push(paint(
+                tone,
+                clip(&format!("{prefix}{}", views::call_row(item)), width),
+            ));
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn refresh_keeps_the_selected_call_when_new_work_arrives() {
+        let (send, receive) = mpsc::channel();
+        let mut trace = Trace {
+            page: Calls {
+                items: vec![json!({"sequence": 17})],
+                next: None,
+            },
+            pending: Some(receive),
+            ..Trace::default()
+        };
+        let updated = Calls {
+            items: vec![json!({"sequence": 90}), json!({"sequence": 17})],
+            next: Some(17),
+        };
+        assert!(send.send(Ok(Read::Page(updated))).is_ok());
+        assert!(trace.poll());
+        assert_eq!(trace.page.items[trace.selected]["sequence"], 17);
+        assert!(!trace.poll());
+    }
+}

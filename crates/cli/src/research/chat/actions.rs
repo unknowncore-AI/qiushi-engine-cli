@@ -1,5 +1,5 @@
 use super::super::{field, reply};
-use super::{Outbox, Pending, ResearchApi, Value};
+use super::{views::View, Outbox, Pending, ResearchApi, Value};
 use std::{
     collections::VecDeque,
     sync::{mpsc, Arc},
@@ -8,7 +8,7 @@ use std::{
 
 pub(super) enum Action {
     Send(Pending),
-    Inspect(super::views::View, Arc<Value>),
+    Inspect(View, Arc<Value>),
     Retry(Option<Pending>),
 }
 
@@ -21,23 +21,43 @@ pub(super) enum Completion {
 
 pub(super) struct Actions {
     sender: mpsc::Sender<Action>,
-    receiver: mpsc::Receiver<Completion>,
-    pending: VecDeque<&'static str>,
+    commands: mpsc::Receiver<Completion>,
+    views: mpsc::Receiver<String>,
+    pending_commands: VecDeque<&'static str>,
+    loading: usize,
     outbox: Outbox,
 }
 
 impl Actions {
     pub fn start(api: ResearchApi, session: String, outbox: Outbox) -> Self {
         let (sender, actions) = mpsc::channel();
-        let (results, receiver) = mpsc::channel();
+        let (results, commands) = mpsc::channel();
+        let (inspect, requests) = mpsc::channel::<(View, Arc<Value>)>();
+        let (texts, views) = mpsc::channel();
+        let read_api = api.clone();
+        let read_session = session.clone();
+        thread::spawn(move || {
+            for (view, decisions) in requests {
+                let text = view
+                    .read(&read_api, &read_session, &decisions)
+                    .unwrap_or_else(|error| error.to_string());
+                if texts.send(text).is_err() {
+                    break;
+                }
+            }
+        });
         let delivered = outbox.clone();
         thread::spawn(move || {
             while let Ok(action) = actions.recv() {
                 let result = match action {
-                    Action::Inspect(view, decisions) => Completion::Text(
-                        view.read(&api, &session, &decisions)
-                            .unwrap_or_else(|error| error.to_string()),
-                    ),
+                    // A view must follow earlier writes (e.g. /answer then /history),
+                    // but a slow view must never hold up the next message or pause.
+                    Action::Inspect(view, decisions) => {
+                        if inspect.send((view, decisions)).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     Action::Send(request) => send(&api, &delivered, request),
                     Action::Retry(previous) => {
                         let request = if let Some(previous) = previous {
@@ -66,8 +86,10 @@ impl Actions {
         });
         Self {
             sender,
-            receiver,
-            pending: VecDeque::new(),
+            commands,
+            views,
+            pending_commands: VecDeque::new(),
+            loading: 0,
             outbox,
         }
     }
@@ -76,31 +98,48 @@ impl Actions {
         let activity = match &action {
             Action::Send(request) => {
                 self.outbox.retain(request)?;
-                "sending"
+                Some("sending")
             }
-            Action::Retry(_) => "retrying",
-            Action::Inspect(..) => "loading",
+            Action::Retry(_) => Some("retrying"),
+            Action::Inspect(..) => None,
         };
         self.sender
             .send(action)
             .map_err(|_| "Conversation command delivery stopped")?;
-        self.pending.push_back(activity);
+        if let Some(activity) = activity {
+            self.pending_commands.push_back(activity);
+        } else {
+            self.loading += 1;
+        }
         Ok(())
     }
 
     pub fn activity(&self) -> Option<&'static str> {
-        self.pending.front().copied()
+        self.pending_commands
+            .front()
+            .copied()
+            .or((self.loading > 0).then_some("loading"))
     }
 
     pub fn next_result(&mut self) -> super::Result<Option<Completion>> {
-        match self.receiver.try_recv() {
+        match self.commands.try_recv() {
             Ok(result) => {
-                self.pending.pop_front();
-                Ok(Some(result))
+                self.pending_commands.pop_front();
+                return Ok(Some(result));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err("Conversation command delivery stopped".into());
+            }
+        }
+        match self.views.try_recv() {
+            Ok(text) => {
+                self.loading -= 1;
+                Ok(Some(Completion::Text(text)))
             }
             Err(mpsc::TryRecvError::Empty) => Ok(None),
             Err(mpsc::TryRecvError::Disconnected) => {
-                Err("Conversation command delivery stopped".into())
+                Err("Conversation view loading stopped".into())
             }
         }
     }
@@ -128,6 +167,16 @@ fn send(api: &ResearchApi, outbox: &Outbox, request: Pending) -> Completion {
                 return Completion::Failed(request, error.to_string());
             };
             let mut text = match failure.status {
+                reqwest::StatusCode::BAD_REQUEST
+                    if request.path.last().is_some_and(|area| area == "goals")
+                        && failure.code.as_deref() == Some("invalid_request") =>
+                {
+                    // Resending the same expected revision can never resolve a conflict.
+                    format!(
+                        "{failure}\nRead /goal and use /revise to edit the current objective.\nUnapplied edit\n{}",
+                        field(&request.body, "goal")
+                    )
+                }
                 reqwest::StatusCode::BAD_REQUEST
                     if request.answer_id().is_some()
                         && failure.code.as_deref() == Some("invalid_request") =>
@@ -157,4 +206,78 @@ fn send(api: &ResearchApi, outbox: &Outbox, request: Pending) -> Completion {
             Completion::Rejected(text)
         },
     }
+}
+
+#[test]
+fn blocked_history_allows_correction_then_pause() -> super::Result<()> {
+    use axum::{routing::get, Json, Router};
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Notify;
+
+    let server = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let listener = server.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let base = format!("http://{}/", listener.local_addr()?).parse()?;
+    let (started, reading) = mpsc::channel();
+    let release = Arc::new(Notify::new());
+    let resume = release.clone();
+    let app = Router::new()
+        .route(
+            "/auth/session",
+            get(|| async { Json(json!({"user":{"id":"me"}})) }),
+        )
+        .route(
+            "/v1/research/sessions/s/messages",
+            get(move || async move {
+                started.send(()).unwrap();
+                resume.notified().await;
+                Json(json!({"items":[]}))
+            })
+            .post(|| async { Json(json!("corrected")) }),
+        )
+        .route(
+            "/v1/research/sessions/s/control",
+            axum::routing::post(|| async { Json(json!("paused")) }),
+        );
+    server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
+    let root = tempfile::tempdir()?;
+    let outbox = Outbox::open(&api, &json!({"id":"s"}), root.path())?;
+    let mut actions = Actions::start(api, "s".into(), outbox.clone());
+    actions.submit(Action::Inspect(View::History(None), Arc::new(Value::Null)))?;
+    reading.recv_timeout(Duration::from_secs(3))?;
+    for line in ["Only include B", "/pause"] {
+        actions.submit(Action::Send(super::command(
+            "s",
+            line,
+            None,
+            &Value::Null,
+            None,
+        )?))?;
+    }
+    let next = |actions: &mut Actions| -> super::Result<Completion> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(result) = actions.next_result()? {
+                return Ok(result);
+            }
+            assert!(Instant::now() < deadline, "command blocked by history");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    for expected in ["corrected", "paused"] {
+        assert!(matches!(next(&mut actions)?, Completion::Sent(_, value) if value == expected));
+    }
+    assert!(outbox.pending()?.is_empty());
+    assert_eq!(actions.activity(), Some("loading"));
+    release.notify_one();
+    assert!(
+        matches!(next(&mut actions)?, Completion::Text(text) if text == "No earlier messages.")
+    );
+    assert_eq!(actions.activity(), None);
+    Ok(())
 }

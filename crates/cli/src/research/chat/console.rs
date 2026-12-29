@@ -3,6 +3,7 @@ pub(super) mod demo;
 mod menu;
 mod plot;
 mod study;
+mod trace;
 mod transcript;
 mod workspace;
 use super::{ResearchApi, ToolState, Value};
@@ -239,6 +240,7 @@ pub(super) struct Console {
     anchor: usize,
     menu: menu::Menu,
     saved: Option<SavedDraft>,
+    editing: Option<(u64, String)>,
     pub(super) form: Option<super::form::Form>,
 }
 
@@ -475,17 +477,24 @@ impl Console {
     }
 
     fn menu_options(&self) -> Vec<menu::Entry> {
-        if self.form.is_some() || self.workspace.as_ref().is_some_and(|w| w.focused) {
+        if self.editing.is_some()
+            || self.form.is_some()
+            || self.workspace.as_ref().is_some_and(|w| w.focused)
+        {
             return Vec::new();
         }
         self.menu.options(self.home.is_some(), &self.text)
     }
 
     fn redraw(&mut self) -> Result<()> {
-        let placeholder = self.form.as_ref().map_or(
-            "Send a message or type / for commands",
-            super::form::Form::hint,
-        );
+        let placeholder = if self.editing.is_some() {
+            "Enter the research objective"
+        } else {
+            self.form.as_ref().map_or(
+                "Send a message or type / for commands",
+                super::form::Form::hint,
+            )
+        };
         if let Some(w) = &mut self.workspace {
             self.dirty |= w.poll();
         }
@@ -518,7 +527,9 @@ impl Console {
         let height = (available - menu.len())
             .saturating_sub(reserved)
             .clamp(1, if home { 12 } else { 8 });
-        let prompt = if self.prompt.chars().map(cells).sum::<usize>() + 2 < width {
+        let prompt = if self.editing.is_some() && width >= 16 {
+            " Objective › "
+        } else if self.prompt.chars().map(cells).sum::<usize>() + 2 < width {
             &self.prompt
         } else if width >= 4 {
             "› "
@@ -547,6 +558,8 @@ impl Console {
                     "↑↓  Enter  Tab  Esc"
                 };
                 format!("{}/{}  {keys}", self.menu.index + 1, options.len())
+            } else if self.editing.is_some() && !workspace.focused {
+                "Enter save goal   Esc discard   Alt+Enter new line".to_owned()
             } else if self.form.is_some() && !workspace.focused {
                 "/back  Esc discard".to_owned()
             } else if self.saved.is_some() && !workspace.focused {
@@ -762,7 +775,7 @@ impl Console {
     }
 
     fn history(&mut self, older: bool) {
-        if self.form.is_some() {
+        if self.editing.is_some() || self.form.is_some() {
             return;
         }
         let index = self.recall.as_ref().map_or(self.history.len(), |r| r.index);
@@ -862,6 +875,32 @@ impl Console {
         self.restore_draft();
     }
 
+    pub(super) fn edit_goal(&mut self, revision: u64, goal: &str) {
+        // Pin the revision the user actually saw, even if another client edits
+        // the objective while this composer is open.
+        self.save_draft(goal.chars().collect());
+        self.editing = Some((revision, goal.to_owned()));
+        self.dirty = true;
+    }
+
+    pub(super) fn finish_goal(&mut self, session: &str, line: &str) -> Option<super::Pending> {
+        let (revision, original) = self.editing.take()?;
+        self.restore_draft();
+        if line.trim().is_empty() || line == original {
+            return None;
+        }
+        Some(super::Pending::new(
+            &["sessions", session, "goals"],
+            serde_json::json!({
+                "goal": line, "expected_revision": revision, "reason": "User edited the research objective"
+            }),
+        ))
+    }
+
+    pub(super) fn editing_goal(&self) -> bool {
+        self.editing.is_some()
+    }
+
     fn open_commands(&mut self) {
         self.save_draft(vec!['/']);
     }
@@ -877,6 +916,7 @@ impl Console {
     }
 
     fn restore_draft(&mut self) {
+        self.editing = None;
         let draft = self.saved.take().unwrap_or_default();
         self.text = draft.text;
         self.cursor = draft.cursor;
@@ -886,7 +926,7 @@ impl Console {
     }
 
     fn take_line(&mut self) -> Option<String> {
-        if self.form.is_some() {
+        if self.editing.is_some() || self.form.is_some() {
             self.cursor = 0;
             return Some(std::mem::take(&mut self.text).into_iter().collect());
         }
@@ -944,7 +984,7 @@ impl Console {
             }
             Event::Paste(text) => {
                 if let Some(w) = &mut self.workspace {
-                    w.focused = false;
+                    w.message_focus();
                 }
                 self.view.column = None;
                 self.menu = menu::Menu::default();
@@ -1141,6 +1181,30 @@ impl Drop for Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn objective_edits_preserve_a_draft_and_never_become_chat_or_resume() {
+        let mut console = Console::default();
+        console.text = "补充材料".chars().collect();
+        console.cursor = 2;
+        console.edit_goal(4, "原目标");
+        console.history(true);
+        assert_eq!(console.take_line().unwrap(), "原目标");
+        assert!(console.finish_goal("s", "原目标").is_none());
+        console.edit_goal(4, "原目标");
+        console.restore_draft();
+        assert!(!console.editing_goal());
+        console.edit_goal(4, "原目标");
+        let mut command = console.finish_goal("s", "/data/新样品\n保留对照组").unwrap();
+        command.bind_continuation(Some(5), Some(7));
+        assert_eq!(command.path, ["sessions", "s", "goals"]);
+        assert_eq!(command.body["goal"], "/data/新样品\n保留对照组");
+        assert_eq!(command.body["expected_revision"], 4);
+        assert!(command.resume_revision.is_none());
+        assert_eq!(console.text.iter().collect::<String>(), "补充材料");
+        assert_eq!(console.cursor, 2);
+        assert!(console.history.is_empty());
+    }
 
     #[test]
     fn command_recall_does_not_replace_the_draft_or_its_history_position() {

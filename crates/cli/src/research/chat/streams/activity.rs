@@ -261,20 +261,9 @@ pub(in crate::research::chat) fn saved_tool(record: &Value) -> String {
             "\nExecution {}",
             crate::research::display::plain(id)
         ));
-        if name == "shell" {
-            for key in ["stdout", "stderr"] {
-                if let Some(output) = body[key].as_str().filter(|s| !s.is_empty()) {
-                    let preview: String = output.chars().take(1200).collect();
-                    summary.push_str(&format!(
-                        "\n{key}\n{}",
-                        crate::research::display::plain(preview.trim_end())
-                    ));
-                    if preview.len() < output.len() || body[format!("{key}_truncated")] == true {
-                        summary.push_str("\n… (partial output)");
-                    }
-                }
-            }
-        }
+    }
+    if matches!(name, "shell" | "job") {
+        detail::execution(&mut summary, call, &body, result["is_error"] == true);
     }
     summary
 }
@@ -350,7 +339,14 @@ fn outcome(call: Option<Call>, result: &Value, body: &Value) -> (String, ToolSta
         label.push_str(&format!("  · exit {code}"));
     }
     if failed {
-        if let Some(reason) = reason(body, text) {
+        if status == "completed"
+            && exit == Some(0)
+            && body["output_errors"]
+                .as_object()
+                .is_some_and(|e| !e.is_empty())
+        {
+            label.push_str(" · output read failed");
+        } else if let Some(reason) = reason(body, text) {
             label.push_str(" · ");
             label.push_str(reason);
         } else if !skipped
@@ -610,6 +606,95 @@ mod tests {
             Some(Observation::Tool {text,state: ToolState::Reported,..})
                 if text.contains("reported success") && !text.contains("original-report"))
         );
+    }
+
+    #[test]
+    fn selected_job_pages_keep_the_stream_and_byte_position_out_of_live_rows() {
+        let mut event = result(
+            "page",
+            false,
+            json!({
+                "status":"running", "stdout":{"uri":"private-asset"},
+                "output":{"stream":"stderr","text":"研究🙂","offset":12,"next_offset":22,
+                    "more_available":true,"capture_truncated":true,"lossy":true}
+            }),
+        );
+        event["result"]["execution_id"] = json!("job-4");
+        event["call"] = json!({"name":"job","arguments":{
+            "action":"output","execution_id":"job-4","stream":"stderr","offset":12
+        }});
+        let (label, state) = receipt(
+            Some(Call::new("job", &event["call"]["arguments"])),
+            &event["result"],
+        );
+        assert!(matches!(state, ToolState::Waiting));
+        assert!(!label.contains("研究") && !label.contains("private-asset"));
+        let detail = saved_tool(&event);
+        assert!(detail.contains("stderr · bytes [12, 22) · more at offset 22"));
+        assert!(detail.contains("capture truncated") && detail.contains("lossy decoding"));
+        assert!(detail.contains("研究🙂") && !detail.contains("private-asset"));
+    }
+
+    #[test]
+    fn collecting_a_job_distinguishes_a_failed_read_from_a_failed_process() {
+        let mut event = result(
+            "collect",
+            true,
+            json!({
+                "status":"completed","exit_code":0,"ready":true,
+                "stdout_output":{"stream":"stdout","text":"fit = 2.72","offset":0,"next_offset":10},
+                "stderr_output":null,
+                "output_errors":{"stderr":{"code":"execution_output_unavailable",
+                    "message":"remote log missing","details":{"private":"unrelated"}}}
+            }),
+        );
+        event["result"]["execution_id"] = json!("job-3");
+        event["call"] =
+            json!({"name":"job","arguments":{"action":"collect","execution_id":"job-3"}});
+        let saved = saved_tool(&event);
+        assert!(saved.starts_with("! job collect  job-3  · exit 0 · output read failed"));
+        assert!(saved.contains("stdout · bytes [0, 10)\nfit = 2.72"));
+        assert!(saved.contains("stderr unavailable: remote log missing"));
+        assert!(!saved.contains("unrelated"));
+
+        let mut failed = result(
+            "collect",
+            true,
+            json!({
+                "status":"failed","exit_code":1,"ready":true,
+                "stdout_output":{"stream":"stdout","text":"previous iterations"},
+                "stderr_output":{"stream":"stderr","text":"singular matrix"}
+            }),
+        );
+        failed["call"] = event["call"].take();
+        let failure = saved_tool(&failed);
+        assert!(failure.contains("exit 1") && !failure.contains("output read failed"));
+        assert!(
+            failure.find("singular matrix").unwrap() < failure.find("previous iterations").unwrap()
+        );
+    }
+
+    #[test]
+    fn launch_errors_are_readable_before_an_execution_exists() {
+        for name in ["shell", "job"] {
+            let mut args = json!({"command":["sh","-c","echo private"],"env":{"KEY":"secret"}});
+            if name == "job" {
+                args["action"] = json!("start");
+            }
+            for error in [
+                json!("no interpreter configured"),
+                json!({"code":"invalid_request","message":"no interpreter configured"}),
+            ] {
+                let mut event = result("start", true, json!({"error":error}));
+                event["call"] = json!({"name":name,"arguments":args});
+                let (label, state) = receipt(Some(Call::new(name, &args)), &event["result"]);
+                assert!(matches!(state, ToolState::Attention));
+                assert!(!label.contains("interpreter"));
+                let saved = saved_tool(&event);
+                assert!(saved.contains("Error: no interpreter configured"));
+                assert!(!saved.contains("private") && !saved.contains("secret"));
+            }
+        }
     }
 
     #[test]

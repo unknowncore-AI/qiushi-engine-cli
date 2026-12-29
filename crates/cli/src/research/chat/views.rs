@@ -351,72 +351,100 @@ fn pending_and_watched_executions_share_one_row_and_keep_control_separate() {
     assert!(jobs(&Value::Null, None).is_err());
 }
 
-// Query only the session index until a user requests one particular receipt.
-// A cursor can be sparse across sessions. Never select a nearby call by position.
+// Keep summaries and receipts separate. An index page can contain calls from
+// many runs, and the session filter may leave gaps or even an empty page.
+#[derive(Default)]
+pub(super) struct Calls {
+    pub items: Vec<Value>,
+    pub next: Option<u64>,
+}
+
+pub(super) fn calls(
+    api: &ResearchApi,
+    id: &str,
+    before: Option<u64>,
+    limit: usize,
+) -> Result<Calls> {
+    let mut query = vec![("limit", limit.to_string())];
+    if let Some(seq) = before {
+        query.push(("before", seq.to_string()));
+    }
+    let mut page = api.request(&["sessions", id, "tool-history"], &query, None)?;
+    let Value::Array(items) = page["items"].take() else {
+        return Err("Missing tool calls.".into());
+    };
+    Ok(Calls {
+        items,
+        next: page["next_before"].as_u64(),
+    })
+}
+
+pub(super) fn call_row(item: &Value) -> String {
+    let actor = display::actor(field(item, "actor"));
+    let status = if item["is_error"] == true {
+        "failed"
+    } else {
+        field(item, "status")
+    };
+    let mut row = format!(
+        "#{}  {status}  {actor} · {}",
+        item["sequence"],
+        field(item, "name")
+    );
+    if let Some(action) = item["action"].as_str() {
+        row.push_str(&format!(" {action}"));
+    }
+    if let Some(title) = item["title"]
+        .as_str()
+        .filter(|t| !t.contains(['@', '?', '=']))
+    {
+        row.push_str(&format!("  {}", super::super::terminal::clip(title, 72)));
+    }
+    row
+}
+
+pub(super) fn call_detail(api: &ResearchApi, id: &str, item: &Value) -> Result<String> {
+    let seq = item["sequence"].as_u64().ok_or("Missing call number.")?;
+    let actor = display::actor(field(item, "actor"));
+    let record = api.request(
+        &[
+            "sessions",
+            id,
+            "tool-history",
+            item["run_id"].as_str().ok_or("Missing run ID.")?,
+            item["tool_call_id"].as_str().ok_or("Missing call ID.")?,
+        ],
+        &[],
+        None,
+    )?;
+    Ok(format!(
+        "#{seq}  {actor}  ·  {}",
+        super::streams::saved_tool(&record)
+    ))
+}
+
 fn trace(
     api: &ResearchApi,
     id: &str,
     before: Option<u64>,
     selected: Option<u64>,
 ) -> Result<String> {
-    let limit = if selected.is_some() { "1" } else { "12" };
-    let mut query = vec![("limit", limit.to_owned())];
-    if let Some(seq) = before {
-        query.push(("before", seq.to_string()));
+    let page = calls(api, id, before, if selected.is_some() { 1 } else { 12 })?;
+    if let Some(number) = selected {
+        let item = page
+            .items
+            .first()
+            .filter(|item| item["sequence"] == number)
+            .ok_or("Call not found in this study. Use /trace.")?;
+        return call_detail(api, id, item);
     }
-    let page = api.request(&["sessions", id, "tool-history"], &query, None)?;
-    let mut rows = Vec::new();
-    for item in page["items"].as_array().ok_or("Missing tool calls.")? {
-        let actor = display::actor(field(item, "actor"));
-        let seq = item["sequence"].as_u64().ok_or("Missing call number.")?;
-        if let Some(number) = selected {
-            if number != seq {
-                break;
-            }
-            let record = api.request(
-                &[
-                    "sessions",
-                    id,
-                    "tool-history",
-                    field(item, "run_id"),
-                    field(item, "tool_call_id"),
-                ],
-                &[],
-                None,
-            )?;
-            return Ok(format!(
-                "#{seq}  {actor}  ·  {}",
-                super::streams::saved_tool(&record)
-            ));
-        }
-        let status = if item["is_error"] == true {
-            "failed"
-        } else {
-            field(item, "status")
-        };
-        let mut row = format!("#{seq}  {actor} · {}", field(item, "name"));
-        if let Some(action) = item["action"].as_str() {
-            row.push_str(&format!(" {action}"));
-        }
-        if let Some(title) = item["title"]
-            .as_str()
-            .filter(|t| !t.contains(['@', '?', '=']))
-        {
-            row.push_str(&format!("  {}", super::super::terminal::clip(title, 72)));
-        }
-        rows.push(format!("{row}  · {status}"));
-    }
-    if selected.is_some() {
-        return Err("Call not found in this study. Use /trace.".into());
-    }
-    if rows.is_empty() && page["next_before"].is_null() {
+    if page.items.is_empty() && page.next.is_none() {
         return Ok("No saved tool calls on this page.".into());
     }
-    rows.insert(
-        0,
-        "Saved calls · newest first    /tool <number> for arguments and results".into(),
-    );
-    if let Some(next) = page["next_before"].as_u64() {
+    let mut rows =
+        vec!["Saved calls · newest first    /tool <number> for arguments and results".into()];
+    rows.extend(page.items.iter().map(call_row));
+    if let Some(next) = page.next {
         rows.push(format!("Earlier calls  /trace {next}"));
     }
     Ok(rows.join("\n"))

@@ -71,7 +71,9 @@ In the interactive terminal, Spirit opens **Step 0** with your objective and mat
 
 Type `/` for commands, use ↑ and ↓ to choose, **Tab** to complete and **Esc** to return to the draft. From the shell, `qiushi -h` gives a short guide and `qiushi --help` lists every command.
 
-Use `/trace` to find a tool call, then `/tool N` to see its arguments, result blocks and errors. The number belongs to that study. Inspecting a call does not run it again.
+Press **F6** or use `/trace` to inspect saved calls without leaving your draft. Select a call with **↑ ↓** and press **Enter** for its output or error. **← →** page through calls, **r** refreshes and **Esc** goes back. Use `/tool N` to read a specific call by number. Inspection never runs a tool again.
+
+Use `/goal` to read the objective. In the full terminal workspace, `/revise` opens the current objective for editing. **Enter** saves, **Alt+Enter** inserts a line and **Esc** discards the edit. Editing does not send a chat message to the selected agent or resume a paused study. If another client changes the objective first, the terminal shows your unapplied text so you can reconcile the two.
 
 ### Use existing research material
 
