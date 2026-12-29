@@ -300,7 +300,8 @@ def _one(material, root, source, base_spec, work, key, saved, dialogue, operatio
         domain.update(step_id=ident(source, "step", step), loop_id=step_loop(loops(material, source), step)["id"])
     spec = {**deepcopy(base_spec), "run_id": run_id, "domain": domain}
     spec["tools"] = main_tools(spec.get("tools", []), actor)
-    spec["external_tools"] = [t["name"] for t in spec["tools"] if t["name"] in {"active", "session", "ttcs", "knowledge", "read_source", "extensions"}]
+    from .external_tools import external_names
+    spec["external_tools"] = external_names(spec["tools"], main=True)
     phase = {}
     if branch and saved["branch_source"].get("owner") == "core":
         original_step = next(item for item in material["steps"] if item["ordinal"] == step)

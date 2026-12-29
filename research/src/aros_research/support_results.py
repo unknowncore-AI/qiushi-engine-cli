@@ -7,6 +7,7 @@ import json
 
 from .core.store import encode, identity, now
 from .database import transaction
+from .source_tools import source_call
 from .storage.sql import json_int, json_text
 from .support_parent import MAIN_WORK, MEMORY_ACTORS
 from .preparatory_work import includes, loop_filter
@@ -763,7 +764,7 @@ def observe(service, snapshot, *, origin_run_ids=(), received=None):
         expected = model_result(row["kind"], original, working_directory=directory, spec=snapshot["spec"], service=service)
         candidates = ((index, ident, value) for index, ident, value, call in tool_values
                       if call is None or call["name"] == row["kind"]
-                      or row["kind"] == "knowledge" and call["name"] == "read_source")
+                      or row["kind"] == "knowledge" and source_call(call))
         tool = next(((index, ident) for index, ident, value in candidates
                      if _tool_result_matches(row["kind"], value, expected, directory, original=original, spec=snapshot["spec"], service=service)
                      or isinstance(value.get("result"), dict)

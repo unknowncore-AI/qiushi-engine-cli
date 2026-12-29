@@ -4,7 +4,7 @@ import json
 from aros_research.context.compiler import native_observations
 from aros_research.context.native_source import reference, snapshots
 from aros_research.core.store import encode
-from aros_research.source_tools import available
+from aros_research.source_tools import available, name as reader_name
 from .observations import project
 
 
@@ -77,7 +77,7 @@ def _delivery(service, result, run, branch, refs):
             continue
         mid = message["message_id"]
         ref = refs.get(mid) or reference({**result["native_ref"], "message_id": mid})
-        message["content"] = [{"type": "text", "text": "Full observation via read_source: " + encode({"ref": ref})}]
+        message["content"] = [{"type": "text", "text": f"Full observation via {reader_name(run['spec'])}: " + encode({"ref": ref})}]
         for call in message.get("tool_calls", []):
             call.pop("arguments", None)
     return result

@@ -51,12 +51,12 @@ class SupportAPI:
             return delegated_selection(research, "ttcs", task_id, actor)
 
     def support_profile(self, spec):
+        from .external_tools import external_names
         from .tools import ResearchTools
         from .knowledge.delegation import worker_tools
         tools = ResearchTools._child_tools({**spec, "tools": spec.get("tools") or self.app.default_tools()})
         tools = worker_tools(tools)
-        return {"tools": tools, "external_tools": [tool["name"] for tool in tools
-                if tool["name"] in {"knowledge", "read_source", "extensions", "ttcs"}]}
+        return {"tools": tools, "external_tools": external_names(tools)}
 
     def run_tools(self, snapshot, actor):
         from .external_tools import ExternalTools

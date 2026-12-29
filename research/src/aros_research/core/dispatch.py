@@ -10,6 +10,7 @@ import json
 
 from aros_research.context.compiler import text_message
 from aros_research.context.meta_trace import output_object, result_text, relay_state
+from aros_research.external_tools import external_names
 from aros_research.run_projection import (
     spec_projection, snapshot_projection, spec_control_projection, snapshot_control_projection,
 )
@@ -39,8 +40,7 @@ def prepare_run(service, session, *, actor, kind, messages, step=None, parent=No
             "model": deepcopy(session["model"]), "workspace_root": session["workspace_root"],
             "working_directory": session.get("working_directory", "."),
             "messages": deepcopy(messages), "tools": deepcopy(session["tools"]),
-            "external_tools": [tool["name"] for tool in session["tools"]
-                               if tool["name"] in {"active", "session", "ttcs", "knowledge", "read_source", "extensions"}]}
+            "external_tools": external_names(session["tools"], main=True)}
     from aros_research.context import ROLES
     if parent and actor in (*ROLES, "SessionSpirit"):
         from aros_research.context.file_locations import notice

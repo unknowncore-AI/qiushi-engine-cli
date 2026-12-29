@@ -405,8 +405,8 @@ def _session_read(event, session, humans):
 
 def select_events(session, messages, history, source, *, actor):
     """Select observations within working input space; keep originals expandable."""
-    from aros_research.source_tools import available
-    intro = (INTRO.replace('knowledge(action="read", ref=..., offset=0)', 'read_source(ref=..., offset=0)')
+    from aros_research.source_tools import available, name
+    intro = (INTRO.replace('knowledge(action="read", ref=..., offset=0)', f'{name(session["tools"])}(ref=..., offset=0)')
              if available(session["tools"]) else INTRO)
     from aros_research.core.context_policy import initial_input_limit, input_limit
     model = session["model"]

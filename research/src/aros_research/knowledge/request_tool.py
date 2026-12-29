@@ -12,7 +12,7 @@ KNOWLEDGE_REQUEST_TOOL = {
         "a contribution, or add background=true to continue independent work and receive it when ready. "
         "For an existing assignment give action and task_id. Use status for progress, wait when you need the "
         "result now, input to correct ongoing work, pause, resume or cancel to control it, and continue to "
-        "follow up on a saved result. Open saved results and original sources with read_source."
+        "follow up on a saved result. Use the returned read handles to open exact sources."
     ),
     "input_schema": {
         "type": "object",

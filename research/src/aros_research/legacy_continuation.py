@@ -130,6 +130,7 @@ def _prepare(material, archive, target, request, key, source_sha256, catalog):
         "llm_calls":[r for r in material["records"]["llm_calls"] if r["id"] not in claimed_calls]},
         "runtime":{**material["runtime"], "tool_calls":[r for r in material["runtime"]["tool_calls"]
             if r["_legacy_observation_ref"] not in claimed_observations]}}
+    from .external_tools import external_names
     runs = []
     for step in steps:
         step_id, run_id = ident(source_key, "step", step["ordinal"]), ident(source_key, "run", step["ordinal"])
@@ -137,7 +138,7 @@ def _prepare(material, archive, target, request, key, source_sha256, catalog):
                 "domain": {"kind": "research_step", "id": step_id, "session_id": sid, "step_id": step_id,
                            "loop_id": step_loop(loop_records, step["ordinal"])["id"]},
                 "model": model, "workspace_root": str(root), "working_directory": cwd, "budget_group_id": group,
-                "tools": catalog, "external_tools": [t["name"] for t in catalog if t["name"] in {"active", "session", "ttcs", "knowledge", "read_source", "extensions"}]}
+                "tools": catalog, "external_tools": external_names(catalog, main=True)}
         run = core_run(core_material, step, archive, source_key, spec, max_turns)
         run["source"]["record"]["source_sha256"] = source_sha256
         run["source"]["record"]["handoff"] = handoff

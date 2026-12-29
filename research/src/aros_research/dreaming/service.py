@@ -254,8 +254,8 @@ class DreamingService(AutomaticDreaming):
         for key in ("external_tools", "budget_group_id", "fallback_models", "working_directory"):
             if key in request and (request[key] or key in {"budget_group_id", "working_directory"}):
                 spec[key] = request[key]
-        spec["external_tools"] = list(dict.fromkeys([*spec.get("external_tools", []),
-            *(tool["name"] for tool in tools if tool["name"] in {"knowledge", "read_source", "extensions", "ttcs"})]))
+        from ..external_tools import external_names
+        spec["external_tools"] = list(dict.fromkeys([*spec.get("external_tools", []), *external_names(tools)]))
         if working_directory is not None and "working_directory" not in spec:
             spec["working_directory"] = working_directory
         RunBindings.reserve(db, owner, "main", spec, initial_context_refresh=needs_initial_refresh(spec))

@@ -186,7 +186,7 @@ class ContextCompiler:
                 # Core already has its own research history. Keep authored edits
                 # inline and make Spirit's automatic account available on demand.
                 del view["content"]
-                label = "Spirit's working memory and earlier dialogue are available through read_source."
+                label = f"Spirit's working memory and earlier dialogue are available through {read_call(tools)}."
             elif published:
                 label = "Published working understanding. Expand the original dialogue when needed."
             else:

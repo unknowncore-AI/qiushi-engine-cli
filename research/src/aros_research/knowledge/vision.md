@@ -1,6 +1,5 @@
-Read the supplied images or selected PDF pages with
-image (read_image in older catalogs) or files(action="read_pdf"); native image context is already visible.
-Use files(action="read_document") for complementary extracted text, not as a
+Read supplied images or selected PDF pages with the available image or PDF reader.
+Native image context is already visible. Extracted document text cannot
 substitute for an unread figure. Local paths follow the current working
 directory; use the supplied relative paths for shared research areas as well. For remote sources,
 acquire the original before interpreting it.

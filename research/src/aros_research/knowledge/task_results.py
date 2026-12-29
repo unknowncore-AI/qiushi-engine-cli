@@ -2,6 +2,7 @@
 import json
 from copy import deepcopy
 
+from ..source_tools import receipt_arguments, source_call
 from ._storage import encoded
 from .layout import source_ref
 from .overview_identity import FIELDS as IDENTITY_FIELDS, fields as identity_fields
@@ -172,7 +173,7 @@ def _receipts(contexts):
     seen = set()
     for messages in contexts:
         calls = {call["tool_call_id"]: call for message in messages
-                 for call in message.get("tool_calls", []) if call.get("name") in {"knowledge", "read_source"}}
+                 for call in message.get("tool_calls", []) if call.get("name") == "knowledge" or source_call(call)}
         for message in messages:
             call_id = message.get("tool_call_id")
             call = calls.get(call_id)
@@ -186,7 +187,6 @@ def _receipts(contexts):
                     value = json.loads(block["text"])
                 except (ValueError, KeyError):
                     continue
-                from ..source_tools import receipt_arguments
                 arguments = receipt_arguments(call, message, value)
                 if arguments is not None:
                     yield arguments, value

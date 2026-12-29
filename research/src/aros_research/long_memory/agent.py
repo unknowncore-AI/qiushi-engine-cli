@@ -48,7 +48,7 @@ goal or keep an autonomous loop running after completion.
 """
 
 
-_MEMORY_TOOLS = {"read", "image", "list", "search", "write", "edit", "read_source",
+_MEMORY_TOOLS = {"read", "grep", "glob", "image", "list", "search", "write", "edit", "read_source",
                  "read_file", "read_image", "list_files", "write_file", "edit_file"}
 _FILE_READS = {"find", "asset", "read_pdf", "read_document"}
 
@@ -88,12 +88,13 @@ def execution(service, session, *, spirit=False):
     """Navigator and Spirit memory share source access but keep separate drafts."""
     from aros_research.workspace_layout import support_directory
     from aros_research.core.context_policy import configuration
+    from aros_research.source_tools import is_reader
 
     tools = public_tools(session["tools"])
     root = support_directory(session["id"], "memory", session_root=session.get("session_directory"))
     working = root + ("/Spirit/workspace" if spirit else "/Navigator/workspace")
     result = {"tools": tools,
-              "external_tools": [tool["name"] for tool in tools if tool["name"] == "read_source"],
+              "external_tools": [tool["name"] for tool in tools if is_reader(tool)],
               "working_directory": working, "memory_directory": root,
               "source_working_directory": session["working_directory"],
               "write_scope": {"roots": [working]},

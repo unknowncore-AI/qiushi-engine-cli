@@ -8,14 +8,15 @@ from aros_research.core import models
 from aros_research.core.service import TERMINAL
 from aros_research.core.store import encode, identity, now
 from aros_research.external_tools import ExternalTools
+from aros_research.source_tools import file_reader
 
 ACTORS = {"progress": "Memory/Progress", "copilot": "Copilot"}
-READ_TOOLS = ("read", "list", "image", "search")
+READ_TOOLS = ("read", "list", "grep", "glob", "image", "search")
 
 
 def read_tools(service):
     catalog = service.tool_catalog() if service.tool_catalog else []
-    return [tool for tool in catalog if tool["name"] in READ_TOOLS]
+    return [file_reader(tool) for tool in catalog if tool["name"] in READ_TOOLS]
 
 
 def with_output_limit(model, maximum):

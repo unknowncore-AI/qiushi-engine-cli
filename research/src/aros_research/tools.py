@@ -172,7 +172,8 @@ class ResearchTools:
         self.on_run_observed = on_run_observed
 
     def handlers(self):
-        handlers = {"ttcs": self.ttcs, "extensions": self.extensions, "read_source": self.read_source}
+        handlers = {"ttcs": self.ttcs, "extensions": self.extensions,
+                    "read": self.read_source, "read_source": self.read_source}
         if self.universe_executable:
             handlers["knowledge"] = self.knowledge
         return handlers
@@ -253,12 +254,12 @@ class ResearchTools:
         return delegated_selection(self.research, "ttcs", task_id, actor)
 
     def _knowledge_profile(self, spec):
+        from .external_tools import external_names
         from .knowledge.delegation import worker_tools
         defaults = self.research.tool_catalog() if self.research.tool_catalog else spec.get("tools", [])
         tools = self._child_tools({**spec, "tools": spec.get("tools") or defaults})
         tools = worker_tools(tools)
-        return {"tools": tools, "external_tools": [tool["name"] for tool in tools
-                if tool["name"] in {"knowledge", "read_source", "extensions", "ttcs"}]}
+        return {"tools": tools, "external_tools": external_names(tools)}
 
     def ttcs(self, run, call):
         from .tool_scope import check

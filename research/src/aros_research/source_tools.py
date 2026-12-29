@@ -20,7 +20,7 @@ READ_SOURCE_TOOL = {
                 "Copy the supplied exact ref. Source refs use origin/object_id/version_id or "
                 "kind=native_observation, session_spirit_memory, long_memory_raw. Directory refs "
                 "use kind=knowledge_result with task_id/source_run_id/section, "
-                "kind=knowledge_map with map_kind/cursor, or kind=knowledge_task with task_id."
+                "or kind=knowledge_map with map_kind/cursor. Task status uses kind=knowledge_task with task_id."
             )},
             "offset": {"type": "integer", "minimum": 0, "default": 0},
             "limit": {"type": "integer", "minimum": 1, "description": (
@@ -40,6 +40,49 @@ READ_SOURCE_TOOL = {
 SESSION_SOURCES = ("native_observation", "session_spirit_memory", "long_memory_raw")
 
 
+def is_reader(tool):
+    """A frozen text-only read has no route to a saved research record."""
+    return tool.get("name") == "read_source" or (
+        tool.get("name") == "read" and "ref" in tool.get("input_schema", {}).get("properties", {}))
+
+
+def source_call(call):
+    return call.get("name") == "read_source" or (
+        call.get("name") == "read" and isinstance(call.get("arguments"), dict) and "ref" in call["arguments"])
+
+
+def add_sources(tools, *, universe=True, combined=True):
+    """Extend the Host's file reader, retaining the separate tool on earlier Hosts."""
+    source = READ_SOURCE_TOOL if universe else session_reader()
+    for index, tool in enumerate(tools):
+        if not combined or tool.get("name") != "read" or "format" not in tool.get("input_schema", {}).get("properties", {}):
+            continue
+        combined = deepcopy(tool)
+        schema = combined["input_schema"]
+        properties = schema["properties"]
+        for key, value in source["input_schema"]["properties"].items():
+            properties.setdefault(key, deepcopy(value))
+        properties["ref"]["description"] = (
+            "Use ref instead of path for a saved version. Continue at next_offset. "
+            + properties["ref"]["description"])
+        if schema.get("required") == ["path"]:
+            del schema["required"]
+        tools[index] = combined
+        return
+    tools.append(source)
+
+
+def file_reader(tool):
+    """Observers use research_read for their own citations, leaving read native."""
+    if tool.get("name") != "read" or not is_reader(tool):
+        return tool
+    native = deepcopy(tool)
+    fields = native["input_schema"]["properties"]
+    for key in ("ref", "pointer", "query", "original"):
+        fields.pop(key, None)
+    return native
+
+
 def session_reader():
     """A Session can resolve its own observations and memory without Universe."""
     tool = deepcopy(READ_SOURCE_TOOL)
@@ -54,21 +97,22 @@ def session_reader():
 def available(tools):
     if isinstance(tools, dict):
         tools = tools.get("tools", [])
-    return any(tool.get("name") == "read_source" for tool in tools or [])
+    return any(is_reader(tool) for tool in tools or [])
 
 
 def name(tools=None):
-    if available(tools):
-        return "read_source"
     catalog = tools.get("tools", []) if isinstance(tools, dict) else tools or []
+    for tool in catalog:
+        if is_reader(tool):
+            return tool["name"]
     names = {tool.get("name") for tool in catalog}
     return "research_read" if "research_read" in names and "knowledge" not in names else "knowledge"
 
 
 def read_call(tools=None):
     reader = name(tools)
-    if reader == "read_source":
-        return "read_source(ref=...)"
+    if reader in {"read_source", "read"}:
+        return f"{reader}(ref=...)"
     return "research_read(action=source, ref=...)" if reader == "research_read" else "knowledge(action=read, ref=...)"
 
 
@@ -76,9 +120,14 @@ def knowledge_arguments(arguments):
     """Translate only owned read handles; never infer a current source version."""
     ref = arguments.get("ref")
     if not isinstance(ref, dict):
-        raise ValueError("read_source requires one retained ref object")
+        raise ValueError("Provide one saved source reference in ref")
     options = {key: value for key, value in arguments.items() if key != "ref"}
     kind = ref.get("kind")
+    if kind in ("knowledge_result", "knowledge_task"):
+        required = ("task_id", "source_run_id", "section") if kind == "knowledge_result" else ("task_id",)
+        missing = [key for key in required if not ref.get(key)]
+        if missing:
+            raise ValueError(f"Provide {', '.join(missing)} in ref for {kind}.")
     if kind == "knowledge_result":
         if set(options) - {"offset", "limit"}:
             raise ValueError("Result directories accept offset and limit")
@@ -124,7 +173,7 @@ def arguments(read, tools=None):
 
 def call_arguments(call):
     """Identify saved tool receipts across the old and current Main catalogs."""
-    if call["name"] == "read_source":
+    if source_call(call):
         return knowledge_arguments(call["arguments"])
     value = call["arguments"]
     if call["name"] == "knowledge" and "action" not in value and "request" in value:
@@ -156,9 +205,9 @@ def map_handles(page, kind, tools):
 def handle(research_tools, run, call):
     from .tool_scope import check
 
-    check(run["spec"], "read_source", call["arguments"])
+    check(run["spec"], call["name"], call["arguments"])
     if call["arguments"].keys() - READ_SOURCE_TOOL["input_schema"]["properties"].keys():
-        raise ValueError("read_source accepts ref, offset, limit, query, pointer and original")
+        raise ValueError("Read a saved ref separately from file arguments. Use offset, limit, query, pointer or original.")
     request = knowledge_arguments(call["arguments"])
     result = research_tools._knowledge(run, {**call, "arguments": request})
     if request["action"] == "map":

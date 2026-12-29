@@ -10,6 +10,7 @@ from contextlib import closing
 from itertools import islice
 
 from ..database import connect
+from ..source_tools import receipt_arguments, source_call
 from ..storage.sql import json_text
 from ._storage import encoded, identity, normalize_scope
 from .client import UniverseNotFound
@@ -321,7 +322,7 @@ def _recover_runs(knowledge, research, scope, session_id):
         messages = snapshot.get("messages", [])[len(spec.get("messages", [])):]
         calls = {call["tool_call_id"]: call for message in messages
                  if message.get("role") == "assistant" for call in message.get("tool_calls", [])
-                 if call.get("name") in {"knowledge", "read_source"}}
+                 if call.get("name") == "knowledge" or source_call(call)}
         for message in messages:
             call = calls.get(message.get("tool_call_id"))
             if message.get("role") != "tool" or not call:
@@ -333,7 +334,6 @@ def _recover_runs(knowledge, research, scope, session_id):
                     value = json.loads(block["text"])
                 except (ValueError, TypeError):
                     continue
-                from ..source_tools import receipt_arguments
                 arguments = receipt_arguments(call, message, value)
                 if arguments is None:
                     continue

@@ -303,10 +303,13 @@ def _prepare(service, answer):
     directory = spec.get("working_directory", session["working_directory"]) if spec else session["working_directory"]
     pointed = _pointed(service, session_id, json.loads(question["refs"]), directory)
     model, fallbacks = models.resolve(service, session_id, "Copilot")
+    if spec and "read" in spec.get("external_tools", []):
+        spec["tools"] = [runs.file_reader(tool) for tool in spec["tools"]]
+        spec["external_tools"] = [name for name in spec["external_tools"] if name != "read"]
     if spec and not any(tool["name"] == "research_read" for tool in spec.get("tools", [])):
         spec["tools"] = [*spec.get("tools", []), deepcopy(RESEARCH_READ)]
         spec["external_tools"] = [*spec.get("external_tools", []), "research_read"]
-    offered = {tool["name"] for tool in spec.get("tools", [])} if spec else set(runs.READ_TOOLS) | {"research_read"}
+    offered = {tool["name"] for tool in spec.get("tools", [])} if spec else {tool["name"] for tool in native_tools} | {"research_read"}
     allowed = sorted(offered & SIDE_TOOLS) if spec else sorted(offered)
     # The Main work-unit target and research handoff belong to Main. Copilot
     # keeps its native prefix, but organizes against its actual model capacity.

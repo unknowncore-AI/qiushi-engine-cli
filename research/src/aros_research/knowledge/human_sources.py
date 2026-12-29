@@ -95,8 +95,8 @@ def validate(app, session, sources, *, project_access=None):
 def content(message, *, tools=None):
     result = deepcopy(message["content"])
     if message.get("sources"):
-        from ..source_tools import available
-        read = "read_source(ref=...)" if available(tools) else "knowledge(read)"
+        from ..source_tools import available, read_call
+        read = read_call(tools) if available(tools) else "knowledge(read)"
         result.append({"type": "text", "text": "Knowledge sources attached to this message. "
                        f"Expand exact versions with {read}; location selects a passage by ref, pointer and byte offset:\n"
                        + encoded(message["sources"])})
