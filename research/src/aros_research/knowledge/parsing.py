@@ -84,7 +84,7 @@ def continuation_source(ref, report, *, media_type=None):
 
 
 def descriptor(path: Path, filename: str, media_type: str, limits: AcquisitionLimits, ocr_config=None,
-               *, cursor=None, source_sha256=None):
+               *, cursor=None, source_sha256=None, sheet=None):
     mime = media_type.split(";", 1)[0].strip().lower()
     suffix = Path(filename).suffix.lower()
     with path.open("rb") as source:
@@ -108,6 +108,8 @@ def descriptor(path: Path, filename: str, media_type: str, limits: AcquisitionLi
     details = {"format": format, "implementation": {"html": "6", "pdf": "3", "xlsx": "3"}.get(format, PARSER_VERSION),
                "package": package, "package_version": version, "media_type": media_type,
                "max_chars": limits.max_chars, "max_units": limits.max_units, "source_ranges": 1}
+    if sheet is not None:
+        details["sheet"] = sheet
     if format == "epub":
         details["implementation"] = "epub-1"
         try:
@@ -449,8 +451,12 @@ def _parse_file(path: Path, parser: dict, limits: AcquisitionLimits, *, text_sta
             return view.result(parser, title=document.core_properties.title or None,
                                note="Document paragraphs and tables; embedded images are retained in the original")
         if format == "xlsx":
-            from ._xlsx import parse
-            return parse(path, parser, view, cache_dir)
+            from ._xlsx import MissingSheet, parse
+            try:
+                return parse(path, parser, view, cache_dir)
+            except MissingSheet as error:
+                return {"status": "invalid_request", "text": "", "parser": parser,
+                        "error": {"code": "sheet_not_found", "message": str(error)}}
         if format == "pptx":
             from pptx import Presentation
             slides = Presentation(path).slides

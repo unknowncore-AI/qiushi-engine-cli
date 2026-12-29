@@ -22,6 +22,7 @@ from ..worker_command import module_command
 def read_document(
     source_path: str | Path | None = None, output_dir: str | Path | None = None, *,
     source_id: str | None = None, cursor: str | None = None, offset: int = 0,
+    sheet: str | None = None,
     limit: int = 65_536, max_source_bytes: int = 64 * 1024**2,
     max_extract_chars: int = 4_000_000, max_extract_units: int = 2000, timeout: float = 60,
 ) -> dict:
@@ -30,6 +31,8 @@ def read_document(
         raise ValueError("provide output_dir and exactly one source_path, source_id or cursor")
     if source_id is not None:
         validate_id(source_id)
+    if sheet is not None and (not isinstance(sheet, str) or not sheet):
+        raise ValueError("sheet must be a nonempty worksheet name")
     for value, lower, upper in ((offset, 0, sys.maxsize), (limit, 4, 1_048_576),
                                (max_source_bytes, 1, 1024**3), (max_extract_chars, 1, 64_000_000),
                                (max_extract_units, 1, 100_000)):
@@ -40,7 +43,7 @@ def read_document(
     output_dir = Path(output_dir).absolute()
     request = {"source_path": str(Path(source_path).absolute()) if source_path is not None else None,
                "source_id": source_id, "output_dir": str(output_dir), "cursor": cursor,
-               "offset": offset, "limit": limit, "max_source_bytes": max_source_bytes,
+               "offset": offset, "limit": limit, "sheet": sheet, "max_source_bytes": max_source_bytes,
                "max_extract_chars": max_extract_chars, "max_extract_units": max_extract_units,
                "timeout": timeout}
     result = _empty(request)
@@ -154,9 +157,14 @@ def _read_worker(request):
         directory = Path(request["output_dir"]) / ".document-text"
         directory.mkdir(exist_ok=True)
         offset, parse_cursor = request["offset"], None
+        sheet = request.get("sheet")
         max_chars, max_units = request["max_extract_chars"], request["max_extract_units"]
         if pinned is not None:
             metadata, text_path = _load_cache(directory, pinned["representation"], source)
+            selected = metadata["parser"].get("sheet")
+            if sheet is not None and sheet != selected:
+                return _fail(result, "invalid_request", "cursor_sheet_mismatch")
+            sheet = selected
             result["parse_reused"] = True
             if offset == metadata["representation"]["size_bytes"] and metadata.get("next_parse_cursor") is not None:
                 # An end-of-window cursor advances with the retained parse limits.
@@ -168,7 +176,9 @@ def _read_worker(request):
             limits = AcquisitionLimits(max_bytes=capture_limit, parse_timeout=request["timeout"],
                                        max_chars=max_chars, max_units=max_units)
             parser = parsing.descriptor(Path(source["path"]), source["name"], source["media_type"], limits,
-                                        cursor=parse_cursor, source_sha256=source["sha256"])
+                                        cursor=parse_cursor, source_sha256=source["sha256"], sheet=sheet)
+            if sheet is not None and parser["format"] != "xlsx":
+                return _fail(result, "invalid_request", "sheet_requires_xlsx")
             key = identity([source["sha256"], parser["fingerprint"]])
             with exclusive(directory / f"{key}.lock"):
                 if (directory / f"{key}.json").exists():
@@ -208,7 +218,7 @@ def _read_worker(request):
         complete = (not coverage["truncated"] and metadata["status"] in {"ready", "empty"}
                     and not any(coverage.get("source_range", {}).get("start", {}).values()))
         result["coverage"] = {**coverage, "representation_complete": complete,
-                              "document_complete": complete and offset == 0 and next_offset is None,
+                              "document_complete": sheet is None and complete and offset == 0 and next_offset is None,
                               "returned_bytes": len(data), "returned_units": len(units)}
         if "error" in metadata:
             result["error"] = metadata["error"]

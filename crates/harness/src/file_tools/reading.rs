@@ -25,6 +25,7 @@ pub(crate) fn spec() -> ToolSpec {
         "description":"Override path detection. Required to identify a retained source_id."}),
     );
     fields.insert("pages".into(), json!({"type":"string","description":"One PDF page or an inclusive range, e.g. 2-5 (at most 16)."}));
+    fields["sheet"]["description"] = json!("Exact XLSX worksheet name. The next cursor retains this selection.");
     fields.insert("limit".into(), json!({"type":"integer","minimum":1,"description":"Page bytes for UTF-8 text (up to 32 KiB), image or extracted document."}));
     fields.insert(
         "max_bytes".into(),
@@ -141,6 +142,11 @@ pub(crate) fn prepare(call: &mut ToolCall, fields: &Value) -> Result<()> {
         return Err(invalid(format!(
             "read format {format} is not available in this Run"
         )));
+    }
+    if let Some(sheet) = args.get("sheet") {
+        if format != "document" || sheet.as_str().is_none_or(str::is_empty) {
+            return Err(invalid("sheet requires a nonempty XLSX worksheet name"));
+        }
     }
     match format {
         "pdf" | "document" => {

@@ -10,6 +10,10 @@ from ._storage import exclusive, identity
 NOTE = "Worksheet values and formulas; no formula evaluation"
 
 
+class MissingSheet(ValueError):
+    pass
+
+
 def _book(source, db):
     from openpyxl.reader.excel import ExcelReader
     from openpyxl.cell.text import Text
@@ -50,12 +54,17 @@ def _book(source, db):
     return reader.wb
 
 
-def _rows(path, db=None):
+def _rows(path, db=None, *, selection=None):
     from openpyxl import load_workbook
     with path.open("rb") as source:
         book = _book(source, db) if db is not None else load_workbook(source, read_only=True, data_only=False)
         try:
-            for sheet in book:
+            sheets = book.worksheets
+            if selection is not None:
+                sheets = [sheet for sheet in sheets if sheet.title == selection]
+                if not sheets:
+                    raise MissingSheet(f"No worksheet named {selection!r} in this workbook.")
+            for sheet in sheets:
                 for number, row in enumerate(sheet.iter_rows(values_only=True), 1):
                     yield (f"sheet:{sheet.title}/row:{number}",
                            "\t".join("" if cell is None else str(cell) for cell in row))
@@ -63,7 +72,7 @@ def _rows(path, db=None):
             book.close()
 
 
-def _build(path, target):
+def _build(path, target, selection):
     temporary = target.with_suffix(".building")
     temporary.unlink(missing_ok=True)
     try:
@@ -74,13 +83,13 @@ def _build(path, target):
             db.execute("CREATE TABLE rows(unit INTEGER PRIMARY KEY,locator TEXT NOT NULL,text TEXT NOT NULL)")
             db.execute("CREATE TABLE result(total INTEGER NOT NULL,error TEXT)")
             count, error = 0, None
-            with closing(_rows(path, db)) as rows:
+            with closing(_rows(path, db, selection=selection)) as rows:
                 while True:
                     try:
                         locator, text = next(rows)
                     except StopIteration:
                         break
-                    except (ImportError, OSError, sqlite3.Error, MemoryError):
+                    except (MissingSheet, ImportError, OSError, sqlite3.Error, MemoryError):
                         raise
                     except Exception as failure:
                         error = {"code": type(failure).__name__, "message": str(failure)[:1000]}
@@ -96,8 +105,9 @@ def _build(path, target):
 
 def parse(path, parser, view, cache_dir=None):
     trim = parser["implementation"] == "2"
+    selection = parser.get("sheet")
     if cache_dir is None:
-        with closing(_rows(path)) as rows:
+        with closing(_rows(path, selection=selection)) as rows:
             for locator, text in rows:
                 if not view.add(text, locator, trim=trim):
                     break
@@ -109,7 +119,7 @@ def parse(path, parser, view, cache_dir=None):
     target = root / (key + ".sqlite")
     with exclusive(root / (key + ".lock")):
         if not target.exists():
-            _build(path, target)
+            _build(path, target, selection)
     with closing(sqlite3.connect(target)) as db:
         db.execute("PRAGMA cache_size=-2048")
         total, error = db.execute("SELECT total,error FROM result").fetchone()

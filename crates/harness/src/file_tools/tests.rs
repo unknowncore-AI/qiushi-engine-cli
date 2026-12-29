@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn worksheet_selection_stays_with_the_document_reader() {
+    let read = reading::spec();
+    let fields = &read.input_schema["properties"];
+    let call = |args| ToolCall { name: "read".into(), arguments: args, ..Default::default() };
+    let mut workbook = call(json!({"path":"lab.XLSX","sheet":"Trial Δ"}));
+    reading::prepare(&mut workbook, fields).unwrap();
+    assert_eq!(workbook.name, "files");
+    assert_eq!(workbook.arguments, json!({"action":"read_document","path":"lab.XLSX","sheet":"Trial Δ"}));
+    for invalid in [json!({"path":"data.txt","sheet":"Results"}), json!({"path":"a.xlsx","sheet":2})] {
+        assert!(reading::prepare(&mut call(invalid), fields).is_err());
+    }
+}
+
+#[test]
 fn search_pages_advance_over_long_hits_without_dropping_the_next_row() {
     let source = vec!["α".repeat(MAX_READ_BYTES as usize), "z".into(), "y".into()];
     let mut first = source.clone();

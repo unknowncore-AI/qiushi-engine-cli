@@ -44,9 +44,12 @@ impl LocalExecutor {
         if let Some(path) = &source {
             storage::open_regular(path)?;
         }
-        let input = json!({"source_path":source,"source_id":request.source_id,"cursor":request.cursor,"output_dir":output,
+        let mut input = json!({"source_path":source,"source_id":request.source_id,"cursor":request.cursor,"output_dir":output,
             "offset":request.offset,"limit":request.limit,"max_source_bytes":request.max_source_bytes,
             "max_extract_chars":request.max_extract_chars,"max_extract_units":request.max_extract_units,"timeout":request.timeout_ms as f64/1000.0});
+        if let Some(sheet) = &request.sheet {
+            input["sheet"] = json!(sheet);
+        }
         let response = self.run_document_worker(
             ReadWorker {
                 module: "document",
