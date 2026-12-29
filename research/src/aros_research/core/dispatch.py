@@ -766,7 +766,13 @@ def _consume(service, run_id, *, retry_step_id=None):
         if run["kind"] == "spirit":
             from aros_research.loop_work import check
             check(service, run["session_id"])
-        run = decoded(service.store.require("research_runs", run_id), "snapshot")
+        # Capture can span a correction. Only consume the revision whose output we parsed.
+        current = service.store.one("""SELECT revision,status,consumed FROM research_runs
+            WHERE id=:run AND session_id=:session""", {"run": run_id, "session": run["session_id"]})
+        if current is None:
+            raise KeyError(run_id)
+        if any(current[field] != run[field] for field in current):
+            return retry_step_id is not None
         if run["consumed"] and retry_step_id is None:
             return
         if retry_step_id is not None:
@@ -851,13 +857,7 @@ def _consume(service, run_id, *, retry_step_id=None):
                 artifacts = (record.get("artifacts", []) + (snapshot.get("result") or {}).get("assets", [])
                              + checkpoint.get("continuation_result_assets", []) + recovered_assets(checkpoint))
                 unique = {encode(item): item for item in artifacts}
-                native = service.store.one("SELECT id FROM research_native_snapshots WHERE run_id=:run AND revision=:revision", {"run": run_id, "revision": snapshot["revision"]})
-                snapshot_id = native["id"] if native else identity("native")
-                if not native:
-                    service.db.execute("""INSERT INTO research_native_snapshots(id,session_id,run_id,revision,snapshot,created_at)
-                        VALUES(:id,:session,:run,:revision,:snapshot,:created)""",
-                        {"id": snapshot_id, "session": run["session_id"], "run": run_id, "revision": snapshot["revision"],
-                         "snapshot": encode(snapshot), "created": now()})
+                snapshot_id = service.store.archive_run_revision(run["session_id"], run_id, snapshot["revision"])
                 normalization = record.pop("_meta_trace_syntax_normalization", None)
                 if normalization:
                     checkpoint["meta_trace_syntax_normalization"] = {

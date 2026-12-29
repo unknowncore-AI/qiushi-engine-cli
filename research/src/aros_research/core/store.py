@@ -58,6 +58,21 @@ class ResearchStore:
             raise KeyError(identifier)
         return row
 
+    def archive_run_revision(self, session_id, run_id, revision):
+        """Keep the exact revision selected by a Step or a progress report."""
+        key = dict(session=session_id, run=run_id, revision=revision)
+        archived = self.one("""SELECT id FROM research_native_snapshots
+            WHERE session_id=:session AND run_id=:run AND revision=:revision""", key)
+        if archived is None:
+            archived = self.one("""INSERT INTO research_native_snapshots
+                (id,session_id,run_id,revision,snapshot,created_at)
+                SELECT :archive,session_id,id,revision,snapshot,:created FROM research_runs
+                WHERE session_id=:session AND id=:run AND revision=:revision AND snapshot IS NOT NULL
+                RETURNING id""", {**key, "archive": identity("native"), "created": now()})
+        if archived is None:
+            raise ValueError("The selected native source is no longer available at its recorded revision")
+        return archived["id"]
+
     def save_run_context(self, run_id, checkpoint, *, serialized=None):
         from aros_research.run_projection import checkpoint_projection
         self.db.execute("""INSERT INTO research_run_contexts(run_id,checkpoint,trace_checkpoint)

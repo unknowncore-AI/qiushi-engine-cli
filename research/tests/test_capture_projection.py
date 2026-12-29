@@ -28,6 +28,46 @@ class CaptureProjectionTests(unittest.TestCase):
         checkpoint = json.loads(service.store.require("research_steps", step)["checkpoint"])
         return service, sid, run, step, checkpoint
 
+    def test_step_archives_the_revision_that_supplied_the_answer(self):
+        from aros_research.core.dispatch import consume, observe
+
+        service, sid, run, step, _ = self.prepare_step()
+        spec = json.loads(service.store.require("research_runs", run)["spec"])
+
+        def finished(revision, finding):
+            record = {"Deep-Reasoning": finding, "Research-Relay": {
+                "state": "Continue", "tx_task": "Estimate drift", "rx_task": "Check residuals"}}
+            answer = [{"type": "text", "text": json.dumps(record)}]
+            return {"spec": spec, "revision": revision, "status": "completed", "result": {"content": answer},
+                    "messages": [{"role": "assistant", "message_id": "estimate", "content": answer}]}
+
+        observe(service, finished(4, "Initial value"))
+        corrected = finished(5, "Revised value")
+        with patch("aros_research.history.capture_run", side_effect=lambda *_: observe(service, corrected)):
+            consume(service, run)
+        self.assertFalse(service.store.require("research_runs", run)["consumed"])
+        consume(service, run)
+        consume(service, run)
+        committed = service.store.require("research_steps", step)
+        self.assertEqual(json.loads(committed["meta_trace"])["Deep-Reasoning"], "Revised value")
+        ref = json.loads(committed["checkpoint"])["completed_run_snapshot"]
+        stored, = service.store.all("SELECT * FROM research_native_snapshots WHERE run_id=:run", {"run": run})
+        self.assertEqual(ref, {"id": stored["id"], "run_id": run, "revision": 5})
+        self.assertEqual((stored["session_id"], json.loads(stored["snapshot"])), (sid, corrected))
+
+    def test_progress_cannot_archive_a_newer_snapshot_under_an_old_reference(self):
+        from aros_research.core.dispatch import observe
+        from aros_research.progress.evidence import preserve
+
+        service, sid, run, _, _ = self.prepare_step()
+        spec = json.loads(service.store.require("research_runs", run)["spec"])
+        observe(service, {"spec": spec, "messages": [], "revision": 3, "status": "running"})
+        source = {"ref": {"run_id": run, "revision": 2}}
+        with self.assertRaisesRegex(ValueError, "recorded revision"), service.store.transaction(sid):
+            preserve(service, sid, [source])
+        self.assertNotIn("snapshot_id", source["ref"])
+        self.assertIsNone(service.store.one("SELECT id FROM research_native_snapshots WHERE run_id=:run", {"run": run}))
+
     def test_native_capture_and_its_matching_run_revision_share_one_decode(self):
         from aros_research.context.native_source import snapshots
         from aros_research.core.dispatch import observe

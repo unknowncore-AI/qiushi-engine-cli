@@ -1,5 +1,4 @@
 """Pin selected native observations in the existing archive before they move."""
-from aros_research.core.store import identity, now
 
 
 def preserve(service, session_id, items):
@@ -21,23 +20,7 @@ def preserve(service, session_id, items):
                     not value.get("snapshot_id") and not value.get("continuation_job_id")):
                 key = run_id, revision
                 if key not in saved:
-                    existing = service.store.one("""SELECT id FROM research_native_snapshots
-                        WHERE session_id=:session AND run_id=:run AND revision=:revision""",
-                        {"session": session_id, "run": run_id, "revision": revision})
-                    if existing:
-                        saved[key] = existing["id"]
-                    else:
-                        source = service.store.one("""SELECT snapshot FROM research_runs
-                            WHERE id=:run AND session_id=:session AND revision=:revision AND snapshot IS NOT NULL""",
-                            {"session": session_id, "run": run_id, "revision": revision})
-                        if source is None:
-                            raise ValueError("The selected native source is no longer available at its recorded revision")
-                        saved[key] = identity("native")
-                        service.db.execute("""INSERT INTO research_native_snapshots
-                            (id,session_id,run_id,revision,snapshot,created_at)
-                            VALUES(:id,:session,:run,:revision,:snapshot,:created)""",
-                            {"id": saved[key], "session": session_id, "run": run_id, "revision": revision,
-                             "snapshot": source["snapshot"], "created": now()})
+                    saved[key] = service.store.archive_run_revision(session_id, run_id, revision)
                 value["snapshot_id"] = saved[key]
             for item in value.values():
                 visit(item)
