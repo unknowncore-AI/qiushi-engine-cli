@@ -108,8 +108,9 @@ def snapshots(service, run, session_id, *, through=None):
             WHERE session_id=:session AND run_id=:run AND revision<=:revision
                 AND (CAST(:cut AS TEXT) IS NULL OR created_at<=:cut) ORDER BY revision""",
             {"session": session_id, "run": run["id"], "revision": run["revision"], "cut": through}):
-        saved.setdefault(row["revision"], ({"snapshot_id": row["id"]}, json.loads(row["snapshot"])))
-    if through is None and run["snapshot"]:
+        if row["revision"] not in saved:
+            saved[row["revision"]] = ({"snapshot_id": row["id"]}, json.loads(row["snapshot"]))
+    if through is None and run["revision"] not in saved and run["snapshot"]:
         latest = json.loads(run["snapshot"])
         saved.setdefault(latest["revision"], ({}, latest))
     return [saved[revision] for revision in sorted(saved)]

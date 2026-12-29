@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from aros_research import outputs, step_explanations, trace_files, trajectory_export
 from aros_research.core.dispatch import admit_step
@@ -27,6 +27,26 @@ class CaptureProjectionTests(unittest.TestCase):
         step = service.store.require("research_runs", run)["step_id"]
         checkpoint = json.loads(service.store.require("research_steps", step)["checkpoint"])
         return service, sid, run, step, checkpoint
+
+    def test_native_capture_and_its_matching_run_revision_share_one_decode(self):
+        from aros_research.context.native_source import snapshots
+        from aros_research.core.dispatch import observe
+
+        service, sid, run, _, _ = self.prepare_step()
+        spec = json.loads(service.store.require("research_runs", run)["spec"])
+        snapshot = dict(spec=spec, messages=[], status="running", revision=1, last_event_seq=1, turn_count=0)
+        observe(service, snapshot)
+        service.gateway = Mock()
+        service.gateway.get.return_value = snapshot
+        capture = service.capture_snapshot(run)
+        row = service.store.require("research_runs", run)
+        with patch.object(json, "loads", wraps=json.loads) as loads:
+            saved = snapshots(service, row, sid)
+        self.assertEqual(saved, [({"snapshot_id": capture["id"]}, snapshot)])
+        self.assertEqual(sum(call.args[0] == row["snapshot"] for call in loads.call_args_list), 1)
+        observe(service, dict(snapshot, revision=2, status="completed", last_event_seq=2))
+        current = service.store.require("research_runs", run)
+        self.assertEqual([snap["revision"] for _, snap in snapshots(service, current, sid)], [1, 2])
 
     def test_source_search_and_media_refs_use_the_same_saved_observation(self):
         from aros_research.core.dispatch import observe
