@@ -114,6 +114,13 @@ pub(super) fn history_message(message: &Value, decisions: &Value) -> String {
     render_message(message, false, decisions)
 }
 
+pub(super) fn previous_files_step(record: &Value) -> Option<u64> {
+    let step = record["ordinal"].as_u64()?;
+    record["trace"]["previous_files_step"]
+        .as_u64()
+        .filter(|n| (1..step).contains(n))
+}
+
 pub(super) fn file_references(message: &Value) -> impl Iterator<Item = (&str, Option<&str>)> {
     message["outputs"]["files"]
         .as_array()

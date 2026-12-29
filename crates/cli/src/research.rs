@@ -603,7 +603,7 @@ impl ResearchApi {
     fn step_record(&self, session: &str, step: &str, run: &str) -> Result<Value> {
         let record = self.request(
             &["sessions", session, "steps", step],
-            &[("view", "record".into())],
+            &[("view", "record".into()), ("previous_files", "1".into())],
             None,
         )?;
         if record["run_id"] != run || record["id"] != step || record["session_id"] != session {

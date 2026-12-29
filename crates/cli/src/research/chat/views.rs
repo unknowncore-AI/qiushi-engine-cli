@@ -327,9 +327,12 @@ fn step_files(record: &Value) -> Result<String> {
     let declared = &record["outputs"]["files"];
     let incomplete = !declared.is_null() && declared.as_array().map(Vec::len) != Some(files.len());
     if files.is_empty() && !incomplete {
-        return Ok(format!(
-            "Step {number} lists no files. Use /history for attachments or /files to browse the session."
-        ));
+        let mut text = format!("Step {number} lists no files.");
+        if let Some(previous) = display::previous_files_step(record) {
+            text.push_str(&format!("\nSee files from Step {previous} with /outputs {previous}."));
+        }
+        text.push_str("\nUse /history for attachments or /files to browse the session.");
+        return Ok(text);
     }
     let mut lines = vec![format!("Step {number} · Published files")];
     let mut previous = None;
@@ -773,6 +776,12 @@ mod tests {
         record["outputs"] = Value::Null;
         let empty = step_files(&record).unwrap();
         assert!(empty.contains("/history") && empty.contains("/files"));
+        assert!(!empty.contains("/outputs"));
+        record["trace"] = serde_json::json!({"previous_files_step": 2});
+        let hint = step_files(&record).unwrap();
+        assert!(hint.contains("Step 5 lists no files") && hint.contains("/outputs 2"));
+        record["trace"]["previous_files_step"] = serde_json::json!(5);
+        assert!(!step_files(&record).unwrap().contains("/outputs"));
     }
 
     #[test]

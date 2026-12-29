@@ -309,6 +309,11 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
     } else if let Some(note) = record["trace"].get("last_communication") {
         result["last_communication"] = note.clone();
     }
+    if result["answer"].is_null() && !has_outputs(&result["outputs"]) {
+        if let Some(previous) = display::previous_files_step(record) {
+            result["previous_files_step"] = json!(previous);
+        }
+    }
     Ok(())
 }
 
@@ -598,6 +603,14 @@ pub(super) fn start(api: &ResearchApi, id: &str, command_id: &str, jsonl: bool) 
     Ok(session)
 }
 
+fn append_previous_files(text: &mut String, data: &Value, command: &str, id: &str) {
+    if let Some(step) = data["previous_files_step"].as_u64() {
+        text.push_str(&format!(
+            "\nFor files from Step {step}, open {command} chat --session {id} and enter /outputs {step}."
+        ));
+    }
+}
+
 pub(super) fn finish(
     api: &ResearchApi,
     id: &str,
@@ -650,6 +663,7 @@ pub(super) fn finish(
                     let mut hint = format!(
                         "No closing text was recorded. Inspect {command} session history {id}."
                     );
+                    append_previous_files(&mut hint, &data, &command, &id);
                     if let Some(path) = data["working_directory"].as_str() {
                         hint.push_str(&format!("\nWorking files: {}", display::plain(path)));
                     }
@@ -779,10 +793,19 @@ pub(super) fn report(
     if json {
         return print(&summary(api, session)?, true, |_| String::new());
     }
+    let completed = conversation && session["steps"].as_array().is_some_and(|steps| steps.len() > 1)
+        && outcome(session) == Some("completed");
+    let result = completed.then(|| summary(api, session)).transpose()?;
     print(session, false, |s| {
         let status = api.conversation_status(s);
         if conversation {
-            display::session_with_status(s, &status, &api.command_prefix())
+            let command = api.command_prefix();
+            let mut text = display::session_with_status(s, &status, &command);
+            if let Some(data) = result {
+                let id = super::routing::shell_arg(field(s, "id"));
+                append_previous_files(&mut text, &data, &command, &id);
+            }
+            text
         } else {
             let results = display::results_directory(s)
                 .map(|p| format!("Results: {}", display::plain(&p)))

@@ -240,6 +240,10 @@ When a message stops the current research loop, `session wait --json` reports `"
 
 `session wait --json` reports the working directory in `working_directory` and the session’s delivery folder in `results_directory`. Either can be empty. Use `/files` to browse the session, `/outputs` to see files listed by a step, and `/history` for message attachments. A filename in a progress message alone does not publish a file.
 
+If the selected step lists no files, `/outputs` can point to the nearest earlier step that did. For instance, enter `/outputs 3` to list Step 3 and `/outputs 3 1` to preview its first file. When the study finishes without a closing answer or outputs, `session wait --json` can return `previous_files_step`. The files stay with the original step. Older services omit this hint.
+
+If `session wait --json` reports `needs_attention` with `error.code=handoff_error`, inspect `error.message`, `error.details.step_id` and `run_id`. Open the same session with the supplied `chat_command` and enter `/retry-step` to retry the handoff. The committed step stays in place. A new handoff can call the model and use tools again.
+
 If the final step delivers files without an answer, `session wait --json` keeps `answer` null. When available, `last_communication` gives the latest public update from that same run, including its text and conversation sequence number. It may describe work in progress. Only a published answer goes to `--print`. A handoff that explicitly attaches files to a prior message returns that message as the answer with its own files.
 
 If the latest public message shares files outside a research step, `session wait --json` includes its `latest_publication.message_id` and `latest_publication.outputs`. Use that message ID to retrieve the files. This leaves the last completed answer and its own outputs together. A discussion can share files before research starts.
