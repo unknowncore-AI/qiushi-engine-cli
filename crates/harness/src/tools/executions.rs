@@ -11,12 +11,12 @@ use std::{
 };
 
 impl Harness {
-    // A started local process has no other backend to ask once its supervisor
-    // is gone. Report the missing outcome, without replaying the accepted call.
+    // The executor can confirm owner loss while a local job is still queued.
+    // No child PID is available then. Remote receipts remain observable.
     pub(crate) fn local_supervisor_lost(receipt: &ExecutionReceipt) -> bool {
         receipt.status == ExecutionStatus::Unknown
             && receipt.backend_id.as_deref() == Some("local")
-            && receipt.pid.is_some()
+            && receipt.backend_execution_id.is_none()
     }
 
     pub(crate) fn lost_local_tool(id: &str, call_id: &str, receipt: &ExecutionReceipt) -> bool {
@@ -27,6 +27,7 @@ impl Harness {
 
     pub(crate) fn lost_local_shell(id: &str, call: &ToolCall, receipt: &ExecutionReceipt) -> bool {
         call.name == "shell" && Self::lost_local_tool(id, &call.tool_call_id, receipt)
+            && receipt.execution_id.strip_prefix("exec-") == Some(call.tool_call_id.as_str())
     }
 
     pub(crate) const LOST_SUPERVISOR: &'static str = "The local supervisor was lost. Output may be partial and the process may have had effects. Check before repeating dependent work. Independent work can continue.";

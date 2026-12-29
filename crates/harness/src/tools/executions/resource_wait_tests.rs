@@ -568,6 +568,20 @@ async fn resource_waiting_shell_continues_main_and_delivers_the_original_result_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_owner_loss_returns_to_the_original_watch_on_reopen() {
+    let fixture = Fixture::new();
+    let mut model = Model::new(true).await;
+    let id = start_queued(&fixture, &fixture.open(), &model).await;
+    kill_owner(&fixture.root.path().join("execution/executions").join(&id), &id);
+    let observed = fixture.wait_status(&id, ExecutionStatus::Unknown).await;
+    assert!(observed.pid.is_none());
+    assert!(observed.exit_code.is_none());
+    fixture.release_cpu().await;
+    let harness = fixture.open();
+    deliver_once(&fixture, &harness, &mut model, &id, ExecutionStatus::Unknown).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_resource_waiting_shell_never_executes_the_queued_command() {
     let fixture = Fixture::new();
     let harness = fixture.open();
@@ -1083,6 +1097,14 @@ async fn local_shell_owner_loss_preserves_outcome_and_resumes() {
     }
 }
 
+fn kill_owner(directory: &std::path::Path, id: &str) {
+    let ready: Value = serde_json::from_slice(&fs::read(directory.join("supervisor-ready.json")).unwrap()).unwrap();
+    assert_eq!(ready["execution_id"], id);
+    let pid = ready["pid"].as_u64().unwrap();
+    assert!(pid > 1);
+    assert!(std::process::Command::new("kill").arg("-KILL").arg(pid.to_string()).status().unwrap().success());
+}
+
 async fn check_lost_owner(mode: &str) {
     use aros_storage::params;
     let mut model = Model::serve(2, |turn, request| {
@@ -1158,12 +1180,8 @@ async fn check_lost_owner(mode: &str) {
     let receipt = executor.receipt_snapshot(execution).unwrap().unwrap();
     assert_eq!(receipt.status, ExecutionStatus::Running);
     assert!(receipt.pid.is_some());
-    let supervisor: serde_json::Value = serde_json::from_slice(&fs::read(directory.join("supervisor-ready.json")).unwrap()).unwrap();
-    let pid = supervisor["pid"].as_u64().unwrap() as i32;
-    assert!(pid > 1 && supervisor["execution_id"] == execution);
     drop(harness);
-    // The PID belongs to the short-lived supervisor launched by this test.
-    assert!(std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status().unwrap().success());
+    kill_owner(&directory, execution);
     let observed = executor.wait(execution, Duration::from_secs(2)).unwrap();
     assert_eq!(observed.status, ExecutionStatus::Unknown);
     let harness = open();

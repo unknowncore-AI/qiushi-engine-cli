@@ -18,7 +18,7 @@ def job_observation_ready(job):
         return True
     delivery = job.get("delivery") or {}
     return bool(receipt.get("status") == "unknown" and receipt.get("backend_id") == "local"
-                and receipt.get("pid") is not None and delivery.get("delivery_id")
+                and delivery.get("delivery_id")
                 and (delivery.get("receipt") or {}).get("execution_id") == job["execution_id"])
 
 
