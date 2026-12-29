@@ -49,3 +49,30 @@ class BriefingIdentityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "briefing_sha256"):
             self.create(briefing_files=["a.csv", "./a.csv"], briefing_sha256={"a.csv": "a" * 64})
         self.assertIsNone(self.service.store.one("SELECT id FROM research_sessions"))
+
+    def test_goal_context_keeps_the_original_id_materials_and_independent_human_input(self):
+        sid = self.create(goal="Sample-G01\nCompare “A” and B.", briefing_references=["records/R81"])["id"]
+        state = self.service.context_state(sid)
+        original, = state["conversation"]
+        for actor in ("SessionSpirit", "Agent2"):
+            messages, checkpoint = self.service.compiler.compile(state, actor=actor)
+            content = {m["message_id"]: m["content"] for m in messages}
+            self.assertEqual(json.loads(content["context-goal"][0]["text"])["goal"], state["goal"])
+            self.assertIn(original["id"], checkpoint["conversation_message_ids"])
+            self.assertIn("records/R81", str(content[original["id"]]))
+            self.assertNotIn("Sample-G01", str(content[original["id"]]))
+        self.assertEqual(original["content"][0]["text"], state["goal"])
+
+        change = "Replace the answer with G02."
+        self.service.revise_goal(sid, change, reason="Change", expected_revision=1)
+        repeated = self.service.message(sid, change)
+        state = self.service.context_state(sid)
+        revision = state["conversation"][-2]
+        for actor in ("SessionSpirit", "Agent2"):
+            messages, _ = self.service.compiler.compile(state, actor=actor)
+            content = {m["message_id"]: m["content"] for m in messages}
+            self.assertEqual(json.loads(content["context-goal"][0]["text"])["goal"], change)
+            self.assertNotIn(change, str(content[revision["id"]]))
+            self.assertEqual(content[repeated["id"]][-1]["text"], change)
+            self.assertIn("records/R81", str(content[original["id"]]))
+            self.assertEqual(str(content).count("Sample-G01"), 1)

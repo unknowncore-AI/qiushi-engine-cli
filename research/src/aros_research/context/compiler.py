@@ -15,12 +15,15 @@ def text_message(identifier, role, text):
     return {"message_id": identifier, "role": role, "content": [{"type": "text", "text": text}]}
 
 
-def conversation_message(row, *, tools=None):
+def conversation_message(row, *, tools=None, goal_field=None):
     from aros_research.knowledge.human_sources import content as message_content
     author = row["actor"]
     if author == "human" and row.get("human_user_id"):
         author += " " + json.dumps({"user_id": row["human_user_id"]}, ensure_ascii=False)
     reference = f" #{row['active_number']}" if row.get("active_number") else ""
+    if goal_field:
+        reference += f" refers to {goal_field} above."
+        row = {**row, "content": row["content"][1:]}
     if row.get("in_reply_to"):
         reference = " in reply to" + reference + " " + json.dumps(row["in_reply_to"], ensure_ascii=False, separators=(",", ":"))
     return {"message_id": row["id"], "role": "user", "content": [
@@ -163,8 +166,23 @@ class ContextCompiler:
         if authored_goal:
             conversation = [row for row in conversation if row["id"] != authored_goal["id"]]
         conversation_start = len(messages)
+        revision = None
+        if session["goal_revision"] > 1:
+            revision = next((item for item in reversed(session["conversation"]) if item["kind"] == "goal_revision"), None)
         for row in conversation:
-            messages.append(conversation_message(row, tools=tools))
+            field = None
+            if row["kind"] == "original_goal" and row["actor"] == "human":
+                if "original_goal" in goal:
+                    field = "original_goal"
+                elif session["goal_revision"] == 1:
+                    field = "goal"
+            elif (revision and row["id"] == revision["id"]
+                  and row.get("source_message_id") == goal_source.get("source_message_id")):
+                field = "goal"
+            # Keep the source ID for preparation and resume, including any separate material references.
+            if field and row["content"][:1] != [{"type": "text", "text": goal[field]}]:
+                field = None
+            messages.append(conversation_message(row, tools=tools, goal_field=field))
         if actor in ROLES and step_index is not None:
             messages.append(text_message("context-step", "user",
                 "Current Step\n" + json.dumps({"step_index": step_index})))
