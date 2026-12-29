@@ -163,7 +163,8 @@ class ResearchWorker:
                         available[self._lane(key)] -= 1
                     selected = []
                     queue = WorkQueue(ready, scopes, lane=self._lane, demanded=self.knowledge_demand,
-                                      requested=self.requested, work_at=self.work_at)
+                                      requested=self.requested, work_at=self.work_at, active=self.active,
+                                      owners=self.discovery.work_scopes)
                     while True:
                         candidates = queue.heads(available)
                         if not candidates:

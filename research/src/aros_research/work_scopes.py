@@ -24,21 +24,24 @@ RESEARCH_WORK = SESSION_WORK | RUN_WORK | RELATED_WORK.keys() | {
 }
 
 
-def read_scopes(db, items, *, source, identity, scope):
+def read_scopes(db, items, *, source, identity, scope, trace_session=None):
     """One bounded query per batch, including when several work kinds share an owner."""
     by_id = defaultdict(list)
     for key, ident in items:
         by_id[ident].append(key)
     result = {}
+    extra = f", {trace_session} AS trace_session_id" if trace_session else ""
     identities = list(by_id)
     for offset in range(0, len(identities), 256):
         values = {f"id{i}": ident for i, ident in enumerate(identities[offset:offset + 256])}
         selected = ",".join(":" + name for name in values)
-        rows = db.execute(f"SELECT {identity} AS id,{scope} AS scope FROM {source} "
+        rows = db.execute(f"SELECT {identity} AS id,{scope} AS scope{extra} FROM {source} "
                           f"WHERE {identity} IN ({selected})", values).fetchall()
         for row in rows:
             if row["scope"] is not None:
                 owner = json.loads(row["scope"])
+                if trace_session:
+                    owner["trace_session_id"] = row["trace_session_id"]
                 result.update((key, owner) for key in by_id[row["id"]])
     return result
 
@@ -79,7 +82,8 @@ def research_scopes(service, items):
                          f"LEFT JOIN {run_table} r ON r.{run_id}=j.run_id", f"j.{identity}",
                          f"COALESCE({frozen},s.scope)")
     for kind, (source, identity, scope) in queries.items():
-        scopes.update(read_scopes(db, grouped[kind], source=source, identity=identity, scope=scope))
+        scopes.update(read_scopes(db, grouped[kind], source=source, identity=identity, scope=scope,
+                                  trace_session="j.session_id" if kind == "trace_export" else None))
     # These records store user/workspace columns rather than a scope document.
     for kind, source, identity, fields in (
         ("group_control", "research_group_controls c JOIN research_groups g ON g.id=c.group_id", "c.id",

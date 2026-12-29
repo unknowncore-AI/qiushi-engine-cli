@@ -4,11 +4,25 @@ from heapq import heapify, heappop
 
 
 class WorkQueue:
-    def __init__(self, ready, scopes, *, lane, demanded, requested, work_at):
+    def __init__(self, ready, scopes, *, lane, demanded, requested, work_at, active, owners):
         self.scopes, self.lane, self.demanded = scopes, lane, demanded
         self.queues = defaultdict(list)
+        # Trace writers take one file lock per target session. Leave siblings ready
+        # for the next scheduling pass instead of sending them to a busy lock.
+        writing = {(owners.get(key) or {}).get("trace_session_id")
+                   for key in active if key[0] == "trace_export"}
+        exports = {}
         for key in ready:
-            self.queues[self._group(key)].append((work_at[key], key not in requested, key))
+            entry = (work_at[key], key not in requested, key)
+            if key[0] == "trace_export":
+                session = (owners.get(key) or {}).get("trace_session_id")
+                if session is not None:
+                    if session not in writing and (session not in exports or entry < exports[session]):
+                        exports[session] = entry
+                    continue
+            self.queues[self._group(key)].append(entry)
+        for entry in exports.values():
+            self.queues[self._group(entry[2])].append(entry)
         for queue in self.queues.values():
             heapify(queue)
 
