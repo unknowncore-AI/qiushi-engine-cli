@@ -9,7 +9,13 @@ depends_on = None
 
 
 def upgrade():
-    op.create_index("research_runs_session_consumed", "research_runs", ["session_id", "consumed"])
+    # Both published branches own these names. Preserve the original layout
+    # when a frozen transfer still targets this revision alone.
+    heads = set(op.get_context().get_current_heads())
+    if heads.isdisjoint({"research_0044", "research_0045"}):
+        op.create_index("research_runs_session_consumed", "research_runs", ["session_id", "consumed"])
+    if heads.intersection({"research_0043", "research_0044", "research_0045"}):
+        return
     reviews = sa.text("kind='spirit' AND step_id IS NOT NULL")
     op.create_index("research_step_reviews", "research_runs", ["step_id", "parent_run_id", "created_at", "id"],
                     sqlite_where=reviews, postgresql_where=reviews)
