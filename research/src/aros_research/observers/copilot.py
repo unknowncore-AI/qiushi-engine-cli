@@ -23,7 +23,7 @@ from aros_research.ttcs import Conflict
 from aros_research.work_views import message_segment
 from aros_research.workspace_layout import model_location, support_directory
 from . import runs
-from .tools import RESEARCH_READ, research_read, session_state, step_record
+from .tools import RESEARCH_READ, MissingReference, messages as research_messages, research_read, session_state, step_record
 
 PROMPT = Path(__file__).with_name("copilot.md").read_text(encoding="utf-8")
 REFERENCE_KINDS = {"step", "file", "output", "message", "run"}
@@ -101,21 +101,39 @@ def _references(refs):
     return deepcopy(refs)
 
 
-def _thread(service, session_id, human_user_id):
-    return service.store.all("""SELECT * FROM research_observer_copilot_messages
-        WHERE session_id=:session AND COALESCE(human_user_id,'')=:user ORDER BY seq""",
-        {"session": session_id, "user": human_user_id or ""})
+def _thread(service, question):
+    """Continue the last native answer. Only a thread with no Run needs its transcript."""
+    params = {"session": question["session_id"], "user": question["human_user_id"] or "", "before": question["seq"]}
+    human = "human_user_id=:user" if params["user"] else "(human_user_id=:user OR human_user_id IS NULL)"
+    owner = f"FROM research_observer_copilot_messages WHERE session_id=:session AND {human}"
+    first = service.store.one(f"SELECT id,seq {owner} AND seq<:before ORDER BY seq LIMIT 1", params)
+    if first is None:
+        return question, None, []
+    prior = service.store.one(f"""SELECT run_id,source {owner} AND seq<:before
+        AND actor='copilot' AND run_id IS NOT NULL ORDER BY seq DESC LIMIT 1""", params)
+    history = [] if prior else service.store.all(
+        f"SELECT actor,content,refs,state {owner} AND seq<:before ORDER BY seq", params)
+    return first, prior, history
 
 
-def _run_record(service, session_id, run_id):
+def _run_record(service, session_id, run_id, human_user_id):
     from aros_research.progress.document import public
 
     params = {"session": session_id, "run": run_id}
     job = service.store.one("""SELECT id,state,landscape FROM research_progress_jobs
         WHERE session_id=:session AND run_id=:run""", params)
     if not job:
-        return service.store.one("""SELECT kind,actor,status,step_id FROM research_runs
+        shared = service.store.one("""SELECT kind,actor,status,step_id FROM research_runs
             WHERE session_id=:session AND id=:run""", params)
+        if shared:
+            return shared
+        return service.store.one("""SELECT 'copilot' AS kind, q.content AS question,
+                a.content AS answer, a.state
+            FROM research_observer_copilot_messages a
+            JOIN research_observer_copilot_messages q ON q.id=a.question_id AND q.session_id=a.session_id
+            WHERE a.run_id=:run AND a.session_id=:session AND a.actor='copilot' AND q.actor='human'
+              AND COALESCE(a.human_user_id,'')=:user AND COALESCE(q.human_user_id,'')=:user""",
+            {**params, "user": human_user_id or ""})
     pages = service.store.all("""SELECT COALESCE(s.ordinal,0) AS ordinal,p.language,p.text
         FROM research_step_explanation_jobs p
         LEFT JOIN research_steps s ON s.id=p.step_id AND s.session_id=p.session_id
@@ -125,22 +143,23 @@ def _run_record(service, session_id, run_id):
             "landscape": public(json.loads(job["landscape"])) if job["landscape"] else None}
 
 
-def _pointed(service, session_id, refs, working_directory):
+def _pointed(service, session_id, refs, working_directory, *, human_user_id=None):
     resolved = []
+    selected = {ref["seq"] for ref in refs if ref["kind"] == "message"}
+    by_seq = {row["seq"]: row for row in research_messages(service, session_id, selected=selected)} if selected else {}
     for ref in refs:
         value = {"ref": ref}
         if ref["kind"] == "step":
             value["record"] = step_record(service, session_id, ref["ordinal"], working_directory=working_directory)
         elif ref["kind"] == "run":
-            if record := _run_record(service, session_id, ref["run_id"]):
+            if record := _run_record(service, session_id, ref["run_id"], human_user_id):
                 value["record"] = record
         elif ref["kind"] in {"file", "output"}:
             value["file_path"] = model_location(ref["path"], working_directory)
         elif ref["kind"] == "message":
-            message = service.store.one("SELECT content,actor FROM research_messages WHERE session_id=:session AND seq=:seq",
-                                        {"session": session_id, "seq": ref["seq"]})
-            if message:
-                value["record"] = {"actor": message["actor"], "content": json.loads(message["content"])}
+            if ref["seq"] not in by_seq:
+                raise MissingReference(f"Message {ref['seq']} was not found in this Session.")
+            value["record"] = by_seq[ref["seq"]]
         resolved.append(value)
     return resolved
 
@@ -214,11 +233,10 @@ def _main_update(previous, source, main, prefix, question_id):
                   "omitted_messages": len(additions) - len(records), "trace": trace}))
 
 
-def _context(service, session_id, rows, source, main, prefix, question_id):
-    prior = next((row for row in reversed(rows) if row["actor"] == "copilot" and row["run_id"]), None)
+def _context(service, session_id, prior, rows, source, main, prefix, question_id):
     messages, derived = list(prefix), []
     continued = None
-    if prior and prior["state"] != "running":
+    if prior:
         old = service.gateway.get(prior["run_id"])
         messages, _ = branch_prefix(old)
         checkpoint = json.loads(service.store.one("SELECT checkpoint FROM research_observer_runs WHERE run_id=:run",
@@ -238,7 +256,7 @@ def _context(service, session_id, rows, source, main, prefix, question_id):
         messages = [text_message("copilot-system", "system", PROMPT),
                     text_message("copilot-session", "user", encode(session_state(service, session_id, working_directory=directory)))]
         derived.append("copilot-session")
-    if rows and not continued:
+    if rows:
         history = [{"actor": row["actor"], "text": row["content"], "refs": json.loads(row["refs"]),
                     "state": row["state"]} for row in rows]
         history_id = question_id + ":history"
@@ -292,36 +310,38 @@ def _prepare(service, answer):
     question = service.store.require("research_observer_copilot_messages", answer["question_id"])
     question_id = question["id"]
     session = service.store.require("research_sessions", session_id)
-    rows = [row for row in _thread(service, session_id, answer["human_user_id"]) if row["seq"] < question["seq"]]
-    thread_id = rows[0]["id"] if rows else question_id
+    first, prior, rows = _thread(service, question)
     target = json.loads(answer["source"]) if answer["source"] else None
     source, main, prefix = _main(service, target["run_id"] if target else None)
-    messages, derived, continued = _context(service, session_id, rows, source, main, prefix, question_id)
+    messages, derived, continued = _context(service, session_id, prior, rows, source, main, prefix, question_id)
     native = continued or main
     spec = native["spec"].copy() if native else None
     native_tools = runs.read_tools(service) if spec is None else ()
     directory = spec.get("working_directory", session["working_directory"]) if spec else session["working_directory"]
-    pointed = _pointed(service, session_id, json.loads(question["refs"]), directory)
+    try:
+        pointed = _pointed(service, session_id, json.loads(question["refs"]), directory,
+                           human_user_id=question["human_user_id"])
+        if any(item["ref"]["kind"] == "run" and "record" not in item for item in pointed):
+            raise MissingReference("The selected Run is unavailable in this conversation.")
+    except MissingReference as exc:
+        return _finish(service, answer, "", "failed", {"message": str(exc)})
     model, fallbacks = models.resolve(service, session_id, "Copilot")
-    if spec and "read" in spec.get("external_tools", []):
-        spec["tools"] = [runs.file_reader(tool) for tool in spec["tools"]]
-        spec["external_tools"] = [name for name in spec["external_tools"] if name != "read"]
-    if spec and not any(tool["name"] == "research_read" for tool in spec.get("tools", [])):
-        spec["tools"] = [*spec.get("tools", []), deepcopy(RESEARCH_READ)]
-        spec["external_tools"] = [*spec.get("external_tools", []), "research_read"]
-    offered = {tool["name"] for tool in spec.get("tools", [])} if spec else {tool["name"] for tool in native_tools} | {"research_read"}
-    allowed = sorted(offered & SIDE_TOOLS) if spec else sorted(offered)
     # The Main work-unit target and research handoff belong to Main. Copilot
     # keeps its native prefix, but organizes against its actual model capacity.
     if spec:
+        spec["tools"] = [runs.file_reader(tool) for tool in spec.get("tools", []) if tool["name"] in SIDE_TOOLS]
+        if not any(tool["name"] == "research_read" for tool in spec["tools"]):
+            spec["tools"].append(deepcopy(RESEARCH_READ))
+        spec["external_tools"] = ["research_read"]
         spec.pop("context_policy", None)
         spec["finalization"] = {
             "last_work_instructions": "Finish the current explanation using the existing observations. Complete only the reads needed to answer the human.",
             "final_response_instructions": "Answer the human as Copilot now. State the useful conclusion and any unresolved part. Do not emit a Main research record or Research-Relay.",
             "final_turns": 2, "context_reserve_tokens": 4096, "close_at_working_target": False}
 
-    first_seq = rows[0]["seq"] if rows else question["seq"]
-    scratch = support_directory(session_id, "memory", session_root=session["session_directory"]) + f"/copilot/C{first_seq}"
+    allowed = sorted({tool["name"] for tool in (spec["tools"] if spec else native_tools)} | {"research_read"})
+    scratch = support_directory(session_id, "memory", session_root=session["session_directory"]) + f"/copilot/C{first['seq']}"
+    writable = "write" in allowed or "edit" in allowed
     # Establish the side assignment once. Successor answers keep that exact
     # prefix and append the human's next question, not another full assignment.
     tail = ""
@@ -332,13 +352,13 @@ def _prepare(service, answer):
     if continued is None or not assignment_present:
         if not assignment_present:
             tail = PROMPT + "\n\n"
-        tail += ("Your writable area: " + model_location(scratch, directory)
-                + ". Other research paths retain the Main working-directory meaning.\n"
-                + "The research root is " + model_location(".", directory)
-                + "; these ordinary paths work with file tools, Shell and Python.\n"
+        if writable:
+            tail += ("Your writable area: " + model_location(scratch, directory)
+                     + ". Other research paths retain the Main working-directory meaning.\n")
+        tail += ("The research root is " + model_location(".", directory) + ".\n"
                 + "Tools available for this answer: " + (", ".join(allowed) or "none") + ".\n"
                 + "Earlier files remain at their recorded paths. Use the research trace for further Main detail.\n")
-    elif continued["spec"].get("write_scope", {}).get("roots") != [scratch]:
+    elif writable and continued["spec"].get("write_scope", {}).get("roots") != [scratch]:
         tail = ("Your writable area: " + model_location(scratch, directory)
                 + ". Earlier files remain at their recorded paths.\n")
     if continued is None and source and source.get("step_ordinal") is not None:
@@ -346,7 +366,7 @@ def _prepare(service, answer):
     if pointed:
         tail += "The human selected these exact references:\n" + encode(pointed) + "\n"
     messages.append(text_message(question_id, "user", tail + "\nHuman question:\n" + question["content"]))
-    checkpoint = {"source": source, "thread_id": thread_id, "derived_message_ids": derived}
+    checkpoint = {"source": source, "thread_id": first["id"], "derived_message_ids": derived}
     with service.store.transaction(session_id):
         current = service.store.require("research_observer_copilot_messages", answer["id"])
         if current["state"] != "running" or current["run_id"] is not None:
@@ -405,13 +425,19 @@ def advance(service, message_id):
         "stopped" if outcome["status"] == "cancelled" else "failed"
     error = None if state == "complete" else runs.error_view(outcome.get("error")) or (
         None if state == "stopped" else {"message": "Copilot finished without an answer"})
+    return _view(_finish(service, message, text, state, error))
+
+
+def _finish(service, message, text, state, error):
+    message_id = message["id"]
     with service.store.transaction(message["session_id"]):
         changed = service.db.execute("""UPDATE research_observer_copilot_messages SET content=:content,state=:state,error=:error
-            WHERE id=:id AND state='running'""",
-            {"content": text, "state": state, "error": encode(error) if error else None, "id": message_id})
+            WHERE id=:id AND state='running' AND COALESCE(run_id,'')=:run""",
+            {"content": text, "state": state, "error": encode(error) if error else None, "id": message_id,
+             "run": message["run_id"] or ""})
         if changed.rowcount:
             service.store.event(message["session_id"], "copilot_finished", {"message_id": message_id, "run_id": message["run_id"], "state": state})
-    return _view(_message(service, message_id))
+    return _message(service, message_id)
 
 
 def _pending_error(service, message, error):

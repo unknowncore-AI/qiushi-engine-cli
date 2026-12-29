@@ -40,8 +40,8 @@ def create(service, session_id, *, role, owner_id, messages, tools=(), model=Non
     """Reserve a frozen native Run in the caller's transaction; advance submits it.
 
     Native tools are discovered before entering the caller's writer transaction.
-    A mirror keeps the original tool definitions and cwd. Execution permissions
-    and its own write area are independent of those model-visible definitions.
+    A mirror supplies its own tool selection and the original working directory.
+    Its writable area is independent of the parent.
     """
     session = service.store.require("research_sessions", session_id)
     run_id = identity("run")

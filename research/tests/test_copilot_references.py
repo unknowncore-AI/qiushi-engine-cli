@@ -1,0 +1,81 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock
+
+from aros_research.core.service import ResearchService
+from aros_research.database import connect
+from aros_research.human_identity import human_request
+from aros_research.observers import copilot
+from aros_research.observers.tools import messages
+
+
+class CopilotReferenceTests(TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.path = root / "state.sqlite"
+        self.gateway = Mock()
+        self.gateway.usage.return_value = {}
+        self.service = self.open()
+        self.sid = self.service.create_session("Compare readings.", workspace_root=str(root),
+            model={"model": "local"}, scope={"user_id": "owner", "workspace_id": "lab"},
+            sync_instruction_files=False)["id"]
+
+    def open(self):
+        db = connect(self.path)
+        self.addCleanup(db.close)
+        return ResearchService(db, self.gateway)
+
+    def test_selected_answer_uses_stored_question_owner_after_reopen(self):
+        def reply(spec, command):
+            return {"spec": spec, "status": "completed", "revision": 1, "messages": spec["messages"],
+                    "result": {"content": [{"type": "text", "text": "The slope changed."}]}}
+
+        self.gateway.create.side_effect = reply
+        with human_request("operator"):
+            asked = copilot.ask(self.service, self.sid, "What changed?", command_id="first")
+        answer = copilot.advance(self.service, asked["answer"]["id"])
+        self.assertEqual(answer["state"], "complete")
+        self.assertNotIn("Your writable area:", json.dumps(self.gateway.create.call_args.args[0]))
+        refs = [{"kind": "run", "run_id": answer["run_id"]}]
+        with human_request("visitor"):
+            other = copilot.ask(self.service, self.sid, "Explain.", refs=refs, command_id="other")
+        with human_request("operator"):
+            follow = copilot.ask(self.service, self.sid, "Explain.", refs=refs, command_id="follow")
+        service = self.open()
+        refused = copilot.advance(service, other["answer"]["id"])
+        self.assertEqual((refused["state"], refused["run_id"]), ("failed", None))
+        self.assertNotIn("slope", json.dumps(refused))
+        self.assertEqual(self.gateway.create.call_count, 1)
+        self.gateway.get.return_value = reply(self.gateway.create.call_args.args[0], "first")
+        self.assertEqual(copilot.advance(service, follow["answer"]["id"])["state"], "complete")
+        self.assertEqual(self.gateway.create.call_count, 2)
+        wire = self.gateway.create.call_args.args[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn("What changed?", wire)
+        self.assertIn("The slope changed.", wire)
+
+    def test_message_reference_and_page_retain_the_same_selected_value(self):
+        chosen = {"label": "Series", "value": "warm", "description": "Above 300 K"}
+        request = self.service.request_decision(self.sid, "Select data.", [], actor="Agent1",
+            questions=[{"id": "data", "question": "Which series?",
+                        "options": [{"label": "Series", "value": "cold"}, chosen]}])
+        self.service.resolve_decision(request["id"], answers=[{"question_id": "data",
+                                      "selected_options": ["warm"], "text": "Use the second sensor."}])
+        page, = messages(self.service, self.sid, limit=1)
+        selected, = copilot._pointed(self.service, self.sid, [{"kind": "message", "seq": page["seq"]}], ".")
+        for entry in (page, selected["record"]):
+            self.assertEqual(entry["active_number"], 1)
+            self.assertEqual(entry["in_reply_to"]["actor"], "Agent1")
+            self.assertEqual(entry["in_reply_to"]["questions"][0]["selected_options"], [chosen])
+            self.assertEqual(json.dumps(entry).count("Use the second sensor."), 1)
+
+    def test_missing_message_is_a_terminal_answer_with_no_model_request(self):
+        refs = [{"kind": "message", "seq": 999}]
+        asked = copilot.ask(self.service, self.sid, "What happened?", refs=refs, command_id="missing")
+        answer = copilot.advance(self.service, asked["answer"]["id"])
+        self.assertEqual((answer["state"], answer["run_id"]), ("failed", None))
+        self.assertIn("Message 999", answer["error"]["message"])
+        replay = copilot.ask(self.service, self.sid, "What happened?", refs=refs, command_id="missing")
+        self.assertEqual(replay["answer"], answer)
+        self.gateway.create.assert_not_called()

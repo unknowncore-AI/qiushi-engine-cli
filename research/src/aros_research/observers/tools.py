@@ -203,11 +203,17 @@ def step_record(service, session_id, ordinal, *, working_directory=None):
             "spirit_guidance": [text for text in guidance if text.strip()], "explanation": explanation}
 
 
-def messages(service, session_id, *, before=None, after=None, limit=30):
+def messages(service, session_id, *, before=None, after=None, limit=30, selected=None):
+    from aros_research.core.decisions import annotate
+    from aros_research.human_identity import attributed
     from aros_research.spirit.reply_view import query as reply_query, message as reply_message
     from aros_research.views import read_snapshot
     from .lineage import _message_text
     clauses, values = ["m.session_id=:session"], {"session": session_id, "limit": limit}
+    if selected is not None:
+        refs = {f"seq{i}": seq for i, seq in enumerate(selected)}
+        clauses.append("m.seq IN (" + ",".join(":" + key for key in refs) + ")")
+        values.update(refs, limit=len(refs))
     if before is not None:
         clauses.append("m.seq<:before")
         values["before"] = before
@@ -221,11 +227,15 @@ def messages(service, session_id, *, before=None, after=None, limit=30):
         rows = service.store.all(f"""SELECT m.id,m.seq,m.actor,m.recipient,m.kind,m.content,m.created_at,{columns}
             FROM research_messages m {joins}
             WHERE {' AND '.join(clauses)} ORDER BY m.seq {order} LIMIT :limit""", values)
-        rows = [reply_message(session, row) for row in rows]
+        rows = [reply_message(session, attributed(row)) for row in rows]
+        annotate(service, session_id, rows, for_observer=True)
     rows.sort(key=lambda row: row["seq"])
+    if selected is not None:
+        return [{"seq": row["seq"], "actor": row["actor"], "content": json.loads(row["content"]),
+                 **{key: row[key] for key in ("active_number", "in_reply_to") if key in row}} for row in rows]
     return [{"id": row["id"], "seq": row["seq"], "actor": row["actor"], "recipient": row["recipient"], "kind": row["kind"],
              "text": _message_text(row["content"]), "at": row["created_at"],
-             **({"reply": row["reply"]} if "reply" in row else {})} for row in rows]
+             **{key: row[key] for key in ("reply", "active_number", "in_reply_to") if key in row}} for row in rows]
 
 
 def source_reply(run, call, page):

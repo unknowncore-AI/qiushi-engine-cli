@@ -120,6 +120,17 @@ def prompt(decision):
     return fields
 
 
+def _selected_questions(item):
+    context = {"actor": item["actor"], "question": item["question"]}
+    answers = {a["question_id"]: a["selected_options"] for a in json.loads(item["answers"] or "[]") or []}
+    for question in json.loads(item["questions"] or "[]") or []:
+        options = {option_value(o): o for o in question["options"]}
+        chosen = [options[key] for key in answers.get(question["id"], []) if key in options]
+        context.setdefault("questions", []).append({"id": question["id"], "question": question["question"],
+                                                     "selected_options": chosen})
+    return context
+
+
 def attach_selections(research, rows, *, interval=None):
     """Only resolved replies inside this source cut identify an actual choice."""
     replies = {row["id"]: row for row in rows if row["kind"] == "decision_reply" and not row.get("in_reply_to")}
@@ -141,17 +152,10 @@ def attach_selections(research, rows, *, interval=None):
                 AND e.kind='decision_resolved' AND d.status='resolved'""", params):
         if item["reply"] not in replies:
             continue
-        context = {"actor": item["actor"], "question": item["question"]}
-        answers = {a["question_id"]: a["selected_options"] for a in json.loads(item["answers"] or "[]") or []}
-        for question in json.loads(item["questions"] or "[]") or []:
-            options = {option_value(o): o for o in question["options"]}
-            chosen = [options[key] for key in answers.get(question["id"], []) if key in options]
-            context.setdefault("questions", []).append({"id": question["id"], "question": question["question"],
-                                                         "selected_options": chosen})
-        replies[item["reply"]]["in_reply_to"] = context
+        replies[item["reply"]]["in_reply_to"] = _selected_questions(item)
 
 
-def annotate(service, sid, messages, *, for_model=False, include_selections=False):
+def annotate(service, sid, messages, *, for_model=False, include_selections=False, for_observer=False):
     """Join replies to their original publication, even on a reply-only page."""
     replies = {row["id"]: row for row in messages if row["kind"] == "decision_reply"}
     if not replies and not any(row["kind"] in {"communication", "decision_request"}
@@ -172,16 +176,21 @@ def annotate(service, sid, messages, *, for_model=False, include_selections=Fals
             matched[did] = replies[mid]
             if questions.get(did) in numbers:
                 replies[mid]["active_number"] = numbers[questions[did]]
-    if (for_model or include_selections) and matched:
+    if (for_model or include_selections or for_observer) and matched:
         from .service import decoded
         params = {f"question{i}": key for i, key in enumerate(matched)}
         identifiers = ",".join(":" + key for key in params)
         params["session"] = sid
         fields = "question,options,questions,answers" if for_model else "status,answers"
+        if for_observer:
+            fields = "actor,question,questions,answers,status"
         for row in service.store.all(f"""SELECT id,{fields} FROM research_decisions
                 WHERE session_id=:session AND id IN ({identifiers})""", params):
             message = matched[row["id"]]
-            if for_model:
+            if for_observer:
+                if row["status"] == "resolved":
+                    message["in_reply_to"] = _selected_questions(row)
+            elif for_model:
                 message["in_reply_to"] = prompt(decoded(row, "options", "questions", "answers"))
             elif message["actor"] == "human" and row["status"] == "resolved" and row["answers"]:
                 answers = json.loads(row["answers"])
