@@ -52,14 +52,14 @@ def pending(service, *, limit=100, positions=None):
               "oldest": (datetime.now(timezone.utc) - MAX_DELAY).isoformat()}
     # An empty queue only needs events that collect(include_native=False) can
     # publish. Deferred work can also become ready on a control or model change.
-    # Keep a saved goal for naming the Session when work or discussion starts.
+    # Keep the draft and its revisions for the first discussion or research activity.
     sessions = page(service, "progress_admit", """SELECT s.id,s.created_at FROM research_sessions s
         LEFT JOIN research_progress_state p ON p.session_id=s.id
         WHERE s.paused=0 AND s.cancelled=0 AND p.active_job_id IS NULL
-          AND (p.session_id IS NOT NULL OR s.current_loop IS NOT NULL OR s.goal_revision>1
+          AND (p.session_id IS NOT NULL OR s.current_loop IS NOT NULL
             OR EXISTS(SELECT 1 FROM research_runs r WHERE r.session_id=s.id)
             OR EXISTS(SELECT 1 FROM research_messages m WHERE m.session_id=s.id
-                AND m.actor='human' AND m.kind<>'original_goal'))
+                AND m.actor='human' AND m.kind NOT IN ('original_goal','goal_revision')))
           AND NOT EXISTS(SELECT 1 FROM research_deleted_objects d
             WHERE d.kind='session' AND d.id=s.id AND d.deleted_at IS NOT NULL)
           AND (EXISTS(SELECT 1 FROM research_events e WHERE e.session_id=s.id

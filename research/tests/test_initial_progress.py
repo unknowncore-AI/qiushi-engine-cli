@@ -22,6 +22,10 @@ class InitialProgressTests(TestCase):
 
         draft, study, discussion, updated = map(create, ["Draft", "Calculate", "Compare", "Examine"])
         self.assertEqual(progress.pending(service), [])
+        revisions = ["Include both channels.", "Exclude the uncalibrated channel."]
+        for version, goal in enumerate(revisions, 1):
+            service.revise_goal(updated, goal, reason="Refine the draft.", expected_revision=version)
+            self.assertEqual(progress.pending(service), [])
         service.start_loop(study, include_snapshot=False)
         service.spirit(discussion, "Discuss the assumptions.")
         service.message(updated, "Keep the original observations.")
@@ -29,8 +33,18 @@ class InitialProgressTests(TestCase):
         self.assertEqual(candidates, {study, discussion, updated})
         for sid in candidates:
             job = service.store.require("research_progress_jobs", progress.admit(service, sid))
-            self.assertTrue(json.loads(job["request"])["name_session"])
-        self.assertIsNotNone(progress.admit(service, draft))
+            request = json.loads(job["request"])
+            self.assertTrue(request["name_session"])
+            if sid == updated:
+                self.assertEqual(request["goal"], {"original": {"text": "Examine"},
+                    "current": {"text": revisions[-1]}, "revision": 3})
+                changes = [(item["ref"]["revision"], json.loads(item["text"])["goal"])
+                           for item in request["fresh"] if item["kind"] == "goal_revision"]
+                self.assertEqual(changes, list(enumerate(revisions, 2)))
+
+        explicit = progress.admit(service, draft)
+        self.assertIsNotNone(explicit)
+        self.assertIn(("progress_job", explicit), progress.pending(service))
 
     def test_explicit_repeat_is_distinct_from_the_saved_goal(self):
         from aros_research.progress.context import prepare
