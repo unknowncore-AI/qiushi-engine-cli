@@ -36,6 +36,41 @@ stage_tokenizer() {
     TIKTOKEN_CACHE_DIR="$destination" "$python" -c 'import tiktoken; tiktoken.get_encoding("o200k_base")'
 }
 
+select_update() {
+    "$1" -c '
+import datetime, json, os, re, sys
+
+def version(tag):
+    match = re.fullmatch(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-preview\.([0-9]+))?", tag)
+    if match:
+        major, minor, patch, preview = match.groups()
+        return int(major), int(minor), int(patch), preview is None, int(preview or 0)
+
+current, url, installed = sys.argv[1:]
+packages = []
+for release in json.load(sys.stdin):
+    number = version(release["tag_name"])
+    if release["draft"] or number is None:
+        continue
+    for asset in release["assets"]:
+        if asset["state"] == "uploaded" and re.fullmatch(r"qiushi-engine-cli-linux-x64(?:-.*)?\.tgz", asset["name"]):
+            packages.append((number, asset))
+if not packages:
+    sys.exit("No Linux x86-64 package is published.")
+latest, package = max(packages, key=lambda item: (item[0], item[1]["created_at"]))
+local = version(current)
+# Only a replacement under the same tag needs the installation timestamp.
+if latest > local:
+    print(package["browser_download_url"])
+elif latest == local:
+    published = datetime.datetime.fromisoformat(package["created_at"]).timestamp()
+    renamed = package["browser_download_url"] != url and any(
+        number == local and asset["browser_download_url"] == url for number, asset in packages)
+    if renamed or published > os.path.getmtime(installed):
+        print(package["browser_download_url"])
+' "$release" "$url" "$native"
+}
+
 install_origo() (
     mode=${1:-download}
     platform=$(uname -m)
@@ -125,24 +160,7 @@ elif [[ ${BASH_SOURCE[0]} == "$0" ]]; then
         mode=--npm
         if [[ $entry -ef $native || $prefix/bin/origo -ef $native ]]; then mode=download; fi
         latest=$(curl -fsSL https://api.github.com/repos/unknowncore-AI/qiushi-engine-cli/releases |
-            "$bundle/venv/bin/python" -c '
-import datetime, json, os, sys
-current, installed = sys.argv[1:]
-for release in json.load(sys.stdin):
-    packages = [a for a in release["assets"] if a["state"] == "uploaded"
-                and a["name"].startswith("qiushi-engine-cli-linux-x64") and a["name"].endswith(".tgz")]
-    if packages:
-        package = max(packages, key=lambda a: a["created_at"])
-        published = datetime.datetime.fromisoformat(package["created_at"]).timestamp()
-        if published > os.path.getmtime(installed) or (
-            any(a["browser_download_url"] == current for a in packages) and
-            package["browser_download_url"] != current
-        ):
-            print(package["browser_download_url"])
-        break
-else:
-    sys.exit("No Linux x86-64 package is published.")
-' "$url" "$native")
+            select_update "$bundle/venv/bin/python")
         if [[ -z $latest ]]; then
             echo "Qiushi Engine CLI $release is up to date."
         else
