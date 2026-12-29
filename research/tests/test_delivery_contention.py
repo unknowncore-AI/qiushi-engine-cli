@@ -38,3 +38,43 @@ class DeliveryTests(unittest.TestCase):
                     self.assertIn("invalid request", command()["error"])
             finally:
                 db.close()
+
+    def test_http_contention_after_message_commit_keeps_the_original_command(self):
+        from http.client import HTTPConnection
+        import json
+        from threading import Thread
+        from unittest.mock import Mock
+        from aros_research.api import ResearchApplication, ResearchHTTPServer
+
+        busy = sqlite3.OperationalError("busy")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        wake = Mock(side_effect=[busy, sqlite3.OperationalError("database is locked"), None])
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        app = ResearchApplication(root, None, user_id="u", wake=wake)
+        with app.service() as service:
+            sid = service.create_session(goal="Review the observations.", scope={"user_id": "u", "workspace_id": "w"},
+                workspace_root=root, model={"model": "fixture"}, sync_instruction_files=False)["id"]
+        server = self.enterContext(ResearchHTTPServer(("127.0.0.1", 0), app))
+        thread = Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        client = HTTPConnection(*server.server_address, timeout=5)
+        self.addCleanup(client.close)
+        request = json.dumps({"command_id": "same-input", "text": "Use the second observation."})
+
+        def send():
+            client.request("POST", f"/v1/research/sessions/{sid}/messages", request)
+            response = client.getresponse()
+            return response.status, json.load(response)
+
+        status, error = send()
+        self.assertEqual((status, error["code"]), (503, "database_busy"))
+        self.assertIn("command_id", error["message"])
+        with app.service() as service:
+            saved, = service.store.all("SELECT id FROM research_messages WHERE session_id=:id AND kind='communication'",
+                                       {"id": sid})
+        with self.assertLogs("aros_research.api", level="ERROR"):
+            self.assertEqual(send()[0], 500)
+        status, message = send()
+        self.assertEqual((status, message["id"]), (200, saved["id"]))

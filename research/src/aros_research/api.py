@@ -684,6 +684,7 @@ class ResearchHandler(BaseHTTPRequestHandler):
             self._dispatch_admitted(control, health, read_only)
 
     def _dispatch_admitted(self, control, health, read_only):
+        body = None
         try:
             if control:
                 if not self.server.maintenance.authorized(self.headers.get("Authorization")):
@@ -691,7 +692,6 @@ class ResearchHandler(BaseHTTPRequestHandler):
                     raise ApiError(401, "unauthorized", "Maintenance requires the launcher control token")
                 if self.command != "POST":
                     raise ApiError(405, "method_not_allowed", "Maintenance requires POST")
-            body = None
             try:
                 raw_body = read_body(self.rfile, self.headers)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -737,7 +737,14 @@ class ResearchHandler(BaseHTTPRequestHandler):
             self._json(404, {"code": "not_found", "message": str(exc)})
         except (ValueError, TypeError) as exc:
             self._json(400, {"code": "invalid_request", "message": str(exc)})
-        except Exception:
+        except Exception as exc:
+            from .continuation_errors import category
+            if category(exc) == "contention":
+                message = "The research database is busy."
+                if body and body.get("command_id"):
+                    message += " If you retry, use the same command_id and input."
+                self._json(503, {"code": "database_busy", "message": message})
+                return
             LOG.exception("Research request failed")
             self._json(500, {"code": "research_error", "message": "Research operation failed; see the service log"})
 
