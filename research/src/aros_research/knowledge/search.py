@@ -371,6 +371,9 @@ class SearchService:
             "provider": config["name"], "status": "pending", "results": [],
             **({"query": attempt["query"], "query_index": attempt["query_index"]} if "query_index" in attempt else {})})
             for config, attempt in self._attempts(request)]
+        for report in reports:
+            if "next_page_size" in report:
+                report["status"] = "pending"
         results = {}
         ranked = [(report, item) for report in reports for item in report["results"]]
         if "queries" in request:
@@ -435,7 +438,9 @@ class SearchService:
                         raise KeyError(operation_id)
                     if row["result_json"]:
                         return json.loads(row["result_json"])
-                    completed = {item[0] for item in db.execute("SELECT provider FROM knowledge_search_attempts WHERE task_key=:key", {"key": key})}
+                    completed = {item[0] for item in db.execute(
+                        f"""SELECT provider FROM knowledge_search_attempts WHERE task_key=:key
+                            AND {json_text(db.dialect, 'result_json', 'next_page_size')} IS NULL""", {"key": key})}
                 request = json.loads(row["request_json"])
                 outstanding = [(config, attempt) for config, attempt in self._attempts(request)
                                if self._attempt_name(config, attempt) not in completed]
@@ -461,19 +466,40 @@ class SearchService:
             with operation_lock(self.state_path, self.root / f"attempt-{attempt_key}.lock", "search-attempt", attempt_key,
                                 blocking=wait) as check_lock:
                 with self._db() as db:
-                    if db.execute("SELECT 1 FROM knowledge_search_attempts WHERE task_key=:key AND provider=:provider",
-                                  dict(key=key, provider=attempt_name)).fetchone():
-                        return
-                result = self._attempt_result(config, request, wait=wait)
-                if result is None:
+                    row = db.execute("SELECT result_json FROM knowledge_search_attempts WHERE task_key=:key AND provider=:provider",
+                                     dict(key=key, provider=attempt_name)).fetchone()
+                saved = json.loads(row[0]) if row else {}
+                if row and "next_page_size" not in saved:
                     return
-                if "query_index" in request:
-                    result = {**result, "query": request["query"], "query_index": request["query_index"]}
-                check_lock()
-                with self._db(write=True, owner=("knowledge-search-attempt", attempt_key)) as db:
-                    db.execute("""INSERT INTO knowledge_search_attempts(task_key,provider,result_json)
-                        VALUES(:key,:provider,:result) ON CONFLICT(task_key,provider) DO NOTHING""",
-                        dict(key=key, provider=attempt_name, result=encoded(result)))
+                sizes = saved.get("page_sizes", [])
+                size = saved.get("next_page_size", request["limit"])
+                while True:
+                    result = self._attempt_result(config, {**request, "limit": size}, wait=wait)
+                    if result is None:
+                        return
+                    # Only public catalog reads can request a smaller first page.
+                    # Keep the frozen query, byte ceiling and provider admission.
+                    reduce = (config["kind"] in search_providers.CATALOGS and size > 1
+                              and result.get("error", {}).get("code") == "response_limit")
+                    if reduce or sizes:
+                        if not result.get("deferred"):
+                            sizes.append(size)
+                        result["page_sizes"] = sizes
+                        if reduce:
+                            size //= 2
+                            result["next_page_size"] = size
+                        elif result["status"] == "completed":
+                            result.update(status="partial", incomplete_results=True)
+                    if "query_index" in request:
+                        result.update(query=request["query"], query_index=request["query_index"])
+                    check_lock()
+                    with self._db(write=True, owner=("knowledge-search-attempt", attempt_key)) as db:
+                        db.execute("""INSERT INTO knowledge_search_attempts(task_key,provider,result_json)
+                            VALUES(:key,:provider,:result) ON CONFLICT(task_key,provider) DO UPDATE
+                            SET result_json=excluded.result_json""",
+                            dict(key=key, provider=attempt_name, result=encoded(result)))
+                    if not (reduce and wait):
+                        return
         except OperationBusy:
             if wait:
                 raise
