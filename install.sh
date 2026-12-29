@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-release=0.1.0-preview.23
+release=0.1.0-preview.24
 archive=qiushi-engine-cli-linux-x64.tgz
 url="https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v$release/$archive"
 bundle=${BASH_SOURCE[0]:-}
@@ -102,8 +102,7 @@ install_origo() (
             cd "$bundle"
             cargo build --release --locked --bins
             binaries="${CARGO_TARGET_DIR:-target}/release"
-            packages=(./protocol/generated/python ./extensions ./sdk/python)
-            research=(./research)
+            packages=(./protocol/generated/python ./extensions ./sdk/python ./research)
             ;;
         --npm|download|--local)
             if [[ -n $bundle && -d $bundle/wheels && $# == 1 ]]; then
@@ -114,8 +113,7 @@ install_origo() (
                 cd "$stage/package"
             fi
             binaries=bin
-            packages=(wheels/aros_protocol-*.whl wheels/aros_extensions-*.whl wheels/aros_sdk-*.whl)
-            research=(wheels/aros_research-*.whl)
+            packages=(wheels/*.whl)
             ;;
         *) echo 'Usage: ./install.sh [--from-source]' >&2; exit 1 ;;
     esac
@@ -140,7 +138,7 @@ install_origo() (
     uv venv --quiet --relocatable --python "${PYTHON:->=3.11,<3.15}" "$next/venv"
     python="$next/venv/bin/python"
     uv pip install --quiet --python "$python" "${packages[@]}" \
-        "${research[0]}[tokenization,knowledge,knowledge-pdf,knowledge-epub]"
+        "aros-research[tokenization,knowledge,knowledge-pdf,knowledge-epub]"
     stage_tokenizer "$python" "$next/python/tokenizer-cache" "$root/python/tokenizer-cache"
 
     if [[ -d $root ]]; then mv "$root" "$stage/previous"; fi

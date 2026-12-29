@@ -27,3 +27,24 @@ touch -d 2024-01-01T00:00:00Z "$native"
 expect_update "$url"
 release=1.0.0
 expect_update ""
+
+# Optional release test with an unpacked Linux distribution. The installed
+# version selects wheels before the new install script takes its place.
+if (( $# )); then
+    (
+        cd "$1"
+        sandbox=$(mktemp -d)
+        trap 'rm -rf "$sandbox"' EXIT
+        for installer in 22 23; do
+            env="$sandbox/$installer"
+            uv venv --quiet --relocatable --python "${PYTHON:->=3.11,<3.15}" "$env"
+            selected=(wheels/aros_protocol-*.whl wheels/aros_extensions-*.whl)
+            if (( installer == 23 )); then selected+=(wheels/aros_sdk-*.whl); fi
+            worker=(wheels/aros_research-*.whl)
+            uv pip install --quiet --python "$env/bin/python" "${selected[@]}" \
+                "${worker[0]}[tokenization,knowledge,knowledge-pdf,knowledge-epub]"
+            "$env/bin/python" -I -c 'from aros_sdk import ArosClient'
+            "$env/bin/aros-fetch" --help >/dev/null
+        done
+    )
+fi
