@@ -311,7 +311,10 @@ fn conversation(
     let status_line = views::status_line(&snapshot, &status);
     let mut last_status = status_line.clone();
     let mut console = Console::open()?;
-    let resume = api.resume_command(&args.session, data_dir);
+    let mut resume = api.resume_command(&args.session, data_dir);
+    if cfg!(windows) && super::routing::needs_powershell(&resume) {
+        resume.insert_str(0, "PowerShell: ");
+    }
     let full = !args.inline && console.workspace(api, &snapshot, &resume, args.result.as_deref())?;
     if args.result.is_some() && !full {
         return Err("Opening a result in the side panel requires an interactive terminal.".into());

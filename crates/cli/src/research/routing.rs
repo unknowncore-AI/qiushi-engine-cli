@@ -142,12 +142,46 @@ pub(super) fn shell_arg(value: &str) -> String {
     if !value.is_empty()
         && value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.:/".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.:/".contains(&b) || cfg!(windows) && b == b'\\')
     {
         value.to_owned()
+    } else if cfg!(windows) {
+        windows_arg(value)
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
     }
+}
+
+pub(super) fn needs_powershell(value: &str) -> bool {
+    value.contains(['$', '`', '%', '!'])
+}
+
+fn windows_arg(value: &str) -> String {
+    let body = value.trim_end_matches('\\');
+    let trailing = &value[body.len()..];
+    let quote = if needs_powershell(body) || body.contains('"') {
+        '\''
+    } else {
+        '"'
+    };
+    let text = if quote == '\'' {
+        body.replace('\'', "''")
+    } else {
+        body.to_owned()
+    };
+    if value.contains([' ', '\t']) {
+        format!("{quote}{text}{trailing}{trailing}{quote}")
+    } else {
+        format!("{quote}{text}{quote}{trailing}")
+    }
+}
+
+#[test]
+fn windows_command_preserves_the_next_argument_after_a_directory() {
+    assert_eq!(windows_arg(r"C:\Lab (B)\"), r#""C:\Lab (B)\\""#);
+    assert_eq!(windows_arg(r"C:\Lab(B)\"), r#""C:\Lab(B)"\"#);
+    assert_eq!(windows_arg(r"C:\O'Brien $nm"), r"'C:\O''Brien $nm'");
+    assert_eq!(windows_arg(r"C:\A $rate\"), r"'C:\A $rate\\'");
 }
 
 #[cfg(test)]
@@ -204,7 +238,8 @@ mod tests {
             &"http://127.0.0.1:37123/".parse().unwrap(),
         );
         api.managed = Some("/lab/Run A".into());
-        let prefix = "qiushi --host local --data-dir='/lab/Run A'";
+        let q = if cfg!(windows) { '"' } else { '\'' };
+        let prefix = format!("qiushi --host local --data-dir={q}/lab/Run A{q}");
         assert_eq!(api.command_prefix(), prefix);
         api.base.set_port(Some(37321)).unwrap();
         assert_eq!(
@@ -223,10 +258,11 @@ mod tests {
             area: Some("deliverables".into()),
         };
         assert_eq!(command_prefix(&base, None), "qiushi --host https://example.test:8800/team");
+        let q = if cfg!(windows) { '"' } else { '\'' };
         assert_eq!(
             command_prefix(&base, Some(&route)),
-            "qiushi --project-owner=alice --shared-project='group one' --shared-session='trial 3' \
-             --shared-area=deliverables --host https://example.test:8800/team"
+            format!("qiushi --project-owner=alice --shared-project={q}group one{q} --shared-session={q}trial 3{q} \
+             --shared-area=deliverables --host https://example.test:8800/team")
         );
     }
 }

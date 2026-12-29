@@ -993,14 +993,15 @@ mod tests {
                 area: None,
             }),
         );
-        let prefix = "qiushi --project-owner=alice --shared-project='group one' --host https://example.test/lab";
+        let q = if cfg!(windows) { '"' } else { '\'' };
+        let prefix = format!("qiushi --project-owner=alice --shared-project={q}group one{q} --host https://example.test/lab");
         let retry = start_recovery(&api, "case-42", "trial 1", "trial 1:start", true);
         assert_eq!(
             retry,
             format!(
-                "Retry with {prefix} session start case-42 --command-id 'trial 1:start'\n\
+                "Retry with {prefix} session start case-42 --command-id {q}trial 1:start{q}\n\
                  Then follow with {prefix} session wait case-42 --jsonl --after 0\n\
-                 Or repeat session create --start with --command-id 'trial 1' and the original input."
+                 Or repeat session create --start with --command-id {q}trial 1{q} and the original input."
             )
         );
         let plain = start_recovery(&api, "case-42", "-trial", "-trial:start", false);
@@ -1024,19 +1025,20 @@ mod tests {
             }),
         );
         let prefix = "qiushi --project-owner=alice --shared-project=lab --host https://example.test:8800/team";
+        let q = if cfg!(windows) { '"' } else { '\'' };
         assert_eq!(api.command_prefix(), prefix);
         assert_eq!(
             api.resume_command("run two", None),
-            format!("{prefix} resume --session='run two'")
+            format!("{prefix} resume --session={q}run two{q}")
         );
         assert_eq!(
             api.resume_command("run two", Some(std::path::Path::new("/lab/member files"))),
-            format!("{prefix} --data-dir='/lab/member files' resume --session='run two'")
+            format!("{prefix} --data-dir={q}/lab/member files{q} resume --session={q}run two{q}")
         );
         let session = json!({"id":"run two","decisions":[{
             "id":"private-id","active_number":1,"actor":"Agent2","status":"pending","question":"Band?"
         }]});
-        let answer = format!("{prefix} session answer 1 <text> --session='run two'");
+        let answer = format!("{prefix} session answer 1 <text> --session={q}run two{q}");
         let command = api.command_prefix();
         assert!(display::session(&session, &command).contains(&answer));
         assert!(display::opening(&session, "Paused", &command).contains(&answer));
