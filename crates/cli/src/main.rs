@@ -28,7 +28,7 @@ const PRODUCT: &str = "Qiushi Engine CLI";
 fn command_name() -> &'static str {
     let executable = std::env::args_os().next();
     match executable.as_deref().and_then(|s| std::path::Path::new(s).file_name()) {
-        Some(name) if name == "origo" => "origo",
+        Some(name) if name == "origo" || (cfg!(windows) && name.eq_ignore_ascii_case("origo.exe")) => "origo",
         _ => "qiushi",
     }
 }
