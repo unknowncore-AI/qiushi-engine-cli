@@ -151,7 +151,7 @@ def human_excerpt(item, width):
 def human_updates(service, session_id, fresh, sources=()):
     candidates = [item for item in fresh if isinstance(item, dict) and item.get("kind") == "human_message"
                   and type(item.get("event_seq")) is int and isinstance(item.get("id"), str)
-                  and isinstance(item.get("text"), str) and item["text"]]
+                  and isinstance(item.get("text"), str) and (item["text"] or item.get("excerpt"))]
     if not candidates:
         return []
     params = {f"seq{i}": item["event_seq"] for i, item in enumerate(candidates)}
@@ -175,18 +175,16 @@ def human_updates(service, session_id, fresh, sources=()):
         ref = item.get("ref") or {}
         if not original or ref.get("message_id", message_id) != message_id:
             continue
-        preview = _clip(original)
-        if text in (original, preview) or item.get("excerpt") and (
-                preview.startswith(text) or text == _clip(original, len(text))):
-            if seq in cited:
-                item = {**item, "id": cited[seq]}
-            elif ref.get("message_id") == message_id and text != original:
-                # An older queue has no short address to expand after the handoff.
-                item = {**item, "text": original}
-                item.pop("excerpt", None)
-                item.pop("source_characters", None)
-            retained.append(item)
-            del originals[seq]
+        if seq not in cited and not ref.get("message_id") and text != original and text != _clip(original):
+            continue
+        # Rebuild old excerpts from the recorded event. Without a short
+        # address the reader cannot retrieve a missing passage.
+        item = {**item, "id": cited.get(seq, item["id"]), "text": original}
+        item.pop("source_characters", None)
+        if item.pop("excerpt", False) and seq in cited:
+            item = human_excerpt(item, len(text))
+        retained.append(item)
+        del originals[seq]
     return retained
 
 

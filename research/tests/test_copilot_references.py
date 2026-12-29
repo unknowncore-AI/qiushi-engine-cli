@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from aros_research.context.native_source import read_source
 from aros_research.continuation import ContinuationService
@@ -29,6 +29,22 @@ class CopilotReferenceTests(TestCase):
         db = connect(self.path)
         self.addCleanup(db.close)
         return ResearchService(db, self.gateway)
+
+    def test_existing_capacity_wait_keeps_the_answer_and_explains_the_active_window(self):
+        ask = copilot.ask(self.service, self.sid, "Compare the fits.", command_id="compare")
+        answer_id = ask["answer"]["id"]
+        state = {"status": "waiting", "waiting_reason": "context_limit",
+                 "spec": {"model": {"context_window": 8192, "max_output_tokens": 2048}},
+                 "context_recovery": {"status": "needs_capacity", "error": "No remaining source cut."}}
+        with patch.object(copilot.runs, "advance", return_value=state):
+            answer = copilot.advance(self.service, answer_id)
+            self.assertEqual(answer["state"], "running")
+            self.assertIn("6144", answer["error"]["message"])
+            self.assertIn("No remaining source cut.", answer["error"]["message"])
+            state.update(status="paused", waiting_reason="human_pause")
+            paused = copilot.advance(self.open(), answer_id)
+            self.assertEqual(paused["run_id"], answer["run_id"])
+            self.assertNotIn("6144", paused["error"]["message"])
 
     def test_selected_answer_uses_stored_question_owner_after_reopen(self):
         def reply(spec, command):

@@ -94,6 +94,14 @@ class ProgressRecovery(TestCase):
         self.assertEqual(row["id"], sent["id"])
         self.assertTrue(row["excerpt"])
         self.assertLessEqual(len(row["text"]), len(sent["text"]))
+        # Earlier Tracer versions used a single ellipsis at a different cut.
+        wire = json.loads(update["content"][0]["text"])
+        wire["fresh"][0]["text"] = correction[:53] + "…" + correction[-53:]
+        old = context.text_message("progress-update", "user", encode(wire))
+        restored = context.retained_update(service, {**snapshot, "messages": [old]})
+        legacy, = json.loads(restored["content"][0]["text"])["fresh"]
+        self.assertEqual((legacy["id"], legacy["text"]), (sent["id"], wire["fresh"][0]["text"]))
+        self.assertEqual(legacy["source_characters"], len(correction))
         self.assertLess(context.text_size(encode([retained if m is update else m for m in messages])) +
                         context.text_size(encode(tools)), capacity)
         # The selected fallback has a smaller input window. Include the final read

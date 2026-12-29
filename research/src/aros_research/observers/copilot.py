@@ -524,7 +524,16 @@ def advance(service, message_id):
         _pending_error(service, message, getattr(exc, "error", None) or str(exc))
         raise
     if outcome["status"] not in TERMINAL:
-        error = (outcome.get("context_recovery") or {}).get("error") or outcome.get("error")
+        recovery = outcome.get("context_recovery") or {}
+        error = recovery.get("error") or outcome.get("error")
+        if recovery.get("status") == "needs_capacity":
+            from aros_research.auxiliary_recovery import at_capacity, route
+            limit = input_limit(route(outcome)[0])[0] if at_capacity(outcome) else None
+            if limit is not None:
+                detail = runs.error_view(error)
+                error = {"message": f"Copilot has {limit} input tokens available. Choose a larger context to "
+                         "continue, or stop this answer and ask a shorter question."
+                         + (" " + detail["message"] if detail else "")}
         return _pending_error(service, message, error)
     text = result_text(outcome)
     state = "complete" if outcome["status"] == "completed" and text.strip() else \
