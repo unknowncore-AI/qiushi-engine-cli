@@ -336,7 +336,8 @@ class ResearchApplication:
                                         result_id=query.get("result_id", [None])[0],
                                         catalog_limit=int(query["catalog_limit"][0]) if "catalog_limit" in query else None,
                                         origin_run_id=query.get("origin_run_id", [None])[0],
-                                        kind=query.get("kind", [None])[0], view=query.get("view", ["full"])[0])
+                                        kind=query.get("kind", [None])[0], view=query.get("view", ["full"])[0],
+                                        order=query.get("order", ["asc"])[0])
                 if action == "project":
                     from .session_projects import project_request
                     return project_request(service, session_id, method, payload, command_id, user_id=self.user_id)
@@ -398,8 +399,13 @@ class ResearchApplication:
                     if len(parts) == 5:
                         return trace_tools.read(service, session_id, parts[3], parts[4])
                 if action == "origin" and method == "GET":
-                    from .history import inherited
+                    from .history import inherited, origin_summary
                     service.store.require("research_sessions", session_id)
+                    view = query.get("view", ["full"])[0]
+                    if view == "summary":
+                        return origin_summary(service, session_id)
+                    if view != "full":
+                        raise ValueError("Unknown origin view")
                     return inherited(service, session_id, native=query.get("native", ["0"])[0] == "1")
                 if action == "forks" and method == "POST":
                     from .history import fork

@@ -445,6 +445,22 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
     return service.snapshot(destination)
 
 
+def origin_summary(service, session_id):
+    # Imported Step numbers need not be consecutive. Project the last saved
+    # ordinal without transferring the conversation, checkpoints or native data.
+    if service.db.dialect == "postgresql":
+        # Isolate the array before indexing. PostgreSQL 14 json #>> with a
+        # nested -1 can count a preceding array such as conversation instead.
+        fields = "CAST(payload AS json) ->> 'origin', CAST(payload AS json) -> 'steps' -> -1 ->> 'ordinal'"
+    else:
+        fields = "json_extract(payload,'$.origin'), json_extract(payload,'$.steps[#-1].ordinal')"
+    row = service.db.execute(f"SELECT {fields} FROM research_inherited_context WHERE session_id=:session",
+                             {"session": session_id}).fetchone()
+    if row is None:
+        return None
+    return {"origin": json.loads(row[0]), "ordinal": int(row[1]) if row[1] is not None else None}
+
+
 def inherited(service, session_id, *, native=False):
     row = service.store.one("SELECT payload,native FROM research_inherited_context WHERE session_id=:session", {"session": session_id})
     if row is None:

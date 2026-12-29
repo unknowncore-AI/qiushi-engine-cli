@@ -465,11 +465,13 @@ def publish(service, kind, task_id, result, *, source_version, frozen_result=Non
 
 
 def list_results(service, session_id, *, loop_id=None, after=None, limit=100, result_id=None, origin_run_id=None,
-                 catalog_limit=None, kind=None, view="full"):
+                 catalog_limit=None, kind=None, view="full", order="asc"):
     if not 1 <= limit <= 1000:
         raise ValueError("limit must be between 1 and 1000")
     if view not in {"full", "summary"}:
         raise ValueError("Unknown support result view")
+    if order not in {"asc", "desc"}:
+        raise ValueError("Unknown support result order")
     if view == "summary" and catalog_limit is not None:
         raise ValueError("A result summary does not include its catalog")
     values = {"session": session_id, "limit": limit + 1}
@@ -514,15 +516,17 @@ def list_results(service, session_id, *, loop_id=None, after=None, limit=100, re
         if marker is None:
             raise ValueError("Unknown support result cursor")
         values.update(after_time=marker["created_at"], after_id=marker["id"])
-        conditions.append("(r.created_at>:after_time OR (r.created_at=:after_time AND r.id>:after_id))")
+        comparison = "<" if order == "desc" else ">"
+        conditions.append(f"(r.created_at,r.id) {comparison} (:after_time,:after_id)")
+    ordering = "r.created_at DESC,r.id DESC" if order == "desc" else "r.created_at,r.id"
     query = f"""SELECT {source_columns}
         FROM research_support_results r JOIN research_support_work w ON w.id=r.work_id WHERE """
-    query += " AND ".join(conditions) + " ORDER BY r.created_at,r.id LIMIT :limit"
+    query += " AND ".join(conditions) + f" ORDER BY {ordering} LIMIT :limit"
     if catalog_limit is not None:
         materialized = "MATERIALIZED " if service.db.dialect == "postgresql" else ""
         query = f"""WITH r AS {materialized}({query})
             SELECT {columns},r.session_id,r.loop_id,r.kind,r.task_id,r.origin_run_id FROM r
-            ORDER BY r.created_at,r.id"""
+            ORDER BY {ordering}"""
     rows = service.store.all(query, values)
     if view == "summary":
         items = rows[:limit]
