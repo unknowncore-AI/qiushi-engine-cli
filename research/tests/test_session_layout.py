@@ -3,8 +3,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 from aros_research import trace_files
+from aros_research.api import ResearchApplication
 from aros_research.core.service import ResearchService
 from aros_research.database import connect
 from aros_research.workspace_layout import initial_directories
@@ -20,6 +22,33 @@ class SessionLayoutTests(unittest.TestCase):
             "workspace/drafts", "deliverables", "trace", "memory", "scaling",
         })
         self.assertEqual(initial_directories("custom", None), ["custom", "custom/resources"])
+
+    def test_open_prepares_existing_session_without_replaying_creation(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        gateway = Mock(spec=["ensure_directory"])
+        app = ResearchApplication(root, gateway)
+        with app.service() as service:
+            for sid, options in (("older", {}), ("custom", {"working_directory": "existing"})):
+                service.create_session("Measure", scope={"user_id": "u", "workspace_id": "w"},
+                    session_id=sid, model={"model": "test"}, workspace_root=root,
+                    sync_instruction_files=False, **options)
+        gateway.ensure_directory.side_effect = lambda path: (Path(root) / path).mkdir(parents=True, exist_ok=True)
+        cwd = Path(root) / "Sessions/older/workspace"
+        (cwd / "resources").mkdir(parents=True)
+        (cwd / "data").write_text("measurements")
+        with self.assertLogs("aros_research.api", level="WARNING"):
+            app.dispatch("GET", "/v1/research/sessions/older/access")
+        self.assertEqual((cwd / "data").read_text(), "measurements")
+        self.assertTrue((cwd / "drafts").is_dir())
+        (cwd / "data").rename(cwd / "original.csv")
+        app.dispatch("GET", "/v1/research/sessions/older")
+        self.assertEqual({p.name for p in cwd.iterdir() if p.is_dir()},
+                         {"briefing", "resources", "notes", "scripts", "data", "figures", "plans", "drafts"})
+        gateway.reset_mock()
+        app.dispatch("GET", "/v1/research/sessions/older/access")
+        gateway.ensure_directory.assert_not_called()
+        app.dispatch("GET", "/v1/research/sessions/custom")
+        self.assertEqual([p.name for p in (Path(root) / "existing").iterdir()], ["resources"])
 
     def test_step_independent_activity_keeps_its_original_export_path(self):
         with tempfile.TemporaryDirectory() as root:

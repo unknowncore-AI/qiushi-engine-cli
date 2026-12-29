@@ -32,7 +32,7 @@ class ResearchApplication:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.gateway = gateway
-        self._prepared_session_areas = set()
+        self._pending_session_areas = {}
         self.wake = wake or (lambda _: None)
         self.universe_executable = universe_executable
         self.user_id = os.environ.get("AROS_USER_ID") if user_id is None else user_id
@@ -83,28 +83,29 @@ class ResearchApplication:
         return tools
 
     def prepare_session_areas(self, service, session_id):
-        """Prepare declared support areas when opening an older Session."""
-        from .workspace_layout import support_directory
-        from pathlib import PurePosixPath
+        """Prepare support and working folders when opening an older Session."""
+        from .workspace_layout import support_directory, workspace_folders
         session = service.store.require("research_sessions", session_id)
         key = (session_id, session["workspace_root"], session["session_directory"], session["working_directory"])
         ensure = getattr(self.gateway, "ensure_directory", None)
-        if key in self._prepared_session_areas or ensure is None:
+        pending = self._pending_session_areas.get(key)
+        if ensure is None or pending == ():
             return
         if service.lifecycle.get("session", session_id)["deleted_at"]:
             return
-        ready = True
-        areas = {kind: support_directory(session_id, kind, session_root=session["session_directory"])
-                 for kind in ("memory", "scaling")}
-        areas["resources"] = (PurePosixPath(session["working_directory"]) / "resources").as_posix()
-        for kind, path in areas.items():
+        if pending is None:
+            root = session["session_directory"]
+            areas = {kind: support_directory(session_id, kind, session_root=root) for kind in ("memory", "scaling")}
+            areas.update(workspace_folders(session["working_directory"], root))
+            pending = areas.items()
+        retry = []
+        for kind, path in pending:
             try:
                 ensure(path)
             except (HarnessError, OSError) as error:
-                ready = False
+                retry.append((kind, path))
                 LOG.warning("Session %s %s area preparation failed: %s", session_id, kind, error)
-        if ready:
-            self._prepared_session_areas.add(key)
+        self._pending_session_areas[key] = tuple(retry)
 
     @contextmanager
     def service(self, *, sql_only=False):

@@ -65,11 +65,15 @@ def session_directory(session_id, working_directory):
     return directory if working_directory == directory + "/workspace" else None
 
 
-def initial_directories(working_directory, session_root):
+def workspace_folders(working_directory, session_root):
     standard = session_root and working_directory == session_root + "/workspace"
     folders = WORKSPACE_DIRECTORIES if standard else ("resources",)
-    directories = [working_directory]
-    directories.extend((PurePosixPath(working_directory) / name).as_posix() for name in folders)
+    base = PurePosixPath(working_directory)
+    return {name: (base / name).as_posix() for name in folders}
+
+
+def initial_directories(working_directory, session_root):
+    directories = [working_directory, *workspace_folders(working_directory, session_root).values()]
     if session_root:
         directories.extend(session_root + "/" + name for name in SESSION_AREAS if name != "workspace")
     return directories
