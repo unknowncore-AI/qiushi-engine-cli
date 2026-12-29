@@ -177,6 +177,56 @@ async fn old_unknown_and_late_lease_do_not_hold_a_replacement_connection() {
 }
 
 #[tokio::test]
+async fn idle_persistent_server_frees_its_slot_on_replace_or_disable() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = cancellation_registry(root.path(), 10_000);
+    let mut config = registry.servers().unwrap().remove(0);
+    config.args.pop(); // Use the default session lifetime.
+    registry.save_server(config.clone()).unwrap();
+    let read = |id: &str| McpRequest {
+        invocation_id: id.into(), method: "resources/read".into(),
+        params: json!({"uri":"fixture://paper"}).as_object().unwrap().clone().into_iter().collect(),
+        ..Default::default()
+    };
+    let first = registry.request("fixture", read("first")).await.unwrap();
+    assert_eq!(first.status, "completed");
+    let old = registry.connections().unwrap()["fixture"].1.connection_id.clone();
+    config.label = Some("another label".into());
+    registry.save_server(config.clone()).unwrap();
+    assert_eq!(registry.connections().unwrap()["fixture"].1.connection_id, old);
+
+    config.env.insert("FIXTURE_VARIANT".into(), "second".into());
+    registry.save_server(config.clone()).unwrap();
+    assert!(registry.connections().unwrap().is_empty());
+    assert_eq!(registry.request("fixture", read("second")).await.unwrap().status, "completed");
+    assert_ne!(registry.connections().unwrap()["fixture"].1.connection_id, old);
+    config.enabled = false;
+    registry.save_server(config).unwrap();
+    assert!(registry.connections().unwrap().is_empty());
+    assert_eq!(registry.request("fixture", read("first")).await.unwrap(), first);
+    assert!(registry.connections().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_leases_keep_the_old_peer_until_the_last_release() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = cancellation_registry(root.path(), 10_000);
+    let mut config = registry.servers().unwrap().remove(0);
+    config.args.pop();
+    registry.save_server(config.clone()).unwrap();
+    let a = registry.connection(&config).await.unwrap();
+    let b = registry.connection(&config).await.unwrap();
+    a.retain_session();
+    config.env.insert("FIXTURE_VARIANT".into(), "second".into());
+    registry.save_server(config.clone()).unwrap();
+    drop(a);
+    assert!(matches!(registry.connection(&config).await, Err(McpError::Conflict(_))));
+    assert!(b.alive());
+    registry.release_idle_connection("fixture", b).await.unwrap();
+    assert!(registry.connections().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn disabling_keeps_an_accepted_connection_until_its_request_finishes() {
     let root = tempfile::tempdir().unwrap();
     let registry = cancellation_registry(root.path(), 10_000);
@@ -186,7 +236,7 @@ async fn disabling_keeps_an_accepted_connection_until_its_request_finishes() {
     let mut disabled = config.clone();
     disabled.enabled = false;
     registry.save_server(disabled).unwrap();
-    registry.close_disabled_idle("fixture").await.unwrap();
+    registry.close_idle("fixture").await.unwrap();
     assert_eq!(registry.connections.lock().unwrap()["fixture"].1.connection_id,
         connection.connection_id);
     assert!(connection.alive());

@@ -51,7 +51,7 @@ impl Deref for ConnectionLease<'_> {
 impl Drop for ConnectionLease<'_> {
     fn drop(&mut self) {
         if let Some(connection) = self.connection.take() {
-            let _ = self.registry.detach_idle_connection(&self.server_id, connection);
+            let _ = self.registry.detach_idle_connection(&self.server_id, Some(connection));
         }
     }
 }
@@ -199,6 +199,7 @@ impl McpRegistry {
         config::validate(&config, &self.workspace)?;
         self.store
             .save_config(&config, &config::fingerprint(&config)?)?;
+        drop(self.detach_idle_connection(&config.server_id, None)?);
         Ok(config)
     }
     pub fn receipt(&self, id: &str) -> Result<McpReceipt> {
@@ -244,24 +245,31 @@ impl McpRegistry {
             .clone();
         let _connecting = lock.lock().await;
         let resolved = self.resolve_config(config)?;
-        let authority = format!(
-            "{}:{}",
-            config::fingerprint(config)?,
-            resolved.credential_fingerprint()
-        );
-        if let Some((bound, connection)) = self.connections()?.get(&config.server_id) {
-            if bound == &authority && connection.alive() {
-                return Ok(self.lease(&config.server_id, connection.clone()));
+        let binding = config::fingerprint(config)?;
+        let credentials = resolved.credential_fingerprint();
+        let retired = {
+            let mut pool = self.connections()?;
+            if let Some((bound, peer)) = pool.get(&config.server_id).filter(|(_, peer)| peer.alive()) {
+                if bound == &binding && peer.credentials == credentials {
+                    return Ok(self.lease(&config.server_id, peer.clone()));
+                }
+                if Arc::strong_count(peer) > 1
+                    || self.store.connection_work(&config.server_id, &peer.connection_id)?
+                {
+                    return Err(McpError::Conflict(
+                        "MCP connection still owns unfinished work".into(),
+                    ));
+                }
             }
-            if connection.alive()
-                && (Arc::strong_count(connection) > 1
-                    || self.store.connection_work(&config.server_id, &connection.connection_id)?)
-            {
-                return Err(McpError::Conflict(
-                    "MCP connection still owns unfinished work".into(),
-                ));
+            pool.remove(&config.server_id)
+        };
+        // The previous stdio peer may own the only available process slot.
+        if let Some((_, peer)) = retired {
+            if peer.alive() {
+                peer.close().await;
             }
         }
+        let authority = format!("{binding}:{credentials}");
         let saved = if config.transport == "stdio" {
             None
         } else {
@@ -291,7 +299,7 @@ impl McpRegistry {
                 },
             )?;
         }
-        self.connections()?.insert(config.server_id.clone(), (authority, connection.clone()));
+        self.connections()?.insert(config.server_id.clone(), (binding, connection.clone()));
         Ok(self.lease(&config.server_id, connection))
     }
     fn invocation_lock(&self, id: &str) -> Result<Arc<tokio::sync::Mutex<()>>> {
@@ -315,23 +323,30 @@ impl McpRegistry {
         released?;
         Ok(discovery)
     }
-    fn detach_idle_connection(&self, id: &str, connection: Arc<Connection>) -> Result<Option<Arc<Connection>>> {
+    fn detach_idle_connection(
+        &self, id: &str, released: Option<Arc<Connection>>,
+    ) -> Result<Option<Arc<Connection>>> {
         let mut connections = self.connections()?;
-        if !connections.get(id).is_some_and(|(_, current)| Arc::ptr_eq(current, &connection)) {
+        let Some((binding, peer)) = connections.get(id) else { return Ok(None) };
+        if released.is_some_and(|lease| !Arc::ptr_eq(peer, &lease)) {
             return Ok(None);
         }
-        drop(connection);
-        let connection = &connections[id].1;
-        if Arc::strong_count(connection) == 1
-            && (connection.releasable_when_idle() || !self.store.config(id)?.enabled)
-            && !self.store.connection_work(id, &connection.connection_id)?
+        if Arc::strong_count(peer) == 1
+            && (peer.releasable_when_idle() || !self.store.enabled_binding(id, binding)?)
+            && !self.store.connection_work(id, &peer.connection_id)?
         {
             return Ok(connections.remove(id).map(|(_, connection)| connection));
         }
         Ok(None)
     }
     async fn release_idle_connection(&self, id: &str, mut lease: ConnectionLease<'_>) -> Result<()> {
-        if let Some(connection) = self.detach_idle_connection(id, lease.connection.take().unwrap())? {
+        if let Some(connection) = self.detach_idle_connection(id, lease.connection.take())? {
+            connection.close().await;
+        }
+        Ok(())
+    }
+    async fn close_idle(&self, id: &str) -> Result<()> {
+        if let Some(connection) = self.detach_idle_connection(id, None)? {
             connection.close().await;
         }
         Ok(())
@@ -841,7 +856,6 @@ impl McpRegistry {
         if needs_result {
             self.retrieve_task_result(&mut invocation, &connection).await?;
             self.release_idle_connection(&invocation.receipt.server_id, connection).await?;
-            self.close_disabled_idle(&invocation.receipt.server_id).await?;
             return Ok(invocation.receipt);
         }
         let task_id = invocation.receipt.task_id.clone().unwrap();
@@ -857,8 +871,6 @@ impl McpRegistry {
                 self.retrieve_task_result(&mut invocation, &connection).await?;
                 self.fulfill_roots(&mut invocation).await?;
                 self.release_idle_connection(&invocation.receipt.server_id, connection).await?;
-                self.close_disabled_idle(&invocation.receipt.server_id)
-                    .await?;
                 Ok(invocation.receipt)
             }
             Err(error) => self.observation_error(invocation, error),
@@ -956,13 +968,7 @@ impl McpRegistry {
         responses.extend(self.root_inputs(&invocation)?);
         self.send_inputs(&mut invocation, responses).await?;
         self.fulfill_roots(&mut invocation).await?;
-        let connection = self.connections()?.get(&invocation.receipt.server_id)
-            .map(|(_, connection)| self.lease(&invocation.receipt.server_id, connection.clone()));
-        if let Some(connection) = connection {
-            self.release_idle_connection(&invocation.receipt.server_id, connection).await?;
-        }
-        self.close_disabled_idle(&invocation.receipt.server_id)
-            .await?;
+        self.close_idle(&invocation.receipt.server_id).await?;
         Ok(invocation.receipt)
     }
 

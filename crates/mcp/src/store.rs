@@ -209,6 +209,13 @@ impl Store {
         serde_json::from_str(&body.ok_or_else(|| McpError::NotFound(format!("server {id}")))?)
             .map_err(Into::into)
     }
+    pub(crate) fn enabled_binding(&self, id: &str, binding: &str) -> Result<bool> {
+        Ok(self.db()?.query_row(
+            "SELECT authority=?2 AND COALESCE(json_extract(config,'$.enabled'),1)
+             FROM mcp_servers WHERE id=?1",
+            params![id, binding], |row| row.get(0),
+        )?)
+    }
     pub(crate) fn connection_work(&self, server: &str, connection: &str) -> Result<bool> {
         Ok(self.db()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM mcp_invocations

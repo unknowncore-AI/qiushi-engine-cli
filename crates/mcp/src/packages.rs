@@ -167,6 +167,13 @@ impl McpRegistry {
         state: &mut McpPackageState,
         configs: Vec<McpServerConfig>,
     ) -> Result<()> {
+        for package in self.store.packages()? {
+            if package.kind == state.kind && package.name == state.name {
+                for server in &package.server_ids {
+                    self.close_idle(server).await?;
+                }
+            }
+        }
         for mut config in configs {
             if !config.enabled {
                 continue;
@@ -174,8 +181,7 @@ impl McpRegistry {
             if let Err(error) = self.discover(&config.server_id).await {
                 state.errors.insert(config.server_id.clone(), error.info());
                 config.enabled = false;
-                self.store
-                    .save_config(&config, &config::fingerprint(&config)?)?;
+                self.save_server(config)?;
             }
         }
         let enabled = state
@@ -195,13 +201,6 @@ impl McpRegistry {
             "partial"
         }
         .into();
-        for package in self.store.packages()? {
-            if package.kind == state.kind && package.name == state.name {
-                for server in &package.server_ids {
-                    self.close_disabled_idle(server).await?;
-                }
-            }
-        }
         Ok(())
     }
     pub async fn disable_package(
@@ -239,26 +238,13 @@ impl McpRegistry {
         self.store.package_command(&request, action, true)?;
         self.store.package_state(&mut state, false)?;
         for server in &state.server_ids {
-            self.close_disabled_idle(server).await?;
+            self.close_idle(server).await?;
         }
         // Keep configuration and the pinned archive identity for existing Tasks.
         // Future invocations are refused; disabling does not cancel admitted work.
         self.store.finish_package_command(&request, &state)?;
         Ok(state)
     }
-    pub(crate) async fn close_disabled_idle(&self, server: &str) -> Result<()> {
-        if self.store.config(server)?.enabled {
-            return Ok(());
-        }
-        let connection = self.connections()?.get(server).map(|(_, connection)| connection.clone());
-        if let Some(connection) = connection {
-            if let Some(connection) = self.detach_idle_connection(server, connection)? {
-                connection.close().await;
-            }
-        }
-        Ok(())
-    }
-
     /// Installation owns admission; retained archives only sustain admitted Tasks.
     pub(crate) fn package_admission(&self, server: &str) -> Result<()> {
         let package: Option<(String, String)> = self.store.db()?.query_row(
