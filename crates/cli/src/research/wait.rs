@@ -42,6 +42,7 @@ pub(super) fn outcome(session: &Value) -> Option<&'static str> {
         "completed" | "idle" if session["handoff_status"] == "budget_exhausted" => {
             Some("budget_exhausted")
         }
+        "completed" | "idle" if session["stopped_by_message_id"].is_string() => Some("stopped"),
         "completed" => Some("completed"),
         "idle"
             if session["loop_status"] == "completed"
@@ -370,8 +371,12 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
                 .find(|s| s["loop_id"] == session["current_loop"] && s["status"] == "committed")
         })
         .unwrap_or(&Value::Null);
-    let answer = if result == "completed" {
-        answer(api, session, step)?
+    let answer = if matches!(result, "completed" | "stopped") {
+        let mut publication = answer(api, session, step)?;
+        if result == "stopped" {
+            publication.text = None;
+        }
+        publication
     } else {
         Answer::default()
     };
@@ -770,6 +775,35 @@ mod tests {
         assert!(group["error"].get("budget_scope").is_none());
         session["main_run"]["id"] = json!("child");
         assert!(summary(&api, &session).unwrap().get("error").is_none());
+    }
+
+    #[test]
+    fn a_requested_stop_keeps_files_without_promoting_the_last_estimate() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://127.0.0.1/".parse().unwrap(),
+        );
+        let mut session = json!({
+            "id":"study", "status":"completed", "current_loop":"last",
+            "steps":[{"loop_id":"last","status":"committed","id":"s","role":"Agent1",
+                      "run_id":"core","meta_trace":{}}],
+            "conversation":[{"step_id":"s","kind":"response","actor":"Agent1",
+                "source_run_id":"core","content":[{"type":"text","text":"Estimate"}],
+                "outputs":{"files":[{"path":"fit.csv"}]}}],
+            "stopped_by_message_id":"instruction"
+        });
+        let value = summary(&api, &session).unwrap();
+        assert_eq!(value["outcome"], "stopped");
+        assert_eq!(value["stopped_by_message_id"], "instruction");
+        assert!(value["answer"].is_null());
+        assert_eq!(value["outputs"]["files"][0]["path"], "fit.csv");
+        session["handoff_status"] = json!("pending");
+        assert_eq!(outcome(&session), None);
+        session["handoff_status"] = Value::Null;
+        session["stopped_by_message_id"] = Value::Null;
+        let value = summary(&api, &session).unwrap();
+        assert_eq!(value["outcome"], "completed");
+        assert_eq!(value["answer"], "Estimate");
     }
 
     #[test]
