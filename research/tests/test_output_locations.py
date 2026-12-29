@@ -1,4 +1,5 @@
 """A published link and its Run-relative artifact must locate the same file."""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -11,6 +12,28 @@ from aros_research.ttcs.materials import capture_file
 
 
 class OutputLocationTests(unittest.TestCase):
+    def test_next_main_gets_only_the_visible_publications_with_each_original_file_version(self):
+        rows = [dict(id=mid, actor="Agent3", kind="response", recipient=recipient, content=[])
+                for mid, recipient in (("first", None), ("second", "Agent2"), ("other", "Agent4"))]
+        state = dict(id="s", mode="discovery", tools=[], model={}, goal="Compare", original_goal="Compare",
+                     goal_revision=1, conversation=rows, steps=[])
+
+        def links(selected):
+            self.assertEqual([row["id"] for row in selected], ["first", "second"])
+            return [dict(row, outputs=outputs.authored(
+                {"id": row["id"], "kind": "core", "spec": {"working_directory": "Project/work"}},
+                {"artifacts": [{"path": "model.md"}, {"path": "../live.csv"}]},
+                checkpoint={"workspace_snapshot": {"snapshot_id": version, "relative_path": "Project/work"}}))
+                for row, version in zip(selected, ("snapshot-a", "snapshot-b"))]
+
+        messages, checkpoint = ContextCompiler().compile(state, actor="Agent2", message_output_source=links)
+        note, = [m for m in messages if m["message_id"] == "context-delivered-files"]
+        files = json.loads(note["content"][0]["text"].split("\n", 1)[1])
+        self.assertEqual(files, [{"actor": "Agent3", "snapshot": ["Project/work/model.md"],
+                                  "snapshot_id": version, "snapshot_paths": ["model.md"],
+                                  "current": ["Project/live.csv"]} for version in ("snapshot-a", "snapshot-b")])
+        self.assertEqual(checkpoint["conversation_message_ids"], ["first", "second"])
+
     def test_working_file_and_sibling_delivery_share_the_capture_root(self):
         root = "Projects/A #1"
         session = dict(id="s", mode="discovery", tools=[], model={}, goal="Compute", original_goal="Compute",

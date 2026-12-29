@@ -45,3 +45,30 @@ def select_conversation(session, actor, published=None):
     # Keep the latest addressed human words verbatim even when already covered.
     return [row for row in rows if row["id"] == latest or row["id"] in pending or not through
             or row.get("seq", through + 1) > through]
+
+
+def delivered_files(session, actor, conversation, retained, load_outputs):
+    """A selected Step can still own files after its message text entered memory."""
+    steps = {item["step_id"]: item["ordinal"] for item in retained}
+    visible = {row["id"] for row in conversation}
+    publications = [row for row in session["conversation"]
+                    if row["actor"] in MAIN_ACTORS and row.get("recipient") in (None, actor)
+                    and row["kind"] in {"communication", "decision_request", "response", "branch_result"}
+                    and (row["id"] in visible or row.get("step_id") in steps)]
+    if publications and load_outputs:
+        publications = load_outputs(publications)
+    for row in publications:
+        files = (row.get("outputs") or {}).get("files", [])
+        if not files:
+            continue
+        entry = {"actor": row["actor"]}
+        if row.get("step_id") in steps:
+            entry["step"] = steps[row["step_id"]]
+        if row.get("active_number"):
+            entry["active_number"] = row["active_number"]
+        for file in files:
+            entry.setdefault(file["mode"], []).append(file["path"])
+            if file["mode"] == "snapshot" and file.get("snapshot_id") and file.get("snapshot_path"):
+                entry["snapshot_id"] = file["snapshot_id"]
+                entry.setdefault("snapshot_paths", []).append(file["snapshot_path"])
+        yield entry

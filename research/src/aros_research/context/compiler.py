@@ -67,7 +67,7 @@ class ContextCompiler:
         self.prompts = self.loader.prompts
 
     def compile(self, session, *, actor, phase="Explore", step_index=None, shared_context=None,
-                history_policy=None, step_event_source=None, purpose=None):
+                history_policy=None, step_event_source=None, message_output_source=None, purpose=None):
         from aros_research.source_tools import available, read_call
         tools = session["tools"]
         files = self.loader.files(session["mode"], actor, phase, purpose=purpose)
@@ -192,11 +192,16 @@ class ContextCompiler:
             else:
                 label = "Earlier Spirit response. Its historical coverage is unknown."
             messages.append(text_message("context-spirit", "user", label + "\n" + json.dumps(view, ensure_ascii=False)))
-        from .conversation import authored_goal_revision, select_conversation
+        from .conversation import authored_goal_revision, delivered_files, select_conversation
         conversation = select_conversation(session, actor, published)
         authored_goal = authored_goal_revision(session, conversation)
         if authored_goal:
             conversation = [row for row in conversation if row["id"] != authored_goal["id"]]
+        links = list(delivered_files(session, actor, conversation, history.checkpoint["retained"], message_output_source))
+        if links:
+            messages.append(text_message("context-delivered-files", "user",
+                "Previously shared workspace files. Snapshot paths refer to the published version in order. "
+                "Current files may have changed.\n" + json.dumps(links, ensure_ascii=False)))
         conversation_start = len(messages)
         revision = None
         if not authored_goal and session["goal_revision"] > 1:

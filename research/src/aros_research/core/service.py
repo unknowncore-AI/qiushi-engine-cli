@@ -158,9 +158,11 @@ class ResearchService:
         session["instruction_files"] = shared.get("instruction_files", [])
         if session["mode"] == "writing" and kwargs["actor"] in ROLES:
             session["writing_guidance"] = shared.get("writing_guidance")
+        from aros_research import outputs
         from aros_research.context.step_events import dialogue_runs, read_steps
         session["context_dialogues"] = dialogue_runs(self, session["id"], step_event_excluded_runs)
         messages, checkpoint = self.compiler.compile(session, shared_context=shared["entries"],
+            message_output_source=lambda items: outputs.messages(self, items),
             step_event_source=lambda **selection: read_steps(self, session,
                 excluded_run_ids=step_event_excluded_runs, **selection), **kwargs)
         checkpoint["session_instructions"] = records
