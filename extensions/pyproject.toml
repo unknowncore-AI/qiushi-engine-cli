@@ -5,12 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aros-extensions"
 version = "0.1.0"
-description = "Built-in research tools and extensions for Qiushi Engine CLI"
+description = "Versioned research extension packages and bounded content reads"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["PyYAML>=6.0"]
 
-[tool.setuptools.packages.find]
-include = ["aros_extensions", "aros_extensions.*"]
+[tool.setuptools]
+packages = ["aros_extensions"]
 
 [tool.setuptools.package-data]
 aros_extensions = ["bundled/**/*", "bundled/**/.gitignore"]

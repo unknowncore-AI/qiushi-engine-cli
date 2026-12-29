@@ -32,6 +32,9 @@ selected version. Existing completed installations also work with `no_index: tru
 
 Collect the preparation job and pass its returned `environment_file` to the
 existing `environment_register` action, then use the template's engine.
+The preset supplies writable `TEXMFVAR` and `TEXMFCACHE` directories. For a
+separate TeX installation with font cache errors, check write access to those
+directories on the machine running the build.
 
 Build through `shell` or `job.start`, with the returned `environment_ref`, the
 manuscript directory as `cwd`, and this argument array:
@@ -46,13 +49,16 @@ targeted correction. Preview the PDF with the existing PDF/image reader. Deliver
 the PDF together with `.tex`, `.bib` and the figures needed to rebuild it. Keep
 compiler caches and intermediate files outside the delivered source set.
 
-The bundled `scripts/build_manuscript.py` follows the same build and retains its
-compiler transcript. It can copy just the successful PDF to a delivery directory:
+For a project without a build command, read `scripts/build_manuscript.py` from
+this Skill and use its returned `file_path` as the script path. For example,
+with that file copied to the working directory:
 
 ```sh
-python build_manuscript.py manuscript/main.tex --output deliverables/report.pdf
+python build_manuscript.py manuscript/main.tex --output ../deliverables/report.pdf
 ```
 
+Use the Session's actual delivery path. A failed build leaves an older PDF in
+place. Check the build result and read the revised passage in the new output.
 Run it with an absolute `--latexmk` from the prepared installation, or with that
 TeX environment selected and a Python interpreter available on the executor.
 `--engine xelatex` selects XeLaTeX; `--build-dir` selects the retained intermediate

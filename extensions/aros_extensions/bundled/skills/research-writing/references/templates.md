@@ -10,9 +10,11 @@ project and a compiled PDF.
 - `templates/submission_style/`: submission layouts, bilingual sources and
   bibliography files.
 
-Read the selected template's sections and guidance before copying it into the
-manuscript directory. Keep the source, bibliography, figures and build command
-together.
+For a new manuscript, read the selected template with `extensions` and copy
+the returned `file_path` into the project from the same working directory.
+That path points to the version you read. Edit the copy. For an existing
+project, keep its layout and build command unless the requested change needs
+a different format.
 
 - Replace all sample content. The guidance text under each heading describes
   the role of that section; it is not text for the document.

@@ -1,7 +1,10 @@
 {
   "name": "github",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "GitHub-hosted repository, issue, pull-request and workflow tools.",
+  "descriptions": {
+    "zh-CN": "通过 GitHub 托管的服务访问仓库、Issue、Pull Request 和工作流。"
+  },
   "mcpServers": {
     "remote": {
       "transport": "streamable_http",

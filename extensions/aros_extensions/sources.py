@@ -25,7 +25,7 @@ DEFAULT_SOURCES = (
     # The final value declares environment content for the built-in catalogue;
     # None leaves installed/bundled content to its actual package manifests.
     ("installed", "Installed", "aros://installed", "installed", None),
-    ("bundled", "Qiushi Engine", "aros://bundled", "bundled", None),
+    ("bundled", "Origo", "aros://bundled", "bundled", None),
     ("huggingface-skills", "Hugging Face", "https://github.com/huggingface/skills", "repository", False),
     ("anthropic-skills", "Anthropic", "https://github.com/anthropics/skills", "repository", False),
     ("openai-skills", "OpenAI", "https://github.com/openai/skills/tree/main/skills/.curated", "repository", False),
@@ -49,11 +49,19 @@ def _name(value):
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value)).strip("-.")[:128] or "extension"
 
 
+def _matches(entry, words):
+    if not words:
+        return True
+    fields = [entry.get(key, "") for key in ("name", "description", "display_name", "publisher")]
+    fields.extend(entry.get("descriptions", {}).values())
+    text = " ".join(fields).casefold()
+    return all(word in text for word in words)
+
+
 def _public_source(source):
     result = {key: source[key] for key in ("source_id", "label", "url")}
-    if (result["source_id"] == "bundled" and result["url"] == "aros://bundled"
-            and result["label"] in ("AROS", "Origo")):
-        result["label"] = "Qiushi Engine"
+    if result == {"source_id": "bundled", "label": "AROS", "url": "aros://bundled"}:
+        result["label"] = "Origo"
     software = software_for_url(result["url"])
     if software:
         result["url"] = "https://github.com/" + SYSTEMS[software]["repository"]
@@ -207,8 +215,13 @@ class ExtensionSources:
     def _remember(self, source, info, locator):
         identity = _json({"source": source["source_id"], "locator": locator, "name": info["name"]})
         entry_id = "external-" + _identity(identity)
-        entry = {"entry_id": entry_id, "name": _name(info["name"]), "description": info.get("description", ""),
+        description = info.get("description", "")
+        if isinstance(description, dict):
+            description = description.get("en", next(iter(description.values()), ""))
+        entry = {"entry_id": entry_id, "name": _name(info["name"]), "description": description,
                  "kind": info["kind"], "url": info.get("url", source["url"]), "source": _public_source(source)}
+        if info.get("descriptions"):
+            entry["descriptions"] = info["descriptions"]
         if info.get("version"):
             entry["version"] = str(info["version"])
         entry.update({key: info[key] for key in PRESENTATION_FIELDS if isinstance(info.get(key), str) and info[key]})
@@ -223,8 +236,9 @@ class ExtensionSources:
             raise SourceCacheMiss(entry_id)
         value = {**(json.loads(previous[0]) if previous else {}), **entry, "_locator": locator}
         value.pop("installed", None)
-        if "environment" not in entry:
-            value.pop("environment", None)
+        for key in ("environment", "descriptions"):
+            if key not in entry:
+                value.pop(key, None)
         if not self.cache.cache_only:
             self.db.execute("INSERT INTO extension_source_entries VALUES(?,?,?) ON CONFLICT(entry_id) DO UPDATE SET value=excluded.value",
                             (entry_id, source["source_id"], _json(value)))
@@ -367,16 +381,14 @@ class ExtensionSources:
                 raw = version["source"]
                 remote = ({"source": "npm", "package": declaration["name"], "version": version["version"], "registry": raw.get("registry")} if raw["type"] == "npm"
                           else {"source": "git-subdir", "url": raw["url"], "ref": raw["commit"], "path": raw.get("path", "")})
-                description = declaration.get("description", "")
-                if isinstance(description, dict):
-                    description = description.get("en", next(iter(description.values()), ""))
-                info = {"name": declaration["name"], "description": description, "version": version["version"], "kind": "plugin"}
+                number = version["version"]
             else:
                 remote = declaration.get("source")
                 if not isinstance(remote, dict) or remote.get("source") == "local":
                     raise PackageError("relative marketplace packages require the repository URL")
-                info = {"name": declaration["name"], "description": declaration.get("description", ""), "version": declaration.get("version"), "kind": "plugin"}
-            info.update(presentation_metadata(declaration))
+                number = declaration.get("version")
+            info = {"name": declaration["name"], "description": declaration.get("description", ""),
+                    "version": number, "kind": "plugin", **presentation_metadata(declaration)}
             items.append((info, {"type": "remote", "remote_source": remote, "declaration": declaration}))
         return self._remember_many(source, items)
 
@@ -577,7 +589,7 @@ class ExtensionSources:
                             errors.append({"source_id": source["source_id"], "error": str(error)})
                             entries, complete = [self._entry(eid) for eid in cached["entries"]], True
                     words = query.casefold().split()
-                    entries = [item for item in entries if (kind is None or item["kind"] == kind) and all(word in " ".join(item.get(field, "") for field in ("name", "description", "display_name", "publisher")).casefold() for word in words)]
+                    entries = [item for item in entries if (kind is None or item["kind"] == kind) and _matches(item, words)]
                     if environment is not None:
                         entries = [item for item in entries if ("environment" in environment_metadata(item)) == environment]
                     count = min(max(0, len(entries) - position["offset"]), limit - len(items))

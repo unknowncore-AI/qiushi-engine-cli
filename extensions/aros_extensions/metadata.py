@@ -5,7 +5,7 @@ import json
 
 import yaml
 
-from .source_metadata import presentation_metadata
+from .source_metadata import description_metadata, presentation_metadata
 
 
 MAX_METADATA_BYTES = 65536
@@ -53,18 +53,15 @@ def read_metadata(stream, filename, *, include_skills=False):
         elif text is not None and not isinstance(text, str):
             invalid = True
     localized = value.get("descriptions")
-    if isinstance(localized, dict):
-        texts = {language: text.strip() for language, text in localized.items()
-                 if isinstance(language, str) and 0 < len(language) <= 16 and isinstance(text, str) and 0 < len(text.strip()) <= 1024}
-        if texts:
-            fields["descriptions"] = dict(list(texts.items())[:8])
-    elif localized is not None:
+    if localized is not None and not isinstance(localized, dict):
         invalid = True
     if filename.endswith(".json"):
         fields.update({key: field for key, field in presentation_metadata(value).items() if not key.startswith("_")})
         servers = value.get("mcpServers", {})
         if isinstance(servers, dict):
             fields["has_mcp_services"] = bool(servers) or "connection" in value
+    else:
+        fields.update(description_metadata(value))
     described = any(key != "has_mcp_services" for key in fields)
     result = {**fields, "metadata_status": "invalid" if invalid else "available" if described else "missing"}
     if include_skills:

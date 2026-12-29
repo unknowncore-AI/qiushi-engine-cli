@@ -1,0 +1,31 @@
+{
+  "format_version": 1,
+  "recipe_version": "0.1.0",
+  "protocol_version": 1,
+  "profiles": {
+    "remote-client": {
+      "components": ["apps/web", "apps/desktop", "crates/cli"],
+      "python_required": false,
+      "scientific_packages_required": false,
+      "node": { "build_only": true, "minimum_version": "22.18.0", "lock": "package-lock.json" },
+      "rust_lock": "Cargo.lock",
+      "desktop_recipe": "apps/desktop/README.md"
+    },
+    "local-research": {
+      "components": ["crates/host", "crates/cli", "research", "extensions", "universe"],
+      "distribution": "Complete Desktop installer or standalone CLI/Web archive",
+      "python": { "minimum_version": "3.11", "package": "research/pyproject.toml", "installation": "automatically prepared versioned product environment", "interpreter_bundled": true, "application_dependencies_bundled": true, "external_installation_required": false },
+      "rust_lock": "Cargo.lock",
+      "workspace_mode": "single",
+      "host_listen": "127.0.0.1:8780",
+      "state_and_workspace_separate": true
+    },
+    "scientific-python": {
+      "optional": true,
+      "recipe": "create_extension.py",
+      "base": { "version_required": true, "dependency_lock_required": true, "normal_use": "read-only", "shared_per_platform_and_abi": true },
+      "extension": { "owner": "user-or-project", "destination": "new-version-directory", "inherits_product_runtime": false },
+      "capabilities": { "cpu": "depends on the selected lock", "cuda": "requires separate executor validation", "metal": "requires separate executor validation", "mpi": "requires separate executor validation" }
+    }
+  }
+}

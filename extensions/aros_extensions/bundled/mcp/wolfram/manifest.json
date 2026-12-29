@@ -1,6 +1,10 @@
 {
   "name": "wolfram",
-  "version": "1.0.1",
+  "version": "1.0.2",
+  "description": "Run workspace .wl files with the local Wolfram engine and save the full output.",
+  "descriptions": {
+    "zh-CN": "用本机 Wolfram 引擎运行工作区中的 .wl 文件并保存完整输出。"
+  },
   "mcpServers": {
     "local": {
       "transport": "stdio",

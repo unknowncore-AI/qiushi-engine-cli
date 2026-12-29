@@ -16,8 +16,23 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import tempfile
+
+
+def _pdf_target(dependencies: Path) -> Path | None:
+    # A project can set $jobname in .latexmkrc. Read the Make target emitted
+    # for this run, even when latexmk reused an up-to-date PDF.
+    with dependencies.open("rb") as stream:
+        for line in stream:
+            match = re.match(rb"^([^#\s].*?\.pdf)\s*:", line)
+            if match:
+                path = Path(os.fsdecode(match[1]).replace("\\ ", " "))
+                if path.parent == dependencies.parent:
+                    return path
+    return None
 
 
 def build_manuscript(
@@ -51,14 +66,14 @@ def build_manuscript(
         raise FileNotFoundError(f"{engine} not found beside latexmk or on PATH")
 
     build.mkdir(parents=True, exist_ok=True)
+    dependencies = build / f"{source.stem}.latexmk.deps"
+    dependencies.write_bytes(b"")
     # Older latexmk needs standard TeX diagnostics to create nested include aux dirs.
     command = [
         executable, f"-{engine}", "-interaction=nonstopmode", "-halt-on-error",
-        f"-outdir={build.as_posix()}", f"./{source.name}",
+        f"-outdir={build.as_posix()}", f"-deps-out={dependencies.as_posix()}", f"./{source.name}",
     ]
     transcript = build / f"{source.stem}.latexmk.log"
-    log = build / f"{source.stem}.log"
-    pdf = build / f"{source.stem}.pdf"
     with transcript.open("w", encoding="utf-8") as stream:
         stream.write(json.dumps({"cwd": str(source.parent), "command": command}) + "\n")
         stream.flush()
@@ -66,6 +81,8 @@ def build_manuscript(
             command, cwd=source.parent, env=env, stdout=stream,
             stderr=subprocess.STDOUT, check=False,
         )
+    pdf = _pdf_target(dependencies)
+    log = pdf.with_suffix(".log") if pdf else build / f"{source.stem}.log"
     result: dict[str, object] = {
         "status": "failed", "returncode": completed.returncode,
         "source": str(source), "build_dir": str(build), "engine": engine,
@@ -73,13 +90,20 @@ def build_manuscript(
     }
     if completed.returncode != 0:
         result["error"] = "latexmk failed; inspect the retained log and transcript"
+    elif pdf is None:
+        result["returncode"] = 1
+        result["error"] = "latexmk did not report a PDF target in the build directory"
     elif not pdf.is_file() or pdf.stat().st_size == 0:
         result["returncode"] = 1
         result["error"] = "latexmk returned success without a nonempty PDF"
     else:
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination != pdf:
-            shutil.copy2(pdf, destination)
+            # A reader opening an earlier delivery during the copy must still see a complete PDF.
+            with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".manuscript-") as staging:
+                staged = Path(staging) / pdf.name
+                shutil.copy2(pdf, staged)
+                staged.replace(destination)
         result.update(status="built", pdf=str(destination))
     return result
 

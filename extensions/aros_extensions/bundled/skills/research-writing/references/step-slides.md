@@ -36,7 +36,8 @@ Building or writing explains what now exists and can do, not a list of files.
   troubles, bookkeeping and instructions for the next agent. A correction belongs
   here when it changes a conclusion the reader was previously given.
 - Numerical inventories: choose at most four central quantities, each with its
-  meaning, unit and comparison. Round to the precision the conclusion needs.
+  meaning, unit and comparison. Keep enough precision to preserve comparisons.
+  Mark approximations as such. Round lower bounds down and upper bounds up.
   Use at most one table, up to four rows and three columns.
 - Unexplained symbol strings, identifiers or value arrays in prose. Use at most
   one displayed formula, only when the relation is the result, and define its

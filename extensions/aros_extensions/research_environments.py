@@ -9,28 +9,28 @@ from urllib.parse import quote, urlsplit
 
 SYSTEMS = {
     "seedenv": {
-        "repository": "EnvFoundry/SeedEnv",
+        "repository": "EnvFoundry/SeedEnv", "aliases": ("Cherish0925/SeedEnv",),
         "catalogue_files": {"environment": "src/seedenv/data/environment.json"},
         "display_name": "SeedEnv",
         "description": "Scientific Basics and Scientific Writing: prepare and reuse research software, methods and manuscript templates.",
         "descriptions": {"zh-CN": "科研基础与科研写作：准备和复用软件、方法与文稿模板。"},
     },
     "hss-research": {
-        "repository": "EnvFoundry/HSS",
+        "repository": "EnvFoundry/HSS", "aliases": (),
         "catalogue_files": {"manifest": "plugin.json"},
         "display_name": "HSS", "distribution": "repository",
         "description": "Humanities and social sciences: research design, sources, analysis and writing.",
         "descriptions": {"zh-CN": "人文与社会科学：研究设计、资料、分析与写作。"},
     },
     "iop-lab": {
-        "repository": "EnvFoundry/IOP", "prefix": "iop-v",
+        "repository": "EnvFoundry/IOP", "aliases": ("Cherish0925/IOP", "Cherish0925/AI4Instruments"), "prefix": "iop-v",
         "catalogue_files": {"environment": "src/ai4instruments/iop/connector/environment.json"},
         "display_name": "IOP",
         "description": "Physical instruments and laboratory experiments.",
         "descriptions": {"zh-CN": "仪器控制、实验执行、数据采集；部署本机 IOP 或连接已有实验室。"},
     },
     "optics-photonics": {
-        "repository": "EnvFoundry/Optics-Photonics-AI-Lab", "prefix": "optics-v",
+        "repository": "EnvFoundry/Optics-Photonics-AI-Lab", "aliases": ("Cherish0925/Optics-Photonics-AI-Lab", "Cherish0925/optics-photonics"), "prefix": "optics-v",
         "catalogue_files": {"manifest": "connect/agentic-research-os/plugin.json"},
         "display_name": "Optics-Photonics-AI-Lab",
         "description": "Optics and photonics research software and computation.",
@@ -57,9 +57,10 @@ def software_for_url(url):
         return None
     path = parsed.path.strip("/").removesuffix(".git").casefold()
     for name, spec in SYSTEMS.items():
-        repository = spec["repository"].casefold()
-        if path == repository or path == repository + "/tree/main/connect/agentic-research-os":
-            return name
+        for repository in (spec["repository"], *spec["aliases"]):
+            repository = repository.casefold()
+            if path == repository or path == repository + "/tree/main/connect/agentic-research-os":
+                return name
     return None
 
 

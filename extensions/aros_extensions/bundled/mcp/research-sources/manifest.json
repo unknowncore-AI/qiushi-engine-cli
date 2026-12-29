@@ -1,6 +1,10 @@
 {
   "name": "research-sources",
-  "version": "1.0.1",
+  "version": "1.0.2",
+  "description": "Search Crossref and arXiv for research papers and look up DOI metadata.",
+  "descriptions": {
+    "zh-CN": "通过 Crossref 和 arXiv 检索论文，查询 DOI 元数据。"
+  },
   "mcpServers": {
     "public": {
       "transport": "stdio",

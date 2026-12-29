@@ -32,6 +32,19 @@ def _icon(value):
     return {}
 
 
+def description_metadata(value: dict) -> dict:
+    localized = value.get("descriptions", value.get("description"))
+    if not isinstance(localized, dict):
+        return {}
+    texts = {}
+    for language, text in localized.items():
+        if isinstance(language, str) and 0 < len(language) <= 16 and isinstance(text, str) and 0 < len(text.strip()) <= 1024:
+            texts[language] = text.strip()
+            if len(texts) == 8:
+                break
+    return {"descriptions": texts} if texts else {}
+
+
 def presentation_metadata(value: dict, *, interface: dict | None = None) -> dict:
     """Keep declared display fields; relative icons still need an exact source root."""
     value = value if isinstance(value, dict) else {}
@@ -44,6 +57,7 @@ def presentation_metadata(value: dict, *, interface: dict | None = None) -> dict
         "_category": _text(value.get("category"), value.get("_category")),
     }
     result = {key: field for key, field in fields.items() if field is not None}
+    result.update(description_metadata(value))
     icons = value.get("icons")
     candidates = [value.get("icon_url"), value.get("icon")]
     if isinstance(icons, list):
@@ -75,5 +89,7 @@ def skill_metadata(skill_md: bytes, interface_yaml: bytes | None = None) -> dict
     result = presentation_metadata({}, interface=interface)
     if "display_name" in metadata:
         result["name"] = metadata["display_name"]
+    if "descriptions" in metadata:
+        result["descriptions"] = metadata["descriptions"]
     result["description"] = _text(metadata.get("description"), interface.get("short_description")) or ""
     return result
