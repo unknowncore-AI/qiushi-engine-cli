@@ -38,6 +38,15 @@ def _native(block):
     return "", ""
 
 
+def observed_tool_result(data):
+    result = data.get("result", data)
+    if not isinstance(data.get("reconciliation"), dict):
+        return result
+    status = "failure" if result.get("is_error") else "success"
+    note = {"type": "text", "text": f"An unknown tool outcome was later reported as a {status}."}
+    return {**result, "content": [note, *result.get("content", [])]}
+
+
 def blocks_text(blocks):
     parts = []
     for block in blocks or []:

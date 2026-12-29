@@ -14,6 +14,7 @@ from aros_research.harness import RunGateway
 from aros_research.client import HarnessError
 from aros_research.storage.locks import operation_lock
 from aros_research.storage.sql import json_text
+from aros_research.trace_content import observed_tool_result
 from .run_projection import cancelled_projection, control_projection, observations_projection, pending_projection, rejected_projection, snapshot_projection
 
 
@@ -434,7 +435,7 @@ class RunBindings:
                             continue
                         data = event["data"]
                         if event["kind"] == "tool_completed":
-                            result = data.get("result", data)
+                            result = observed_tool_result(data)
                             key = result.get("tool_call_id", str(event["seq"]))
                             observations["tools"][key] = result
                         elif event["kind"] == "usage_recorded":

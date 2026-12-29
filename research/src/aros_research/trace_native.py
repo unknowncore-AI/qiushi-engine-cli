@@ -12,7 +12,8 @@ import re
 from hashlib import sha256
 from urllib.parse import quote
 
-from .trace_content import blocks_text as _blocks, event_payload, input_text, message_reasoning, reasoning_delta
+from .trace_content import (blocks_text as _blocks, event_payload, input_text, message_reasoning,
+                            observed_tool_result, reasoning_delta)
 
 
 SCHEMA = "research-native-trace-files.v1"
@@ -333,7 +334,7 @@ def render(previous, events, *, run_id, actor, layout="turns"):
             if tool and kind == "tool_started":
                 tool["status"] = "running"
         elif kind == "tool_completed":
-            result = data.get("result", data)
+            result = observed_tool_result(data)
             tool = state["tools"].get(result.get("tool_call_id"))
             if tool is None:
                 # Imported histories can start at an observed external result.
