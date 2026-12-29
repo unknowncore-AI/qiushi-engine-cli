@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-release=0.1.0-preview.15
+release=0.1.0-preview.16
 archive=qiushi-engine-cli-linux-x64.tgz
 url="https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v$release/$archive"
 bundle=${BASH_SOURCE[0]:-}
