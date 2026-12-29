@@ -76,7 +76,10 @@ class SupportUpdates(TestCase):
                 (id,session_id,run_id,submission,control_epoch,state,job,created_at,updated_at)
                 VALUES('cut',:session,:run,'{}',0,'resumed',:job,'now','now')""",
                 dict(session=self.session, run=run, job=json.dumps({"status": "applied", "memory": memory})))
-        self.messages = [{"message_id": "continuation-memory-" + digest(["cut", memory]), "role": "user"}]
+        self.messages = [{"message_id": "continuation-memory-" + digest(["cut", memory]), "role": "user",
+                          "content": [{"type": "text", "text": "An unrelated observation."}]}]
+        self.assertEqual(self.wait(task)["completed_branches"], update["completed_branches"])
+        self.messages[0]["content"][0]["text"] = memory["text"]
         self.assertIsNone(self.wait(task))
         task["branches"][0]["run_id"] = "replacement"
         self.assertEqual(self.wait(task)["completed_branches"][0]["trace_ref"]["run_id"], "replacement")
