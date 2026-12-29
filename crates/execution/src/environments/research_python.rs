@@ -120,6 +120,25 @@ impl LocalExecutor {
     }
 }
 
+// A short option group ends at the first format or output flag. Its value
+// takes a separate argument only when there is nothing left in the group.
+fn time_option_words(option: &str) -> Option<usize> {
+    match option {
+        "--format" | "--output" => Some(2),
+        "--append" | "--portability" | "--verbose" | "--quiet" => Some(1),
+        _ if option.starts_with("--format=") || option.starts_with("--output=") => Some(1),
+        _ => {
+            let flags = option.strip_prefix('-')?.trim_start_matches(['a', 'p', 'q', 'v']);
+            match flags.as_bytes() {
+                [] if option != "-" => Some(1),
+                [b'f' | b'o'] => Some(2),
+                [b'f' | b'o', ..] => Some(1),
+                _ => None,
+            }
+        }
+    }
+}
+
 // Only the executable slot of a known launcher can select an interpreter.
 // Paths to other programs (including scripts named time or nice) stay literal.
 pub(super) fn python_command_index(command: &[String]) -> Option<usize> {
@@ -149,10 +168,15 @@ pub(super) fn python_command_index(command: &[String]) -> Option<usize> {
                 break;
             }
             index += match (wrapper, arg.as_str()) {
-                ("time", "-f" | "-o" | "--format" | "--output") | ("nice", "-n" | "--adjustment") => 2,
-                ("time", "-a" | "--append" | "-p" | "--portability" | "-v" | "--verbose" | "-q" | "--quiet") => 1,
-                ("time", value) if value.starts_with("--format=") || value.starts_with("--output=") => 1,
-                ("nice", value) if value.starts_with("--adjustment=") || value.starts_with("-n") => 1,
+                ("time", option) => time_option_words(option)?,
+                ("nice", "-n" | "--adjustment") => 2,
+                ("nice", option) => {
+                    option.strip_prefix("--adjustment=")
+                        .or_else(|| option.strip_prefix("-n"))
+                        .or_else(|| option.strip_prefix('-'))?
+                        .parse::<i32>().ok()?;
+                    1
+                }
                 _ => return None,
             };
         }
@@ -191,5 +215,24 @@ mod tests {
         assert_eq!(python_command_index(&cmd(&["nohup", "time", "--format=%e", "python"])), Some(3));
         assert_eq!(python_command_index(&cmd(&["nice", "--help", "python"])), None);
         assert_eq!(python_command_index(&cmd(&["time", "--unknown", "python"])), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_launcher_options_keep_the_executable_and_option_values_distinct() {
+        for (args, expected) in [
+            (vec!["time", "-f%e", "python"], Some(2)),
+            (vec!["time", "-oresults", "python3"], Some(2)),
+            (vec!["time", "-qpf%e", "nice", "-n2", "python"], Some(4)),
+            (vec!["nice", "-5", "python3"], Some(2)),
+            (vec!["time", "-qpo", "python", "printf", "ok"], None),
+            (vec!["time", "-qpfpython", "printf", "ok"], None),
+            (vec!["time", "-ao", "python", "python3"], Some(3)),
+            (vec!["time", "-qh", "python"], None),
+            (vec!["nice", "-not-an-option", "python"], None),
+            (vec!["time", "-", "python"], None),
+        ] {
+            assert_eq!(python_command_index(&cmd(&args)), expected, "{args:?}");
+        }
     }
 }
