@@ -22,6 +22,30 @@ class BriefingIdentityTests(unittest.TestCase):
     def create(self, **changes):
         return self.service.create_session(**{**self.request, **changes})
 
+    def test_fork_uses_registered_files_even_for_a_request_without_prose(self):
+        from aros_research.history import _fork_briefing
+
+        draft = self.create(goal="", command_id=None)
+        self.assertEqual(_fork_briefing(self.service, draft["id"], draft),
+                         ("", self.request["briefing_files"]))
+
+    def test_fork_recognizes_old_generated_links_without_rewriting_typed_links(self):
+        from aros_research.history import _fork_briefing
+
+        text = "  Compare [a.csv](workspace:///study/briefing/a.csv).  "
+        supplied = self.create(goal=text, working_directory="study")
+        with self.service.store.transaction(supplied["id"]):
+            self.service.db.execute("""UPDATE research_events SET data=:data
+                WHERE session_id=:id AND kind='session_created'""",
+                {"id": supplied["id"], "data": json.dumps({"session_id": supplied["id"]})})
+        self.assertEqual(_fork_briefing(self.service, supplied["id"], supplied),
+                         (text, self.request["briefing_files"]))
+        altered = {**supplied, "original_goal": "Different text" + supplied["original_goal"]}
+        self.assertEqual(_fork_briefing(self.service, supplied["id"], altered), (altered["original_goal"], None))
+        typed = self.create(goal=supplied["original_goal"], working_directory="study",
+                            command_id="typed", briefing_files=[])
+        self.assertEqual(_fork_briefing(self.service, typed["id"], typed), (typed["original_goal"], None))
+
     def test_retry_requires_the_original_content_before_upload(self):
         created = self.create(briefing_sha256=self.digests)
         retry = self.create(briefing_sha256=dict(reversed(self.digests.items())))

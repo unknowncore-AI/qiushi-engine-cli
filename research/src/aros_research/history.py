@@ -172,6 +172,33 @@ def fork(service, source_session, step_id, *, command_id, max_steps=None, max_to
                      target_directory=target_directory, model=model)
 
 
+def _fork_briefing(service, source_session, config):
+    """Rebuild generated attachment links, leaving human citations and frozen history alone."""
+    from .core.briefing import initial_goal
+
+    original = config["original_goal"]
+    cwd = config.get("working_directory")
+    if not cwd or "/briefing/" not in original:
+        return original, None
+    params = {"session": source_session}
+    created = service.store.one("""SELECT data FROM research_events
+        WHERE session_id=:session AND kind='session_created' ORDER BY seq LIMIT 1""", params)
+    files = json.loads(created["data"]).get("briefing_files") if created else None
+    if files:
+        links = initial_goal("", cwd, files)
+        text = "" if original == links else original.removesuffix("\n\n" + links)
+    else:
+        # Older releases recorded the submitted text and file names only in the creation receipt.
+        receipt = service.store.one(f"""SELECT request FROM research_commands
+            WHERE operation='create_session' AND {json_text(service.db.dialect, 'result', 'id')}=:session""", params)
+        request = json.loads(receipt["request"]) if receipt else {}
+        files = request.get("briefing_files")
+        text = request.get("goal")
+    if files and isinstance(text, str) and initial_goal(text, cwd, files) == original:
+        return text, files
+    return original, None
+
+
 def _goal_versions(service, session_id, checkpoint):
     revision = checkpoint["goal_revision"]
     params = {"session": session_id, "revision": revision}
@@ -305,11 +332,14 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
                                 {"id": "fork-session:" + command_id})
     # A pre-upgrade creation may already be committed. Replay its exact request;
     # attach the saved restore root in the final fork transaction below.
-    create_root = (json.loads(creation["request"]).get("session_directory") if creation else restored_session_directory)
-    creation_policy = ({key: value for key, value in json.loads(creation["request"]).items() if key == "context_policy"}
-                       if creation else {"context_policy": checkpoint["context_policy"]}
-                       if "context_policy" in checkpoint else {})
-    service.create_session(config["original_goal"], scope=config["scope"], workspace_root=config["workspace_root"],
+    saved = json.loads(creation["request"]) if creation else checkpoint
+    create_root = saved.get("session_directory") if creation else restored_session_directory
+    if creation and not saved.get("briefing_files"):
+        text, files = config["original_goal"], None
+    else:
+        text, files = _fork_briefing(service, source_session, config)
+    creation_policy = {"context_policy": saved["context_policy"]} if "context_policy" in saved else {}
+    service.create_session(text, briefing_files=files, scope=config["scope"], workspace_root=config["workspace_root"],
         working_directory=working_directory, model=model or config["model"], tools=config["tools"], mode=config["mode"],
         instructions=config["instructions"], max_steps=max_steps, max_total_tokens=max_total_tokens,
         session_id=destination, command_id="fork-session:" + command_id, sync_instruction_files=False,
