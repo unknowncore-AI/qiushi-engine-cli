@@ -19,7 +19,7 @@
 ## Install
 
 ```bash
-npm install -g https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v0.1.0-preview.19/qiushi-engine-cli-linux-x64.tgz
+npm install -g https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v0.1.0-preview.20/qiushi-engine-cli-linux-x64.tgz
 qiushi
 ```
 
@@ -34,7 +34,7 @@ The Bash installer places `qiushi` in `~/.local/bin`.
 
 ```bash
 dir=$(mktemp -d)
-curl -fsSL https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v0.1.0-preview.19/qiushi-engine-cli-linux-x64.tgz | tar -xz -C "$dir"
+curl -fsSL https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v0.1.0-preview.20/qiushi-engine-cli-linux-x64.tgz | tar -xz -C "$dir"
 "$dir/package/install.sh"
 ```
 
@@ -324,6 +324,7 @@ The CLI sends the objective and material references to the research service. The
 | Source | Responsibility |
 | --- | --- |
 | [crates/cli](crates/cli) | Terminal, scripts and the local service lifecycle |
+| [sdk](sdk) and [the Python client](research/src/aros_research/results.py) | Read published messages and retrieve their files from an existing service |
 | [research/src/aros_research](research/src/aros_research) | Spirit, the research loop, delegation, progress, memory and knowledge |
 | [crates/host](crates/host) and [crates/harness](crates/harness) | HTTP requests, model turns, tool calls and recovery |
 | [crates/execution](crates/execution) and [crates/storage](crates/storage) | Files and processes on the selected backend, SQLite and PostgreSQL access |
