@@ -4499,6 +4499,8 @@ pub struct DocumentReadRequest {
     pub source_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
     #[serde(default = "document_read_request_offset_default")]
     pub offset: u64,
     #[serde(default = "document_read_request_limit_default")]
@@ -4519,6 +4521,7 @@ impl Default for DocumentReadRequest {
             path: Default::default(),
             source_id: Default::default(),
             cursor: Default::default(),
+            sheet: Default::default(),
             offset: 0,
             limit: 65536,
             max_source_bytes: 67108864,

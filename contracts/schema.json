@@ -5230,6 +5230,10 @@
         "cursor": {
           "type": "string"
         },
+        "sheet": {
+          "type": "string",
+          "description": "Read one XLSX worksheet by exact name. A cursor retains its worksheet selection."
+        },
         "offset": {
           "type": "integer",
           "minimum": 0,

@@ -1141,6 +1141,7 @@ class DocumentReadRequest(TypedDict):
     path: NotRequired[str]
     source_id: NotRequired[str]
     cursor: NotRequired[str]
+    sheet: NotRequired[str]
     offset: NotRequired[int]
     limit: NotRequired[int]
     max_source_bytes: NotRequired[int]
