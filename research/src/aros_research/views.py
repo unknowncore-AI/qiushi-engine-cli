@@ -40,6 +40,17 @@ def _conversation_text(dialect):
         FROM json_each(m.content) ORDER BY CAST(key AS INTEGER)))"""
 
 
+def _reused_publication(service, session_id, step_id):
+    from .spirit.boundary import latest_review_sql, outcome_id_sql
+
+    published = json_text(service.db.dialect, "c.result", "published_message_id")
+    return service.store.one(f"""SELECT r.id AS run_id, m.id AS published_message_id
+        FROM research_runs r JOIN research_commands c ON c.id={outcome_id_sql("r.id")}
+        JOIN research_messages m ON m.id={published} AND m.session_id=r.session_id AND m.step_id=r.step_id
+        WHERE r.id=({latest_review_sql(":step")}) AND r.session_id=:session AND c.operation='spirit_completion'
+        AND m.kind='communication' AND m.recipient IS NULL""", {"session": session_id, "step": step_id})
+
+
 def conversation(service, session_id, *, before=None, after=None, limit=80, message_ids=None, query=None,
                  publication_run_id=None, response_step_id=None, include_work=True, include_selections=False):
     if limit < 1 or limit > 1000:
@@ -69,8 +80,9 @@ def conversation(service, session_id, *, before=None, after=None, limit=80, mess
     params = {"session": session_id, "limit": limit + 1}
     condition = "m.session_id=:session"
     if response_step_id is not None:
-        # An attached handoff keeps the original author's message and records
-        # the publishing Spirit Run on the output association.
+        # The closing review can cite a message without attaching new files.
+        reused = _reused_publication(service, session_id, response_step_id)
+        params["reused"] = reused["published_message_id"] if reused else None
         publisher = json_text(service.db.dialect, "o.request", "source_run_id")
         condition += f""" AND m.step_id=:response_step AND m.actor IN (s.role,'SessionSpirit')
             AND ((m.kind='response' AND (m.source_run_id IS NULL
@@ -78,10 +90,10 @@ def conversation(service, session_id, *, before=None, after=None, limit=80, mess
                 OR (m.actor='SessionSpirit' AND EXISTS (
                     SELECT 1 FROM research_runs r WHERE r.id=m.source_run_id AND r.kind='spirit'
                     AND r.session_id=m.session_id AND r.step_id=m.step_id AND r.actor=m.actor))))
-              OR (m.kind='communication' AND EXISTS (
+              OR (m.kind='communication' AND (m.id=:reused OR EXISTS (
                 SELECT 1 FROM research_commands o JOIN research_runs r ON r.id={publisher}
                 WHERE o.id=:output_prefix || m.id AND o.operation=:operation
-                AND r.session_id=m.session_id AND r.step_id=m.step_id AND r.kind='spirit')))"""
+                AND r.session_id=m.session_id AND r.step_id=m.step_id AND r.kind='spirit'))))"""
         params.update(response_step=response_step_id, output_prefix=outputs.PREFIX, operation=outputs.OPERATION)
     if query:
         readable = _conversation_text(service.db.dialect)
@@ -228,6 +240,8 @@ def step_view(service, session_id, step_id, *, view="full"):
     from .run_statistics import step_counts
     step_counts([result], related)
     trace = {"runs": related}
+    if result["status"] == "committed" and (reused := _reused_publication(service, session_id, step_id)):
+        trace["reused_publication"] = reused
     record = result.get("meta_trace") or {}
     delivery = result.get("outputs") or {}
     if (result["status"] == "committed" and result["run_id"] and delivery.get("artifacts")

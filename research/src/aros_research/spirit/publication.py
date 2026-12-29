@@ -143,6 +143,20 @@ def publish_handoff(service, run, record, *, final):
     if record.get("artifacts"):
         # A saved handoff can attach files to an existing publication.
         return publish_result(service, run, {**record, "message": ""})
+    if final and record.get("published_message_id") is not None:
+        published = _published(service, run, record["published_message_id"], include_recovery=True)
+        if (published and published["kind"] == "communication" and published["recipient"] is None
+                and published["step_id"] == run["step_id"]):
+            return _reuse(service, run, published["id"])
+
+
+def _reuse(service, run, reference):
+    source = result_source(run["id"], run["snapshot"] or {})
+    service.store.event(run["session_id"], "response_reused",
+        {"run_id": run["id"], "published_message_id": reference,
+         "source_message_id": source["source_message_id"]})
+    _deliver_spirit(service, run, reference, reuse=True)
+    return reference, False
 
 
 def publish_result(service, run, record, *, fallback="", kind="response", outputs=None):
@@ -159,13 +173,8 @@ def publish_result(service, run, record, *, fallback="", kind="response", output
     if published:
         reference = published["id"]
     text = record.get("message", "") if structured else fallback
-    source = result_source(run["id"], run["snapshot"] or {})
     if published and not text and reuse_association(service, reference, outputs):
-        service.store.event(run["session_id"], "response_reused",
-            {"run_id": run["id"], "published_message_id": reference,
-             "source_message_id": source["source_message_id"]})
-        _deliver_spirit(service, run, reference, reuse=True)
-        return reference, False
+        return _reuse(service, run, reference)
     if reference is not None and not published:
         service.store.event(run["session_id"], "publication_reference_invalid",
             {"run_id": run["id"], "published_message_id": reference})
@@ -179,6 +188,7 @@ def publish_result(service, run, record, *, fallback="", kind="response", output
     if not text and not needs_receipt:
         return None, False
     from aros_research.conversation_order import publication_anchor
+    source = result_source(run["id"], run["snapshot"] or {})
     anchor = publication_anchor(service, run, run["snapshot"] or {}, source["source_message_id"])
     # A result may contain only artifacts/observations. Keep its source and
     # delivery identity without promoting the internal envelope to human prose.

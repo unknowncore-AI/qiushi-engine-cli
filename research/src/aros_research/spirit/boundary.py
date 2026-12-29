@@ -380,7 +380,11 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
         if decision == "complete" and next_loop is None:
             final = (result["delivery"] != "pending" if "delivery" in result else
                      not agreed_delivery_of_active_research(service, run["session_id"], legacy=True))
-        publish_handoff(service, run, record, final=final)
+        publication = publish_handoff(service, run, record, final=final)
+        if final and publication:
+            message_id, created = publication
+            if message_id and not created:
+                result["published_message_id"] = message_id
     service.db.execute("UPDATE research_loops SET status=:status,next_role=:role,next_phase=:phase WHERE id=:id",
         {"status": "active" if decision == "continue" else "completed",
          "role": role if decision == "continue" else latest["role"],

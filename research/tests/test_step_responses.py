@@ -7,7 +7,7 @@ from aros_research import outputs
 from aros_research.core.dispatch import admit_step, prepare_run
 from aros_research.core.service import ResearchService
 from aros_research.database import connect
-from aros_research.spirit.publication import publish_result
+from aros_research.spirit.publication import publish_active, publish_result
 from aros_research.views import conversation, step_view
 
 
@@ -26,6 +26,65 @@ class StepResponseTests(unittest.TestCase):
         step = service.store.require("research_runs", run)["step_id"]
 
         self.service, self.sid, self.run, self.step = service, sid, run, step
+
+    def _closing_run(self):
+        from aros_research.spirit import boundary
+        service = self.service
+        with service.store.transaction(self.sid):
+            service.db.execute("UPDATE research_runs SET status='completed',consumed=1 WHERE id=:run",
+                               {"run": self.run})
+            service.db.execute("UPDATE research_steps SET status='committed',meta_trace='{}' WHERE id=:step",
+                               {"step": self.step})
+        boundary.prepare(service, self.sid)
+        return service.store.one("SELECT * FROM research_runs WHERE kind='spirit' AND step_id=:step", {"step": self.step})
+
+    def _finish(self, review, **fields):
+        from aros_research.spirit.boundary import consume_review
+        from aros_research.loop_work import refresh
+        refresh(self.service, self.sid)
+        snapshot = {"revision": 1, "spec": json.loads(review["spec"])}
+        with self.service.store.transaction(self.sid):
+            consume_review(self.service, {**review, "status": "completed", "snapshot": snapshot},
+                {"Method": "Spirit-Response", "understanding": "Comparison complete.",
+                 "handoff": {"state": "End"}, **fields})
+        return step_view(self.service, self.sid, self.step, view="record")["trace"].get("reused_publication")
+
+    def test_final_handoff_can_cite_a_core_answer_without_replacing_its_files(self):
+        service, sid = self.service, self.sid
+        core = service.store.require("research_runs", self.run)
+        message = publish_active(service, core, "answer", "Fit β")
+        with service.store.transaction(sid):
+            outputs.associate(service, message["id"], {"source_run_id": self.run,
+                "artifacts": [{"path": "fit.csv"}], "files": []})
+        review = self._closing_run()
+        publish_active(service, review, "note", "This is a separate note.")
+        self.assertEqual(self._finish(review, published_message_id=1, artifacts=[]),
+                         {"run_id": review["id"], "published_message_id": message["id"]})
+        reply, = conversation(service, sid, response_step_id=self.step)["items"]
+        self.assertEqual((reply["id"], reply["kind"], reply["source_run_id"]),
+                         (message["id"], "communication", self.run))
+        self.assertEqual(reply["outputs"]["source_run_id"], self.run)
+        self.assertEqual(reply["outputs"]["artifacts"], [{"path": "fit.csv"}])
+
+    def test_repeated_closing_text_reuses_only_the_same_spirit_publication(self):
+        review = self._closing_run()
+        message = publish_active(self.service, review, "answer", "Fit γ")
+        self.assertEqual(self._finish(review, message="Fit γ"),
+                         {"run_id": review["id"], "published_message_id": message["id"]})
+        reply, = conversation(self.service, self.sid, response_step_id=self.step)["items"]
+        self.assertEqual(reply["id"], message["id"])
+        self.assertIsNone(reply["outputs"])
+
+    def test_wrong_owner_cannot_turn_an_ordinary_update_into_a_closing_answer(self):
+        review = self._closing_run()
+        publish_active(self.service, review, "note", "An update.")
+        with self.service.store.transaction(self.sid):
+            other = self.service.store.message(self.sid, "SessionSpirit", [{"type": "text", "text": "Another update"}],
+                                               step_id=self.step, source_run_id="parallel", source_tool_call_id="other")
+        before = conversation(self.service, self.sid)["items"]
+        self.assertIsNone(self._finish(review, published_message_id=other))
+        self.assertEqual(conversation(self.service, self.sid, response_step_id=self.step)["items"], [])
+        self.assertEqual(conversation(self.service, self.sid)["items"], before)
 
     def test_files_and_an_uncited_update_are_distinct_until_a_handoff_attaches_them(self):
         service, sid, run, step = self.service, self.sid, self.run, self.step
