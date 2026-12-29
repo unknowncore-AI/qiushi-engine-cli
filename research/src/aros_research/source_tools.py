@@ -114,7 +114,7 @@ def arguments(read, tools=None):
                 ("task_id", "source_run_id", "section") if key in legacy}},
                 **{key: legacy[key] for key in ("offset", "limit") if key in legacy}}
     if action == "map":
-        return {"ref": {"kind": "knowledge_map", "map_kind": legacy.get("kind", "session"),
+        return {"ref": {"kind": "knowledge_map", "map_kind": legacy.get("kind", "visible"),
                         "cursor": legacy.get("cursor")},
                 **({"limit": legacy["limit"]} if "limit" in legacy else {})}
     if action == "status":

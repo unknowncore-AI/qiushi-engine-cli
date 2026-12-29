@@ -501,6 +501,11 @@ class ResearchTools:
         args, spec = call["arguments"], run["spec"]
         action = args["action"]
         native_content = []
+        if action == "map":
+            if args.get("kind", "visible") not in ("session", "visible"):
+                raise ValueError("Choose a session or visible Knowledge map")
+            if args.get("kind") == "session" and not spec["domain"].get("session_id"):
+                raise ValueError("A Session map needs a Session. Choose visible for the current library.")
         page_limit = args.get("limit", KNOWLEDGE_PAGE_SIZE)
         if type(page_limit) is not int or page_limit < 1:
             raise ValueError("limit must be a positive integer")

@@ -3,6 +3,7 @@ import json
 import sqlite3
 from types import SimpleNamespace
 import unittest
+from pathlib import Path
 
 from aros_research.context.knowledge_map import message, prepare
 from aros_research.context.measurement import text_size
@@ -41,6 +42,32 @@ class KnowledgePages(unittest.TestCase):
         self.reads.append((scope, refs))
         return [item if (item := self.documents.get(ref["object_id"])) and item["scope"] == scope else None
                 for ref in refs]
+
+    def test_session_and_library_handles_keep_their_selection(self):
+        from aros_research.source_tools import arguments, knowledge_arguments
+        from aros_research.tools import ResearchTools
+
+        visible = arguments({"action": "map"}, [READ_SOURCE_TOOL])
+        self.assertEqual(knowledge_arguments(visible)["kind"], "visible")
+        run = {"spec": {"domain": {}, "tools": [READ_SOURCE_TOOL]}}
+        tools = ResearchTools(Path("."), None, None)
+        with self.assertRaisesRegex(ValueError, "visible"):
+            tools.read_source(run, {"tool_call_id": "q", "name": "read_source",
+                                    "arguments": {"ref": {"kind": "knowledge_map"}}})
+
+    def test_the_model_sees_one_overview_address_without_altering_the_page(self):
+        ref = self.publish("observed")
+        page = prepare(self.service, scope=self.scope, session_id="s")
+        item = page["items"][0]
+        item["overview_file"] = {"uri": "workspace:///result.md", "source_ref": ref}
+        item["sources"] = [{"ref": item["material_ref"]}, {"ref": item["material_ref"], "page": 2}]
+        text = message(page, tools=[READ_SOURCE_TOOL])["content"][0]["text"]
+        shown = json.loads(text.split("\n", 1)[1])["items"][0]
+        self.assertEqual(shown["read"]["ref"], ref)
+        self.assertNotIn("overview_ref", shown)
+        self.assertEqual(shown["overview_file"], "workspace:///result.md")
+        self.assertEqual(shown["sources"], item["sources"][1:])
+        self.assertEqual(item["overview_ref"], ref)
 
     def test_cursor_tracks_the_selected_session_and_not_later_publications(self):
         original = self.publish("old")

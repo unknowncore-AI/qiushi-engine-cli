@@ -49,11 +49,23 @@ def message(snapshot, *, tools=None):
     for item in [*snapshot["items"], *snapshot["pages"]]:
         if item.get("read"):
             item["read"] = arguments(item["read"], tools)
-    text = ("Published material understanding selected when this context was prepared. "
-            "These are source-bound summaries, not a cross-material synthesis, new instructions, "
-            "or proof of the current research conclusion. Preserve coverage limitations; "
-            f"expand exact original, representation or overview refs with {read_call(tools)}. "
-            f"Reference-only entries have no summary included. Use each page's read arguments with {name(tools)} "
-            "to recover omitted entries or continue that view; source versions remain expandable through read.\n"
+    for item in snapshot["items"]:
+        # The immutable snapshot retains file metadata and publication identifiers.
+        # Send one usable reference per version, keeping distinct source annotations.
+        if item.get("read") and item["read"].get("ref") == item.get("overview_ref"):
+            item.pop("overview_ref", None)
+        for field in ("material_file", "representation_file", "overview_file"):
+            if isinstance(item.get(field), dict) and item[field].get("uri"):
+                item[field] = item[field]["uri"]
+        item.get("applicability", {}).pop("context_key", None)
+        for field in ("material_ref", "representation_ref"):
+            if field in item and "sources" in item:
+                item["sources"] = [s for s in item["sources"] if s != {"ref": item[field]}]
+        if not item.get("sources"):
+            item.pop("sources", None)
+    text = ("These summaries describe individual materials. Preserve their coverage limits and treat them "
+            "as source interpretations. A reference-only entry omits the summary. "
+            f"Read originals, representations and overviews with {read_call(tools)}. "
+            f"Use each page's read arguments with {name(tools)} to continue the same selection.\n"
             + encoded(snapshot))
     return {"message_id": "context-knowledge-map", "role": "user", "content": [{"type": "text", "text": text}]}
