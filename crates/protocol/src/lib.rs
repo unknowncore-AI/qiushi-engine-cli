@@ -7,7 +7,6 @@ mod generated;
 pub use generated::*;
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub const SCHEMA_JSON: &str = include_str!("../../../protocol/schema.json");
 
 impl std::str::FromStr for ExternalAccess {
     type Err = String;

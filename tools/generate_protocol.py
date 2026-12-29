@@ -2,7 +2,7 @@
 """Generate all protocol bindings from the supported JSON Schema vocabulary.
 
 Uses only the Python standard library. Unrecognized shapes fail generation so
-that a new schema feature cannot silently change one language's wire contract.
+that a new schema feature cannot silently change one language's wire format.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ def main() -> int:
     schema = json.loads(SOURCE.read_text(encoding="utf-8"))
     definitions = schema["$defs"]
     outputs = {
-        "crates/protocol/src/generated.rs": rust_bindings(definitions),
+        "crates/protocol/src/generated.rs": rust_bindings(definitions, schema_path=SOURCE.relative_to(ROOT).as_posix()),
         "protocol/generated/python/aros_protocol.py": script_bindings(definitions, "python"),
     }
     return write_outputs(ROOT, outputs, check=args.check)
