@@ -1,6 +1,7 @@
 """Configured network discovery, distinct from local Universe full-text query."""
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -130,15 +131,15 @@ def _results(data, provider, secret, limit):
         if not isinstance(payload, dict) or payload.get("error") or payload.get("success") is False or not isinstance(payload.get(field), list):
             raise ValueError("Invalid search response")
         rows = payload[field]
-    results, dropped = [], 0
+    results, dropped = [], Counter()
     for rank, row in enumerate(rows[:limit], 1):
         if not isinstance(row, dict):
-            dropped += 1
+            dropped["invalid_record"] += 1
             continue
         url = _url(row.get("link") if kind == "serper" else row.get("url"), secret)
         title = _text(row.get("title"), secret, 500).strip()
         if not url or not title:
-            dropped += 1
+            dropped["no_valid_url" if not url else "missing_title"] += 1
             continue
         snippet = row.get({"tavily": "content", "exa": "text"}.get(kind, "snippet"), "")
         if kind == "deepseek":
@@ -214,7 +215,8 @@ def search_provider(provider, query, limit, *, gateway=None, secret=None):
                 body.append(block)
         results, dropped, incomplete = _results(b"".join(body), provider, secret, limit)
         return {**result, "status": "partial" if dropped or incomplete else "completed", "results": results,
-                "dropped_results": dropped, "http_status": 200,
+                "dropped_results": dropped.total(), "http_status": 200,
+                **({"drop_reasons": dict(dropped)} if dropped else {}),
                 **({"incomplete_results": True} if incomplete else {})}
     except HTTPError as error:
         with error:
@@ -387,7 +389,8 @@ class SearchService:
                         **({"url": item["url"], "query": report["query"], "query_index": report["query_index"]}
                            if "query_index" in report else {})}
             if previous is not None:
-                if "queries" not in request or item["source"] not in previous["sources"]:
+                report["merged_results"] = report.get("merged_results", 0) + 1
+                if item["source"] not in previous["sources"]:
                     previous["sources"].append(item["source"])
                 previous["discovery"].append(evidence)
                 for field in ("pdf_url", "authors", "published_at"):
