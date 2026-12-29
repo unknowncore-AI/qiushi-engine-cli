@@ -29,7 +29,9 @@ class BranchViewsTests(TestCase):
         self.assertEqual(self.get("origin?view=summary&native=1"), {"origin": origin, "ordinal": 19})
         self.assertEqual(self.get("origin"), payload)
         self.assertEqual(self.get("origin?native=1"), {**payload, "native": native})
-        for saved, expected in (({"origin": origin, "steps": []}, {"origin": origin, "ordinal": None}),
+        legacy = {"origin": origin, "steps": [{"ordinal": 19, "source_record": {"details": "old\x00text"}}]}
+        for saved, expected in ((legacy, {"origin": origin, "ordinal": 19}),
+                                ({"origin": origin, "steps": []}, {"origin": origin, "ordinal": None}),
                                 ({"steps": [{"id": "prior"}]}, None)):
             with self.app.service() as service:
                 service.db.execute("UPDATE research_inherited_context SET payload=:payload WHERE session_id=:id",

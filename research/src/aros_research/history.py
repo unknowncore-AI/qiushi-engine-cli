@@ -4,6 +4,8 @@ from copy import deepcopy
 import json
 from pathlib import PurePosixPath
 
+from sqlalchemy.exc import DataError
+
 from .client import HarnessError
 from .context.meta_trace import parse_meta_trace, result_text
 from .core.decisions import freeze_answers
@@ -457,14 +459,27 @@ def origin_summary(service, session_id):
     else:
         query = """SELECT json_extract(payload,'$.origin'),json_extract(payload,'$.steps[#-1].ordinal')
             FROM research_inherited_context WHERE session_id=:session"""
-    row = service.db.execute(query, {"session": session_id}).fetchone()
+    try:
+        row = service.db.execute(query, {"session": session_id}).fetchone()
+    except DataError as error:
+        # v08 source records can contain escaped NUL, legal JSON that PostgreSQL
+        # cannot convert to text. Only retry a standalone read on this error.
+        if getattr(error.orig, "sqlstate", None) != "22P05" or service.db.in_transaction:
+            raise
+        saved = inherited(service, session_id)
+        if not saved or saved.get("origin") is None:
+            return None
+        steps = saved.get("steps")
+        return {"origin": saved["origin"], "ordinal": steps[-1].get("ordinal") if steps else None}
     if row is None or row[0] is None:
         return None
     return {"origin": json.loads(row[0]), "ordinal": int(row[1]) if row[1] is not None else None}
 
 
 def inherited(service, session_id, *, native=False):
-    row = service.store.one("SELECT payload,native FROM research_inherited_context WHERE session_id=:session", {"session": session_id})
+    columns = "payload,native" if native else "payload"
+    row = service.store.one(f"SELECT {columns} FROM research_inherited_context WHERE session_id=:session",
+                            {"session": session_id})
     if row is None:
         return None
     result = json.loads(row["payload"])
