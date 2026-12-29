@@ -36,7 +36,6 @@ class _MigrationCatalog:
 
     def upgrade(self, connection, revision):
         config = Config()
-        config.set_main_option("script_location", self.scripts.dir)
         config.attributes["connection"] = connection
 
         def steps(current, context):
