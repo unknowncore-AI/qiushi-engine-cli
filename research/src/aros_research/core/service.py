@@ -950,6 +950,7 @@ class ResearchService:
                                      "resolved": now(), "id": decision_id})
                     mid = self.store.message(decision["session_id"], "human", [{"type": "text", "text": answer}],
                                              kind="decision_reply", step_id=decision["step_id"])
+                    decision["answers"] = answers
                     if decision["status"] == "open":
                         # The question already returned its receipt. Its answer belongs to the active Main.
                         self._deliver_message(mid, in_reply_to=decision)
@@ -966,7 +967,7 @@ class ResearchService:
                                if asked_by_session else {})})
                         self.store.enqueue(decision["session_id"], decision["run_id"], "tool_result", result, f"decision-result:{decision_id}")
                     else:
-                        self._deliver_message(mid)
+                        self._deliver_message(mid, in_reply_to=decision if answers else None)
                         if decision["step_id"]:
                             self.db.execute("UPDATE research_steps SET status='continuation_ready' WHERE id=:id AND status='waiting_for_human'", {"id": decision["step_id"]})
                     self.store.event(decision["session_id"], "decision_resolved", {"decision_id": decision_id, "message_id": mid})

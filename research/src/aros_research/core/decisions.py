@@ -111,7 +111,13 @@ def _publication_events(service, sid, other):
 
 
 def prompt(decision):
-    return {key: decision[key] for key in ("question", "options", "questions") if decision.get(key)}
+    fields = {key: decision[key] for key in ("question", "options", "questions") if decision.get(key)}
+    # Distinct choices can share a display label. Keep the actual selected values with their question.
+    selected = {item["question_id"]: item["selected_options"] for item in decision.get("answers") or []
+                if item["selected_options"]}
+    if selected:
+        fields["selected_options"] = selected
+    return fields
 
 
 def annotate(service, sid, messages, *, for_model=False, include_selections=False):
@@ -140,12 +146,12 @@ def annotate(service, sid, messages, *, for_model=False, include_selections=Fals
         params = {f"question{i}": key for i, key in enumerate(matched)}
         identifiers = ",".join(":" + key for key in params)
         params["session"] = sid
-        fields = "question,options,questions" if for_model else "status,answers"
+        fields = "question,options,questions,answers" if for_model else "status,answers"
         for row in service.store.all(f"""SELECT id,{fields} FROM research_decisions
                 WHERE session_id=:session AND id IN ({identifiers})""", params):
             message = matched[row["id"]]
             if for_model:
-                message["in_reply_to"] = prompt(decoded(row, "options", "questions"))
+                message["in_reply_to"] = prompt(decoded(row, "options", "questions", "answers"))
             elif message["actor"] == "human" and row["status"] == "resolved" and row["answers"]:
                 answers = json.loads(row["answers"])
                 if any(a["selected_options"] for a in answers):
