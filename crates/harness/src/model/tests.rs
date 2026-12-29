@@ -624,6 +624,12 @@ async fn typed_failures_do_not_expose_credentials_or_complete_partial_streams() 
         rate,
         auth,
         error_stream,
+        Plan::sse(vec![chat(json!({"error":{"code":"GatewayTimeout","type":"GatewayTimeout"}}))]),
+        Plan::sse(vec![chat(json!({"error":{"status":504}}))]),
+        Plan::sse(vec![chat(json!({"error":{"code":"408"}}))]),
+        Plan::sse(vec![chat(json!({"error":{
+            "type":"invalid_request_error", "message":"Unknown property GatewayTimeout"
+        }}))]),
         unfinished,
         missing_finish_reason,
         missing_done,
@@ -638,6 +644,10 @@ async fn typed_failures_do_not_expose_credentials_or_complete_partial_streams() 
         ("rate_limited", true, Some(2000)),
         ("authentication", false, None),
         ("service_unavailable", true, None),
+        ("timeout", true, None),
+        ("timeout", true, None),
+        ("timeout", true, None),
+        ("invalid_request", false, None),
         ("stream_interrupted", true, None),
         ("stream_interrupted", true, None),
         ("stream_interrupted", true, None),
@@ -660,7 +670,7 @@ async fn typed_failures_do_not_expose_credentials_or_complete_partial_streams() 
         assert!(!error.to_string().contains("secret-echo"));
     }
     task.await.unwrap();
-    assert_eq!(requests.lock().unwrap().len(), 7); // No adapter-level retry loop.
+    assert_eq!(requests.lock().unwrap().len(), 11); // No adapter-level retry loop.
 }
 
 #[tokio::test]

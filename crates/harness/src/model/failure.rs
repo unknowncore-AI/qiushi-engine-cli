@@ -490,7 +490,24 @@ pub(super) fn provider(
         ])
     {
         ("rate_limited", "model rate limit was reached", true)
-    } else if matches!(status, Some(408 | 504)) || has(&["DEADLINE_EXCEEDED", "timeout_error"]) {
+    } else if matches!(status, Some(408 | 504))
+        || has(&[
+            "DEADLINE_EXCEEDED",
+            "timeout_error",
+            "GatewayTimeout",
+            "gateway_timeout",
+            "RequestTimeout",
+            "request_timeout",
+            "modelTimeoutException",
+        ])
+        // A streaming error may carry the upstream HTTP status inside a successful response.
+        || ["code", "status"].iter().any(|key| {
+            error.get(key).is_some_and(|value| {
+                matches!(value.as_u64(), Some(408 | 504))
+                    || matches!(value.as_str(), Some("408" | "504"))
+            })
+        })
+    {
         ("timeout", "provider timed out", true)
     } else if has(&["invalid_prompt", "invalid_request_error", "validation_error", "data_inspection_failed", "content_policy_violation"])
         || error.get("message").and_then(Value::as_str).is_some_and(|message|
