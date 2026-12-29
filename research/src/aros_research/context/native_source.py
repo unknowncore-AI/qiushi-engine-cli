@@ -163,7 +163,14 @@ def _page(ref, spec, message, offset, limit, query):
     text = encode(message)
     page = {"ref": deepcopy(ref), "media_type": "application/json", "offset_unit": "characters",
             "working_directory": spec.get("working_directory", "."), "total_characters": len(text)}
+    return text_page(text, page, offset, limit, query)
+
+
+def text_page(text, page, offset, limit, query):
+    """Select a character range and keep offsets relative to the saved original."""
     if query is not None:
+        if not isinstance(query, str) or not query:
+            raise ValueError("Use a nonempty literal query on a text page")
         match = text.find(query, offset)
         if match < 0:
             return {**page, "match_offset": None, "offset": offset, "next_offset": None, "text": ""}

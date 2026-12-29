@@ -69,7 +69,7 @@ def _clip(value, limit=TEXT_LIMIT, *, marker=EXCERPT):
 
 
 def queue_item(item):
-    if item["kind"] not in STEP_RECORDS or len(item["text"]) <= TEXT_LIMIT:
+    if item["kind"] not in STEP_RECORDS | {"human_message"} or len(item["text"]) <= TEXT_LIMIT:
         return item
     return {**item, "text": _clip(item["text"]), "excerpt": True}
 
@@ -99,6 +99,10 @@ def trace_text(service, session_id, ref, *, frozen=None):
 
 def record_text(service, session_id, item):
     ref = item["ref"]
+    if item["kind"] == "human_message" and ref.get("kind") == "research_message":
+        message = service.store.one("SELECT content FROM research_messages WHERE session_id=:session AND id=:id",
+                                    {"session": session_id, "id": ref["message_id"]})
+        return _text(json.loads(message["content"])) if message else None
     if item["kind"] == "meta_trace":
         return trace_text(service, session_id, ref)
     if item["kind"] != "spirit_record" or ref.get("kind") not in {"native_observation", "run_result"}:
@@ -292,7 +296,8 @@ class _Sources:
                 return None
             return self.item(event, "human_message", f"e{event['seq']}",
                 text or {"content_types": [block.get("type") for block in content], "sources": sources},
-                {"kind": "research_message", "session_id": self.session_id, "message_id": row["id"]})
+                {"kind": "research_message", "session_id": self.session_id, "message_id": row["id"],
+                 **({"field": "original_goal"} if row["kind"] == "original_goal" else {})})
         if kind == "goal_revised":
             from aros_research.goal_access import goal_record
             row = self.one("SELECT * FROM research_goals WHERE session_id=:session AND revision=:revision",

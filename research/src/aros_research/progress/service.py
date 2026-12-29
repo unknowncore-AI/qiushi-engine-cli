@@ -61,7 +61,10 @@ def pending(service, *, limit=100, positions=None):
           AND NOT EXISTS(SELECT 1 FROM research_deleted_objects d
             WHERE d.kind='session' AND d.id=s.id AND d.deleted_at IS NOT NULL)
           AND (EXISTS(SELECT 1 FROM research_events e WHERE e.session_id=s.id
-                AND e.seq>COALESCE(p.scanned_event,0))
+                AND e.seq>COALESCE(p.scanned_event,0)
+                AND (p.pending_sources<>'[]' OR e.kind IN (
+                    'message','goal_revised','loop_started','cycle_started','step_committed',
+                    'run_consumed','spirit_completion_reviewed','support_result_available')))
             OR (p.pending_since IS NOT NULL AND (p.revision=0
                 OR p.latest_at<=:quiet OR p.pending_since<=:oldest))
             OR (COALESCE((SELECT enabled FROM research_step_explanation_config c
@@ -255,10 +258,13 @@ def admit(service, session_id):
     native_tools = runs.read_tools(service)
     tools = [*native_tools, RESEARCH_READ]
     model, fallbacks, selection = models.select(service, session_id)
+    from aros_research.context.capacity import input_limit
     output_tokens = models.explanation_output_tokens(model, *fallbacks)
+    capacity, _ = input_limit(model)
     while True:
         request, messages, count = context.prepare(prepared["session"], prepared["goal"],
-            prepared["previous"], queued, tools=tools,
+            prepared["previous"], queued, tools=tools, trace_capacity=capacity,
+            read_record=lambda item: sources.record_text(service, session_id, item),
             name_session=prepared["name_session"], step_explanations=targets, output_tokens=output_tokens)
         if count == len(queued):
             break
@@ -269,8 +275,6 @@ def admit(service, session_id):
                                   for target in request["step_explanations"]}:
             break
         queued, targets = queued[:count], selected_targets
-    messages = context.expand_traces(request, messages, tools,
-                                     lambda item: sources.record_text(service, session_id, item))
     request["explanation_config"] = {key: config[key] for key in ("revision", "enabled", "languages")}
     with service.store.transaction(session_id):
         state = _state(service, session_id)
@@ -499,7 +503,7 @@ def advance(service, job_id):
     if held and row["status"] == "pending_create":
         return job
     prior = json.loads(row["snapshot"]) if row["snapshot"] else {}
-    handlers = {"research_read": research_read(service, job_id)}
+    handlers = {"research_read": research_read(service, job)}
     try:
         if held and row["status"] not in TERMINAL:
             # A late receipt belongs to this Run. Do not wake tools or recovery

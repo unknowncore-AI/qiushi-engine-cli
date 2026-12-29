@@ -3,6 +3,8 @@ from copy import deepcopy
 import json
 
 from aros_research.context.meta_trace import result_text
+from aros_research.context.native_source import text_page
+from aros_research.observers.tools import source_reply
 from aros_research.core.store import encode
 from aros_research.observers.tools import RESEARCH_READ as BASE_READ, research_read as base_read, SOURCE_PAGE, MAX_SOURCE_PAGE
 from aros_research.tools import tool_result
@@ -12,9 +14,10 @@ from . import memory
 RESEARCH_READ = deepcopy(BASE_READ)
 RESEARCH_READ["description"] += " For this Progress update's sources, use action=source with source_id."
 RESEARCH_READ["input_schema"]["properties"]["source_id"] = {"type": "string"}
-RESEARCH_READ["input_schema"]["properties"]["action"]["enum"].append("memory")
+RESEARCH_READ["input_schema"]["properties"]["action"]["enum"].extend(["memory", "previous"])
 RESEARCH_READ["input_schema"]["properties"].update(node_id={"type": "string"}, query={"type": "string"})
 RESEARCH_READ["description"] += (
+    " previous reads the prior progress overview with optional offset, limit or literal query."
     " memory reads your saved research map: query searches thread titles and text; "
     "node_id reads a thread as paginated JSON text including relations and source IDs. "
     "offset/limit count threads for search, characters for node_id.")
@@ -62,13 +65,12 @@ def _event_record(service, session_id, source):
     raise ValueError("This source has no retained exact research record")
 
 
-def research_read(service, job_id):
+def research_read(service, job):
     original = base_read(service)
 
     def handle(run, call):
         arguments = call["arguments"]
         if arguments.get("action") == "memory":
-            job = service.store.require("research_progress_jobs", job_id)
             request = json.loads(job["request"])
             remembered = (request["previous"] or {}).get("memory")
             names = {source["id"]: short for short, source in request.get("source_refs", {}).items()}
@@ -81,12 +83,12 @@ def research_read(service, job_id):
             result = memory.read(value, node_id=node, query=arguments.get("query", ""),
                                  offset=offset, limit=min(limit, 24000 if node else 100))
             return tool_result(call, result)
-        if arguments.get("action") != "source" or "source_id" not in arguments:
+        previous = arguments.get("action") == "previous"
+        if not previous and (arguments.get("action") != "source" or "source_id" not in arguments):
             return original(run, call)
-        job = service.store.require("research_progress_jobs", job_id)
         request = json.loads(job["request"])
-        short = arguments["source_id"]
-        source = request.get("source_refs", {}).get(short)
+        short = arguments.get("source_id")
+        source = {} if previous else request.get("source_refs", {}).get(short)
         if source is None:
             raise ValueError(f"Unknown Progress source ID: {short}")
         if source.get("native_source"):
@@ -97,7 +99,12 @@ def research_read(service, job_id):
         if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
             raise ValueError("Use a nonnegative character offset and positive read size")
         limit = min(limit, MAX_SOURCE_PAGE)
-        if source.get("explanation_source"):
+        if previous:
+            if request["previous"] is None:
+                raise ValueError("This update has no previous overview")
+            from .references import model_view
+            content = model_view(request)[0]["previous"]
+        elif source.get("explanation_source"):
             from aros_research import step_explanations
             ref = source["explanation_source"]
             payload = step_explanations.read_source(service, job["session_id"], ref["step_id"] or "initial",
@@ -106,9 +113,9 @@ def research_read(service, job_id):
         else:
             content = _event_record(service, job["session_id"], source)
         text = content if isinstance(content, str) else encode(content)
-        end = min(len(text), offset + limit)
-        return tool_result(call, {"source_id": short, "text": text[offset:end], "offset": offset,
-                                  "next_offset": end if end < len(text) else None,
-                                  "total_characters": len(text)})
+        handle = {"action": "previous"} if previous else {"source_id": short}
+        page = text_page(text, {**handle, "total_characters": len(text)},
+                         offset, limit, arguments.get("query"))
+        return source_reply(run, call, page)
 
     return handle

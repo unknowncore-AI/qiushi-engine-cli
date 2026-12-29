@@ -191,6 +191,45 @@ def messages(service, session_id, *, before=None, after=None, limit=30):
              **({"reply": row["reply"]} if "reply" in row else {})} for row in rows]
 
 
+def source_reply(run, call, page):
+    """Fit one page alongside the other outstanding calls from this turn."""
+    from aros_research.auxiliary_recovery import route
+    from aros_research.context.capacity import input_limit
+    from aros_research.context.measurement import measure, text_size
+    from aros_research.core.store import encode
+
+    spec = run["spec"]
+    messages = run.get("messages") or spec.get("messages", [])
+    result = tool_result(call, page)
+    if not page["text"] or not messages or "model" not in spec:
+        return result
+    limit, _ = input_limit(route(run)[0], spec.get("context_policy"))
+    if limit is None:
+        return result
+    available = limit - measure({"messages": messages, "tools": spec.get("tools", [])})["tokens"]
+    pending = 1
+    answered = set()
+    for message in reversed(messages):
+        if message["role"] == "tool":
+            answered.add(message.get("tool_call_id"))
+        if message["role"] == "assistant":
+            pending = max(1, sum(c["tool_call_id"] not in answered for c in message.get("tool_calls", [])))
+            break
+    share = available // pending
+    text, offset = page["text"], page["offset"]
+    width = len(text)
+    while text_size(encode({"role": "tool", **result})) + 1 > share:
+        if width <= 1:
+            raise ValueError("No room for a source page in this turn")
+        width //= 2
+        match = page.get("match_offset")
+        start = 0 if match is None else min(len(text) - width, max(0, match - offset - width // 4))
+        result = tool_result(call, {**page, "text": text[start:start + width], "offset": offset + start,
+                                   "next_offset": offset + start + width if start + width < len(text)
+                                   else page["next_offset"]})
+    return result
+
+
 def research_read(service):
     def handle(run, call):
         session_id = run["spec"]["domain"]["session_id"]
@@ -215,6 +254,7 @@ def research_read(service):
             value = read_source(service, arguments["ref"], caller=run["spec"], query=arguments.get("query"),
                                 offset=arguments.get("offset", 0),
                                 limit=min(arguments.get("limit", SOURCE_PAGE), MAX_SOURCE_PAGE))
+            return source_reply(run, call, value)
         else:
             value = messages(service, session_id, before=arguments.get("before"),
                              after=arguments.get("after"), limit=min(100, arguments.get("limit", 30)))
