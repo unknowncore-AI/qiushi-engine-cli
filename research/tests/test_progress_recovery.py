@@ -41,23 +41,59 @@ class ProgressRecovery(TestCase):
         self.assertTrue(spectrum_sources.Ownership(service, sid).complete(step_id))
         self.assertEqual(lineage(service, sid)["steps"][0]["guidance"]["run_id"], current)
 
-    def test_repair_only_pending_languages_and_keep_original_selection(self):
+    def pages(self, *, correcting=False):
         service, sid = self.service, self.sid
         target = {"source_id": "observation", "ordinal": 0, "step_id": None, "languages": ["en", "de"]}
         request = {"step_explanations": [target]}
+        rewrite = {"targets": [{"step_id": None, "language": "de"}], "source_run_id": "prior"}
         with service.store.transaction(sid):
-            run = runs.create(service, sid, role="progress", owner_id="overview", messages=[])
-            params = {"session": sid, "run": run, "request": json.dumps(request)}
+            run = runs.create(service, sid, role="progress", owner_id="overview", messages=[],
+                              budget={"max_total_tokens": 7001}, checkpoint={"summary_rewrite": rewrite} if correcting else {})
+            params = {"session": sid, "run": run, "request": json.dumps(request),
+                      "state": "running" if correcting else "published",
+                      "en": "running" if correcting else "available", "text": "" if correcting else "Residual",
+                      "de": "running" if correcting else "failed"}
             service.db.execute("""INSERT INTO research_step_explanation_sources
                 (version,session_id,source_run_id,committed_at,payload,created_at)
                 VALUES('original',:session,:run,'t','{}','t')""", params)
             service.db.execute("""INSERT INTO research_progress_jobs
                 (id,session_id,base_revision,run_id,from_event,through_event,request,state,created_at)
-                VALUES('overview',:session,0,:run,0,1,:request,'published','t')""", params)
+                VALUES('overview',:session,0,:run,0,1,:request,:state,'t')""", params)
             service.db.execute("""INSERT INTO research_step_explanation_jobs
                 (id,session_id,language,source_version,config_revision,progress_job_id,state,text,created_at)
-                VALUES('a',:session,'en','original',1,'overview','available','Residual','t'),
-                      ('b',:session,'de','original',1,'overview','failed','','t')""", params)
+                VALUES('a',:session,'en','original',1,'overview',:en,:text,'t'),
+                      ('b',:session,'de','original',1,'overview',:de,'','t')""", params)
+        return run, request, target
+
+    def test_refresh_only_resumes_the_language_still_under_correction(self):
+        service, sid = self.service, self.sid
+        run, _, _ = self.pages(correcting=True)
+        snapshot = {"status": "waiting", "waiting_reason": "provider_unavailable", "revision": 12}
+        with service.store.transaction(sid):
+            service.db.execute("""UPDATE research_observer_runs SET status='waiting',snapshot=:snapshot
+                WHERE run_id=:run""", {"run": run, "snapshot": json.dumps(snapshot)})
+
+        def pending():
+            row = service.store.one("SELECT checkpoint FROM research_observer_runs WHERE run_id=:run", {"run": run})
+            return json.loads(row["checkpoint"]).get("progress_model_update")
+
+        self.assertEqual(spectrum.refresh(service, sid, "initial", language="en", command_id="done")["id"], "a")
+        self.assertIsNone(pending())
+        retry = spectrum.refresh(service, sid, "initial", language="de", command_id="resume")
+        self.assertEqual((retry["id"], retry["run_id"]), ("b", run))
+        plan = pending()
+        self.assertIsNotNone(plan)
+        self.assertEqual((plan["expected_revision"], plan["refresh_command_id"]), (12, "resume"))
+        self.assertEqual(plan["model"]["max_output_tokens"], 7001)
+        for key in ("resume", "another"):
+            self.assertEqual(spectrum.refresh(service, sid, "initial", language="de", command_id=key)["id"], "b")
+            self.assertEqual(pending(), plan)
+        with self.assertRaises(ValueError):
+            spectrum.refresh(service, sid, "initial", language="en", command_id="resume")
+
+    def test_repair_only_pending_languages_and_keep_original_selection(self):
+        service, sid = self.service, self.sid
+        run, request, target = self.pages()
         missing = spectrum.missing_pages(service, sid, [None], manual=True)
         pages = spectrum.retry_targets(request, missing["overview"])
         self.assertEqual(pages, [{**target, "source_version": "original", "languages": ["de"]}])

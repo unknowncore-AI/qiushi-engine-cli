@@ -55,7 +55,7 @@ def repair(service, session_id, queued):
                 "step_explanations": pages, "explanations_only": True, "retry_of": owner}}
 
 
-def _target(service, session_id, step_id, language, command_id):
+def _target(service, session_id, step_id, language, command_id, *, retry_wait=False):
     request = {"session_id": session_id, "step_id": step_id, "language": language}
     replay = service.store.replay(command_id, "spectrum.refresh", request)
     if replay is not None:
@@ -68,11 +68,23 @@ def _target(service, session_id, step_id, language, command_id):
     source = spectrum_sources.latest(service, session_id, step_id)
     if source is None:
         raise NotReady("This Step has no saved explanation source yet")
-    active = service.store.one("""SELECT id FROM research_step_explanation_jobs
+    active = service.store.one("""SELECT id,progress_job_id FROM research_step_explanation_jobs
         WHERE session_id=:session AND source_version=:source AND language=:language AND state='running'
         ORDER BY created_at DESC,id DESC LIMIT 1""",
         {"session": session_id, "source": source["version"], "language": language})
     if active:
+        if retry_wait and active["progress_job_id"]:
+            job = service.store.one("""SELECT p.id,p.run_id,p.session_id,o.snapshot,o.checkpoint
+                FROM research_progress_jobs p JOIN research_observer_runs o ON o.run_id=p.run_id
+                WHERE p.id=:id AND p.state='running' AND o.status='waiting'""", {"id": active["progress_job_id"]})
+            if job:
+                # Valid sibling pages remain running until the correction is published.
+                rewrite = json.loads(job["checkpoint"]).get("summary_rewrite")
+                page = {"step_id": step_id, "language": language}
+                outcome = json.loads(job["snapshot"])
+                if (outcome.get("waiting_reason") in models.MODEL_WAITS
+                        and (rewrite is None or page in rewrite["targets"])):
+                    return {"job": job, "outcome": outcome, "receipt": ("spectrum.refresh", request, active["id"])}
         service.store.remember(command_id, "spectrum.refresh", request, active["id"])
         return active["id"]
     service.db.execute("""INSERT INTO research_progress_state(session_id)
@@ -142,10 +154,17 @@ def refresh(service, session_id, step_id, *, language="auto", command_id):
     language = step_explanations._language(language)
     step_id = None if step_id == "initial" else step_id
     with service.store.transaction(session_id, command_id=command_id):
-        target = _target(service, session_id, step_id, language, command_id)
+        target = _target(service, session_id, step_id, language, command_id, retry_wait=True)
         if isinstance(target, str):
             return step_explanations.get(service, target)
-        source, state = target
+    if isinstance(target, dict):
+        models.recover(service, **target, command_id=command_id, start=False)
+        operation, request, _ = target["receipt"]
+        retry = service.store.replay(command_id, operation, request)
+        if retry is None:
+            raise NotReady("The Step Summary or its model selection changed; retry the refresh")
+        return step_explanations.get(service, retry)
+    source, state = target
     from aros_research.observers import runs
     native_tools = runs.read_tools(service)
     request, messages = _input(service, source, language, tools=[*native_tools, RESEARCH_READ])

@@ -3,7 +3,6 @@ from copy import deepcopy
 import json
 
 from aros_research.auxiliary_recovery import route
-from aros_research.context.capacity import output_limit
 from aros_research.context.compiler import text_message
 from aros_research.core.store import encode
 from aros_research.observers import runs
@@ -54,12 +53,8 @@ def start_rewrite(service, job, request, invalid, *, output_error):
     if turns is not None:
         budget["max_turns"] = turns - native["turn_count"]
     model, fallbacks = route(native)
-    choices = [models.for_run(choice) for choice in [model, *fallbacks]]
     remaining = budget.get("max_total_tokens")
-    if remaining is not None:
-        choices = [runs.with_output_limit(choice, min(output_limit(choice) or remaining, remaining))
-                   for choice in choices]
-    model, *fallbacks = choices
+    model, *fallbacks = [models.for_run(choice, remaining=remaining) for choice in [model, *fallbacks]]
 
     names = {source["id"]: short for short, source in request["source_refs"].items()}
     targets = [{"source_id": names[target["source_id"]], "language": language,

@@ -9,7 +9,7 @@ from aros_research.context.capacity import output_limit
 from aros_research.core import models
 from aros_research.core.store import encode, identity
 from aros_research.observers.runs import with_output_limit
-from aros_research.storage.sql import json_text
+from aros_research.storage.sql import json_int, json_text
 from .context import INPUT_TOKENS, OUTPUT_TOKENS, RUN_TOKENS
 
 ACTOR = "Memory/Progress"
@@ -18,8 +18,10 @@ ROUTE_FIELDS = ("provider", "base_url", "api_key_env", "credential_ref",
 MODEL_WAITS = {"configuration", "model_error", "model_recovery", "provider_unavailable"}
 
 
-def for_run(model):
+def for_run(model, *, remaining=None):
     maximum = output_limit(model)
+    if remaining is not None:
+        maximum = min(maximum or remaining, remaining)
     if maximum is None:
         return deepcopy(model)
     declared = (model.get("capabilities") or {}).get("max_output_tokens")
@@ -202,12 +204,13 @@ def select(service, session_id):
     return choice, fallbacks, key
 
 
-def recover(service, job, outcome, *, command_id=None, start=True):
+def recover(service, job, outcome, *, command_id=None, start=True, receipt=None):
     """Apply a changed effective choice to this Progress Run, not Main's outbox."""
     row = service.store.one("SELECT checkpoint FROM research_observer_runs WHERE run_id=:run", {"run": job["run_id"]})
     checkpoint = json.loads(row["checkpoint"])
     command = checkpoint.get("progress_model_update")
-    replay = service.store.replay(command_id, "progress.refresh", {"session_id": job["session_id"]})
+    operation, request, result = receipt or ("progress.refresh", {"session_id": job["session_id"]}, job["id"])
+    replay = service.store.replay(command_id, operation, request)
     if replay is not None and (not command or command.get("refresh_command_id") != command_id
                               or command["status"] not in {"planned", "accepted"}):
         return False
@@ -220,11 +223,16 @@ def recover(service, job, outcome, *, command_id=None, start=True):
             if not changed(service, job["session_id"], applied_selection(json.loads(job["request"]), checkpoint)):
                 return False
         model, fallbacks, selection = select(service, job["session_id"])
+        remaining = json_int(service.db.dialect, "spec", "budget", "max_total_tokens") if "summary_rewrite" in checkpoint else "NULL"
         with service.store.transaction(job["session_id"], command_id=command_id):
+            if command_id and service.store.replay(command_id, operation, request) is not None:
+                return False
             current = service.store.require("research_progress_jobs", job["id"])
-            row = service.store.one("SELECT checkpoint FROM research_observer_runs WHERE run_id=:run", {"run": job["run_id"]})
+            row = service.store.one(f"""SELECT checkpoint,{remaining} AS remaining FROM research_observer_runs
+                WHERE run_id=:run""", {"run": job["run_id"]})
             checkpoint = json.loads(row["checkpoint"])
-            if (current["state"] != "running" or configuration_key(service, job["session_id"]) != selection["configuration"]
+            if (current["state"] != "running" or current["run_id"] != job["run_id"]
+                    or configuration_key(service, job["session_id"]) != selection["configuration"]
                     or (command_id is None and not changed(service, job["session_id"],
                         applied_selection(json.loads(current["request"]), checkpoint)))):
                 return False
@@ -232,16 +240,17 @@ def recover(service, job, outcome, *, command_id=None, start=True):
             if command is None or (command["status"] in {"applied", "conflict"} and (
                     command_id is not None or _saved_configuration(command["selection"]) != selection["configuration"])):
                 command = {"command_id": identity("progress-model"), "expected_revision": outcome["revision"],
-                           "model": for_run(model), "fallback_models": [for_run(item) for item in fallbacks],
+                           "model": for_run(model, remaining=row["remaining"]),
+                           "fallback_models": [for_run(item, remaining=row["remaining"]) for item in fallbacks],
                            "selection": selection, "status": "planned", "refresh_command_id": command_id}
                 checkpoint["progress_model_update"] = command
                 service.db.execute("UPDATE research_observer_runs SET checkpoint=:checkpoint WHERE run_id=:run",
                                    {"checkpoint": encode(checkpoint), "run": job["run_id"]})
             if command_id is not None:
-                service.store.remember(command_id, "progress.refresh", {"session_id": job["session_id"]}, job["id"])
+                service.store.remember(command_id, operation, request, result)
     elif command_id is not None:
         with service.store.transaction(job["session_id"], command_id=command_id):
-            service.store.remember(command_id, "progress.refresh", {"session_id": job["session_id"]}, job["id"])
+            service.store.remember(command_id, operation, request, result)
     if not start:
         return False
     if command["status"] == "planned":
