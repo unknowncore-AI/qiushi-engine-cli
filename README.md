@@ -19,7 +19,7 @@
 ## Install
 
 ```bash
-npm install -g https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v0.1.0-preview.11/qiushi-engine-cli-linux-x64.tgz
+npm install -g https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v0.1.0-preview.12/qiushi-engine-cli-linux-x64.tgz
 qiushi
 ```
 
@@ -34,7 +34,7 @@ The Bash installer places `qiushi` in `~/.local/bin`.
 
 ```bash
 dir=$(mktemp -d)
-curl -fsSL https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v0.1.0-preview.11/qiushi-engine-cli-linux-x64.tgz | tar -xz -C "$dir"
+curl -fsSL https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v0.1.0-preview.12/qiushi-engine-cli-linux-x64.tgz | tar -xz -C "$dir"
 "$dir/package/install.sh"
 ```
 
