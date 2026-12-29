@@ -336,7 +336,7 @@ class DreamingRecovery:
             return
         _, previous = self.continuation._base(snapshot)
         derived = {item["message_id"] for item in snapshot["messages"] if item["message_id"] in record["derived"]}
-        groups = _compressible(snapshot["messages"], previous, derived)
+        groups = _compressible(snapshot, previous, derived)
         if not groups:
             if record.get("completed_segments") and record.get("last_resume_version") != snapshot.get("context_version", 0):
                 self._prepare_resume(row, snapshot)

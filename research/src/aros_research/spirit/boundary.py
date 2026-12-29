@@ -163,10 +163,15 @@ def defer_decision(service, run, decision):
 
 
 def observed_human_seq(service, session_id, run_id, review, snapshot=None):
+    from aros_research.continuation import same_message
+    from aros_research.storage.sql import json_text
+
     through = review.get("human_seq", 0)
-    humans = service.store.all("""SELECT id,kind,seq,recipient FROM research_messages
-        WHERE session_id=:session AND actor='human' AND seq>:after ORDER BY seq""",
-        {"session": session_id, "after": through})
+    humans = service.store.all("""SELECT m.id,m.kind,m.seq,m.recipient,o.payload
+        FROM research_messages m LEFT JOIN research_outbox o
+        ON o.run_id=:run AND o.operation='input' AND o.command_id=:prefix || m.id
+        WHERE m.session_id=:session AND m.actor='human' AND m.seq>:after ORDER BY m.seq""",
+        {"session": session_id, "after": through, "run": run_id, "prefix": f"input:{run_id}:"})
     if not any(human["recipient"] in (None, "SessionSpirit") for human in humans):
         return through
     for human in humans:
@@ -180,14 +185,31 @@ def observed_human_seq(service, session_id, run_id, review, snapshot=None):
     final = next((i for i in range(len(messages) - 1, -1, -1)
                   if messages[i].get("role") == "assistant" and not messages[i].get("tool_calls")), 0)
     observed = messages[:final]
-    visible = {message.get("message_id") for message in observed}
-    missing = [human for human in humans if human["recipient"] in (None, "SessionSpirit")
-               and not visible.intersection({human["id"], f"{human['id']}:{run_id}"})]
+    visible = {m["message_id"]: m for m in observed if m.get("role") == "user"}
+    missing = []
+    for human in humans:
+        if human["recipient"] not in (None, "SessionSpirit"):
+            continue
+        live = visible.get(f"{human['id']}:{run_id}")
+        if live is not None:
+            if not human["payload"] or not same_message(live, json.loads(human["payload"])):
+                return None
+        elif human["id"] not in visible:
+            missing.append(human)
+    if missing and any(key.startswith("continuation-memory-") for key in visible):
+        from .continuity import organized_inputs
+        run = json_text(service.db.dialect, "data", "run_id")
+        rows = service.store.all(f"""SELECT data FROM research_events
+            WHERE session_id=:session AND kind='context_requested' AND {run}=:run""",
+            {"session": session_id, "run": run_id})
+        records = {r["job_id"]: r for row in rows if (r := json.loads(row["data"])).get("observed_inputs")}
+        if records:
+            prior = organized_inputs(service, run_id, observed, observations=records)
+            missing = [m for m in missing if f"{m['id']}:{run_id}" not in prior]
     if not missing:
         return through
     if any(human["kind"] != "decision_reply" for human in missing):
         return None
-    from aros_research.storage.sql import json_text
     message_id = json_text(service.db.dialect, "e.data", "message_id")
     decision_id = json_text(service.db.dialect, "e.data", "decision_id")
     decisions = service.store.all(f"""SELECT {message_id} AS message_id,d.tool_call_id FROM research_events e

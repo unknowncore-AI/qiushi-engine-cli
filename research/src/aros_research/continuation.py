@@ -104,10 +104,29 @@ def _source(run_id, messages):
     return source
 
 
-def _compressible(messages, previous, derived, retained=()):
-    groups = _groups(messages)
+def _pending_result(groups, inherited):
+    """Keep the last tool reply until the model gets another turn to use it."""
+    for group in reversed(groups):
+        if group[0]["role"] != "assistant":
+            continue
+        if len(group) == 1:
+            return None
+        # A new user message can follow the reply. Only a complete, unchanged
+        # group in the opening context is already history in that case.
+        if group is not groups[-1]:
+            start = next((i for i, item in enumerate(inherited)
+                          if item["message_id"] == group[0]["message_id"]), None)
+            if start is not None and start + len(group) <= len(inherited):
+                if all(same_message(item, inherited[start + i]) for i, item in enumerate(group)):
+                    return None
+        return group
+
+
+def _compressible(snapshot, previous, derived, retained=()):
+    groups = _groups(snapshot["messages"])
+    pending = _pending_result(groups, snapshot["spec"]["messages"])
     return [group for index, group in enumerate(groups)
-            if (index < len(groups) - 1 or all(
+            if group is not pending and (index < len(groups) - 1 or all(
                 item["message_id"] in derived or item["message_id"] in retained for item in group))
             and previous not in group and all(
                 item["role"] in {"assistant", "tool"} or item["message_id"] in derived for item in group)]
@@ -215,7 +234,7 @@ class ContinuationService:
         retained = {message["message_id"]: message for message in request.get("retained_messages", [])}
         if not retained.keys() <= derived or any(message["role"] != "user" for message in retained.values()):
             raise ValueError("retained messages must project declared user-role sources")
-        candidates = _compressible(messages, previous, derived, retained)
+        candidates = _compressible(snapshot, previous, derived, retained)
         requested_cut = request["source_message_ids"]
         if requested_cut is not None:
             requested_cut = set(requested_cut)
@@ -260,7 +279,7 @@ class ContinuationService:
                 or snapshot["turn_count"] != receipt["turn_count"]):
             return None
         _, previous_memory = self._base(snapshot)
-        remaining = _compressible(snapshot["messages"], previous_memory, set(request["derived_message_ids"]),
+        remaining = _compressible(snapshot, previous_memory, set(request["derived_message_ids"]),
                                   {message["message_id"] for message in request.get("retained_messages", [])})
         identifiers = [item["message_id"] for group in remaining for item in group]
         requested = request.get("source_message_ids")

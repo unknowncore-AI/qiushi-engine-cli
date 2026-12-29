@@ -13,7 +13,7 @@ from .auxiliary_recovery import ACTORS, at_capacity, continuation_for, follow_pa
 from .spirit.dialogue import control_epoch
 from .ttcs import Conflict, NotReady
 
-DERIVED = {"context-history", "context-retrieved-history", "context-step-events",
+DERIVED = {"context-history", "context-retrieved-history", "context-step-events", "context-delivered-files",
            "context-spirit", "context-shared-memory", "context-runtime", "context-knowledge-map"}
 PENDING = ("pending", "organizing", "resume_pending")
 SESSION_AUXILIARY_ACTORS = ACTORS | {"Memory/Navigator"}
@@ -169,7 +169,20 @@ class ContextRecovery:
     def _derived(self, run, snapshot):
         return self._source_context(run, snapshot)[0]
 
-    def _source_context(self, run, snapshot):
+    def _handoff_inputs(self, run):
+        # Handoff can start with answers already in the conversation, before
+        # the first native response. Only this step's arrivals are new.
+        dialect = self.service.db.dialect
+        message = json_text(dialect, "data", "message_id")
+        step = json_text(dialect, "data", "step_id")
+        records = self.service.store.all(f"""SELECT {message} AS id FROM research_events
+            WHERE session_id=:session AND kind='message' AND seq>(
+                SELECT max(seq) FROM research_events WHERE session_id=:session
+                AND kind='step_prepared' AND {step}=:step)""",
+            {"session": run["session_id"], "step": run["step_id"]})
+        return {row["id"] for row in records}
+
+    def _source_context(self, run, snapshot, *, observed_inputs=None):
         if self._auxiliary_run(run):
             if run["actor"] in {"Knowledge", "Knowledge/Vision"}:
                 from .knowledge.context_sources import recovery_sources
@@ -213,6 +226,21 @@ class ContextRecovery:
                     if item["message_id"] in conversation]
         humans = [row for row in observed if message_author(row) == "human"]
         protected = {humans[-1]["id"]} if humans else set()
+        handoff = run["kind"] == "spirit" and checkpoint.get("step_handoff")
+        activity = snapshot["messages"]
+        if handoff:
+            from .context.compiler import native_observations
+            activity = native_observations(snapshot)
+        for item in reversed(activity):
+            if item["role"] == "assistant":
+                break
+            row = delivered.get(item["message_id"])
+            if row and message_author(row) == "human":
+                protected.add(row["id"])
+        else:
+            if handoff and len(humans) > 1:
+                arrived = self._handoff_inputs(run)
+                protected.update(row["id"] for row in humans if row["id"] in arrived)
         goals = [row for row in observed if row["kind"] == "goal_revision"]
         if goals:
             protected.add(goals[-1]["id"])
@@ -225,6 +253,11 @@ class ContextRecovery:
                     (item["message_id"] in trusted and _same_message(item, trusted[item["message_id"]]))
                     or (item["message_id"] in conversation
                         and conversation[item["message_id"]]["id"] not in protected))]
+        if handoff and observed_inputs is not None:
+            for key in sources:
+                row = delivered.get(key)
+                if row and message_author(row) == "human" and key == f"{row['id']}:{run['id']}":
+                    observed_inputs.append(key)
         retained = []
         if self._memory_run(run):
             from .spirit.memory import recovery_sources
@@ -324,10 +357,11 @@ class ContextRecovery:
                     result[identifier] = {key: row[key] for key in ("id", "actor", "kind")}
         return result, pending
 
-    def _submission(self, run, snapshot, *, memory_target_tokens, source_message_ids=None, model=None, budget=None):
+    def _submission(self, run, snapshot, *, memory_target_tokens, source_message_ids=None, model=None,
+                    budget=None, observed_inputs=None):
         chosen_model, fallbacks = (deepcopy(model), []) if model is not None else route(snapshot)
         validate_model(chosen_model)
-        sources, retained = self._source_context(run, snapshot)
+        sources, retained = self._source_context(run, snapshot, observed_inputs=observed_inputs)
         submission = {"run_id": run["id"], "model": chosen_model,
                       "model_actor": None if model is not None else run["actor"],
                       "budget": deepcopy(budget if budget is not None else snapshot["spec"].get("budget", {})),
@@ -388,8 +422,10 @@ class ContextRecovery:
         run, snapshot = candidates[0]
         if snapshot["spec"]["domain"].get("session_id") != session_id:
             raise Conflict("Harness Run belongs to another Session")
+        observations = []
         submission = self._submission(run, snapshot, memory_target_tokens=memory_target_tokens,
-                                      source_message_ids=source_message_ids, model=model, budget=budget)
+                                      source_message_ids=source_message_ids, model=model, budget=budget,
+                                      observed_inputs=observations)
         if _retry_from is not None:
             prior = self._row(_retry_from)
             if prior["run_id"] != run["id"] or prior["session_id"] != session_id or prior["state"] != "needs_capacity":
@@ -410,7 +446,10 @@ class ContextRecovery:
                     {"job": job_id, "session": session_id, "run": run["id"], "submission": encode(submission),
                      "epoch": epoch, "created": now(), "updated": now()})
                 store.remember(command_id, "context_request", request, {"job_id": job_id})
-                store.event(session_id, "context_requested", {"job_id": job_id, "run_id": run["id"]})
+                event = {"job_id": job_id, "run_id": run["id"]}
+                if observations:
+                    event.update(revision=snapshot["revision"], observed_inputs=observations)
+                store.event(session_id, "context_requested", event)
         return self.get(session_id, job_id)
 
     def _save(self, row, state, *, job=None, error=None, resume_command=None):
