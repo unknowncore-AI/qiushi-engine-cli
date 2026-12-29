@@ -647,17 +647,23 @@ def _recipient(service, session_id):
                       WHEN kind='spirit' THEN 2 ELSE 3 END,created_at DESC LIMIT 1""", {"session": session_id})
 
 
-def initial_inputs(service, session_id, loop_id, run_id):
-    values = {"session": session_id, "loop": loop_id}
-    selected = loop_filter(service, session_id, loop_id)
+def _delivery_scope(service, session_id, loop_id):
+    """A discussion outside a Loop can receive work from the last finished Loop."""
     if loop_id is None:
         previous = service.store.one("""SELECT c.id,c.status FROM research_loops c JOIN research_sessions s
             ON s.current_loop=c.id WHERE s.id=:session""", {"session": session_id})
         if previous:
             if previous["status"] in {"active", "cancelled"}:
-                return []
-            values["previous"] = previous["id"]
-            selected = loop_filter(service, session_id, previous["id"], parameter="previous")
+                return None
+            loop_id = previous["id"]
+    return {"session": session_id, "loop": loop_id}
+
+
+def initial_inputs(service, session_id, loop_id, run_id):
+    values = _delivery_scope(service, session_id, loop_id)
+    if values is None:
+        return []
+    selected = loop_filter(service, session_id, values["loop"])
     rows = service.store.all(f"""SELECT r.*,w.kind FROM research_support_results r
         JOIN research_support_work w ON w.id=r.work_id
         WHERE w.session_id=:session AND ({selected}) AND {MAIN_WORK} AND r.observed_at IS NULL
@@ -793,11 +799,14 @@ def deliver(service, session_id):
     observe(service, snapshot, received=received_ids)
     if snapshot["status"] in TERMINAL:
         return
+    scope = _delivery_scope(service, session_id, snapshot["spec"]["domain"].get("loop_id"))
+    if scope is None:
+        return
     deliveries = []
     for row in rows:
         if row["id"] in received_ids or not includes(service, session_id, session["current_loop"], row["loop_id"]):
             continue
-        if not includes(service, session_id, snapshot["spec"]["domain"].get("loop_id"), row["loop_id"]):
+        if not includes(service, session_id, scope["loop"], row["loop_id"]):
             continue
         if row["delivered_at"] is not None and row["target_run_id"] == target["id"]:
             continue

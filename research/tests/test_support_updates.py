@@ -2,13 +2,14 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 
 from aros_research.continuation import _source
-from aros_research.core.dispatch import prepare_run
+from aros_research.core.dispatch import dispatch, prepare_run
 from aros_research.core.service import ResearchService
 from aros_research.database import connect
-from aros_research.support_results import wait_notice
+from aros_research.support_results import deliver, register, report_ttcs, wait_notice
 from aros_research.ttcs._runs import digest
 from aros_research.ttcs.results import result_view
 
@@ -56,6 +57,34 @@ class SupportUpdates(TestCase):
         self.assertIsNone(self.wait(task))
         task["branches"][0]["run_id"] = "replacement"
         self.assertEqual(self.wait(task)["completed_branches"][0]["trace_ref"]["run_id"], "replacement")
+
+    def test_discussion_receives_late_report_only_for_current_ended_loop(self):
+        db = self.service.db
+        for ordinal, loop in enumerate(("past", "latest"), start=1):
+            db.execute("""INSERT INTO research_loops
+                (id,session_id,ordinal,goal_revision,mode,status,next_role,next_phase,stage,created_at)
+                VALUES(:loop,:session,:n,1,'discovery','completed','Agent1','Explore','research','now')""",
+                {"loop": loop, "session": self.session, "n": ordinal})
+            register(self.service, "ttcs", loop, session_id=self.session, loop_id=loop)
+        db.execute("UPDATE research_sessions SET current_loop='latest' WHERE id=:id", {"id": self.session})
+        snapshot = {"spec": self.spec, "revision": 1, "status": "running", "messages": self.messages}
+
+        def receive(run, message, command):
+            self.messages.append(message)
+            snapshot["revision"] += 1
+            return snapshot
+
+        self.service.gateway = SimpleNamespace(
+            domain_state=lambda scope, sid: {"scope": scope, "session_id": sid, "state": "running",
+                                             "revision": 0, "interruption": None},
+            create=lambda spec, command: snapshot, get=lambda run: snapshot, input=receive)
+        self.assertFalse(dispatch(self.service, self.session))
+        for loop in ("past", "latest"):
+            report_ttcs(self.service, loop, "review", "run-" + loop, "note", loop)
+        deliver(self.service, self.session)
+        deliver(self.service, self.session)
+        message, = self.messages
+        self.assertIn("latest", message["content"][0]["text"])
 
     def test_pending_input_returns_both_waits_until_adopted(self):
         task = {"task_id": "check", "terminal": False, "branches": []}
