@@ -19,8 +19,8 @@ use std::{
 pub(crate) struct Launch {
     pub workspace_root: PathBuf,
     pub options: ExecutorOptions,
-    #[serde(default)]
-    pub runtime_root: Option<PathBuf>,
+    #[serde(flatten)]
+    pub runtimes: crate::runtime_lease::SupervisorRuntimes,
     #[serde(default)]
     pub process_grants: crate::policy::ProcessGrants,
     #[serde(default)]
@@ -124,11 +124,8 @@ impl LocalExecutor {
         io: ExecutionIo,
     ) -> Result<crate::PreparedExecution> {
         let program = self.supervisor_program()?;
-        let runtime_root = runtime_root(&program)?;
-        let _runtime_lease = runtime_root
-            .as_deref()
-            .map(crate::lease_runtime)
-            .transpose()?;
+        let runtimes = crate::runtime_lease::SupervisorRuntimes::for_program(&program)?;
+        let _runtime_lease = runtimes.lease()?;
         let reserved = match self.reserve(&request, io)? {
             Reservation::Existing(receipt) => {
                 return Ok(crate::PreparedExecution::existing(receipt));
@@ -141,7 +138,7 @@ impl LocalExecutor {
             reserved.receipt.clone(),
             move || {
                 let _runtime_lease = _runtime_lease;
-                executor.launch_detached(request, reserved, program, runtime_root, None)
+                executor.launch_detached(request, reserved, program, runtimes, None)
             },
         ))
     }
@@ -151,7 +148,7 @@ impl LocalExecutor {
         request: ExecutionRequest,
         reserved: crate::process::ReservedExecution,
         program: PathBuf,
-        runtime_root: Option<PathBuf>,
+        runtimes: crate::runtime_lease::SupervisorRuntimes,
         launch_lock: Option<std::fs::File>,
     ) -> Result<ExecutionReceipt> {
         let directory = &reserved.directory;
@@ -171,7 +168,7 @@ impl LocalExecutor {
                     software_catalog: None,
                     ..(*self.options).clone()
                 },
-                runtime_root,
+                runtimes,
                 process_grants: (*self.workspace.process_grants).clone(),
                 process_aliases: (*self.workspace.process_aliases).clone(),
             },
@@ -291,11 +288,7 @@ fn supervise_background(state_root: &Path, execution_id: &str, take_over: bool) 
         Some(launch)
     } else { None };
     let launch: Launch = storage::read_json(&directory.join("supervisor.json"))?;
-    let _runtime_lease = launch
-        .runtime_root
-        .as_deref()
-        .map(crate::lease_runtime)
-        .transpose()?;
+    let _runtime_lease = launch.runtimes.lease()?;
     let owner = open_lock(&directory.join("owner.lock"))?;
     if take_over {
         match FileExt::try_lock_exclusive(&owner) {
@@ -375,13 +368,6 @@ fn supervise_background(state_root: &Path, execution_id: &str, take_over: bool) 
         storage::write_json(&directory.join("receipt.json"), &receipt)?;
     }
     result
-}
-
-pub(crate) fn runtime_root(program: &Path) -> Result<Option<PathBuf>> {
-    if let Some(root) = std::env::var_os("AROS_RUNTIME_ROOT") {
-        return Ok(Some(std::fs::canonicalize(root)?));
-    }
-    Ok(crate::runtime_lease::installed_root(program)?)
 }
 
 #[cfg(unix)]

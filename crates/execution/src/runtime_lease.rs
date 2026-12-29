@@ -49,6 +49,51 @@ pub fn lease_installed_runtimes<'a>(
     roots.iter().map(|root| lease_runtime(root)).collect()
 }
 
+// A supervisor can outlive the Host and run from a different installation.
+// Hand off both roots so it can lock the same installations before acknowledging.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SupervisorRuntimes {
+    #[serde(default)]
+    runtime_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supervisor_runtime_root: Option<PathBuf>,
+}
+
+impl SupervisorRuntimes {
+    pub(crate) fn for_program(program: &Path) -> io::Result<Self> {
+        let root = std::env::var_os("AROS_RUNTIME_ROOT")
+            .map(std::fs::canonicalize)
+            .transpose()?;
+        Self::resolve(root, program)
+    }
+
+    fn resolve(root: Option<PathBuf>, program: &Path) -> io::Result<Self> {
+        let (runtime_root, supervisor_runtime_root) = match root {
+            None => (installed_root(program)?, None),
+            Some(root) if program.parent() == Some(root.join("bin").as_path()) => {
+                (Some(root), None)
+            }
+            Some(root) => {
+                let other = installed_root(program)?.filter(|other| *other != root);
+                (Some(root), other)
+            }
+        };
+        Ok(Self {
+            runtime_root,
+            supervisor_runtime_root,
+        })
+    }
+
+    pub(crate) fn lease(&self) -> io::Result<Vec<File>> {
+        let mut roots = [
+            self.runtime_root.as_deref(),
+            self.supervisor_runtime_root.as_deref(),
+        ];
+        roots.sort_unstable();
+        roots.into_iter().flatten().map(lease_runtime).collect()
+    }
+}
+
 pub fn lease_runtime(root: &Path) -> io::Result<File> {
     let path = root.join(".use.lock");
     // Installed code can be mounted read-only in a research process. Both flock
@@ -130,6 +175,56 @@ mod tests {
         assert_eq!(installed_root(&foreign).unwrap(), None);
         assert_eq!(
             lease_runtime(outer).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn supervisor_handoff_preserves_both_installations_and_single_root_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let app = base.join("z-app");
+        let cli = base.join("a-cli");
+        let program = cli.join("bin/aros-execution-supervisor");
+        std::fs::create_dir(&app).unwrap();
+        std::fs::write(app.join("runtime.json"), RECEIPT).unwrap();
+        std::fs::create_dir_all(cli.join("bin")).unwrap();
+        std::fs::write(cli.join("bin/origo"), []).unwrap();
+        std::fs::write(&program, []).unwrap();
+
+        let resolve =
+            |program: &Path| SupervisorRuntimes::resolve(Some(app.clone()), program).unwrap();
+        let single = serde_json::json!({"runtime_root": app});
+        let legacy: SupervisorRuntimes = serde_json::from_value(single.clone()).unwrap();
+        assert_eq!(legacy.lease().unwrap().len(), 1);
+        for path in [app.join("bin/supervisor"), base.join("dev/supervisor")] {
+            assert_eq!(serde_json::to_value(resolve(&path)).unwrap(), single);
+        }
+        let uninstalled = SupervisorRuntimes::resolve(None, &base.join("dev/supervisor")).unwrap();
+        assert!(uninstalled.lease().unwrap().is_empty());
+
+        let record = serde_json::to_value(resolve(&program)).unwrap();
+        let detached: SupervisorRuntimes = serde_json::from_value(record).unwrap();
+        let app_lock = File::open(app.join(".use.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&app_lock).unwrap();
+        assert_eq!(
+            detached.lease().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // The earlier root must be released if the second installer is busy.
+        let cli_lock = File::open(cli.join(".use.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&cli_lock).unwrap();
+        fs2::FileExt::unlock(&cli_lock).unwrap();
+        fs2::FileExt::unlock(&app_lock).unwrap();
+        let leases = detached.lease().unwrap();
+        assert_eq!(leases.len(), 2);
+        for lock in [&app_lock, &cli_lock] {
+            assert!(fs2::FileExt::try_lock_exclusive(lock).is_err());
+        }
+        drop(leases);
+        std::fs::remove_file(program).unwrap();
+        assert_eq!(
+            detached.lease().unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
     }

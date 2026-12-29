@@ -110,9 +110,9 @@ impl LocalExecutor {
         }
         #[cfg(target_os = "linux")]
         let supervisor = self.installed_supervisor_program()?.map(|program| {
-            let runtime_root = crate::background::runtime_root(&program)?;
-            let runtime = runtime_root.as_deref().map(crate::lease_runtime).transpose()?;
-            Ok::<_, ExecutionError>((program, runtime_root, runtime))
+            let runtimes = crate::runtime_lease::SupervisorRuntimes::for_program(&program)?;
+            let runtime = runtimes.lease()?;
+            Ok::<_, ExecutionError>((program, runtimes, runtime))
         }).transpose()?;
         match std::fs::remove_file(directory.join("supervisor-ready.json")) {
             Ok(()) => (),
@@ -134,10 +134,10 @@ impl LocalExecutor {
         };
         let executor = self.clone();
         #[cfg(target_os = "linux")]
-        if let Some((program, runtime_root, runtime)) = supervisor {
+        if let Some((program, runtimes, runtime)) = supervisor {
             return Ok(PreparedExecution::new(directory, receipt, move || {
                 let _runtime = runtime;
-                executor.launch_detached(request, reserved, program, runtime_root, Some(launch))
+                executor.launch_detached(request, reserved, program, runtimes, Some(launch))
             }));
         }
         Ok(PreparedExecution::new(directory, receipt, move || {

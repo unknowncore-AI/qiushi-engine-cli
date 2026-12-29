@@ -47,7 +47,7 @@ struct OwnedStdio {
     directory: PathBuf,
     owner: Option<File>,
     launch: Option<File>,
-    runtime: Option<File>,
+    runtime: Vec<File>,
     client: Option<File>,
 }
 
@@ -65,7 +65,7 @@ impl StdioGuard {
         loop {
             if owned.directory.join("supervisor-ready.json").exists() {
                 owned.launch.take();
-                owned.runtime.take();
+                owned.runtime.clear();
                 return Ok(());
             }
             let receipt: ExecutionReceipt =
@@ -155,11 +155,8 @@ impl LocalExecutor {
             }
         }
         let program = self.supervisor_program()?;
-        let runtime_root = crate::background::runtime_root(&program)?;
-        let runtime = runtime_root
-            .as_deref()
-            .map(crate::lease_runtime)
-            .transpose()?;
+        let runtimes = crate::runtime_lease::SupervisorRuntimes::for_program(&program)?;
+        let runtime = runtimes.lease()?;
         let recorded = recorded_request(&request);
         let reserved = match self.reserve(&recorded, ExecutionIo::Stdio)? {
             Reservation::New(value) => value,
@@ -191,7 +188,7 @@ impl LocalExecutor {
                     software_catalog: None,
                     ..(*self.options).clone()
                 },
-                runtime_root,
+                runtimes,
                 process_grants: (*self.workspace.process_grants).clone(),
                 process_aliases: (*self.workspace.process_aliases).clone(),
             },
@@ -289,11 +286,7 @@ pub fn run_stdio_supervisor(state_root: &Path, execution_id: &str) -> Result<i32
         return Err(ExecutionError::ExecutionConflict(execution_id.into()));
     }
     let launch: Launch = storage::read_json(&directory.join("supervisor.json"))?;
-    let _runtime_lease = launch
-        .runtime_root
-        .as_deref()
-        .map(crate::lease_runtime)
-        .transpose()?;
+    let _runtime_lease = launch.runtimes.lease()?;
     let mut executor =
         LocalExecutor::open_with_options(launch.workspace_root, &state_root, launch.options)?
             .with_process_grants(
