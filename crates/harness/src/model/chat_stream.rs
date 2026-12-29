@@ -9,6 +9,8 @@ pub(super) struct ChatStream {
     raw: Map<String, Value>,
     choices: BTreeMap<u64, Choice>,
     pub done: bool,
+    checked_bytes: usize,
+    reported_repetition: bool,
 }
 
 #[derive(Default)]
@@ -86,6 +88,28 @@ impl ChatStream {
         Ok(())
     }
 
+    /// Observe the assembled first choice without retaining a second copy.
+    pub fn repeated_output(&mut self) -> bool {
+        if self.reported_repetition {
+            return false;
+        }
+        let Some(first) = self.choices.get(&0) else { return false };
+        let Some(text) = first.message.get("reasoning_content").and_then(Value::as_str) else {
+            return false;
+        };
+        if text.len() < REPEAT_WINDOW || text.len() < self.checked_bytes + REPEAT_WINDOW / 4 {
+            return false;
+        }
+        self.checked_bytes = text.len();
+        if !first.calls.is_empty() || ["content", "refusal", "function_call"].iter()
+            .any(|key| first.message.get(*key).is_some_and(|v| !v.is_null() && v != ""))
+        {
+            return false;
+        }
+        self.reported_repetition = repeated_tail(text);
+        self.reported_repetition
+    }
+
     pub fn finish(mut self, provider: &str) -> Result<ModelReply> {
         if !self.done || self.choices.is_empty() || !self.choices.contains_key(&0) {
             return Err(interrupted(
@@ -125,6 +149,19 @@ impl ChatStream {
         self.raw.insert("choices".into(), choices.into());
         openai::parse_response(self.raw.into(), provider)
     }
+}
+
+const REPEAT_WINDOW: usize = 16 * 1024;
+
+fn repeated_tail(text: &str) -> bool {
+    let tail = &text[text.floor_char_boundary(text.len() - REPEAT_WINDOW)..];
+    // Four exact cycles imply a second copy of the first three quarters at
+    // an offset of at most one quarter. Verify the full overlap byte for byte.
+    let prefix = &tail[..tail.floor_char_boundary(3 * REPEAT_WINDOW / 4)];
+    let skip = tail.ceil_char_boundary(1);
+    let Some(offset) = tail[skip..].find(prefix) else { return false };
+    let period = skip + offset;
+    period <= REPEAT_WINDOW / 4 && tail.as_bytes()[period..] == tail.as_bytes()[..tail.len() - period]
 }
 
 /// Native delta objects use concatenated strings and ordered array fragments.

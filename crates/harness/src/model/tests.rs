@@ -268,6 +268,69 @@ fn final_chat() -> Value {
 }
 
 #[tokio::test]
+async fn chat_repetition_marks_one_envelope_without_changing_response_or_usage() {
+    let block = format!("Δ{}\n\t", "x".repeat(4092));
+    let text = block.repeat(7);
+    let pieces = [&text[..13], &text[13..16383], &text[16383..16384], &text[16384..]];
+    let mut frames: Vec<_> = pieces.iter().map(|piece| {
+        chat(json!({"choices":[{"index":0,"delta":{"reasoning_content":piece,"content":null}}]}))
+    }).collect();
+    frames.extend([
+        chat(json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]})),
+        chat(json!({"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":30,"total_tokens":33}})),
+        "data: [DONE]\n\n".into(),
+    ]);
+    let (base, requests, task) = server(vec![Plan::sse(frames)]).await;
+    let spec = spec("openai_compatible", format!("{base}/v1"));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let reply = ModelClient::new().unwrap().complete_stream(
+        &spec.model,
+        &ModelClient::request_body(&spec, &spec.messages).unwrap(),
+        Arc::new(move |event| sink.lock().unwrap().push(event)),
+    ).await.unwrap();
+    task.await.unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), pieces.len() + 3);
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.get("repeated_output"), (index == 2).then_some(&Value::Bool(true)));
+        assert!(event.get("text_delta").is_none());
+        assert!(event["data"].get("repeated_output").is_none());
+    }
+    assert_eq!(reply.raw["choices"][0]["message"]["reasoning_content"], text);
+    assert!(reply.raw.get("repeated_output").is_none());
+    assert_eq!(reply.raw["choices"][0]["finish_reason"], "length");
+    assert_eq!(reply.finish_reason, "output_limit");
+    assert_eq!(reply.usage.total_tokens, Some(33));
+}
+
+#[test]
+fn chat_repetition_requires_exact_bytes_and_an_unanswered_first_choice() {
+    let repeated = "雪\t".repeat(4096);
+    let mut near = repeated.clone();
+    near.pop();
+    near.push(' ');
+    for frame in [
+        json!({"index":1,"delta":{"reasoning_content":repeated}}),
+        json!({"index":0,"delta":{"content":repeated}}),
+        json!({"index":0,"delta":{"content":"ok","reasoning_content":repeated}}),
+        json!({"index":0,"delta":{"tool_calls":[{"index":0}],"reasoning_content":repeated}}),
+        json!({"index":0,"delta":{"reasoning_content":near}}),
+    ] {
+        let mut stream = super::chat_stream::ChatStream::default();
+        stream.push(&json!({"choices":[frame]})).unwrap();
+        assert!(!stream.repeated_output());
+    }
+    let mut stream = super::chat_stream::ChatStream::default();
+    let chunk = |text: &str| json!({"choices":[{"index":0,"delta":{"reasoning_content":text}}]});
+    stream.push(&chunk(&near)).unwrap();
+    assert!(!stream.repeated_output());
+    stream.push(&chunk(&"雪".repeat(5500))).unwrap();
+    assert!(stream.repeated_output());
+}
+
+#[tokio::test]
 async fn chat_streams_before_completion_and_preserves_parallel_tool_arguments() {
     let early = Arc::new(Notify::new());
     let frames = vec![

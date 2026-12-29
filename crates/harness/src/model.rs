@@ -467,7 +467,11 @@ impl ModelClient {
                 if matches!(done, Ok(true)) {
                     on_delta.finish_receiving();
                 }
-                on_delta.publish(delta_envelope(provider, &model.provider, kind, &data, true)).await?;
+                let mut envelope = delta_envelope(provider, &model.provider, kind, &data, true);
+                if matches!(provider, Provider::OpenAi) && done.is_ok() && chat.repeated_output() {
+                    envelope["repeated_output"] = Value::Bool(true);
+                }
+                on_delta.publish(envelope).await?;
                 if done? {
                     break 'stream;
                 }
