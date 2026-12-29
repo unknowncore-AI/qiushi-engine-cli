@@ -382,6 +382,14 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, 
         if status == "human_input":
             from ..core.decisions import annotate
             annotate(service, session_id, humans, for_model=True)
+            if any(item["kind"] == "goal_revision" for item in humans):
+                current = service.store.one("""SELECT m.id,s.goal_revision FROM research_sessions s
+                    JOIN research_messages m ON m.session_id=s.id
+                    WHERE s.id=:session AND m.kind='goal_revision' ORDER BY m.seq DESC LIMIT 1""",
+                    {"session": session_id})
+                for item in humans:
+                    if current and item["id"] == current["id"]:
+                        item["goal_revision"] = current["goal_revision"]
             for human in humans:
                 human["content"] = json.loads(human["content"])
                 sources = json.loads(human.pop("sources"))

@@ -127,3 +127,42 @@ class WaitDependencies(TestCase):
         self.service.revise_goal(session, "Use the wider interval.", reason="New data", expected_revision=2,
                                  include_snapshot=False)
         self.assertEqual(self.wait(peer, not_before=until), result)
+
+    def test_only_a_complete_wait_receipt_before_the_answer_covers_that_goal_edit(self):
+        from aros_research.core.continuation_context import received_conversation_id
+        from aros_research.spirit.communication import tool_result
+
+        session = self.session()
+        self.service.start_loop(session, include_snapshot=False)
+        run = self.record(admit_step(self.service, session, execution_allowed=True))
+        step = self.service.store.require("research_steps", run["step_id"])
+        until = 4_000_000_000
+        self.assertEqual(self.wait(run, not_before=until)["status"], "waiting_for_condition")
+        text = "Exclude uncalibrated values below 3 degrees."
+        self.service.revise_goal(session, text, reason="New limit", expected_revision=1, include_snapshot=False)
+        receipt = self.wait(run, not_before=until)
+        source = receipt["human_message"]["id"]
+        request = {"message_id": "request", "role": "assistant", "tool_calls": [
+            {"tool_call_id": "watch", "name": "session", "arguments": {"action": "wait_for"}}]}
+        result = {"message_id": "observed", "role": "tool", **tool_result("watch", receipt)}
+        answer = {"message_id": "answer", "role": "assistant", "content": [{"type": "text", "text": "Applied."}]}
+        history = [request, result, answer]
+
+        def covered(messages=history, owner=step):
+            return received_conversation_id(self.service, owner, messages, source)
+
+        self.assertIsNone(covered())
+        self.service.db.execute("UPDATE research_runs SET status='completed' WHERE id=:run", {"run": run["id"]})
+        self.assertEqual(covered(), "observed")
+        self.assertIsNone(covered(history[:-1]))
+        self.assertIsNone(covered([request, answer, result]))
+        partial = {**result, "content": [{"type": "text", "text": result["content"][0]["text"][:-30]}]}
+        self.assertIsNone(covered([request, partial, answer]))
+        self.assertIsNone(covered([request, {**result, "is_error": True}, answer]))
+        self.assertIsNone(covered([request, {**result, "tool_call_id": "another"}, answer]))
+        self.assertIsNone(covered(owner={**step, "run_id": "another"}))
+        self.assertIsNone(covered(owner={**step, "id": "another"}))
+        self.assertIsNone(covered(owner={**step, "session_id": "another"}))
+        self.service.revise_goal(session, text, reason="Confirm independently", expected_revision=2,
+                                 include_snapshot=False)
+        self.assertIsNone(covered())

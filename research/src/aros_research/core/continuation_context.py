@@ -25,6 +25,47 @@ def received_conversation_id(service, step, native, source_id):
         candidate = f"{source_id}:{run['id']}"
         if candidate in present:
             return candidate
+    return _observed_wait_goal(service, step, native, source_id)
+
+
+def _observed_wait_goal(service, step, native, source_id):
+    """A wait can deliver a correction before its separate live input arrives."""
+    from aros_research.spirit.communication import tool_result
+
+    if (not native or native[-1]["role"] != "assistant" or native[-1].get("tool_calls")
+            or not native[-1].get("content")):
+        return None
+    waits = set()
+    for message in native:
+        if message["role"] == "assistant":
+            waits.update(call["tool_call_id"] for call in message.get("tool_calls", [])
+                         if call.get("name") == "session" and isinstance(call.get("arguments"), dict)
+                         and call["arguments"].get("action") == "wait_for")
+        if message["role"] != "tool" or message.get("is_error") or message.get("tool_call_id") not in waits:
+            continue
+        # Skip unrelated waits without loading their potentially long receipts.
+        if not any(source_id in block.get("text", "") for block in message.get("content", [])):
+            continue
+        call = message["tool_call_id"]
+        saved = service.store.one("""SELECT w.result,s.goal_revision,g.goal,m.content FROM research_waits w
+            JOIN research_runs r ON r.id=w.run_id AND r.session_id=w.session_id
+            JOIN research_sessions s ON s.id=r.session_id
+            JOIN research_goals g ON g.session_id=s.id AND g.revision=s.goal_revision
+            JOIN research_messages m ON m.session_id=s.id AND m.id=:source
+            WHERE w.run_id=:run AND w.tool_call_id=:call AND w.status='human_input'
+              AND r.session_id=:session AND r.step_id=:step AND r.kind='core' AND r.status='completed'
+              AND m.actor='human' AND m.kind='goal_revision'""",
+            {"run": step["run_id"], "call": call, "session": step["session_id"], "step": step["id"],
+             "source": source_id})
+        if not saved:
+            continue
+        result = json.loads(saved["result"])
+        for item in result.get("human_messages", []):
+            if (item["id"] == source_id and item.get("kind") == "goal_revision"
+                    and item.get("goal_revision") == saved["goal_revision"]
+                    and item["content"] == json.loads(saved["content"]) == [{"type": "text", "text": saved["goal"]}]
+                    and message["content"] == tool_result(call, result)["content"]):
+                return message["message_id"]
     return None
 
 
