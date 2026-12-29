@@ -205,6 +205,15 @@ class ArosClient:
             payload["working_directory"] = working_directory
         return self.host._json("/v1/research/sessions", payload)
 
+    def discuss(
+        self, session_id: str, task: str = "", *, command_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Open the same discussion with Session Spirit as an interactive launch."""
+        return self.host._json(
+            "/v1/research/sessions/" + quote(session_id, safe="") + "/spirit",
+            {"task": task, "command_id": _cmd(command_id)},
+        )
+
     def start_loop(
         self,
         session_id: str,
@@ -256,6 +265,12 @@ class ArosClient:
     ) -> dict[str, Any]:
         if action not in {"pause", "resume", "cancel", "retry"}:
             raise ValueError("Unsupported session control action: " + action)
+        if action == "resume" and command_id is None and "expected_domain_revision" not in extra:
+            state = self.get_session(session_id).get("execution_control", {})
+            if state is None:
+                raise RuntimeError("Execution status unavailable. Check the session before resuming.")
+            if state.get("interruption") is not None:
+                extra["expected_domain_revision"] = state["revision"]
         payload = {"action": action, "command_id": _cmd(command_id), **extra}
         return self.host._json(
             "/v1/research/sessions/" + quote(session_id, safe="") + "/control",

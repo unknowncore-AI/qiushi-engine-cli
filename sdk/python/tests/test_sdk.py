@@ -123,8 +123,20 @@ class ArosSdkTests(unittest.TestCase):
             sent = _MockHostHandler.recorded[-1][2]
             self.assertEqual(sent["scope"], {"user_id": "local", "workspace_id": "default"})
             self.assertEqual(sent["workspace_root"], "/study")
+            client.discuss("S1", "Explain the setup", command_id="discussion")
+            self.assertEqual(_MockHostHandler.recorded[-1], (
+                "POST", "/v1/research/sessions/S1/spirit", {"task": "Explain the setup", "command_id": "discussion"},
+            ))
             client.start_loop("S1", mode="discovery")
             client.control_session("S1", "pause")
+            with patch.object(client, "get_session", return_value={
+                "execution_control": {"interruption": {"reason": "user"}, "revision": 7},
+            }) as read:
+                client.control_session("S1", "resume")
+                self.assertEqual(_MockHostHandler.recorded[-1][2]["expected_domain_revision"], 7)
+                client.control_session("S1", "resume", command_id="retry", expected_domain_revision=5)
+                self.assertEqual(_MockHostHandler.recorded[-1][2]["expected_domain_revision"], 5)
+                read.assert_called_once_with("S1")
             events = list(client.stream_run_events("run-1", follow=False))
             self.assertEqual([e["seq"] for e in events], [1, 2])
             with tempfile.TemporaryDirectory() as tmp:

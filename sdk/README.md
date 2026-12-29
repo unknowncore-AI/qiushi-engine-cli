@@ -30,8 +30,10 @@ study = client.create_session(
     command_id=request_id,
 )
 session_id = study["id"]
-client.start_loop(session_id)
+client.discuss(session_id)
 ```
+
+Use `client.send_message(session_id, text)` for follow-ups. To start research directly, use `client.start_loop(session_id)` in place of `discuss`. To replay a resume after an interruption, pass the same command ID and the original `expected_domain_revision` on each attempt.
 
 ## Retrieve the files from one publication
 
