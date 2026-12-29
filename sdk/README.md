@@ -52,6 +52,16 @@ aros-fetch "$HOST_URL" "$SESSION_ID" --step 2 ./step-files --tree
 
 Only the files declared by that step are included. A link from a report to another file does not add the linked file to the download. For a complete project, use a project archive when one was provided.
 
+If a report links to a figure that the author left off the list, try the same snapshot ID shown by `/outputs`. Resolve the link relative to the report inside that snapshot. For example, `figures/profile.png` in `deliverables/report.md` points to `deliverables/figures/profile.png`. These commands use the local service that owns the study.
+
+```sh
+mkdir -p ./recovered/figures
+qiushi files download --snapshot-id "$SNAPSHOT_ID" deliverables/report.md ./recovered/report.md
+qiushi files download --snapshot-id "$SNAPSHOT_ID" deliverables/figures/profile.png ./recovered/figures/profile.png
+```
+
+This works only if the original snapshot contains the figure. A file at the same path in the live study may have changed.
+
 ### Message attachments
 
 Use the full message ID. A snapshot identifies a saved version, while a current file can change after publication. If a file cannot be retrieved, the command reports the failed item and returns a nonzero status. Other retrieved files remain available. Use a new destination and `--tree` for projects with relative links.

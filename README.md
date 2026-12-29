@@ -279,6 +279,10 @@ Opening an older study fills in missing standard work folders. If a file already
 
 New studies use `trace/Step_0/` for preparation, `trace/Step_1/` onward for research and `trace/Activity/` for work outside a step. Older studies keep their existing paths, including `trace/Step-000001/` and `trace/Session/`.
 
+Saving or revising a goal before work or discussion begins does not start an automatic Progress request. The first discussion or research activity can use the original goal and the revisions. Once work has started, changes can trigger new progress updates even when a research step is no longer running.
+
+The study can show `idle` before its last trace files appear. If the service stops with exports pending, it resumes them on restart.
+
 For a **new** service on a mounted data disk, substitute a writable directory on that disk. Use the same absolute `ORIGO_DATA_DIR` in every terminal that should attach to it.
 
 ```bash
