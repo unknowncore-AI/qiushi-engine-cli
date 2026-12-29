@@ -75,6 +75,28 @@ def _native_state(knowledge, run_id):
         return None
 
 
+def resume_reading(knowledge, run_id, command_id, *checks):
+    from ..support_tool_errors import complete_resume, prepare_resume
+    native_command = command_id + ":" + run_id
+    prepare_resume(knowledge.state_path, run_id, native_command)
+    for check in checks:
+        check()
+    try:
+        knowledge.gateway.control(run_id, "resume", native_command)
+    except HarnessError as error:
+        # A budget increase can wake and finish this stage between state and resume.
+        if (error.status != 409 or error.error.get("code") != "conflict"
+                or str(error).removeprefix("conflict: ") != "terminal Run cannot be resumed or paused"):
+            raise
+        current = knowledge.gateway.state(run_id)
+        if current.get("run_id") != run_id or current["status"] != "completed":
+            raise
+        return
+    for check in checks:
+        check()
+    complete_resume(knowledge.state_path, run_id, native_command)
+
+
 def _reading(knowledge, target, group, action, command_id, check):
     kind = target["kind"]
     child = knowledge._overviews() if kind == "overview" else knowledge._syntheses()
@@ -102,18 +124,10 @@ def _reading(knowledge, target, group, action, command_id, check):
             if state is None:
                 return
         if state["status"] not in TERMINAL:
-            native_command = command_id + ":" + target["run_id"]
             if action == "resume":
-                from ..support_tool_errors import prepare_resume
-                prepare_resume(knowledge.state_path, target["run_id"], native_command)
-                check()
-                owned()
-            knowledge.gateway.control(target["run_id"], action, native_command)
-            if action == "resume":
-                from ..support_tool_errors import complete_resume
-                check()
-                owned()
-                complete_resume(knowledge.state_path, target["run_id"], native_command)
+                resume_reading(knowledge, target["run_id"], command_id, check, owned)
+            else:
+                knowledge.gateway.control(target["run_id"], action, command_id + ":" + target["run_id"])
         elif action == "resume" and state["status"] in {"failed", "cancelled"}:
             from .stage_continuation import _prepare_stage
             # Collect the original outcome before continuing; no new stage or

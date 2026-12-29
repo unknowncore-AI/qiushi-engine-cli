@@ -349,6 +349,7 @@ class UserKnowledgeTasks:
         return self.resume(operation_id, scope=scope)
 
     def _flush_controls(self, key, check):
+        from .control_runs import resume_reading
         from .user_controls import flush
         owner = "knowledge-user-task:" + key
         flush(self.knowledge, owner, check)
@@ -359,13 +360,7 @@ class UserKnowledgeTasks:
                 check()
                 state = self.knowledge.gateway.state(run)
                 if state["status"] not in {"completed", "cancelled", "failed"}:
-                    from ..support_tool_errors import complete_resume, prepare_resume
-                    native_command = row["command_id"] + ":" + run
-                    prepare_resume(self.knowledge.state_path, run, native_command)
-                    check()
-                    self.knowledge.gateway.control(run, "resume", native_command)
-                    check()
-                    complete_resume(self.knowledge.state_path, run, native_command)
+                    resume_reading(self.knowledge, run, row["command_id"], check)
             check()
             with self.db.transaction(write=True, owner=("knowledge-user-task", key)):
                 self.db.execute("UPDATE auxiliary_commands SET delivered=1 WHERE command_id=:id", {"id": row["command_id"]})

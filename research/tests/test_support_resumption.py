@@ -3,14 +3,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from aros_research import support_results
+from aros_research.client import HarnessError
 from aros_research.context_recovery import ContextRecovery
 from aros_research.core.dispatch import register_related_run
 from aros_research.core.service import ResearchService
 from aros_research.database import connect, transaction
 from aros_research.knowledge import KnowledgeService
+from aros_research.knowledge.control_runs import resume_reading
 from aros_research.knowledge.request_tool import contribution
 from aros_research.tools import tool_result
 from aros_research.ttcs import TTCSService
@@ -99,6 +101,29 @@ class ResumptionTests(TestCase):
         for other in ({"pointer": "/messages"}, {"event_cursor": 10}, {"revision": 8}):
             with self.assertRaises(Conflict):
                 self.ttcs.read_run("checks", **{**link, "pointer": pointer, **other})
+
+    def test_late_resume_requires_the_original_reading_to_have_finished(self):
+        gateway = Mock(spec=["control", "state"])
+        service = KnowledgeService(None, state_path=self.app.db_target("knowledge"), gateway=gateway)
+        self.addCleanup(service.close)
+        terminal = "conflict: terminal Run cannot be resumed or paused"
+        gateway.control.side_effect = HarnessError(409, {"code": "conflict", "message": terminal})
+        gateway.state.return_value = {"run_id": "first", "status": "completed"}
+        resume_reading(service, "first", "continue", lambda: None)
+        gateway.control.assert_called_once_with("first", "resume", "continue:first")
+        gateway.state.assert_called_once_with("first")
+        for run, status, message in (
+            ("first", "failed", terminal), ("first", "cancelled", terminal),
+            ("first", "paused", terminal), ("second", "completed", terminal),
+            ("first", "completed", "conflict: command id already used"),
+        ):
+            with self.subTest(run=run, status=status, message=message):
+                refusal = HarnessError(409, {"code": "conflict", "message": message})
+                gateway.control.side_effect = refusal
+                gateway.state.return_value = {"run_id": run, "status": status}
+                with self.assertRaises(HarnessError) as error:
+                    resume_reading(service, "first", "continue", lambda: None)
+                self.assertIs(error.exception, refusal)
 
     def test_knowledge_wait_acknowledges_both_notices_with_reader_links(self):
         service = KnowledgeService(None, state_path=self.app.db_target("knowledge"))
