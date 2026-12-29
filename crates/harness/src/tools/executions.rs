@@ -387,15 +387,20 @@ impl Harness {
                 let receipt = self
                     .blocking(move |harness| {
                         let executor = &harness.inner.executor;
-                        (if refresh {
+                        Ok(if refresh {
                             executor.receipt_observed(&receipt_id)
                         } else {
                             executor.receipt_snapshot(&receipt_id)
                         })
-                        .map_err(|error| HarnessError::Execution(error.to_string()))
                     })
                     .await;
-                let receipt = match receipt {
+                if recovering
+                    && matches!(receipt, Ok(Err(aros_execution::ExecutionError::ExecutionDirectoryUnavailable)))
+                {
+                    waiting.push((id, call, execution_id, needs_result));
+                    continue;
+                }
+                let receipt = match receipt.and_then(|read| read.map_err(|error| HarnessError::Execution(error.to_string()))) {
                     Ok(receipt) => receipt,
                     Err(error) => {
                         if failure.is_none() {

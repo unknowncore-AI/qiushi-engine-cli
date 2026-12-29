@@ -114,6 +114,7 @@ impl From<ExecutionError> for ApiError {
             | ExecutionError::InvalidExecutionId
             | ExecutionError::EmptyCommand => (StatusCode::BAD_REQUEST, "invalid_request"),
             ExecutionError::ExecutionConflict(_)
+            | ExecutionError::ExecutionDirectoryUnavailable
             | ExecutionError::FileOperationConflict(_)
             | ExecutionError::VersionConflict { .. }
             | ExecutionError::Unsupervised(_) => (StatusCode::CONFLICT, "conflict"),

@@ -63,6 +63,7 @@ impl From<aros_execution::ExecutionError> for HarnessError {
                 Self::InvalidRequest(message)
             }
             ExecutionError::ExecutionConflict(_)
+            | ExecutionError::ExecutionDirectoryUnavailable
             | ExecutionError::FileOperationConflict(_)
             | ExecutionError::VersionConflict { .. }
             | ExecutionError::Unsupervised(_) => Self::Conflict(message),

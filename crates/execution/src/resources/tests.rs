@@ -287,6 +287,50 @@ fn only_idle_automatic_reservations_follow_the_host() {
 }
 
 #[test]
+fn a_replaced_execution_directory_cannot_report_a_lost_supervisor_for_the_original_job() {
+    use crate::process::{ExecutionIo, Reservation};
+
+    let temp = tempfile::tempdir().unwrap();
+    let capacity = LocalResourcePoolConfig { user_environment: None, ..config() };
+    let pool = Arc::new(LocalResourcePool::open(temp.path().join("pool"), capacity).unwrap());
+    let executor = LocalExecutor::open(temp.path().join("workspace"), temp.path().join("state")).unwrap();
+    executor.bind_local_resources(pool.clone(), "one").unwrap();
+    let request = ExecutionRequest {
+        execution_id: "queued".into(),
+        command: vec!["unused".into()],
+        ..Default::default()
+    };
+    let Reservation::New(reserved) = executor.reserve(&request, ExecutionIo::Pipes).unwrap() else { panic!() };
+    let directory = &reserved.directory;
+    let backend = executor.stored_backend(directory).unwrap();
+    let _lease = pool.enqueue("one", &request, directory, &backend).unwrap();
+    let original = temp.path().join("offline");
+    fs::rename(directory, &original).unwrap();
+    assert!(executor.reserve(&request, ExecutionIo::Pipes).is_err());
+    assert!(executor.cancel_pending(request.clone()).is_err());
+    assert!(!directory.exists());
+    fs::create_dir(directory).unwrap();
+    for name in ["request.json", "backend.json", "receipt.json", "io.json", "owner.lock"] {
+        fs::copy(original.join(name), directory.join(name)).unwrap();
+    }
+    let read = executor.receipt_observed("queued");
+    assert!(read.is_err(), "replacement returned {read:?}");
+    let observed = executor.listed_receipt("queued").unwrap().unwrap();
+    assert_eq!(observed.status, ExecutionStatus::Unknown);
+    assert!(observed.backend_id.is_none());
+    let control = executor.job_control("queued", Some(&observed)).unwrap();
+    assert_eq!(control.state, aros_protocol::JobControlState::Unknown);
+    assert!(control.error.is_some());
+    let saved: ExecutionReceipt = storage::read_json(&directory.join("receipt.json")).unwrap();
+    assert_eq!(saved.status, ExecutionStatus::Queued);
+    assert!(executor.request_cancel("queued").is_err());
+    assert!(!directory.join("cancel").exists());
+    fs::rename(directory, temp.path().join("replacement")).unwrap();
+    fs::rename(original, directory).unwrap();
+    assert_eq!(executor.receipt_observed("queued").unwrap().unwrap().status, ExecutionStatus::Queued);
+}
+
+#[test]
 fn a_missing_execution_does_not_free_its_slot_or_block_other_users() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("pool");

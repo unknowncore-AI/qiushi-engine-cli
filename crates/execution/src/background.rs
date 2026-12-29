@@ -39,7 +39,7 @@ impl LocalExecutor {
     /// needs no usable backend, environment, resources or installed supervisor.
     /// If launch won the reservation, ordinary cancellation owns the outcome.
     pub fn cancel_pending(&self, request: ExecutionRequest) -> Result<ExecutionReceipt> {
-        let directory = self.execution_dir(&request.execution_id)?;
+        let directory = self.attached_execution_dir(&request.execution_id)?;
         if request.command.first().is_none_or(|program| program.is_empty()) {
             return Err(ExecutionError::EmptyCommand);
         }
@@ -102,7 +102,7 @@ impl LocalExecutor {
     }
 
     pub fn prepare_background(&self, request: ExecutionRequest) -> Result<crate::PreparedExecution> {
-        let existing = self.execution_dir(&request.execution_id)?;
+        let existing = self.attached_execution_dir(&request.execution_id)?;
         if existing.join("request.json").exists() {
             let stored: ExecutionRequest = storage::read_json(&existing.join("request.json"))?;
             if !crate::process::same_request(&stored, &request)

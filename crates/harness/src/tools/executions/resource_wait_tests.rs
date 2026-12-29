@@ -716,6 +716,22 @@ async fn recover_queued_shell(watch_present: bool) {
     assert_eq!(reopened.recovered_execution_run_ids().unwrap(), [RUN]);
     assert_eq!(fixture.executor.execution_request(&id).unwrap(), request);
     assert_eq!(fixture.executor.receipt_snapshot(&id).unwrap().unwrap(), receipt);
+    if watch_present {
+        let directory = fixture.root.path().join("execution/executions").join(&id);
+        let offline = fixture.root.path().join("offline");
+        fs::rename(&directory, &offline).unwrap();
+        reopened.observe_recovered_executions(RUN).unwrap();
+        reopened.refresh_jobs().unwrap();
+        let scope = reopened.get_run(RUN).unwrap().spec.scope;
+        let page = reopened.jobs(&scope, "session", None, true, None, 10).unwrap();
+        let job = page.items.iter().find(|job| job.execution_id == id).unwrap();
+        assert_eq!(job.control.state, JobControlState::Unknown);
+        assert!(job.delivery.is_none());
+        assert!(reopened.job_inbox(None, 0, 100).unwrap().items.is_empty());
+        assert!(shell_results(&reopened).is_empty());
+        assert!(!directory.exists());
+        fs::rename(offline, directory).unwrap();
+    }
     reopened.observe_recovered_executions(RUN).unwrap();
     reopened.observe_recovered_executions(RUN).unwrap();
     let deadline = Instant::now() + WAIT;

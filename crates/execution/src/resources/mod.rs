@@ -28,6 +28,9 @@ use std::{
 fn invalid(message: impl Into<String>) -> ExecutionError {
     io::Error::new(io::ErrorKind::InvalidInput, message.into()).into()
 }
+fn lease_key(user_id: &str, directory: &Path) -> String {
+    format!("{:x}", Sha256::digest(format!("{user_id}\0{}", directory.display()).as_bytes()))
+}
 fn sql(error: rusqlite::Error) -> ExecutionError {
     io::Error::other(format!("resource pool: {error}")).into()
 }
@@ -389,10 +392,7 @@ impl LocalResourcePool {
         let mut need = self.normalize(request)?;
         let lock_id = storage::native_identity(&fs::File::open(directory.join("owner.lock"))?)?;
         need.lock_id = Some(lock_id.clone());
-        let id = format!(
-            "{:x}",
-            Sha256::digest(format!("{user_id}\0{}", directory.display()).as_bytes())
-        );
+        let id = lease_key(user_id, directory);
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         let existing: Option<(String, String, String, bool, Option<String>)> = tx.query_row(

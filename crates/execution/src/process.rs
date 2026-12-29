@@ -256,7 +256,7 @@ impl LocalExecutor {
         request: &ExecutionRequest,
         io: ExecutionIo,
     ) -> Result<Reservation> {
-        let directory = self.execution_dir(&request.execution_id)?;
+        let directory = self.attached_execution_dir(&request.execution_id)?;
         if request
             .command
             .first()
@@ -342,7 +342,7 @@ impl LocalExecutor {
     /// Original accepted request, independent of current Run settings or
     /// backend discovery. Reading it does not contact the execution target.
     pub fn execution_request(&self, id: &str) -> Result<ExecutionRequest> {
-        let directory = self.execution_dir(id)?;
+        let directory = self.attached_execution_dir(id)?;
         storage::read_json(&directory.join("request.json")).map_err(|error| match error {
             ExecutionError::Io(error) if error.kind() == std::io::ErrorKind::NotFound =>
                 ExecutionError::NotFound(id.into()),
@@ -374,13 +374,27 @@ impl LocalExecutor {
         Ok(receipt)
     }
 
+    /// Keep a temporarily unavailable job visible without issuing a saved
+    /// outcome or treating it as a local supervisor failure.
+    pub fn listed_receipt(&self, id: &str) -> Result<Option<ExecutionReceipt>> {
+        match self.receipt_observed(id) {
+            Err(error @ ExecutionError::ExecutionDirectoryUnavailable) => Ok(Some(ExecutionReceipt {
+                execution_id: id.into(),
+                status: ExecutionStatus::Unknown,
+                error: Some(error.to_string()),
+                ..Default::default()
+            })),
+            other => other,
+        }
+    }
+
     pub(crate) fn deliver_control(&self, execution_id: &str, sequence: u64) -> Result<()> {
         self.observe_receipt(execution_id, ReceiptRead::Control(sequence))?;
         Ok(())
     }
 
     fn observe_receipt(&self, execution_id: &str, read: ReceiptRead) -> Result<Option<ExecutionReceipt>> {
-        let directory = self.execution_dir(execution_id)?;
+        let directory = self.attached_execution_dir(execution_id)?;
         if !directory.join("request.json").exists() {
             return Ok(None);
         }

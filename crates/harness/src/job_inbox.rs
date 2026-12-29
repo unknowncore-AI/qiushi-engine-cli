@@ -103,7 +103,7 @@ impl Harness {
         let receipt = self
             .inner
             .executor
-            .receipt_observed(execution_id)
+            .listed_receipt(execution_id)
             .map_err(execution)?;
         let Some(receipt) = receipt.filter(|r| r.status.is_terminal()
             || (r.execution_id == execution_id && Self::lost_local_tool(&run_id, &call_id, r))) else {

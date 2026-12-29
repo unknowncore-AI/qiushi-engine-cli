@@ -18,16 +18,17 @@ pub(crate) struct PoolBinding {
 
 impl PoolBinding {
     fn owned_lease(&self, directory: &Path) -> Result<Option<(String, String)>> {
-        let lease: Option<(String, String, Option<String>)> = self.pool.db.lock().unwrap().query_row(
-            "SELECT id,backend,json_extract(need,'$.lock_id') FROM leases WHERE user_id=?1 AND directory=?2",
-            params![self.user_id, directory.to_string_lossy()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        let id = super::lease_key(&self.user_id, directory);
+        let lease: Option<(String, Option<String>)> = self.pool.db.lock().unwrap().query_row(
+            "SELECT backend,json_extract(need,'$.lock_id') FROM leases WHERE id=?1 AND user_id=?2 AND directory=?3",
+            params![id, self.user_id, directory.to_string_lossy()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional().map_err(super::sql)?;
-        let Some((id, backend, lock_id)) = lease else {
+        let Some((backend, lock_id)) = lease else {
             return Ok(None);
         };
         if super::existing_owner(directory, lock_id.as_deref())?.is_none() {
-            return Err(invalid("the execution directory no longer owns this resource request"));
+            return Err(crate::ExecutionError::ExecutionDirectoryUnavailable);
         }
         Ok(Some((id, backend)))
     }
@@ -100,6 +101,18 @@ pub(crate) fn restore(workspace: &Path, state: &Path) -> Result<Option<PoolBindi
 }
 
 impl LocalExecutor {
+    /// A queued or running lease can outlive its mount. Keep its original
+    /// identity until the supervisor finishes, even across a Host restart.
+    pub(crate) fn attached_execution_dir(&self, id: &str) -> Result<PathBuf> {
+        let directory = self.execution_dir(id)?;
+        if let Some(binding) = self.local_resources.get() {
+            if binding.owned_lease(&directory)?.is_some() && !directory.join("request.json").try_exists()? {
+                return Err(crate::ExecutionError::ExecutionDirectoryUnavailable);
+            }
+        }
+        Ok(directory)
+    }
+
     /// Bind before dispatch. Identity comes from the deployment's authenticated
     /// account, never from an execution's model-controlled request.
     pub fn bind_local_resources(&self, pool: Arc<LocalResourcePool>, user_id: &str) -> Result<()> {

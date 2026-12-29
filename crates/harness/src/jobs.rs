@@ -174,7 +174,7 @@ impl Harness {
             let receipt = self
                 .inner
                 .executor
-                .receipt_observed(&execution_id)
+                .listed_receipt(&execution_id)
                 .map_err(execution)?;
             let control = self
                 .inner
@@ -213,7 +213,7 @@ impl Harness {
                 let receipt = self
                     .inner
                     .executor
-                    .receipt_observed(&id)
+                    .listed_receipt(&id)
                     .map_err(execution)?;
                 if !receipt
                     .as_ref()

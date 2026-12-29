@@ -151,6 +151,8 @@ pub enum ExecutionError {
     ParserBusy(String),
     #[error("execution not found: {0}")]
     NotFound(String),
+    #[error("Original execution directory unavailable. Restore it to observe the pending job.")]
+    ExecutionDirectoryUnavailable,
     #[error("file revision changed: {path}; expected {expected}, found {actual:?}")]
     VersionConflict {
         path: String,

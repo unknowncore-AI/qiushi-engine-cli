@@ -110,7 +110,7 @@ impl Harness {
         let receipt = self
             .inner
             .executor
-            .receipt_observed(id)
+            .listed_receipt(id)
             .map_err(|error| HarnessError::Execution(error.to_string()))?;
         let Some(receipt) = receipt.filter(|r| r.status.is_terminal() || Self::local_supervisor_lost(r)) else {
             return Ok(());

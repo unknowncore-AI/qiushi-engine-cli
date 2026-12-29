@@ -123,7 +123,7 @@ impl LocalExecutor {
     }
 
     fn apply_control(&self, id: &str, command: Intent, admission_only: bool) -> Result<()> {
-        let directory = self.execution_dir(id)?;
+        let directory = self.attached_execution_dir(id)?;
         std::fs::create_dir_all(&directory)?;
         let lock = open_lock(&directory.join("control.lock"))?;
         FileExt::lock_exclusive(&lock)?;
@@ -201,6 +201,14 @@ impl LocalExecutor {
         id: &str,
         receipt: Option<&ExecutionReceipt>,
     ) -> Result<ExecutionControl> {
+        // A listing can retain the job without access to its control files.
+        if let Some(unknown) = receipt.filter(|r| r.status == ExecutionStatus::Unknown && r.backend_id.is_none()) {
+            return Ok(ExecutionControl {
+                state: JobControlState::Unknown,
+                error: unknown.error.clone(),
+                ..Default::default()
+            });
+        }
         let directory = self.execution_dir(id)?;
         let current = control(&directory)?.and_then(|control| {
             if receipt.is_none_or(awaiting_start) {

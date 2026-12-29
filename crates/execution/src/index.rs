@@ -107,7 +107,7 @@ impl LocalExecutor {
         };
         let mut active = Vec::new();
         for id in ids {
-            if let Some(receipt) = self.receipt_observed(&id)? {
+            if let Some(receipt) = self.listed_receipt(&id)? {
                 if receipt.status.is_terminal() {
                     self.index.lock().unwrap().execute("UPDATE execution_order SET terminal=1 WHERE id=?1", [&id]).map_err(sql)?;
                 } else if receipt.status != aros_protocol::ExecutionStatus::Unknown { active.push(id); }
@@ -147,7 +147,7 @@ impl LocalExecutor {
     ) -> Result<Vec<(String, String, Option<ExecutionReceipt>)>> {
         let mut result = Vec::new();
         for (id, run) in self.owned_execution_ids(runs)? {
-            let receipt = self.receipt_observed(&id)?;
+            let receipt = self.listed_receipt(&id)?;
             if receipt
                 .as_ref()
                 .is_some_and(|receipt| receipt.status.is_terminal())
@@ -262,7 +262,7 @@ impl LocalExecutor {
                         continue;
                     }
                 }
-                if let Some(receipt) = self.receipt_observed(&id)? {
+                if let Some(receipt) = self.listed_receipt(&id)? {
                     if let Some(backend) = terminal_backend {
                         if receipt.status.is_terminal() || receipt.run_id.is_some() || receipt.tool_call_id.is_some()
                             || receipt.backend_id.as_deref().unwrap_or("local") != backend
