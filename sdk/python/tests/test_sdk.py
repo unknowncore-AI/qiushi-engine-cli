@@ -42,7 +42,8 @@ class _MockHostHandler(BaseHTTPRequestHandler):
             self._send_json({"id": "S1", "steps": [
                 {"id": "step3", "ordinal": 3, "run_id": "r3", "status": "committed"}
             ]})
-        elif self.path == "/v1/research/sessions/S1/steps/step3?view=record":
+        elif self.path in ("/v1/research/sessions/S1/steps/step3?view=record",
+                           "/v1/research/sessions/S1/steps/step3?view=record&previous_files=1"):
             self._send_json({
                 "id": "step3", "ordinal": 3, "run_id": "r3", "session_id": "S1", "status": "committed",
                 "outputs": {"files": [
@@ -119,6 +120,36 @@ class ArosSdkTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Multiple local services"):
                     discover_local_service()
                 self.assertEqual(discover_local_service(dirs[1]).host_url, "http://127.0.0.1:9001")
+
+    def test_latest_empty_step_suggests_an_earlier_step_without_fetching_it(self):
+        client = ArosClient(bearer_token="")
+        step = {"id": "last", "ordinal": 3, "status": "committed", "run_id": "r3"}
+        session = {"id": "S1", "steps": [step]}
+        path = "/v1/research/sessions/S1/steps/last?view=record"
+        empty = "The publication declares no files"
+        record = dict(step, session_id="S1", outputs=None)
+        with patch.object(client.host, "_json", side_effect=[session, record]) as read:
+            client.results.step("S1")
+            read.assert_called_with(path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "files"
+            for number, hint, expected in (
+                (None, 1, empty + ". Pass step=1 to download the earlier files."),
+                (3, 1, empty), (None, None, empty), (None, True, empty), (None, 0, empty), (None, 3, empty),
+            ):
+                response = dict(record)
+                if hint is not None:
+                    response["trace"] = {"previous_files_step": hint}
+                with self.subTest(number=number, hint=hint), patch.object(
+                    client.host, "_json", side_effect=[session, response]
+                ) as read:
+                    with self.assertRaises(ValueError) as failure:
+                        client.download_step("S1", dest, step=number)
+                    self.assertEqual(str(failure.exception), expected)
+                    self.assertFalse(dest.exists())
+                    self.assertEqual(read.call_count, 2)
+                    self.assertEqual(read.call_args.args[0], path + ("&previous_files=1" if number is None else ""))
 
     def test_session_operations_sse_stream_and_tree_download(self):
         _MockHostHandler.recorded = []

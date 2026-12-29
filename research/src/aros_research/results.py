@@ -23,8 +23,12 @@ class ResearchResults:
     def _page(self, session_id: str, **query) -> dict:
         return self._host._json(self._session_path(session_id) + "/messages?" + urlencode(query))
 
-    def step(self, session_id: str, number: int | None = None) -> dict:
-        """Get a committed step record, defaulting to the most recent committed step."""
+    def step(self, session_id: str, number: int | None = None, *, previous_files: bool = False) -> dict:
+        """Read a committed step, defaulting to the latest one.
+
+        With previous_files, a step without files can include trace.previous_files_step.
+        The selected record never changes.
+        """
         if number is not None and (type(number) is not int or number < 1):
             raise ValueError("Expected a positive step number. Use messages for preparation files.")
         path = self._session_path(session_id)
@@ -39,7 +43,10 @@ class ResearchResults:
         step_id = step["id"]
         if not step_id or step_id in (".", "..") or not step["run_id"]:
             raise ValueError("Missing step or run identity")
-        record = self._host._json(path + "/steps/" + quote(step_id, safe="") + "?view=record")
+        query = "?view=record"
+        if previous_files and step["ordinal"] > 1:
+            query += "&previous_files=1"
+        record = self._host._json(path + "/steps/" + quote(step_id, safe="") + query)
         if record["session_id"] != session_id or any(
             record[key] != step[key] for key in ("id", "run_id", "ordinal", "status")
         ):

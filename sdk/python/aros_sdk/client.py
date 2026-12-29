@@ -305,8 +305,9 @@ class ArosClient:
         """Download the selected step's declared files and return the number of failed transfers."""
         from .fetch import download_files
 
-        record = self.results.step(session_id, step)
-        return download_files(self.results, record, Path(destination), tree=tree)
+        latest = step is None
+        record = self.results.step(session_id, step, previous_files=latest)
+        return download_files(self.results, record, Path(destination), tree=tree, latest_step=latest)
 
     def download_publication(
         self,

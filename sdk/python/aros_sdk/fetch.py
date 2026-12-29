@@ -25,10 +25,15 @@ def fetch(results, session_id, message_id, destination, *, tree=False):
     return download_files(results, results.message(session_id, message_id), destination, tree=tree)
 
 
-def download_files(results, publication, destination, *, tree=False):
+def download_files(results, publication, destination, *, tree=False, latest_step=False):
     files = (publication.get("outputs") or {}).get("files", [])
     if not files:
-        raise ValueError("The publication declares no files")
+        message = "The publication declares no files"
+        if latest_step:
+            previous = (publication.get("trace") or {}).get("previous_files_step")
+            if type(previous) is int and 0 < previous < publication["ordinal"]:
+                message += f". Pass step={previous} to download the earlier files."
+        raise ValueError(message)
     destination.mkdir()
     failures = 0
     for file in files:
