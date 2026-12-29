@@ -39,6 +39,17 @@ fn name(entry: &DirectoryEntry) -> &str {
     entry.path.rsplit('/').next().unwrap_or_default()
 }
 
+fn folder_order(entry: &DirectoryEntry) -> (bool, u64) {
+    if entry.kind != EntryKind::Directory {
+        return (true, 0);
+    }
+    let step = name(entry)
+        .strip_prefix("Step_")
+        .or_else(|| name(entry).strip_prefix("Step-"))
+        .and_then(|n| n.parse().ok());
+    (false, step.unwrap_or(u64::MAX))
+}
+
 fn size(bytes: u64) -> String {
     match bytes {
         0..=1023 => format!("{bytes} B"),
@@ -50,9 +61,7 @@ fn size(bytes: u64) -> String {
 fn load(files: &SessionFiles, path: &str, file: bool) -> Result<Content> {
     if !file {
         let mut listing = files.list(path, 10_000)?;
-        listing
-            .entries
-            .sort_by_key(|e| e.kind != EntryKind::Directory);
+        listing.entries.sort_by_key(folder_order);
         return Ok(Content::Folder(listing));
     }
     let chunk = files.read(path)?;
@@ -514,4 +523,19 @@ mod tests {
         assert_eq!(browser.page.position, 1);
         assert_eq!(browser.openable().unwrap().path, "report.txt");
     }
+}
+
+#[test]
+fn steps_follow_their_numbers_and_other_folders_keep_their_order() {
+    let mut entries = ["Activity", "Step_100", "Step-000003", "Step_2", "Step_0", "goals"]
+        .map(|path| DirectoryEntry {
+            path: format!("trace/{path}"),
+            kind: EntryKind::Directory,
+            size_bytes: 0,
+        });
+    entries.sort_by_key(folder_order);
+    assert_eq!(
+        entries.each_ref().map(name),
+        ["Step_0", "Step_2", "Step-000003", "Step_100", "Activity", "goals"]
+    );
 }

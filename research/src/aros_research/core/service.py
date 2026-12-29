@@ -331,7 +331,7 @@ class ResearchService:
                 self.metadata.initialize(ident)
                 if original_goal.strip():
                     self.store.message(ident, "human", initial_message(original_goal, references), kind="original_goal", sources=verified)
-                self.store.event(ident, "session_created", {"session_id": ident})
+                self.store.event(ident, "session_created", {"session_id": ident, "trace_layout": "numbered"})
                 from aros_research.step_explanations import initialize as initialize_explanations
                 initialize_explanations(self, ident)
                 from aros_research.guidance_trace import enqueue_current

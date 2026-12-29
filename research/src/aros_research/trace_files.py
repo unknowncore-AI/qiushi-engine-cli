@@ -45,6 +45,13 @@ def _stage_directory(service, source_session_id, target_session_id, ordinal):
     root = trace_directory(service, target_session_id)
     if source_session_id != target_session_id:
         root += "/Inherited/" + source_session_id
+    # The destination Session owns the layout, including for forked steps.
+    # An upgrade must not split an active step between two directories.
+    created = service.store.one("""SELECT data FROM research_events
+        WHERE session_id=:session AND kind='session_created' ORDER BY seq LIMIT 1""",
+        {"session": target_session_id})
+    if created and json.loads(created["data"]).get("trace_layout") == "numbered":
+        return root + (f"/Step_{ordinal}" if ordinal is not None else "/Activity")
     return root + (f"/Step-{ordinal:06d}" if ordinal is not None else "/Session")
 
 
@@ -272,10 +279,6 @@ def enqueue_native(service, snapshot=None, *, run_id=None, through_event=None, a
                 AND ({step_ref}=:step OR ({step_ref} IS NULL AND :step IS NULL))""",
                 {"session": session_id, "source": source_session_id, "step": step_id})
             payload["run_ordinal"] = (previous_ordinal["ordinal"] or 0) + 1
-            if step_id is None and not payload["initial"]:
-                # Pin the destination on first admission. Even an interrupted
-                # export from an older version must finish at its original path.
-                payload["activity_directory"] = trace_directory(service, session_id) + "/Activity"
             if rebuild_id is not None:
                 payload["rebuild_id"] = rebuild_id
             service.store.enqueue(session_id, None, "trace_export", payload, command_id)
@@ -344,11 +347,9 @@ def _native_directory(service, payload, seq):
     step_id = payload.get("step_id")
     step = service.store.require("research_steps", step_id) if step_id else None
     if "run_ordinal" in payload:
-        stage = payload.get("activity_directory")
-        if not stage:
-            stage = (_directory(service, step, session_id) if step else
-                     _stage_directory(service, payload["source_session_id"], session_id,
-                                      0 if payload.get("initial") else None))
+        stage = (_directory(service, step, session_id) if step else
+                 _stage_directory(service, payload["source_session_id"], session_id,
+                                  0 if payload.get("initial") else None))
         return stage + "/" + trace_native.name(payload["actor"]) + f"-{payload['run_ordinal']:02d}"
     root = trace_directory(service, session_id)
     inherited = "Inherited/" if payload["source_session_id"] != session_id else ""

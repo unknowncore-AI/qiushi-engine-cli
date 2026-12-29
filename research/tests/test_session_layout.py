@@ -12,7 +12,7 @@ from aros_research.workspace_layout import initial_directories
 
 class SessionLayoutTests(unittest.TestCase):
     def test_work_folders_only_in_a_standard_workspace(self):
-        root = "Sessions/S1229A01"
+        root = "Sessions/S0101A01"
         paths = initial_directories(root + "/workspace", root)
         self.assertEqual({str(Path(p).relative_to(root)) for p in paths}, {
             "workspace", "workspace/briefing", "workspace/resources", "workspace/notes",
@@ -40,11 +40,17 @@ class SessionLayoutTests(unittest.TestCase):
                 directory = trace_files._native_directory(service, first, 1)
                 self.assertEqual(directory, session["session_directory"] + "/trace/Activity/Memory-Progress-01")
                 self.assertEqual(directory, trace_files._native_directory(service, admit(4), 1))
-                # Older exports can be interrupted before the first file is acknowledged.
-                first.pop("activity_directory")
-                legacy = directory.replace("/Activity/", "/Session/")
-                self.assertEqual(trace_files._native_directory(service, first, 1), legacy)
                 first["initial"] = True
+                self.assertIn("/Step_0/", trace_files._native_directory(service, first, 1))
+                sid = session["id"]
+                self.assertTrue(trace_files._stage_directory(service, sid, sid, 100).endswith("/Step_100"))
+                # Existing sessions retain their layout, even with a pending first write.
+                db.execute("""UPDATE research_events SET data=:data
+                    WHERE session_id=:sid AND kind='session_created'""",
+                    {"data": json.dumps({"session_id": sid}), "sid": sid})
                 self.assertIn("/Step-000000/", trace_files._native_directory(service, first, 1))
+                first["initial"] = False
+                self.assertIn("/Session/", trace_files._native_directory(service, first, 1))
+                self.assertTrue(trace_files._stage_directory(service, sid, sid, 100).endswith("/Step-000100"))
             finally:
                 db.close()
