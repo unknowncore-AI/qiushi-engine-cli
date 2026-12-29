@@ -30,8 +30,8 @@ fn connection_guide(
 ) -> String {
     let mut guide = String::from(
         "# Connections\n\n\
-         Manage your networks and computers in **Extensions → Connections**. \
-         This guide is generated from those settings.\n\n\
+         Run `qiushi exec backends` to see the execution locations available to this CLI. \
+         This file describes the local service's saved connections.\n\n\
          ## Local tools\n\n\
          Local `shell` and `job` commands use your current network, shared across Sessions. \
          New commands use the current selection; existing jobs keep their original connection.\n\n",
@@ -61,7 +61,7 @@ fn connection_guide(
     guide.push_str("## Remote computers\n\n");
     if computers.is_empty() {
         guide.push_str(
-            "No remote computers saved. Add a computer in **Extensions → Connections**.\n",
+            "No remote computers are listed in this guide.\n",
         );
         return guide;
     }
