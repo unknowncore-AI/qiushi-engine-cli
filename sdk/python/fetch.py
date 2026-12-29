@@ -1,4 +1,4 @@
-"""CLI entry point for downloading files declared by a published research message."""
+"""CLI entry point for downloading files declared by a message or completed research step."""
 from pathlib import Path
 import sys
 

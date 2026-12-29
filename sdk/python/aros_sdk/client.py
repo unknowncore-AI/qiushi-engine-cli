@@ -294,6 +294,20 @@ class ArosClient:
         with self.host._open(path, stream=True, timeout=timeout) as stream:
             yield from sse_events(stream)
 
+    def download_step(
+        self,
+        session_id: str,
+        destination: str | Path,
+        *,
+        step: int | None = None,
+        tree: bool = False,
+    ) -> int:
+        """Download the selected step's declared files and return the number of failed transfers."""
+        from .fetch import download_files
+
+        record = self.results.step(session_id, step)
+        return download_files(self.results, record, Path(destination), tree=tree)
+
     def download_publication(
         self,
         session_id: str,

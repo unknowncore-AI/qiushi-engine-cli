@@ -9,16 +9,42 @@ from .client import HttpHarnessClient
 
 
 class ResearchResults:
-    """Read messages and files with the access of an existing Host connection."""
+    """Read messages, step records and files with the access of an existing Host connection."""
 
     def __init__(self, host: HttpHarnessClient):
         self._host = host
 
-    def _page(self, session_id: str, **query) -> dict:
+    @staticmethod
+    def _session_path(session_id: str) -> str:
         if session_id in ("", ".", ".."):
             raise ValueError("Expected a session ID")
-        path = "/v1/research/sessions/" + quote(session_id, safe="") + "/messages"
-        return self._host._json(path + "?" + urlencode(query))
+        return "/v1/research/sessions/" + quote(session_id, safe="")
+
+    def _page(self, session_id: str, **query) -> dict:
+        return self._host._json(self._session_path(session_id) + "/messages?" + urlencode(query))
+
+    def step(self, session_id: str, number: int | None = None) -> dict:
+        """Get a committed step record, defaulting to the most recent committed step."""
+        if number is not None and (type(number) is not int or number < 1):
+            raise ValueError("Expected a positive step number. Use messages for preparation files.")
+        path = self._session_path(session_id)
+        session = self._host._json(path + "?view=workspace")
+        if session["id"] != session_id:
+            raise ValueError("The service returned a different session")
+        step = next((s for s in reversed(session["steps"]) if s["status"] == "committed"
+                     and (number is None or s["ordinal"] == number)), None)
+        if step is None:
+            target = f"Step {number} is missing or uncommitted" if number else "No committed steps"
+            raise LookupError(f"{target} in session {session_id}")
+        step_id = step["id"]
+        if not step_id or step_id in (".", "..") or not step["run_id"]:
+            raise ValueError("Missing step or run identity")
+        record = self._host._json(path + "/steps/" + quote(step_id, safe="") + "?view=record")
+        if record["session_id"] != session_id or any(
+            record[key] != step[key] for key in ("id", "run_id", "ordinal", "status")
+        ):
+            raise ValueError("The step changed while reading its publication")
+        return record
 
     def messages(self, session_id: str, *, after: int = 0, page_size: int = 80) -> Iterator[dict]:
         """Read in sequence order. Save the last processed seq to continue later."""

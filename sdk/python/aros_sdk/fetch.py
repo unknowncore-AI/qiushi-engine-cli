@@ -1,4 +1,4 @@
-"""Fetch every declared file in one message, keeping each result or error separate."""
+"""Fetch files declared by a message or a completed research step, keeping each result or error separate."""
 import argparse
 import os
 from http.client import HTTPException
@@ -22,10 +22,13 @@ def download(results, file, target):
 
 
 def fetch(results, session_id, message_id, destination, *, tree=False):
-    message = results.message(session_id, message_id)
-    files = (message.get("outputs") or {}).get("files", [])
+    return download_files(results, results.message(session_id, message_id), destination, tree=tree)
+
+
+def download_files(results, publication, destination, *, tree=False):
+    files = (publication.get("outputs") or {}).get("files", [])
     if not files:
-        raise ValueError("The message declares no files")
+        raise ValueError("The publication declares no files")
     destination.mkdir()
     failures = 0
     for file in files:
@@ -53,13 +56,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host_url")
     parser.add_argument("session_id")
-    parser.add_argument("message_id")
+    parser.add_argument("message_id", nargs="?", help="Full message ID, unless using --step")
+    parser.add_argument("--step", type=int, help="Use the files declared by this completed step")
     parser.add_argument("destination", type=Path, help="New directory for this publication")
     parser.add_argument("--tree", action="store_true", help="Preserve workspace-relative paths for project files")
     args = parser.parse_args()
+    if (args.message_id is None) == (args.step is None):
+        parser.error("Supply either a message ID or --step NUMBER")
     host = HttpHarnessClient(args.host_url, bearer_token=os.getenv("QIUSHI_TOKEN", ""))
     try:
-        failures = fetch(ResearchResults(host), args.session_id, args.message_id, args.destination, tree=args.tree)
+        results = ResearchResults(host)
+        if args.step is None:
+            failures = fetch(results, args.session_id, args.message_id, args.destination, tree=args.tree)
+        else:
+            record = results.step(args.session_id, args.step)
+            failures = download_files(results, record, args.destination, tree=args.tree)
     except (HarnessError, HTTPException, OSError, LookupError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     if failures:

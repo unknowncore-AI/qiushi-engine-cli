@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from aros_sdk import ArosClient, discover_local_service
+from aros_sdk.fetch import main as fetch_main
 
 
 class _MockHostHandler(BaseHTTPRequestHandler):
@@ -36,6 +37,18 @@ class _MockHostHandler(BaseHTTPRequestHandler):
                     },
                 }],
                 "has_more": False,
+            })
+        elif self.path == "/v1/research/sessions/S1?view=workspace":
+            self._send_json({"id": "S1", "steps": [
+                {"id": "step3", "ordinal": 3, "run_id": "r3", "status": "committed"}
+            ]})
+        elif self.path == "/v1/research/sessions/S1/steps/step3?view=record":
+            self._send_json({
+                "id": "step3", "ordinal": 3, "run_id": "r3", "session_id": "S1", "status": "committed",
+                "outputs": {"files": [
+                    {"artifact_index": 2, "mode": "snapshot", "path": "Sessions/S1/workspace/main.tex",
+                     "snapshot_id": "saved", "snapshot_path": "workspace/main.tex"}
+                ]},
             })
         elif self.path.startswith("/v1/files/content?"):
             body = b"% manuscript content\n"
@@ -145,6 +158,15 @@ class ArosSdkTests(unittest.TestCase):
                 self.assertEqual(failures, 0)
                 self.assertTrue((dest / "Sessions/S1/workspace/paper/main.tex").is_file())
                 self.assertTrue((dest / "Sessions/S1/workspace/paper/notes/ref.bib").is_file())
+                step_dir = Path(tmp) / "latest"
+                self.assertEqual(client.download_step("S1", step_dir), 0)
+                self.assertEqual((step_dir / "2-main.tex").read_bytes(), b"% manuscript content\n")
+                self.assertEqual(_MockHostHandler.recorded[-1][1],
+                                 "/v1/files/content?path=workspace%2Fmain.tex&snapshot_id=saved")
+                cli_dir = Path(tmp) / "step3"
+                with patch("sys.argv", ["aros-fetch", url, "S1", "--step", "3", str(cli_dir), "--tree"]):
+                    fetch_main()
+                self.assertEqual((cli_dir / "Sessions/S1/workspace/main.tex").read_bytes(), b"% manuscript content\n")
         finally:
             server.shutdown()
             server.server_close()

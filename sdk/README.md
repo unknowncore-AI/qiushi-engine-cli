@@ -37,6 +37,23 @@ Use `client.send_message(session_id, text)` for follow-ups. To start research di
 
 ## Retrieve the files from one publication
 
+A completed step can publish files without attaching them to a message. In the terminal, use `/outputs` for the latest completed step or `/outputs 2` for step 2. The SDK reads the same record.
+
+```python
+record = client.results.step(session_id)
+failures = client.download_step(session_id, "./step-files", step=record["ordinal"], tree=True)
+```
+
+To fetch a specific step from the shell, run
+
+```sh
+aros-fetch "$HOST_URL" "$SESSION_ID" --step 2 ./step-files --tree
+```
+
+Only the files declared by that step are included. A link from a report to another file does not add the linked file to the download. For a complete project, use a project archive when one was provided.
+
+### Message attachments
+
 Use the full message ID. A snapshot identifies a saved version, while a current file can change after publication. If a file cannot be retrieved, the command reports the failed item and returns a nonzero status. Other retrieved files remain available. Use a new destination and `--tree` for projects with relative links.
 
 ```sh
