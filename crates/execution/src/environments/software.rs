@@ -9,13 +9,25 @@ use std::{collections::BTreeMap, fs, io::Read, path::Path};
 const MARKER: &str = "aros-software-view:v1";
 const HEADER: &str = "<!-- aros-software-view:v1 -->\n";
 const LAUNCHER_HEADER: &str = "#!/bin/sh\n# aros-software-view:v1\n";
-const SOFTWARE_CATALOG: &str = "System/software/catalog.json";
+const EXECUTION_VIEW: &str = "System/infra/execution.json";
+const RESOURCE_VIEW: &str = "System/state/execution-resources.json";
+const INFRA_GUIDE: &str = "System/infra/README.md";
 
 fn environment_selection(reference: &ExecutionEnvironmentRef) -> Value {
     json!({"id": reference.id, "version": reference.version})
 }
 
 impl LocalExecutor {
+    pub const SOFTWARE_CATALOG: &'static str = "System/software/catalog.json";
+
+    /// An explicit refresh may migrate a legacy view or publish launchers
+    /// under a category chosen by the shared software catalog.
+    pub fn software_refresh_paths() -> impl Iterator<Item = &'static str> {
+        crate::filesystem::SOFTWARE_VIEW_PATHS.into_iter()
+            .flat_map(|(legacy, current)| [legacy, current])
+            .chain(["System/software", EXECUTION_VIEW, RESOURCE_VIEW, INFRA_GUIDE])
+    }
+
     /// Refresh local software observations at user startup or on explicit request.
     /// Material/discovery IO does not hold execution dispatch, execute candidate
     /// programs, or change registration. Reopening a supervisor never calls it.
@@ -46,7 +58,7 @@ impl LocalExecutor {
         observation.environments["_generated"] = json!(MARKER);
         write_json_view(
             &self.workspace,
-            SOFTWARE_CATALOG,
+            Self::SOFTWARE_CATALOG,
             &observation.tools,
         )?;
         write_json_view(
@@ -185,7 +197,7 @@ impl LocalExecutor {
 
     fn observed_command(&self, query: &str) -> Option<Value> {
         if !self.policy().allows_backend("local") { return None; }
-        let catalog: Value = serde_json::from_reader(self.workspace.open_read(SOFTWARE_CATALOG).ok()?).ok()?;
+        let catalog: Value = serde_json::from_reader(self.workspace.open_read(Self::SOFTWARE_CATALOG).ok()?).ok()?;
         if catalog["_generated"] != MARKER { return None; }
         let item = catalog["commands"].as_array()?.iter().find(|item| {
             item["selected_by_path"] == true
@@ -341,7 +353,7 @@ impl LocalExecutor {
         let observed_at = crate::process::now();
         write_json_view(
             &self.workspace,
-            "System/infra/execution.json",
+            EXECUTION_VIEW,
             &json!({
                 "_generated": MARKER, "format_version": 1, "observed_at": observed_at,
                 "locations": locations, "availability_query": "/v1/execution-backends",
@@ -352,7 +364,7 @@ impl LocalExecutor {
         let snapshot = self.resource_snapshot()?;
         write_json_view(
             &self.workspace,
-            "System/state/execution-resources.json",
+            RESOURCE_VIEW,
             &json!({
                 "_generated": MARKER, "format_version": 1, "observed_at": observed_at,
                 "source": "shared_execution_resource_pool", "scope": "local_host",
@@ -360,7 +372,7 @@ impl LocalExecutor {
                 "live_query": "/v1/execution/resources", "authoritative": false,
             }),
         )?;
-        write_view(&self.workspace, "System/infra/README.md", &format!(
+        write_view(&self.workspace, INFRA_GUIDE, &format!(
             "{HEADER}# Execution resources\n\n`execution.json` lists configured execution locations. Use `job(action=\"backends\")` to see current choices and select one with `backend_id`. `job(action=\"resources\")` reports the shared allocator's capacity and reservations. The observation in `../state/execution-resources.json` is not a hardware utilization reading.\n"
         ), false)?;
         Ok(())

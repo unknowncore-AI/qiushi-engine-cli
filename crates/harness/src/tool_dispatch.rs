@@ -245,6 +245,17 @@ fn claims(
         },
         "shell" => vec![Claim { resource: Resource::Shell, write: true }],
         "job" if matches!(args["action"].as_str(), Some("start" | "environment_prepare")) => broad(),
+        "job" if action == Some("environments") && args["refresh"] == true && shell_roots.is_none() => {
+            aros_execution::LocalExecutor::software_refresh_paths().map(|path| Claim {
+                resource: Resource::File(claim_path(&root.join(path))),
+                write: true,
+            }).collect()
+        }
+        "job" if action == Some("software") && args["query"].as_str().is_some_and(|q| !q.trim().is_empty()) => {
+            let catalog = root.join(aros_execution::LocalExecutor::SOFTWARE_CATALOG);
+            let (resolved, direct) = canonical_prefix(&catalog);
+            vec![file_claim(resolved, direct, false, shell_roots)]
+        }
         "job" => args["execution_id"]
             .as_str()
             .map(|id| {
@@ -305,6 +316,30 @@ mod tests {
             &claim("read_file", json!({"path":"paper.pdf"})),
         ));
         assert!(conflicts(&a, &claim("shell", json!({"command":["python","analysis.py"],"cwd":"other"}))));
+    }
+
+    #[test]
+    fn refreshing_software_orders_the_catalog_and_generated_views() {
+        let temp = tempfile::tempdir().unwrap();
+        let executor = Arc::new(aros_execution::LocalExecutor::open(
+            temp.path().join("research"), temp.path().join("state"),
+        ).unwrap());
+        let harness = Harness::open(temp.path().join("harness.sqlite"), executor).unwrap();
+        let claim = |name: &str, arguments: Value| claims(&harness, "unused", "study", &ToolCall {
+            name: name.into(), arguments, ..Default::default()
+        }, None).unwrap();
+        let refresh = claim("job", json!({"action":"environments","refresh":true}));
+        let conflicts = |other: &[Claim]| refresh.iter().any(|a| other.iter().any(|b| a.conflicts(b)));
+        assert!(conflicts(&claim("job", json!({"action":"software","query":"compiler"}))));
+        assert!(conflicts(&claim("grep", json!({"path":"../System/software","pattern":"compiler"}))));
+        for path in ["../System/env/discovered.json", "../System/software/catalog.json",
+                     "../System/state/execution-resources.json", "../usr/tool/catalog.json"] {
+            assert!(conflicts(&claim("read", json!({"path":path}))), "{path}");
+        }
+        assert!(!conflicts(&claim("job", json!({"action":"environments"}))));
+        assert!(!conflicts(&claim("job", json!({"action":"software"}))));
+        assert!(!conflicts(&claim("read", json!({"path":"../System/skills/README.md"}))));
+        assert!(!conflicts(&claim("write", json!({"path":"result.md"}))));
     }
 
     #[test]
