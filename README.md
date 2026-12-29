@@ -305,7 +305,7 @@ The first two commands show execution locations and local pool capacity, reserva
 
 To use an existing research service, set `SERVICE_URL` to its address and pass `--host "$SERVICE_URL"` as above, or set `ORIGO_HOST`. Client files still originate in this terminal. `service` and `update` manage the local installation. Run them on the machine that owns it without a Host override.
 
-In `files write PATH SOURCE` and `files download PATH DESTINATION`, PATH is relative to the connected workspace. Pass the exact filename, not the `workspace:///` URI from `files asset`. SOURCE and DESTINATION refer to this computer. The local program access setting does not change which files these commands address.
+For a current file, paste its `workspace:///` link directly into `qiushi files download PATH DESTINATION` or use the workspace-relative path. Read commands decode links once and leave plain filenames unchanged. Use the published `snapshot_path` with `--snapshot-id` for a saved version. Write commands take a plain workspace-relative path. The source of an upload and the destination of a download are local to this computer. The local program access setting does not change which files these commands address.
 
 ### Update
 

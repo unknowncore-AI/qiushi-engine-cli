@@ -2639,6 +2639,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "libc",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

@@ -17,6 +17,7 @@ aros-execution = { path = "../execution" }
 clap = { version = "4", features = ["derive", "env"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde_json = "1"
+percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 fs2 = "0.4"
 uuid = { version = "1", features = ["v4"] }

@@ -20,12 +20,13 @@ pub struct FileVersion {
 }
 
 impl FileVersion {
-    fn url(self, mut url: reqwest::Url, path: &str) -> reqwest::Url {
-        url.query_pairs_mut().append_pair("path", path);
+    fn url(self, mut url: reqwest::Url, path: &str) -> Result<reqwest::Url, &'static str> {
+        let path = read_path(path, self.snapshot_id.is_some())?;
+        url.query_pairs_mut().append_pair("path", &path);
         if let Some(id) = self.snapshot_id {
             url.query_pairs_mut().append_pair("snapshot_id", &id);
         }
-        url
+        Ok(url)
     }
 }
 
@@ -36,12 +37,56 @@ fn relative_path(path: &str) -> Result<String, &'static str> {
     Ok(path.to_owned())
 }
 
+fn live_path(value: &str) -> Result<String, &'static str> {
+    Ok(read_path(value, false)?.into_owned())
+}
+
+fn read_path(value: &str, snapshot: bool) -> Result<std::borrow::Cow<'_, str>, &'static str> {
+    if !value.starts_with("workspace://") {
+        return Ok(value.into());
+    }
+    if snapshot {
+        return Err(
+            "Use snapshot_path with --snapshot-id. A workspace link addresses the current file.",
+        );
+    }
+    let encoded = value
+        .strip_prefix("workspace:///")
+        .ok_or("Expected workspace:///path")?;
+    if encoded.is_empty() {
+        return Ok(".".into());
+    }
+    if encoded.contains(['?', '#'])
+        || encoded.split('%').skip(1).any(|s| {
+            !s.get(..2).is_some_and(|hex| {
+                hex.bytes().all(|b| b.is_ascii_hexdigit()) && !hex.eq_ignore_ascii_case("2f")
+            })
+        })
+    {
+        return Err("Invalid workspace link. Use the original URI or a plain relative path.");
+    }
+    let path = percent_encoding::percent_decode_str(encoded)
+        .decode_utf8()
+        .map_err(|_| "Workspace links must contain valid UTF-8")?;
+    if path.starts_with('/')
+        || path.contains(['\\', '\0'])
+        || path
+            .split('/')
+            .next()
+            .is_some_and(|root| root.contains(':'))
+        || path.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return Err("Expected a workspace link with a relative file path.");
+    }
+    Ok(path)
+}
+
 #[derive(Subcommand)]
 pub enum FilesCommand {
     /// Find files and directories by a literal substring of their relative path.
     Find {
         query: String,
-        #[arg(long, default_value = ".", value_parser = relative_path)]
+        #[arg(long, default_value = ".", value_parser = live_path)]
         path: String,
         #[arg(long, default_value_t = 100)]
         max_results: u32,
@@ -84,13 +129,13 @@ pub enum FilesCommand {
     },
     /// Identify original binary/text bytes by MIME type, digest and workspace URI.
     Asset {
-        #[arg(value_parser = relative_path)]
+        #[arg(value_parser = live_path)]
         path: String,
     },
     /// Read Word, slides, spreadsheets, EPUB, HTML or text with pinned pagination.
     #[command(alias = "doc")]
     Document {
-        #[arg(required_unless_present_any = ["source_id", "cursor"], value_parser = relative_path)]
+        #[arg(required_unless_present_any = ["source_id", "cursor"], value_parser = live_path)]
         path: Option<String>,
         #[arg(long, conflicts_with_all = ["path", "cursor"])]
         source_id: Option<String>,
@@ -111,7 +156,7 @@ pub enum FilesCommand {
     },
     /// Read selected PDF pages with image/text coverage and a pinned continuation.
     Pdf {
-        #[arg(required_unless_present = "source_id", value_parser = relative_path)]
+        #[arg(required_unless_present = "source_id", value_parser = live_path)]
         path: Option<String>,
         #[arg(long, conflicts_with = "path", required_unless_present = "path")]
         source_id: Option<String>,
@@ -126,7 +171,7 @@ pub enum FilesCommand {
         json: bool,
     },
     List {
-        #[arg(default_value = ".", value_parser = relative_path)]
+        #[arg(default_value = ".")]
         path: String,
         #[command(flatten)]
         version: FileVersion,
@@ -135,7 +180,6 @@ pub enum FilesCommand {
     },
     /// Read one byte range (64 KiB by default). Use the files download subcommand for the full file.
     Read {
-        #[arg(value_parser = relative_path)]
         path: String,
         #[command(flatten)]
         version: FileVersion,
@@ -161,8 +205,7 @@ pub enum FilesCommand {
     },
     #[command(about = "Replace a local file after a complete download, or stream bytes to '-'")]
     Download {
-        /// Source relative to the service workspace.
-        #[arg(value_parser = relative_path)]
+        /// Current workspace path or workspace:/// link, or snapshot_path with --snapshot-id.
         path: String,
         /// Local output path, or '-' to stream to stdout.
         destination: PathBuf,
@@ -171,7 +214,6 @@ pub enum FilesCommand {
     },
     /// Print a preview/download URL for the selected workspace file.
     Url {
-        #[arg(value_parser = relative_path)]
         path: String,
         #[command(flatten)]
         version: FileVersion,
@@ -424,7 +466,7 @@ pub fn run_scoped(
             max_entries,
         } => print_response(
             client
-                .get(version.url(file_url(&["files"])?, &path))
+                .get(version.url(file_url(&["files"])?, &path)?)
                 .query(&[("max_entries", max_entries)])
                 .send()?,
         ),
@@ -436,7 +478,7 @@ pub fn run_scoped(
             raw,
         } => {
             let response = client
-                .get(version.url(file_url(&["files", "read"])?, &path))
+                .get(version.url(file_url(&["files", "read"])?, &path)?)
                 .query(&[
                     ("offset", offset.to_string()),
                     ("max_bytes", max_bytes.to_string()),
@@ -480,7 +522,7 @@ pub fn run_scoped(
         } => {
             let response = checked(
                 client
-                    .get(version.url(file_url(&["files", "content"])?, &path))
+                    .get(version.url(file_url(&["files", "content"])?, &path)?)
                     .query(&[("download", true)])
                     .send()?,
             )?;
@@ -500,11 +542,39 @@ pub fn run_scoped(
             version,
             download,
         } => {
-            let mut url = version.url(file_url(&["files", "content"])?, &path);
+            let mut url = version.url(file_url(&["files", "content"])?, &path)?;
             url.query_pairs_mut()
                 .append_pair("download", if download { "true" } else { "false" });
             println!("{url}");
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_links_are_only_for_live_reads() {
+        let plain = "Sessions/study/workspace/测量 %20+#?.csv";
+        let link = aros_execution::workspace_uri(plain);
+        assert_eq!(live_path(&link).unwrap(), plain);
+        assert_eq!(live_path(plain).unwrap(), plain);
+        assert_eq!(live_path("workspace:///").unwrap(), ".");
+        assert_eq!(read_path(plain, true).unwrap(), plain);
+        assert!(read_path(&link, true).is_err());
+        assert!(relative_path(&link).is_err());
+        for wrong in [
+            "workspace://host/file",
+            "workspace:////etc",
+            "workspace:///%2E%2e/a",
+            "workspace:///%2fa",
+            "workspace:///a%5cb",
+            "workspace:///a%2",
+            "workspace:///%FF",
+        ] {
+            assert!(live_path(wrong).is_err(), "{wrong}");
         }
     }
 }
