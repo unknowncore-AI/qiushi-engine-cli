@@ -2,7 +2,6 @@
 //! contexts. Keep that CPU work off the runtime's network/stream workers.
 use aros_protocol::ModelConfig;
 use serde_json::{json, Value};
-use std::sync::Arc;
 
 use super::{delta_envelope, failure, reject_error, DeltaObserver, ModelClient, ModelReply, Provider};
 use crate::{HarnessError, Result};
@@ -15,8 +14,7 @@ pub(super) async fn offload<T: Send + 'static>(
     })?
 }
 
-// The same pure projection is used before attempt admission and before send.
-// Keeping it idempotent also accepts pre-upgrade saved canonical requests.
+// Retried Turns may contain an older canonical or already prepared request.
 fn prepare_body(provider: Provider, body: &mut Value, stream: bool) -> Result<()> {
     let body = body.as_object_mut().ok_or_else(|| {
         HarnessError::InvalidRequest("model request body must be an object".into())
@@ -54,26 +52,21 @@ fn prepare_body(provider: Provider, body: &mut Value, stream: bool) -> Result<()
 }
 
 impl ModelClient {
+    pub(crate) fn streams(model: &ModelConfig) -> bool {
+        model.provider_options.get("streaming") != Some(&Value::Bool(false))
+    }
+
     pub(crate) fn prepare_transport_body(model: &ModelConfig, mut body: Value) -> Result<Value> {
-        let stream = model.provider_options.get("streaming") != Some(&Value::Bool(false));
-        prepare_body(Provider::resolve(&model.provider)?, &mut body, stream)?;
+        prepare_body(Provider::resolve(&model.provider)?, &mut body, Self::streams(model))?;
         Ok(body)
     }
 }
 
-pub(super) async fn request(
-    client: reqwest::Client,
-    endpoint: reqwest::Url,
-    provider: Provider,
-    body: Arc<Value>,
-    stream: bool,
-) -> Result<reqwest::RequestBuilder> {
-    offload(move || {
-        let mut body = (*body).clone();
-        prepare_body(provider, &mut body, stream)?;
-        Ok(client.post(endpoint).json(&body))
-    })
-    .await
+#[cfg(test)]
+pub(super) fn encode(model: &ModelConfig, body: &Value, stream: bool) -> Result<String> {
+    let mut body = body.clone();
+    prepare_body(Provider::resolve(&model.provider)?, &mut body, stream)?;
+    Ok(serde_json::to_string(&body)?)
 }
 
 pub(super) async fn complete_json(

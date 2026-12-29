@@ -22,7 +22,7 @@ struct DriveGuard {
 enum PreparedAttempt {
     Reprepare,
     Stopped,
-    Request((String, String), ModelConfig, Arc<Value>, Option<Arc<crate::scheduling::Probe>>),
+    Request((String, String), ModelConfig, String, Option<Arc<crate::scheduling::Probe>>),
 }
 
 impl Drop for DriveGuard {
@@ -261,7 +261,7 @@ impl Harness {
                         harness.deliver_own_jobs(id)?;
                         harness.apply_inputs(id)?;
                     }
-                    let mut snapshot = harness.get_run(id)?;
+                    let mut snapshot = harness.inner.store.model_input(id)?;
                     if harness.initial_context_needs_refresh(&snapshot)? {
                         return Ok(PreparedAttempt::Stopped);
                     }
@@ -277,10 +277,9 @@ impl Harness {
                         return Ok(PreparedAttempt::Reprepare);
                     };
                     let mut prepared_messages = None;
-                    let request = if let Some((_, request)) = &pending {
-                        let mut request = request.clone();
+                    let (pending, request) = if let Some((turn, mut request)) = pending {
                         ModelClient::project_pending_tools(&selected_model, &snapshot.spec.external_tools, &mut request)?;
-                        request
+                        (Some(turn), request)
                     } else {
                         let mut routed_spec = snapshot.spec.clone();
                         routed_spec.model = selected_model.clone();
@@ -291,7 +290,7 @@ impl Harness {
                         match ModelClient::request_body(&routed_spec, &messages) {
                             Ok(body) => {
                                 prepared_messages = Some(messages);
-                                body
+                                (None, body)
                             },
                             Err(error) => {
                                 return Ok(if harness.recover_request_configuration(id, &selected_model, &error)? {
@@ -345,9 +344,12 @@ impl Harness {
                         forecast.request_tokens = Some(crate::context_pressure::prepared_input_tokens(&request)?);
                         forecast.input_only = true;
                     }
+                    // Encode the final projection on this worker. Admission borrows
+                    // the exact bytes that will be moved into the HTTP request.
+                    let body = serde_json::to_string(&request)?;
                     Ok(harness
-                        .begin_attempt_prepared(id, snapshot.revision, pending.map(|(id, _)| id), &request, &selected_model, &prepared, &forecast)?
-                        .map(|identity| PreparedAttempt::Request(identity, selected_model, Arc::new(request), probe))
+                        .begin_attempt_prepared(id, snapshot.revision, pending, &body, &selected_model, &prepared, &forecast)?
+                        .map(|identity| PreparedAttempt::Request(identity, selected_model, body, probe))
                         .unwrap_or(PreparedAttempt::Reprepare))
                 })
                 .await?;
@@ -369,20 +371,9 @@ impl Harness {
             let mut attempt_interrupted = false;
             let response: Result<_> = async {
                 let receipt = on_delta.clone();
-                let complete = async {
-                    if selected_model.provider_options.get("streaming") == Some(&Value::Bool(false))
-                    {
-                        self.inner
-                            .model
-                            .complete_observed_shared(&selected_model, request.clone(), on_delta)
-                            .await
-                    } else {
-                        self.inner
-                            .model
-                            .complete_stream_shared(&selected_model, request.clone(), on_delta)
-                            .await
-                    }
-                };
+                let complete = self.inner.model.complete_prepared(
+                    &selected_model, request, ModelClient::streams(&selected_model), on_delta,
+                );
                 tokio::pin!(complete);
                 loop {
                     let notified = state_changed.notified();

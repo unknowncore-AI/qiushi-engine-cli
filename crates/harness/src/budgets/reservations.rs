@@ -429,7 +429,7 @@ mod tests {
             let snapshot = self.harness.get_run(id).unwrap();
             let body = pending.as_ref().map(|_| self.harness.pending_turn(id).unwrap().unwrap().1)
                 .unwrap_or_else(|| ModelClient::request_body(&snapshot.spec, &snapshot.messages).unwrap());
-            self.harness.begin_attempt_prepared(id, snapshot.revision, pending, &body, &snapshot.spec.model, &[], forecast).unwrap()
+            self.harness.begin_attempt_prepared(id, snapshot.revision, pending, &body.to_string(), &snapshot.spec.model, &[], forecast).unwrap()
         }
 
         fn settle(&self, id: &str, turn: &str, attempt: &str, tokens: Option<u64>) {

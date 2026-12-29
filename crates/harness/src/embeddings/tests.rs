@@ -393,7 +393,7 @@ async fn embedding_admission_preserves_run_closing_and_keeps_unknown_receipts() 
     assert!(!h.should_stop("parent").unwrap());
     let run = h.get_run("parent").unwrap();
     let body = crate::model::ModelClient::request_body(&run.spec, &run.messages).unwrap();
-    let (turn, attempt) = h.begin_attempt_prepared("parent", run.revision, None, &body, &run.spec.model, &[],
+    let (turn, attempt) = h.begin_attempt_prepared("parent", run.revision, None, &body.to_string(), &run.spec.model, &[],
         &crate::budgets::RequestForecast { request_tokens: Some(500), remaining_closing_tokens: Some(500), closing_tokens: Some(500),
             ..Default::default() }).unwrap().unwrap();
     h.commit_reply("parent", &turn, &attempt, &crate::model::ModelReply {

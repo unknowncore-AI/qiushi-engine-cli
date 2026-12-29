@@ -329,42 +329,36 @@ impl ModelClient {
     pub async fn complete_observed(
         &self, model: &ModelConfig, body: &Value, observer: impl Into<DeltaObserver>,
     ) -> Result<ModelReply> {
-        self.complete_observed_shared(model, Arc::new(body.clone()), observer).await
+        self.complete_prepared(model, processing::encode(model, body, false)?, false, observer).await
     }
 
     #[cfg(test)]
     pub async fn complete_stream(
         &self, model: &ModelConfig, body: &Value, observer: impl Into<DeltaObserver>,
     ) -> Result<ModelReply> {
-        self.complete_stream_shared(model, Arc::new(body.clone()), observer).await
-    }
-
-    /// One JSON request, observed before content parsing so terminal counters
-    /// survive an invalid provider reply just as they do for streaming calls.
-    pub async fn complete_observed_shared(
-        &self,
-        model: &ModelConfig,
-        body: Arc<Value>,
-        on_delta: impl Into<DeltaObserver>,
-    ) -> Result<ModelReply> {
-        let on_delta = on_delta.into();
-        let provider = Provider::resolve(&model.provider)?;
-        let (response, error_context) = self.send(model, body, false).await?;
-        processing::complete_json(response, provider, model.provider.clone(), error_context, on_delta).await
+        self.complete_prepared(model, processing::encode(model, body, true)?, true, observer).await
     }
 
     /// Calls one physical model request. Callbacks carry native provider events;
     /// only the final assembled reply may be used to dispatch tools. Dropping
     /// this future cancels the HTTP body. Scheduling and persistence stay outside.
-    pub async fn complete_stream_shared(
+    pub(crate) async fn complete_prepared(
         &self,
         model: &ModelConfig,
-        body: Arc<Value>,
+        body: String,
+        stream: bool,
         on_delta: impl Into<DeltaObserver>,
     ) -> Result<ModelReply> {
         let on_delta = on_delta.into();
+        Self::check_configuration(model)?;
         let provider = Provider::resolve(&model.provider)?;
-        let (mut response, error_context) = self.send(model, body, true).await?;
+        let request = self.client.post(endpoint(model, provider, stream)?)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        let (mut response, error_context) = self.send_http(model, provider, request).await?;
+        if !stream {
+            return processing::complete_json(response, provider, model.provider.clone(), error_context, on_delta).await;
+        }
         let media_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -516,19 +510,6 @@ impl ModelClient {
             Provider::Cohere => cohere::parse_response(raw),
             Provider::Bedrock => bedrock::parse_response(raw),
         }.map_err(normalize_parse_error)
-    }
-
-    async fn send(
-        &self,
-        model: &ModelConfig,
-        body: Arc<Value>,
-        stream: bool,
-    ) -> Result<(reqwest::Response, failure::HttpErrorContext)> {
-        Self::check_configuration(model)?;
-        let provider = Provider::resolve(&model.provider)?;
-        let endpoint = endpoint(model, provider, stream)?;
-        let request = processing::request(self.client.clone(), endpoint, provider, body, stream).await?;
-        self.send_http(model, provider, request).await
     }
 
     async fn send_http(

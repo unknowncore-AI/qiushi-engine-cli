@@ -7,13 +7,15 @@ use crate::{
 };
 use aros_protocol::*;
 use aros_storage::params;
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(test)]
+use serde_json::Value;
 use uuid::Uuid;
 
 impl Harness {
     #[cfg(test)]
     pub(crate) fn begin_attempt(&self, id: &str, revision: u64, pending: Option<String>, request: &Value, model: &ModelConfig) -> Result<Option<(String, String)>> {
-        self.begin_attempt_prepared(id, revision, pending, request, model, &[], &budgets::RequestForecast::default())
+        self.begin_attempt_prepared(id, revision, pending, &serde_json::to_string(request)?, model, &[], &budgets::RequestForecast::default())
     }
 
     pub(crate) fn begin_attempt_prepared(
@@ -21,14 +23,11 @@ impl Harness {
         id: &str,
         revision: u64,
         pending: Option<String>,
-        request: &Value,
+        request_body: &str,
         model: &ModelConfig,
         prepared: &[crate::store::messages::PreparedMessage],
         forecast: &budgets::RequestForecast,
     ) -> Result<Option<(String, String)>> {
-        // The request is already prepared. Encoding it has no mutable ledger
-        // dependency; admission still checks control and shared budget below.
-        let request_body = serde_json::to_string(request)?;
         self.inner.store.mutate_state(id,|transaction,snapshot| {
             domain_control::enforce(transaction,snapshot)?;
             if matches!(snapshot.status,RunStatus::Paused|RunStatus::Cancelling|RunStatus::Cancelled) {return Ok(None);}
@@ -225,6 +224,20 @@ mod tests {
         assert_eq!(harness.get_run("admission").unwrap().turn_count, 0);
         harness.apply_inputs("admission").unwrap();
         let prepared = harness.get_run("admission").unwrap();
+        let input = harness.inner.store.model_input("admission").unwrap();
+        assert_eq!(input.revision, prepared.revision);
+        assert_eq!(input.messages, prepared.messages);
+        assert!(input.spec.messages.is_empty());
+        let mut dialogue = prepared.spec.clone();
+        dialogue.run_id = "dialogue".into();
+        dialogue.domain = DomainRef { kind: DomainKind::Spirit, id: "branch".into(), ..Default::default() };
+        dialogue.messages[0].provider_extensions.insert("aros".into(), json!({"observation":"dialogue_branch"}));
+        harness.submit_run(dialogue.clone()).unwrap();
+        harness.send_input("dialogue", Message::text("more", MessageRole::User, "Next")).unwrap();
+        harness.apply_inputs("dialogue").unwrap();
+        let input = harness.inner.store.model_input("dialogue").unwrap();
+        assert_eq!(input.spec.messages, dialogue.messages);
+        assert_eq!(input.messages.last().unwrap().message_id, "more");
         let body = ModelClient::request_body(&prepared.spec, &prepared.messages).unwrap();
         assert!(body.to_string().contains("Use the corrected question"));
 

@@ -4,6 +4,38 @@ use crate::Result;
 use aros_protocol::Message;
 use aros_storage::{params, Connection, OptionalExtension, Sql};
 
+pub(super) fn initial(db: &Connection, id: &str) -> Result<String> {
+    Ok(db.query_row(Sql::new("initial native messages",
+        "SELECT body FROM run_contexts WHERE run_id=?1 AND kind='initial'",
+        "SELECT body FROM run_contexts WHERE run_id=$1 AND kind='initial'"), [id], |r| r.get(0))?)
+}
+
+impl super::Store {
+    /// Read the active context and its control revision from one committed view.
+    /// Only Spirit also consults the original input to identify a dialogue branch.
+    pub(crate) fn model_input(&self, id: &str) -> Result<super::RunState> {
+        let (mut state, initial, rows) = {
+            let mut connection = self.reader()?;
+            let tx = connection.snapshot_transaction()?;
+            let state = super::get_state(&tx, id)?;
+            let initial = (state.spec.domain.kind == aros_protocol::DomainKind::Spirit)
+                .then(|| initial(&tx, id)).transpose()?;
+            let rows = tx.query(Sql::new("ordered model input",
+                "SELECT body FROM run_messages WHERE run_id=?1 ORDER BY ordinal",
+                "SELECT body FROM run_messages WHERE run_id=$1 ORDER BY ordinal"), [id])?;
+            tx.commit()?;
+            (state, initial, rows)
+        };
+        if let Some(body) = initial {
+            state.spec.messages = serde_json::from_str(&body)?;
+        }
+        state.messages = rows.into_iter().map(|row| {
+            Ok(serde_json::from_str(&row.get::<_, String>(0)?)?)
+        }).collect::<Result<_>>()?;
+        Ok(state)
+    }
+}
+
 const INSERT: Sql<'static> = Sql::new(
     "append native message",
     "INSERT INTO run_messages(run_id,ordinal,body,index_data) VALUES(?1,?2,?3,?4)",

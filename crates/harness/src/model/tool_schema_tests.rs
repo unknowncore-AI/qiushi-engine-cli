@@ -364,7 +364,10 @@ async fn chat_tool_schema_retries_saved_requests_without_rewriting_their_history
             expected
         );
         assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(), expected);
-        assert_eq!(requests.lock().unwrap()[index].body, expected);
+        let received = requests.lock().unwrap();
+        assert_eq!(received[index].body, expected);
+        assert_eq!(received[index].raw_body, sent.as_bytes());
+        assert!(received[index].head.to_ascii_lowercase().contains("content-type: application/json"));
         assert!(
             expected["tools"][0]["function"]["parameters"]["properties"]["ref"]
                 .get("type")

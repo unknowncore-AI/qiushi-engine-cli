@@ -90,6 +90,7 @@ impl Plan {
 struct Request {
     head: String,
     body: Value,
+    raw_body: Vec<u8>,
 }
 
 async fn server(
@@ -136,6 +137,7 @@ async fn server(
             }
             saved.lock().unwrap().push(Request {
                 head,
+                raw_body: bytes[boundary..boundary + length].to_vec(),
                 body: if length == 0 {
                     Value::Null
                 } else {
