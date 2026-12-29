@@ -29,10 +29,12 @@ class BranchViewsTests(TestCase):
         self.assertEqual(self.get("origin?view=summary&native=1"), {"origin": origin, "ordinal": 19})
         self.assertEqual(self.get("origin"), payload)
         self.assertEqual(self.get("origin?native=1"), {**payload, "native": native})
-        with self.app.service() as service:
-            service.db.execute("UPDATE research_inherited_context SET payload=:payload WHERE session_id=:id",
-                {"id": self.sid, "payload": encode({"origin": origin, "steps": []})})
-        self.assertEqual(self.get("origin?view=summary"), {"origin": origin, "ordinal": None})
+        for saved, expected in (({"origin": origin, "steps": []}, {"origin": origin, "ordinal": None}),
+                                ({"steps": [{"id": "prior"}]}, None)):
+            with self.app.service() as service:
+                service.db.execute("UPDATE research_inherited_context SET payload=:payload WHERE session_id=:id",
+                    {"id": self.sid, "payload": encode(saved)})
+            self.assertEqual(self.get("origin?view=summary"), expected)
 
     def test_latest_results_continue_backwards_across_a_timestamp_tie(self):
         with self.app.service() as service:

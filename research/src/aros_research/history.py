@@ -456,7 +456,7 @@ def origin_summary(service, session_id):
         fields = "json_extract(payload,'$.origin'), json_extract(payload,'$.steps[#-1].ordinal')"
     row = service.db.execute(f"SELECT {fields} FROM research_inherited_context WHERE session_id=:session",
                              {"session": session_id}).fetchone()
-    if row is None:
+    if row is None or row[0] is None:
         return None
     return {"origin": json.loads(row[0]), "ordinal": int(row[1]) if row[1] is not None else None}
 
