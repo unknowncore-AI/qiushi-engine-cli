@@ -9,6 +9,36 @@ from aros_research.views import conversation
 
 
 class ReplySelectionTests(unittest.TestCase):
+    def test_navigator_retains_the_resolved_choice_at_the_step_boundary(self):
+        from aros_research.core.dispatch import admit_step
+        from aros_research.long_memory.human_inputs import attach
+        from aros_research.long_memory.model_view import record
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        db = connect(root / "research.sqlite")
+        self.addCleanup(db.close)
+        service = ResearchService(db, None)
+        sid = service.create_session("Compare", workspace_root=str(root), model={"model": "fixture"},
+            scope={"user_id": "u", "workspace_id": "w"}, sync_instruction_files=False)["id"]
+        service.start_loop(sid, include_snapshot=False)
+        run = admit_step(service, sid, execution_allowed=True)
+        step = service.store.require("research_runs", run)["step_id"]
+        service.store.message(sid, "human", [{"type": "text", "text": "Auto"}], kind="mode_revision")
+        options = [{"label": "Spectrum", "value": value} for value in ("blue", "red")]
+        question = service.request_decision(sid, "Detector", [], actor="Agent3",
+            questions=[{"id": "band", "question": "Which band?", "options": options}])
+        service.resolve_decision(question["id"], answers=[{"question_id": "band",
+            "selected_options": ["red"], "text": "Only below saturation."}])
+        db.execute("UPDATE research_steps SET status='committed' WHERE id=:step", {"step": step})
+        service.store.event(sid, "step_committed", {"step_id": step})
+        service.message(sid, "Later correction")
+        saved, = attach(service, sid, [{"id": step}])
+        opening, answer = record(saved)["human_inputs"]
+        self.assertEqual(opening["kind"], "original_goal")
+        self.assertEqual(answer["in_reply_to"]["actor"], "Agent3")
+        self.assertEqual(answer["in_reply_to"]["questions"][0]["selected_options"], [options[1]])
+        self.assertIn("Only below saturation.", answer["content"][0]["text"])
+
     def test_only_the_answered_message_carries_its_values_in_question_order(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)

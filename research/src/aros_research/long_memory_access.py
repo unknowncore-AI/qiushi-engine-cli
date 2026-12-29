@@ -76,8 +76,14 @@ def read_source(data_dir, gateway, ref, *, scope, offset=0, limit=65536, storage
     chunk = content[offset:offset + limit]
     try:
         text = chunk.decode("utf-8")
-    except UnicodeDecodeError:
-        text = None
+    except UnicodeDecodeError as error:
+        # A model can follow a shorter text page. Raw requests and ranges too
+        # small for even one character still return the exact requested bytes.
+        if caller is not None and error.start and error.end == len(chunk):
+            chunk = chunk[:error.start]
+            text = chunk.decode("utf-8")
+        else:
+            text = None
     return {"ref": ref, "media_type": "application/json", "size_bytes": len(content), "offset": offset,
             "text": text, "data_base64": base64.b64encode(chunk).decode("ascii"),
             "next_offset": offset + len(chunk) if offset + len(chunk) < len(content) else None}

@@ -2,10 +2,12 @@
 from copy import deepcopy
 import json
 
+from aros_research.core.decisions import option_value
+from aros_research.human_identity import message_author
 from aros_research.storage.sql import json_text
 
 
-FIELDS = ("id", "session_id", "actor", "recipient", "kind", "created_at", "human_user_id", "content", "sources")
+FIELDS = ("id", "session_id", "actor", "recipient", "kind", "created_at", "human_user_id", "content", "sources", "in_reply_to")
 CAPTURE_COMMAND = "history-human-inputs-v2:"
 
 
@@ -19,6 +21,29 @@ def upgrade_capture(research, session_id):
         research.db.execute("DELETE FROM research_history_cursors WHERE session_id=:session", {"session": session_id})
         research.db.execute("DELETE FROM research_inherited_history_cursors WHERE session_id=:session", {"session": session_id})
         research.store.remember(command, "upgrade_history_capture", request, {"scheduled": True})
+
+
+def _attach_questions(research, rows, interval):
+    """Only resolved replies inside this source cut identify an actual choice."""
+    replies = {row["id"]: row for row in rows if row["kind"] == "decision_reply" and not row.get("in_reply_to")}
+    if not replies:
+        return
+    reply = json_text(research.db.dialect, "e.data", "message_id")
+    decision = json_text(research.db.dialect, "e.data", "decision_id")
+    for item in research.store.all(f"""SELECT {reply} AS reply,d.actor,d.question,d.questions,d.answers
+            FROM research_events e JOIN research_decisions d ON d.session_id=e.session_id AND d.id={decision}
+            WHERE e.session_id=:session AND e.seq>:after AND e.seq<=:through
+                AND e.kind='decision_resolved' AND d.status='resolved'""", interval):
+        if item["reply"] not in replies:
+            continue
+        context = {"actor": item["actor"], "question": item["question"]}
+        answers = {a["question_id"]: a["selected_options"] for a in json.loads(item["answers"] or "[]") or []}
+        for question in json.loads(item["questions"] or "[]") or []:
+            options = {option_value(o): o for o in question["options"]}
+            chosen = [options[key] for key in answers.get(question["id"], []) if key in options]
+            context.setdefault("questions", []).append({"id": question["id"], "question": question["question"],
+                                                         "selected_options": chosen})
+        replies[item["reply"]]["in_reply_to"] = context
 
 
 def attach(research, session_id, steps, *, inherited=None):
@@ -66,6 +91,8 @@ def attach(research, session_id, steps, *, inherited=None):
                     and row.get("id") in event_seqs
                     and row.get("session_id", row.get("source_session_id", inherited["origin"]["session_id"])) == source_session]
             rows.sort(key=lambda row: row["event_seq"])
+        rows = [row for row in rows if message_author(row) == "human"]
+        _attach_questions(research, rows, interval)
         for row in rows:
             if isinstance(row.get("sources"), str):
                 row["sources"] = json.loads(row["sources"])
