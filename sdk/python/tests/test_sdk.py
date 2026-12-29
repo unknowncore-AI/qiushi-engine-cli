@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from aros_sdk import ArosClient, discover_local_service
 
@@ -17,8 +18,10 @@ class _MockHostHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.recorded.append(("GET", self.path, None))
-        if self.path == "/v1/health":
-            self._send_json({"status": "ok"})
+        if self.path == "/health":
+            self._send_json({"status": "ready"})
+        elif self.path == "/v1/capabilities":
+            self._send_json({"workspace_mode": "single", "workspace_root": "/study"})
         elif self.path.startswith("/v1/research/sessions/S1/messages?message_ids=m1"):
             self._send_json({
                 "items": [{
@@ -91,6 +94,19 @@ class ArosSdkTests(unittest.TestCase):
             self.assertEqual(cfg.host_url, "http://127.0.0.1:18780")
             self.assertEqual(cfg.workspace, home / "Research")
 
+    def test_ambiguous_discovery_needs_an_explicit_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            dirs = [Path(root) / name for name in ("first", "second")]
+            for i, state in enumerate(dirs):
+                (state / "service").mkdir(parents=True)
+                (state / "service/config.json").write_text(json.dumps({
+                    "host_port": 9000 + i, "research_port": 9100 + i, "workspace": str(state / "Research"),
+                }), encoding="utf-8")
+            with patch.dict("os.environ", {"ORIGO_DATA_DIR": str(dirs[0]), "AROS_DATA_DIR": str(dirs[1])}, clear=True):
+                with self.assertRaisesRegex(ValueError, "Multiple local services"):
+                    discover_local_service()
+                self.assertEqual(discover_local_service(dirs[1]).host_url, "http://127.0.0.1:9001")
+
     def test_session_operations_sse_stream_and_tree_download(self):
         _MockHostHandler.recorded = []
         server = ThreadingHTTPServer(("127.0.0.1", 0), _MockHostHandler)
@@ -99,9 +115,14 @@ class ArosSdkTests(unittest.TestCase):
         try:
             url = f"http://127.0.0.1:{server.server_address[1]}"
             client = ArosClient(url, bearer_token="test-token")
-            self.assertEqual(client.health()["status"], "ok")
+            self.assertEqual(client.health()["status"], "ready")
+            client.list_sessions(cursor="a+b/c=", limit=10)
+            self.assertEqual(_MockHostHandler.recorded[-1][1], "/v1/research/sessions?limit=10&page=1&cursor=a%2Bb%2Fc%3D")
             created = client.create_session("3D Ising critical exponents", max_steps=12)
             self.assertEqual(created["id"], "S1")
+            sent = _MockHostHandler.recorded[-1][2]
+            self.assertEqual(sent["scope"], {"user_id": "local", "workspace_id": "default"})
+            self.assertEqual(sent["workspace_root"], "/study")
             client.start_loop("S1", mode="discovery")
             client.control_session("S1", "pause")
             events = list(client.stream_run_events("run-1", follow=False))

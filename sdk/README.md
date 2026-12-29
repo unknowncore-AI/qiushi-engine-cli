@@ -1,28 +1,42 @@
-# Agentic Research OS SDK
+# Research SDK
 
-Programmatic client libraries for driving autonomous research sessions, streaming live Run events, inspecting trajectories, and retrieving published study artifacts over the shared Host and Research HTTP APIs.
-
-- **Python (`sdk/python`, package `aros-sdk`)**: Reuses the native `HttpHarnessClient` and `ResearchResults` transport with zero third-party HTTP dependencies. Discovers a running local service automatically via `ArosClient.from_local()` or connects to an explicit `host_url`.
-- **Publication Fetch CLI (`sdk/python/fetch.py` / `aros-fetch`)**: Downloads all files declared by a published research message (supporting `--tree` to preserve multi-file manuscript and project directory structures).
-
-## Quickstart (Python)
+Use the Python environment of a running installation, or install the local protocol, extensions, research and SDK packages in one environment. The SDK sends commands to the same service as the CLI. Starting a loop uses that service's model configuration.
 
 ```python
 from aros_sdk import ArosClient
 
-client = ArosClient.from_local()  # or ArosClient("http://127.0.0.1:8780", bearer_token="...")
-sessions = client.list_sessions()
-
-study = client.create_session("Derive and numerically test finite-size scaling near the 3D Ising critical point")
-client.start_loop(study["id"], mode="discovery")
-
-for message in client.results.messages(study["id"]):
-    for item in (message.get("outputs") or {}).get("files", []):
-        print(message["id"], item["mode"], item["path"])
+client = ArosClient.from_local()
+page = client.list_sessions(limit=20)
+while True:
+    for study in page["items"]:
+        print(study["id"], study["status"])
+    if not page.get("next_cursor"):
+        break
+    page = client.list_sessions(cursor=page["next_cursor"], limit=20)
 ```
 
-## Preserve multi-file project trees when downloading publications
+If you have multiple installations, pass the intended state directory to `ArosClient.from_local(data_dir)`. For a remote service, construct `ArosClient(host_url, bearer_token=token)`. The client obtains the workspace from the Host and uses the signed-in identity on an account server.
+
+## Start a study
+
+Configure a default model in the product first, or pass its model configuration to `create_session`. Use a different command ID for each new action. Reuse the same ID and arguments if you need to recover a lost response.
+
+```python
+from uuid import uuid4
+
+request_id = str(uuid4())
+study = client.create_session(
+    "Estimate uncertainty in the measured decay rate.",
+    command_id=request_id,
+)
+session_id = study["id"]
+client.start_loop(session_id)
+```
+
+## Retrieve the files from one publication
+
+Use the full message ID. A snapshot identifies a saved version, while a current file can change after publication. If a file cannot be retrieved, the command reports the failed item and returns a nonzero status. Other retrieved files remain available. Use a new destination and `--tree` for projects with relative links.
 
 ```sh
-python3 sdk/python/fetch.py "$HOST_URL" "$SESSION_ID" "$MESSAGE_ID" ./project --tree
+aros-fetch "$HOST_URL" "$SESSION_ID" "$MESSAGE_ID" ./project --tree
 ```

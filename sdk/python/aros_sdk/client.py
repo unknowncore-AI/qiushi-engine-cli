@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import quote, urlencode
@@ -19,71 +20,92 @@ class LocalServiceConfig:
     workspace: Path
     host_url: str
     research_url: str
+    instance_id: str | None = None
 
 
-def _candidate_state_dirs(explicit: str | Path | None = None) -> list[Path]:
+def _state_dirs(explicit: str | Path | None) -> set[Path]:
     if explicit is not None:
-        root = Path(explicit).expanduser()
-        candidates = [root, root / ".aros" / "state", root / "Research" / "System" / "state"]
+        roots = {Path(explicit).expanduser()}
     else:
-        candidates = []
-        for env_key in ("AROS_DATA_DIR", "QIUSHI_DATA_DIR"):
-            value = os.environ.get(env_key)
-            if value:
-                p = Path(value).expanduser()
-                candidates.extend([p, p / ".aros" / "state"])
-        xdg_state = os.environ.get("XDG_STATE_HOME")
-        if xdg_state:
-            candidates.extend([Path(xdg_state) / "origo-cli", Path(xdg_state) / "aros"])
-        home = Path.home()
-        candidates.extend([
-            home / ".local" / "state" / "origo-cli",
-            home / ".local" / "share" / "origo",
-            home / ".local" / "share" / "aros",
-            home / "Library" / "Application Support" / "Origo",
-        ])
-        appdata = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-        if appdata:
-            candidates.append(Path(appdata) / "Origo")
-    expanded: list[Path] = []
-    for item in candidates:
-        home_file = item / "research-home.json"
-        if home_file.is_file():
-            try:
-                record = json.loads(home_file.read_text(encoding="utf-8"))
-                target_home = Path(record["home"])
-                rel = record.get("data_dir") or ".aros/state"
-                expanded.append(target_home / rel)
-            except (KeyError, OSError, ValueError):
-                pass
-        expanded.append(item)
-    return expanded
+        roots = {Path(os.environ[key]).expanduser()
+                 for key in ("AROS_DATA_DIR", "ORIGO_DATA_DIR", "QIUSHI_DATA_DIR") if os.getenv(key)}
+        if not roots:
+            roots = _default_dirs()
+
+    candidates = set()
+    for root in roots:
+        association = root / "research-home.json"
+        if association.is_file():
+            record = json.loads(association.read_text(encoding="utf-8"))
+            root = Path(record["home"])
+            relative = record.get("data_dir")
+            if record["format_version"] != 1 or not root.is_absolute():
+                raise ValueError(f"Invalid research home in {association}")
+            if relative:
+                if Path(relative) not in (Path(".aros/state"), Path("Research/System/state")):
+                    raise ValueError(f"Unknown state layout in {association}")
+                candidates.add(root / relative)
+                continue
+        if (root / "service/config.json").is_file() or (root / ".control-state-relocation.json").is_file():
+            candidates.add(root)
+        else:
+            state = root / ".aros/state"
+            candidates.add(state if state.is_dir() else root / "Research/System/state")
+    return candidates
+
+
+def _default_dirs() -> set[Path]:
+    runtime = os.getenv("AROS_RUNTIME_HOME")
+    if runtime:
+        return {Path(runtime).expanduser()}
+    home = Path.home()
+    xdg = Path(os.environ.get("XDG_STATE_HOME", ""))
+    state = xdg if xdg.is_absolute() else home / ".local/state"
+    paths = {state / "origo-cli"}
+    if sys.platform in ("win32", "darwin"):
+        parent = Path(os.environ["LOCALAPPDATA"]) if sys.platform == "win32" else home / "Library/Application Support"
+        for name in ("AgenticResearchOS", "AgenticResearchOSLicensed"):
+            paths.update((parent / name, parent / name / "Runtime"))
+    else:
+        data = Path(os.environ.get("XDG_DATA_HOME", ""))
+        runtime_root = data if data.is_absolute() else home / ".local/share"
+        for name in ("agentic-research-os", "agentic-research-os-licensed"):
+            paths.update((state / name, runtime_root / name))
+    return paths
+
+
+def _service_root(directory: Path) -> Path:
+    marker = ".control-state-relocation.json"
+    directory = directory.resolve()
+    if not (directory / marker).is_file():
+        return directory
+    record = json.loads((directory / marker).read_text(encoding="utf-8"))
+    target = Path(record["destination"])
+    if not target.is_absolute() or directory not in (target, Path(record["source"])):
+        raise ValueError(f"Unrelated relocation record at {directory}")
+    saved = json.loads((target / marker).read_text(encoding="utf-8"))
+    if (not saved["complete"] or any(saved[k] != record[k] for k in ("source", "destination", "instance_id", "workspace"))
+            or not (directory / "service").samefile(target / "service")):
+        raise ValueError(f"Incomplete service relocation at {directory}")
+    return target
 
 
 def discover_local_service(data_dir: str | Path | None = None) -> LocalServiceConfig:
-    """Locate a configured local Host and Research service from its state directory."""
-    for directory in _candidate_state_dirs(data_dir):
-        reloc = directory / ".control-state-relocation.json"
-        if reloc.is_file():
-            try:
-                dest = json.loads(reloc.read_text(encoding="utf-8")).get("destination")
-                if dest:
-                    directory = Path(dest)
-            except (OSError, ValueError):
-                pass
-        cfg_path = directory / "service" / "config.json"
-        if cfg_path.is_file():
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            host_port = int(cfg["host_port"])
-            research_port = int(cfg["research_port"])
-            return LocalServiceConfig(
-                data_dir=Path(cfg.get("data_dir", directory)),
-                workspace=Path(cfg["workspace"]),
-                host_url=f"http://127.0.0.1:{host_port}",
-                research_url=f"http://127.0.0.1:{research_port}",
-            )
-    raise FileNotFoundError(
-        "Could not locate service/config.json; pass data_dir explicitly or provide host_url to ArosClient."
+    """Resolve one local installation without starting a service or switching data directories."""
+    roots = {_service_root(directory) for directory in _state_dirs(data_dir)}
+    found = [root for root in roots if (root / "service/config.json").is_file()]
+    if not found:
+        raise FileNotFoundError("No local service configuration found. Pass data_dir or a Host URL.")
+    if len(found) != 1:
+        raise ValueError("Multiple local services found. Pass data_dir explicitly.")
+    root, = found
+    cfg = json.loads((root / "service/config.json").read_text(encoding="utf-8"))
+    return LocalServiceConfig(
+        data_dir=root,
+        workspace=Path(cfg["workspace"]),
+        host_url=f"http://127.0.0.1:{int(cfg['host_port'])}",
+        research_url=f"http://127.0.0.1:{int(cfg['research_port'])}",
+        instance_id=cfg.get("instance_id"),
     )
 
 
@@ -120,18 +142,25 @@ class ArosClient:
         timeout: float = 30.0,
     ) -> "ArosClient":
         cfg = discover_local_service(data_dir)
-        return cls(cfg.host_url, bearer_token=bearer_token, timeout=timeout, local_config=cfg)
+        client = cls(cfg.host_url, bearer_token=bearer_token or "", timeout=timeout, local_config=cfg)
+        status = client.health()
+        if cfg.instance_id and cfg.instance_id != status.get("instance_id"):
+            raise RuntimeError(f"The Host port no longer belongs to {cfg.data_dir}")
+        if status["status"] != "ready":
+            raise RuntimeError(f"Local Host is {status['status']}")
+        return client
 
     def health(self) -> dict[str, Any]:
-        return self.host._json("/v1/health")
+        return self.host._json("/health")
 
-    def capabilities(self, *, include_tools: bool = True) -> dict[str, Any]:
-        return self.host.capabilities(include_tools=include_tools)
+    def capabilities(self) -> dict[str, Any]:
+        return self.host.capabilities()
 
-    def list_sessions(self, *, after: str | None = None, limit: int = 50) -> dict[str, Any]:
-        query: dict[str, Any] = {"limit": limit}
-        if after is not None:
-            query["after"] = after
+    def list_sessions(self, *, cursor: str | None = None, limit: int = 50) -> dict[str, Any]:
+        """Return items and the opaque next_cursor for the next page."""
+        query: dict[str, Any] = {"limit": limit, "page": 1}
+        if cursor is not None:
+            query["cursor"] = cursor
         return self.host._json("/v1/research/sessions?" + urlencode(query))
 
     def get_session(self, session_id: str) -> dict[str, Any]:
@@ -142,6 +171,7 @@ class ArosClient:
         goal: str,
         *,
         mode: str = "discovery",
+        scope: dict[str, str] | None = None,
         model: dict[str, Any] | None = None,
         max_steps: int | None = None,
         max_total_tokens: int | None = None,
@@ -149,7 +179,17 @@ class ArosClient:
         draft: bool = False,
         command_id: str | None = None,
     ) -> dict[str, Any]:
+        capabilities = self.capabilities()
+        if capabilities["workspace_mode"] == "account":
+            user = self.host._json("/auth/session")["user"]
+            identity = {"user_id": user["id"], "workspace_id": user["workspace_id"]}
+            if scope and any(scope.get(k, v) != v for k, v in identity.items()):
+                raise ValueError("Scope does not match the signed-in account and workspace")
+        else:
+            identity = {"user_id": "local", "workspace_id": "default"}
         payload: dict[str, Any] = {
+            "scope": {**identity, **(scope or {})},
+            "workspace_root": capabilities["workspace_root"],
             "goal": goal,
             "mode": mode,
             "draft": draft,
@@ -222,11 +262,9 @@ class ArosClient:
             payload,
         )
 
-    def trajectory(self, session_id: str, *, after: int = 0, limit: int = 100) -> dict[str, Any]:
-        query = urlencode({"after": after, "limit": limit})
-        return self.host._json(
-            "/v1/research/sessions/" + quote(session_id, safe="") + "/trajectory?" + query
-        )
+    def trajectory(self, session_id: str, *, since: str | None = None) -> dict[str, Any]:
+        query = "?" + urlencode({"since": since}) if since is not None else ""
+        return self.host._json("/v1/research/sessions/" + quote(session_id, safe="") + "/trajectory" + query)
 
     def stream_run_events(
         self,
