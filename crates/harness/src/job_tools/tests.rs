@@ -418,6 +418,22 @@ fn failed_command_guidance_preserves_paths_and_program_diagnostics() {
     assert_eq!(project(&request, option, false), (true, json!(option)));
     request.command = vec!["python3".into(), "-c".into(), "print(2+2)".into()];
     assert_eq!(project(&request, option, false), (false, json!(option)));
+    request.command = vec!["pwd".into(), "ls".into(), "-la".into()];
+    let pwd_err = "pwd: invalid option -- 'l'\nTry 'pwd --help' for more information.\n";
+    assert_eq!(project(&request, pwd_err, false), (true, json!(pwd_err)));
+    request.command = vec!["ls".into(), "-la".into(), "..".into(), "ls".into(), "-la".into(), "../deliverables".into()];
+    let ls_err = "ls: cannot access 'ls': No such file or directory\n";
+    assert_eq!(project(&request, ls_err, false), (true, json!(ls_err)));
+    request.command = vec!["ls".into(), "missing.txt".into()];
+    let missing_err = "ls: cannot access 'missing.txt': No such file or directory\n";
+    assert_eq!(project(&request, missing_err, false), (false, json!(missing_err)));
+    let mut missing_python = receipt.clone();
+    missing_python.exit_code = Some(127);
+    request.command = vec!["sh".into(), "-c".into(), "python solver.py".into()];
+    let mut view = model_receipt(&missing_python);
+    let mut sh_err = json!("sh: 1: python: not found\n");
+    command_failure(&Default::default(), &request, &missing_python, &mut view, Some(&mut sh_err), false);
+    assert!(view["hint"].as_str().unwrap().contains("environment_ref"));
 }
 
 #[test]

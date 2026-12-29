@@ -50,6 +50,28 @@ pub(crate) fn command_failure(
         summary["hint"] = json!(r#"A heredoc needs a shell. For inline Python use ["python3","-c","print(2+2)"]."#);
         return;
     }
+    if receipt.exit_code.is_some_and(|code| code != 0)
+        && matches!(program.as_str(), "pwd" | "ls" | "cd" | "cat" | "head" | "tail")
+        && args.iter().any(|arg| matches!(arg.as_str(), "pwd" | "ls" | "cd" | "cat" | "head" | "tail"))
+        && (program == "pwd"
+            || text.contains("invalid option")
+            || args.iter().any(|arg| {
+                text.contains(&format!("'{arg}': No such file"))
+                    || text.contains(&format!("{arg}: No such file"))
+            }))
+    {
+        summary["hint"] = json!(r#"Run one program per command array. Use separate calls or invoke a shell explicitly, e.g. ["sh","-c","pwd && ls -la"]."#);
+        return;
+    }
+    if receipt.exit_code == Some(127)
+        && request.environment_ref.is_none()
+        && (text.contains("python: not found")
+            || text.contains("python: command not found")
+            || text.contains("cannot run python: No such file"))
+    {
+        summary["hint"] = json!(r#"Pass environment_ref (from job environments) so shell or wrapper commands put the selected Python environment on PATH, or invoke ["python","-c","..."] directly."#);
+        return;
+    }
     if !program.split_whitespace().skip(1).any(|word| word.len() > 1 && word.starts_with('-') || word.starts_with("<<")) {
         return;
     }

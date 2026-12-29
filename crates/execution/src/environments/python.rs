@@ -369,14 +369,8 @@ pub(super) fn activate(
         .env
         .insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
     let program = &request.command[0];
-    let python_command = if cfg!(windows) {
-        ["python", "python.exe", "python3", "python3.exe"]
-            .iter()
-            .any(|name| program.eq_ignore_ascii_case(name))
-    } else {
-        matches!(program.as_str(), "python" | "python3")
-    };
-    let resolved = if python_command {
+    let python_index = super::research_python::python_command_index(&request.command);
+    let resolved = if python_index == Some(0) {
         python.to_path_buf()
     } else if container {
         PathBuf::from(program)
@@ -384,8 +378,14 @@ pub(super) fn activate(
         resolve_program(program, cwd, &selected_path)?
     };
     selected.command[0] = resolved.to_string_lossy().into_owned();
+    if let Some(index) = python_index.filter(|&index| index > 0) {
+        selected.command[index] = python.to_string_lossy().into_owned();
+    }
     if let Some(projection) = &container_paths {
         selected.command[0] = projection.program(&selected.command[0]);
+        if let Some(index) = python_index.filter(|&index| index > 0) {
+            selected.command[index] = projection.program(&selected.command[index]);
+        }
     }
     binding.resolved_program = if container {
         selected.command[0].starts_with('/')
