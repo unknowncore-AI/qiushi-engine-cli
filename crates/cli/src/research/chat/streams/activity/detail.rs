@@ -30,7 +30,14 @@ pub(super) fn append(out: &mut String, call: &Value, result: &Value, first: &Val
                     other = result_body(raw);
                     &other
                 };
-                if value.is_object() {
+                if matches!(name, "read" | "files")
+                    && call["arguments"].get("ref").is_none()
+                    && value["execution_id"].is_string()
+                    && value["coverage"].is_object()
+                    && (value["parser"].is_object() || value["reader"].is_object())
+                {
+                    document(out, value);
+                } else if value.is_object() {
                     fields(out, value, name);
                 } else {
                     text(out, raw);
@@ -100,6 +107,84 @@ fn fields(out: &mut String, value: &Value, name: &str) {
             text(out, s);
         } else {
             text(out, &item.to_string());
+        }
+    }
+}
+
+fn document(out: &mut String, value: &Value) {
+    let mut show = |label: &str, v: &Value| {
+        if out.len() >= MAX_PREVIEW
+            || v.is_null()
+            || v == ""
+            || v.as_array().is_some_and(Vec::is_empty)
+        {
+            return;
+        }
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(label);
+        if let Some(s) = v.as_str() {
+            text(out, s);
+        } else {
+            text(out, &v.to_string());
+        }
+    };
+    show("error: ", &value["error"]);
+    show("missing: ", &value["missing_dependencies"]);
+    show("", &value["title"]);
+    show("", &value["text"]);
+    for page in value["pages"].as_array().into_iter().flatten() {
+        show("Page ", &page["page_number"]);
+        show("", &page["text"]);
+        show("errors: ", &page["errors"]);
+        show("page status: ", &page["status"]);
+        show("text status: ", &page["text_status"]);
+        show("coverage: ", &page["text_coverage"]);
+    }
+    show("status: ", &value["status"]);
+    show("pages: ", &value["total_pages"]);
+    let coverage = &value["coverage"];
+    if let (Some(offset), Some(count)) = (
+        value["offset"].as_u64(),
+        coverage["returned_bytes"].as_u64(),
+    ) {
+        let end = offset.saturating_add(count);
+        show("bytes: ", &Value::String(format!("[{offset}, {end})")));
+    } else if value["offset"].as_u64().is_some_and(|offset| offset > 0) {
+        show("offset: ", &value["offset"]);
+    }
+    if value.get("next_page").is_some() {
+        show("source_id: ", &value["source_id"]);
+    }
+    show("next_page: ", &value["next_page"]);
+    show("next_cursor: ", &value["next_cursor"]);
+    show("next_offset: ", &value["next_offset"]);
+    for (key, item) in coverage.as_object().into_iter().flatten() {
+        match key.as_str() {
+            "characters" | "empty_units" | "extracted_units" | "returned_units"
+            | "expected_units" => continue,
+            "returned_bytes" if value["offset"].is_u64() => continue,
+            "truncated" | "incomplete" if item == false => continue,
+            "source_exhausted" | "document_complete" | "representation_complete"
+                if item == true =>
+            {
+                continue
+            }
+            _ => show(&format!("{key}: "), item),
+        }
+    }
+    for unit in value["units"].as_array().into_iter().flatten() {
+        if let (Some(locator), Some(start), Some(end)) = (
+            unit["locator"].as_str(),
+            unit["source_start"].as_u64(),
+            unit["source_end"].as_u64(),
+        ) {
+            show("", &Value::String(format!("{locator}  [{start}, {end})")));
+        } else if unit["locator"].is_string() {
+            show("", &unit["locator"]);
+        } else {
+            show("", unit);
         }
     }
 }

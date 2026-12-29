@@ -627,6 +627,41 @@ mod tests {
     }
 
     #[test]
+    fn document_detail_prioritizes_content_and_keeps_locations_and_continuation() {
+        let mut record = result(
+            "x",
+            false,
+            json!({"parser":{"format":"xlsx"},"coverage":{"truncated":true},
+            "text":"beam 19.375","units":[{"locator":"sheet:output/row:2","source_unit":15,"source_start":4,"source_end":15}],
+            "next_cursor":"next-table","execution_id":"internal"}),
+        );
+        record["call"] = json!({"name":"read","arguments":{"path":"data.xlsx"}});
+        let text = saved_tool(&record);
+        assert!(
+            text.contains("Result\nbeam 19.375") && text.contains("sheet:output/row:2  [4, 15)")
+        );
+        assert!(text.contains("truncated: true") && text.contains("next-table"));
+        assert!(!text.contains("internal") && !text.contains("source_unit"));
+    }
+
+    #[test]
+    fn partial_pdf_keeps_page_errors_and_the_continuation_source() {
+        let mut record = result(
+            "p",
+            false,
+            json!({"reader":{},"execution_id":"local","status":"partial",
+            "pages":[{"page_number":3,"text":"a paragraph","text_status":"partial","text_coverage":{"truncated":true},
+                "errors":[{"code":"page_limit"}]}],"source_id":"source-5","next_page":4,"coverage":{"selected_pages":[3]}}),
+        );
+        record["call"] =
+            json!({"name":"files","arguments":{"action":"read_pdf","path":"report.pdf"}});
+        let saved = saved_tool(&record);
+        assert!(saved.contains("Page 3\na paragraph") && saved.contains("page_limit"));
+        assert!(saved.contains("partial") && saved.contains("truncated"));
+        assert!(saved.contains("source-5") && saved.contains("next_page: 4"));
+    }
+
+    #[test]
     fn selected_search_keeps_parameters_matches_and_continuation() {
         for name in ["grep", "search"] {
             let mut record = result(
