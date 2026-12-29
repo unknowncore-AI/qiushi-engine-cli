@@ -114,22 +114,29 @@ pub(super) fn history_message(message: &Value, decisions: &Value) -> String {
     render_message(message, false, decisions)
 }
 
-pub(super) fn published_files(message: &Value) -> impl Iterator<Item = String> + '_ {
+pub(super) fn file_references(message: &Value) -> impl Iterator<Item = (&str, Option<&str>)> {
     message["outputs"]["files"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|file| {
             let (version, path) = match field(file, "mode") {
-                "current" => ("current".to_owned(), field(file, "path")),
+                "current" => (None, field(file, "path")),
                 "snapshot" => {
                     let id = file["snapshot_id"].as_str().filter(|id| !id.is_empty())?;
-                    (format!("snapshot {id}"), field(file, "snapshot_path"))
+                    (Some(id), field(file, "snapshot_path"))
                 }
                 _ => return None,
             };
-            (!path.is_empty()).then(|| plain(&format!("File ({version}): {path}")))
+            (!path.is_empty()).then_some((path, version))
         })
+}
+
+pub(super) fn published_files(message: &Value) -> impl Iterator<Item = String> + '_ {
+    file_references(message).map(|(path, snapshot)| {
+        let version = snapshot.map_or_else(|| "current".to_owned(), |id| format!("snapshot {id}"));
+        plain(&format!("File ({version}): {path}"))
+    })
 }
 
 fn reply_answers<'a>(message: &'a Value, decisions: &'a Value) -> Option<&'a [Value]> {
@@ -232,6 +239,78 @@ pub(super) fn status(session: &Value) -> String {
     text
 }
 
+// main_run is a status projection. The matching trace row also has the
+// preparation marker, work title and activity counters.
+fn main_trace(session: &Value) -> &Value {
+    let main = &session["main_run"];
+    session["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| main["id"].is_string() && r["id"] == main["id"])
+        .unwrap_or(main)
+}
+
+fn initial(run: &Value) -> bool {
+    run["purpose"] == "initial_dialogue" || run["location"]["initial"] == true
+}
+
+pub(super) fn has_preparation(session: &Value) -> bool {
+    session["run_history"]["sections"]["initial"]["total"]
+        .as_u64()
+        .is_some_and(|n| n > 0)
+        || initial(&session["main_run"])
+        || session["runs"].as_array().into_iter().flatten().any(initial)
+}
+
+pub(super) fn active_runs(session: &Value) -> impl Iterator<Item = &Value> {
+    let main = main_trace(session);
+    std::iter::once(main)
+        .chain(
+            session["runs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(move |run| !main["id"].is_string() || run["id"] != main["id"]),
+        )
+        .filter(|run| {
+            matches!(
+                field(run, "status"),
+                "running" | "ready" | "pending_create" | "waiting" | "paused" | "cancelling"
+            )
+        })
+}
+
+pub(super) fn run_activity(run: &Value) -> String {
+    let status = field(run, "status");
+    let mut text = match (status, field(run, "waiting_reason")) {
+        ("running" | "waiting", "model_queue") => "model queued".into(),
+        ("running" | "waiting", "human") => "waiting for you".into(),
+        ("running" | "waiting", "external_tools" | "tools" | "tool") => "waiting for tools".into(),
+        ("running" | "waiting", reason) if !reason.is_empty() => {
+            format!("waiting · {}", plain(reason).replace('_', " "))
+        }
+        ("pending_create", _) => "starting".into(),
+        (state, _) => plain(state),
+    };
+    match field(run, "kind") {
+        "branch" => text.insert_str(0, "branch · "),
+        "dialogue" => text.insert_str(0, "reply · "),
+        _ => {}
+    }
+    if status == "waiting" {
+        if let Some(code) = run["error_code"].as_str().filter(|c| !c.is_empty()) {
+            text.push_str(&format!(" · {}", plain(code).replace('_', " ")));
+        }
+    }
+    for (key, label) in [("turn_count", "turn"), ("tool_count", "tool call")] {
+        if let Some(n) = run[key].as_u64().filter(|n| *n > 0) {
+            text.push_str(&format!(" · {n} {label}{}", if n == 1 { "" } else { "s" }));
+        }
+    }
+    text
+}
+
 pub(super) fn progress(session: &Value) -> String {
     let label = status_label(session);
     let main = &session["main_run"];
@@ -239,7 +318,9 @@ pub(super) fn progress(session: &Value) -> String {
     if session["loop_stage"] == "delivery" && session["loop_status"] == "active" {
         line.push_str(" · Delivery");
     }
-    if let Some(step) = main["step_number"].as_u64() {
+    if initial(main_trace(session)) {
+        line.push_str(" · Step 0");
+    } else if let Some(step) = main["step_number"].as_u64() {
         line.push_str(&format!(" · Step {step}"));
         if let Some(limit) = session["max_steps"].as_u64() {
             line.push_str(&format!("/{limit}"));
@@ -418,6 +499,9 @@ fn status_label(session: &Value) -> &str {
                 "mcp_reconnect" => "Waiting for tool connection",
                 _ => "Waiting to continue",
             };
+        }
+        if matches!(status, "pending_create" | "ready" | "running") && initial(main_trace(session)) {
+            return "Preparing research";
         }
         if matches!(status, "pending_create" | "ready") {
             return match field(main, "kind") {
@@ -889,6 +973,23 @@ pub(super) fn sessions(sessions: &Value, start_hint: &str) -> String {
 mod status_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn step_zero_follows_the_current_spirit_run_without_spending_a_core_step() {
+        let mut session = json!({
+            "status":"running", "current_loop":null, "max_steps":5,
+            "main_run":{"id":"p","kind":"spirit","status":"running","step_number":null},
+            "runs":[{"id":"p","purpose":"initial_dialogue","status":"running"}]
+        });
+        assert_eq!(progress(&session), "Preparing research · Step 0");
+        session["main_run"]["id"] = json!("reply");
+        assert_eq!(progress(&session), "Reply in progress");
+        session["main_run"] = json!({"id":"c","kind":"core","step_number":1,"status":"running"});
+        session["runs"] = json!([]);
+        session["run_history"] = json!({"sections":{"initial":{"total":1}}});
+        assert!(has_preparation(&session));
+        assert_eq!(progress(&session), "Research in progress · Step 1/5");
+    }
 
     #[test]
     fn a_token_top_up_does_not_replace_the_step_limits() {

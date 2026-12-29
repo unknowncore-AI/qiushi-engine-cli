@@ -40,7 +40,7 @@ fn command_name() -> &'static str {
     display_name = PRODUCT,
     about = format!(r#"Start a study
   {cmd}                          Enter a research objective
-  {cmd} "goal"                   Start with a quoted objective
+  {cmd} "goal"                   Prepare a study with Spirit
   {cmd} --goal-file goal.md      Use a complete research brief
   {cmd} run - --jsonl < goal.md  Stream events to a script
   {cmd} demo                     Explore a 6λ cloak without an API key
@@ -97,7 +97,7 @@ enum Command {
     },
     /// Update the local installation.
     Update,
-    /// Start research on a goal and join the conversation.
+    /// Start the research loop directly, skipping Spirit preparation.
     Run(research::Start),
     /// Start, inspect or stop the local research service.
     Service {
@@ -336,6 +336,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let args = Args::from_arg_matches(&matches)?;
     let route = args.route.resolve()?;
+    let default_entry = args.command.is_none();
     let command = match args.command {
         Some(Command::Demo { save, goal, json }) => return research::demo(save, goal, json),
         Some(command) => command,
@@ -440,7 +441,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let response = match command {
         Command::Service { .. } | Command::Update | Command::Demo { .. } => unreachable!(),
         Command::Run(start) => {
-            return research::launch(research_api(), start, args.data_dir.as_deref())
+            return research::launch(research_api(), start, args.data_dir.as_deref(), default_entry)
         }
         Command::Notifications { command } => return notifications::run(&client, &base, command),
         Command::Universe { command } => return universe::run(&client, &base, command),

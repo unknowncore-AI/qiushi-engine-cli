@@ -1,0 +1,490 @@
+//! A tool can be deferred after admission, or declined before it starts.
+//! Keep its short description across reconnects without retaining arguments.
+use super::{field, Observation, Value};
+use crate::research::{chat::ToolState, terminal::clip};
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(super) struct Tools {
+    pending: HashMap<String, Call>,
+}
+
+struct Call {
+    label: String,
+    shown: bool,
+}
+
+impl Tools {
+    pub(super) fn observe(
+        &mut self,
+        run: &str,
+        actor: &str,
+        kind: &str,
+        data: &Value,
+    ) -> Option<Observation> {
+        let (id, label, state) = match kind {
+            "turn_started" => {
+                self.pending.clear();
+                return None;
+            }
+            "message_added" => {
+                for call in data["message"]["tool_calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    self.remember(call);
+                }
+                return None;
+            }
+            "tool_started" | "tool_requested" => {
+                let call = data.get("tool_call").unwrap_or(data);
+                let entry = self.remember(call)?;
+                if entry.shown {
+                    return None;
+                }
+                entry.shown = true;
+                (
+                    field(call, "tool_call_id"),
+                    entry.label.clone(),
+                    ToolState::Active,
+                )
+            }
+            "tool_completed" => {
+                let result = &data["result"];
+                let id = result["tool_call_id"].as_str()?;
+                let call = self.pending.remove(id);
+                let (label, state) = receipt(call, result);
+                (id, label, state)
+            }
+            _ => return None,
+        };
+        Some(Observation::Tool {
+            run: run.into(),
+            call: id.into(),
+            text: format!("{} · {label}", clip(actor, 40)),
+            state,
+        })
+    }
+
+    fn remember(&mut self, call: &Value) -> Option<&mut Call> {
+        let id = call["tool_call_id"].as_str()?;
+        let name = call["name"].as_str()?;
+        Some(self.pending.entry(id.into()).or_insert_with(|| Call {
+            label: describe(name, &call["arguments"]),
+            shown: false,
+        }))
+    }
+}
+
+fn describe(name: &str, args: &Value) -> String {
+    let mut label = clip(name, 36);
+    let action = field(args, "action");
+    if !action.is_empty() {
+        label.push(' ');
+        label.push_str(&clip(action, 24));
+    }
+    let target = if let Some(argv) = args["command"].as_array() {
+        command(argv)
+    } else if let Some(encoded) = args["command"].as_str() {
+        serde_json::from_str::<Vec<Value>>(encoded)
+            .map(|argv| command(&argv))
+            .unwrap_or_default()
+    } else {
+        [
+            "path",
+            "execution_id",
+            "task_id",
+            "operation_id",
+            "branch_id",
+            "glob",
+        ]
+        .iter()
+        .find_map(|key| args[*key].as_str())
+        .or_else(|| matches!(name, "list" | "list_files" | "search").then_some("."))
+        .filter(|s| !s.contains(['?', '@', '=']))
+        .map(|s| clip(s, 72))
+        .unwrap_or_default()
+    };
+    if !target.is_empty() {
+        label.push_str("  ");
+        label.push_str(&target);
+    }
+    if name == "ttcs" && action == "submit" {
+        let count = args["branches"]
+            .as_array()
+            .map(|b| b.len() as u64)
+            .or_else(|| {
+                let roles = args["roles"].as_array().map_or(1, |r| r.len() as u64);
+                roles.checked_mul(args["replicas"].as_u64().unwrap_or(1))
+            });
+        if let Some(n) = count {
+            let unit = if n == 1 { "branch" } else { "branches" };
+            label.push_str(&format!("  · {n} {unit}"));
+        }
+    }
+    label
+}
+
+// Only project the executable, script or input path and numeric parameters.
+// Never echo script bodies, environment variables, headers or option values.
+fn command(argv: &[Value]) -> String {
+    let Some(program) = argv.first().and_then(Value::as_str) else {
+        return String::new();
+    };
+    if program.contains(['?', '=', '@', '\n']) {
+        return "…".into();
+    }
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let mut preview = clip(name, 36);
+    if let [_, Value::String(flag), Value::String(script), ..] = argv {
+        if matches!(flag.as_str(), "-c" | "-lc" | "-Command" | "/c") {
+            preview.push(' ');
+            preview.push_str(flag);
+            // A shell wrapper is common. Identify only the first simple command.
+            if matches!(name, "sh" | "bash" | "zsh" | "dash") {
+                if let Some(word) = script.split_whitespace().next() {
+                    if word
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+                    {
+                        preview.push(' ');
+                        preview.push_str(&clip(word, 36));
+                    }
+                }
+            }
+            return format!("{preview} …");
+        }
+    }
+    for arg in &argv[1..] {
+        let s = arg.as_str().unwrap_or("");
+        let path = s.contains(['/', '\\'])
+            || [".py", ".sh", ".jl", ".R", ".ps1"]
+                .iter()
+                .any(|suffix| s.ends_with(suffix));
+        let safe_path = path && !s.starts_with('-') && !s.contains(['?', '=', '@', ':', '\n']);
+        if preview.len() > 72 || (!safe_path && s.parse::<f64>().is_err()) {
+            preview.push_str(" …");
+            break;
+        }
+        preview.push(' ');
+        preview.push_str(&clip(s, 64));
+    }
+    clip(&preview, 80)
+}
+
+pub(in crate::research::chat) fn saved_tool(record: &Value) -> String {
+    let call = &record["call"];
+    let label = describe(field(call, "name"), &call["arguments"]);
+    if record["result"].is_null() {
+        return format!("{label}  · {}", field(record, "status"));
+    }
+    let (text, state) = receipt(Some(Call { label, shown: true }), &record["result"]);
+    format!("{} {text}", state.marker())
+}
+
+fn receipt(call: Option<Call>, result: &Value) -> (String, ToolState) {
+    let text = field(&result["content"][0], "text");
+    // Do not deserialize a full exported dataset to render one line.
+    let body = if text.len() <= 512 * 1024 {
+        serde_json::from_str::<Value>(text).unwrap_or_default()
+    } else {
+        Value::Null
+    };
+    // A new observer can join after the start event.
+    let known = call.is_some();
+    let mut label = match call {
+        Some(call) => call.label,
+        None if body["path"].is_string() => {
+            describe(body["operation"].as_str().unwrap_or("tool"), &body)
+        }
+        None if body["execution_id"].is_string() => {
+            format!("execution  {}", clip(field(&body, "execution_id"), 48))
+        }
+        None => "tool".into(),
+    };
+    let task = if body["result"]["task_id"].is_string() {
+        &body["result"]
+    } else {
+        &body
+    };
+    if let Some(id) = task["task_id"].as_str().filter(|id| !label.contains(*id)) {
+        label.push_str("  · ");
+        label.push_str(&clip(id, 48));
+    }
+
+    // A successful query can report a failed execution or unfinished work.
+    let status = field(task, "status");
+    let exit = body["exit_code"].as_i64();
+    let skipped = body["executed"] == false;
+    let stopped = matches!(status, "failed" | "timed_out" | "unknown" | "cancelled");
+    let failed = result["is_error"] == true
+        || !body["error"].is_null()
+        || skipped
+        || stopped
+        || exit.is_some_and(|code| code != 0);
+    let waiting = task["terminal"] == false
+        || task["completed_branches"].is_array()
+        || body["waiting_reason"] == "resources"
+        || task["integration"]["status"] == "running"
+        || matches!(
+            status,
+            "input_pending" | "running" | "queued" | "waiting" | "paused"
+        );
+
+    if skipped {
+        label.push_str("  · not executed");
+    } else if stopped && status != "failed" {
+        label.push_str(&format!("  · {}", status.replace('_', " ")));
+    } else if let Some(code) = exit {
+        label.push_str(&format!("  · exit {code}"));
+    }
+    if failed {
+        if let Some(reason) = reason(&body, text) {
+            label.push_str(" · ");
+            label.push_str(reason);
+        } else if !skipped
+            && (!stopped || status == "failed")
+            && !exit.is_some_and(|code| code != 0)
+        {
+            label.push_str("  · failed");
+        }
+        return (label, ToolState::Attention);
+    }
+    if body["waiting_reason"] == "resources" {
+        label.push_str("  · waiting for resources");
+    } else if status == "input_pending" {
+        label.push_str("  · new input pending");
+    } else if let Some(fresh) = task["completed_branches"].as_array() {
+        let unit = if fresh.len() == 1 {
+            "result"
+        } else {
+            "results"
+        };
+        label.push_str(&format!("  · {} new branch {unit}", fresh.len()));
+    } else if let Some(branches) = task["branches"].as_array() {
+        let n = branches
+            .iter()
+            .filter(|b| b["status"] == "completed")
+            .count();
+        label.push_str(&format!("  · {n}/{} completed", branches.len()));
+        if task["integration"]["status"] == "running" {
+            label.push_str(" · integrating");
+        }
+    } else if matches!(status, "running" | "queued" | "waiting" | "paused") {
+        label.push_str(&format!("  · {status}"));
+    } else if waiting {
+        label.push_str("  · interim update");
+    }
+    if waiting {
+        (label, ToolState::Waiting)
+    } else if !known
+        && exit.is_none()
+        && status != "completed"
+        && task["terminal"] != true
+        && body["path"].is_null()
+    {
+        (
+            format!("{label}  · result details unavailable"),
+            ToolState::Attention,
+        )
+    } else {
+        (label, ToolState::Succeeded)
+    }
+}
+
+// Errors and stderr can contain the full command, file contents or credentials.
+fn reason(body: &Value, text: &str) -> Option<&'static str> {
+    let error = &body["error"];
+    let code = body["code"]
+        .as_str()
+        .or_else(|| error["code"].as_str())
+        .or_else(|| error.as_str())
+        .unwrap_or("");
+    match code {
+        "permission_denied" => Some("permission denied"),
+        "path_not_found" | "not_found" => Some("not found"),
+        "invalid_path" => Some("invalid path"),
+        "not_a_directory" => Some("not a directory"),
+        "input_correction" => Some("new input"),
+        "dependency_not_ready" => Some("dependency not ready"),
+        "tool_unavailable" => Some("tool unavailable"),
+        "timeout" => Some("timed out"),
+        "invalid_request" | "invalid_input" => Some("invalid request"),
+        _ => {
+            let detail = if body.is_null() {
+                text.get(..text.len().min(4096)).unwrap_or_default()
+            } else {
+                field(body, "stderr")
+            };
+            let detail = body.as_str().unwrap_or(detail);
+            let message =
+                format!("{code} {} {}", field(error, "message"), detail).to_ascii_lowercase();
+            if message.contains("拒绝访问") || message.contains("os error 13)") {
+                return Some("permission denied");
+            }
+            if message.contains("系统找不到指定") || message.contains("os error 2)") {
+                return Some("not found");
+            }
+            [
+                "permission denied",
+                "access is denied",
+                "operation not permitted",
+                "no such file or directory",
+                "command not found",
+                "timed out",
+                "tool was not offered",
+            ]
+            .into_iter()
+            .find(|s| message.contains(s))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn result(id: &str, failed: bool, body: Value) -> Value {
+        json!({"result": {"tool_call_id": id, "is_error": failed,
+            "content": [{"type": "text", "text": body.to_string()}]}})
+    }
+
+    #[test]
+    fn parallel_tools_keep_identity_when_deferred_and_completed_out_of_order() {
+        let mut tools = Tools::default();
+        let read = json!({"tool_call": {"tool_call_id":"a", "name":"read",
+            "arguments":{"path":"资料/report.md"}}});
+        let shell = json!({"tool_call": {"tool_call_id":"b", "name":"shell",
+            "arguments":{"command":["python","fit.py","20","--token","private"]}}});
+        let mut send = |kind, data: &Value| tools.observe("r", "Spirit", kind, data);
+        assert!(
+            matches!(send("tool_started", &read), Some(Observation::Tool {
+            text, state: ToolState::Active, ..
+        }) if text.contains("资料/report.md"))
+        );
+        assert!(send("tool_requested", &read).is_none());
+        assert!(
+            matches!(send("tool_started", &shell), Some(Observation::Tool {
+            text, ..
+        }) if text.contains("python fit.py 20") && !text.contains("private"))
+        );
+        let failure = result(
+            "b",
+            true,
+            json!({
+                "exit_code":1, "stderr":"Permission denied\nsecret", "stdout":"secret"
+            }),
+        );
+        assert!(
+            matches!(send("tool_completed", &failure), Some(Observation::Tool {
+            text, run, call, state: ToolState::Attention
+        }) if run == "r" && call == "b" && text.contains("exit 1 · permission denied")
+            && text.contains("fit.py") && !text.contains("secret"))
+        );
+        let success = result("a", false, json!({"text":"private"}));
+        assert!(
+            matches!(send("tool_completed", &success), Some(Observation::Tool {
+            text, call, state: ToolState::Succeeded, ..
+        }) if call == "a" && text == "Spirit · read  资料/report.md")
+        );
+        assert!(tools.pending.is_empty());
+    }
+
+    #[test]
+    fn waiting_for_parallel_work_does_not_imply_completion_of_the_assignment() {
+        let mut tools = Tools::default();
+        let wait = json!({"tool_call":{"name":"ttcs","tool_call_id":"a",
+            "arguments":{"action":"wait","task_id":"t-6"}}});
+        let update = result(
+            "a",
+            false,
+            json!({
+                "task_id":"t-6", "terminal":false, "completed_branches":[{"branch_id":"b"}]
+            }),
+        );
+        assert!(matches!(
+            tools.observe("r", "Spirit", "tool_requested", &wait),
+            Some(Observation::Tool {
+                state: ToolState::Active,
+                ..
+            })
+        ));
+        assert!(
+            matches!(tools.observe("r", "Spirit", "tool_completed", &update),
+            Some(Observation::Tool { text, state: ToolState::Waiting, .. })
+                if text == "Spirit · ttcs wait  t-6  · 1 new branch result")
+        );
+        let queued = result(
+            "b",
+            false,
+            json!({
+                "status":"queued","waiting_reason":"resources","execution_id":"e1"
+            }),
+        );
+        assert!(
+            matches!(tools.observe("r", "Spirit", "tool_completed", &queued),
+            Some(Observation::Tool { text, state: ToolState::Waiting, .. }) if text.contains("e1  · waiting for resources"))
+        );
+    }
+
+    #[test]
+    fn correction_before_start_and_join_after_start_retain_the_outcome() {
+        let mut tools = Tools::default();
+        let proposal = json!({"message": {"tool_calls":[{
+            "tool_call_id":"x", "name":"shell", "arguments":{"command":["sh","-c","echo private"]}
+        }]}});
+        assert!(tools
+            .observe("r", "Spirit", "message_added", &proposal)
+            .is_none());
+        let skip = result(
+            "x",
+            true,
+            json!({"executed":false, "error":{"code":"input_correction"}}),
+        );
+        assert!(
+            matches!(tools.observe("r", "Spirit", "tool_completed", &skip),
+            Some(Observation::Tool { text, state: ToolState::Attention, .. }) if text.contains("sh -c echo …  · not executed · new input")
+                && !text.contains("private"))
+        );
+        let missed = result(
+            "y",
+            true,
+            json!({
+                "operation":"read","path":"data/input.csv","code":"permission_denied"
+            }),
+        );
+        assert!(
+            matches!(tools.observe("r", "Spirit", "tool_completed", &missed),
+            Some(Observation::Tool { text, .. }) if text.contains("data/input.csv · permission denied"))
+        );
+    }
+
+    #[test]
+    fn a_job_status_query_can_succeed_while_the_job_itself_did_not() {
+        for body in [
+            json!({"exit_code": 2}),
+            json!({"status":"unknown"}),
+            json!({"status":"timed_out"}),
+            json!({"status":"failed"}),
+            json!({"executed":false}),
+        ] {
+            let call = Call {
+                label: "job status".into(),
+                shown: true,
+            };
+            let data = result("a", false, body);
+            assert!(matches!(
+                receipt(Some(call), &data["result"]).1,
+                ToolState::Attention
+            ));
+        }
+        let missing = json!({"is_error": false, "content":[]});
+        assert!(matches!(receipt(None, &missing).1, ToolState::Attention));
+        let raw = json!({"is_error":true,"content":[{"text":"private: Permission denied (os error 13)"}]});
+        let (label, state) = receipt(None, &raw);
+        assert!(matches!(state, ToolState::Attention));
+        assert!(label.contains("permission denied") && !label.contains("private"));
+    }
+}

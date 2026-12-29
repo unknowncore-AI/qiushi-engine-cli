@@ -110,6 +110,12 @@ fn send(api: &ResearchApi, outbox: &Outbox, request: Pending) -> Completion {
                 reqwest::StatusCode::CONFLICT if request.reply.is_some() => {
                     format!("{failure}\nThe reply state changed. /retry reads the current state again.")
                 }
+                reqwest::StatusCode::CONFLICT
+                    if failure.code.as_deref() == Some("execution_control_conflict") =>
+                {
+                    let accepted = if request.resume_revision.is_some() { "Message accepted. " } else { "" };
+                    format!("{accepted}Session state changed. Check /status before resuming.")
+                }
                 _ => return Completion::Failed(request, error.to_string()),
             };
             if let Err(error) = outbox.acknowledge(&request) {

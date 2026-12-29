@@ -108,6 +108,27 @@ pub struct Start {
     output: Output,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entry {
+    Prepare,
+    Direct,
+    Noninteractive,
+}
+
+impl Start {
+    fn entry(&self, default_entry: bool, terminal: bool) -> Entry {
+        if !terminal || self.goal.json || self.output.jsonl || self.output.print
+            || self.goal.input.goal.as_deref() == Some("-")
+        {
+            Entry::Noninteractive
+        } else if default_entry && !self.wait {
+            Entry::Prepare
+        } else {
+            Entry::Direct
+        }
+    }
+}
+
 #[derive(Args)]
 pub struct Output {
     /// Follow the session as JSON Lines until it stops.
@@ -981,11 +1002,35 @@ fn create_session(api: &ResearchApi, task: Goal, interactive: bool) -> Result<(V
     Ok((session, command_id))
 }
 
+// Spirit owns the transition to the first research step. Its response identifies
+// a run, while the terminal must stay attached to the session that owns it.
+fn prepare_study(api: &ResearchApi, task: Goal) -> Result<String> {
+    let (created, command_id) = create_session(api, task, true)?;
+    let session = field(&created, "id");
+    if created["current_loop"].is_null() {
+        api.request(
+            &["sessions", session, "spirit"],
+            &[],
+            Some(&json!({"command_id": format!("{command_id}:spirit")})),
+        )
+        .map_err(|error| {
+            format!(
+                "Session {session} was created. Could not confirm Spirit preparation. {error}\n\
+                 Retry with the original goal, materials and --command-id={}.",
+                routing::shell_arg(&command_id)
+            )
+        })?;
+    }
+    Ok(session.to_owned())
+}
+
 pub fn launch(
     api: ResearchApi,
     start: Start,
     data_dir: Option<&std::path::Path>,
+    default_entry: bool,
 ) -> Result<()> {
+    let entry = start.entry(default_entry, io::stdin().is_terminal() && io::stdout().is_terminal());
     let Start {
         goal: mut task,
         wait,
@@ -998,8 +1043,7 @@ pub fn launch(
         );
     }
     let follow = output.jsonl || output.print;
-    let interactive =
-        io::stdin().is_terminal() && io::stdout().is_terminal() && !task.json && !follow;
+    let interactive = entry != Entry::Noninteractive;
     if !task.input.has_goal() {
         if interactive {
             match home::read(&api, &mut task.input)? {
@@ -1012,15 +1056,18 @@ pub fn launch(
             task.json = !follow;
         }
     }
-    let attach = interactive && task.input.goal.as_deref() != Some("-");
+    if entry == Entry::Prepare {
+        let session = prepare_study(&api, task)?;
+        return join(api, &session, data_dir);
+    }
     let json = task.json;
-    let (created, command_id) = create_session(&api, task, attach)?;
+    let (created, command_id) = create_session(&api, task, interactive)?;
     let session_id = field(&created, "id");
     let session = wait::start(&api, session_id, &command_id, output.jsonl)?;
     if wait || follow {
         return wait::finish(&api, session_id, json, output, 0, Some(&session));
     }
-    if !attach {
+    if !interactive {
         return print(&session, json, |s| display::session(s, &api.command_prefix()));
     }
     join(api, field(&session, "id"), data_dir)
@@ -1472,4 +1519,32 @@ pub fn chat_scoped(
     data_dir: Option<&std::path::Path>,
 ) -> Result<()> {
     chat::run(api, args, data_dir)
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn interactive_goals_use_spirit_and_direct_runs_stay_direct() {
+        let entry = |argv: &[&str], tty| {
+            let args = crate::Args::try_parse_from(["qiushi"].into_iter().chain(argv.iter().copied())).unwrap();
+            match args.command {
+                None => args.start.entry(true, tty),
+                Some(crate::Command::Run(start)) => start.entry(false, tty),
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(entry(&[], true), Entry::Prepare);
+        assert_eq!(entry(&["Study", "--briefing", "measurements"], true), Entry::Prepare);
+        assert_eq!(entry(&["--goal-file", "brief.md"], true), Entry::Prepare);
+        assert_eq!(entry(&["run", "Study"], true), Entry::Direct);
+        assert_eq!(entry(&["Study", "--wait"], true), Entry::Direct);
+        for option in ["--json", "--jsonl", "-p"] {
+            assert_eq!(entry(&["Study", option], true), Entry::Noninteractive);
+        }
+        assert_eq!(entry(&["-"], true), Entry::Noninteractive);
+        assert_eq!(entry(&["Study"], false), Entry::Noninteractive);
+    }
 }

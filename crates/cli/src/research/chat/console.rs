@@ -5,7 +5,7 @@ mod plot;
 mod study;
 mod transcript;
 mod workspace;
-use super::{ResearchApi, Value};
+use super::{ResearchApi, ToolState, Value};
 use workspace::Workspace;
 mod welcome;
 use super::super::{display, Result};
@@ -352,6 +352,26 @@ impl Console {
         Ok(())
     }
 
+    pub(super) fn tool(
+        &mut self,
+        run: &str,
+        call: &str,
+        text: &str,
+        state: ToolState,
+    ) -> Result<()> {
+        if let Some(workspace) = &mut self.workspace {
+            workspace
+                .transcript
+                .tool(run, call, &display::plain(text), state);
+            self.dirty = true;
+        } else if state == ToolState::Attention {
+            self.write(&format!("! {text}"))?;
+        } else if state != ToolState::Succeeded {
+            self.write(text)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn write(&mut self, text: &str) -> Result<()> {
         let text = display::plain(text);
         let mut output = io::stdout().lock();
@@ -462,7 +482,10 @@ impl Console {
     }
 
     fn redraw(&mut self) -> Result<()> {
-        let placeholder = self.form.as_ref().map_or("Send a message or type / for commands", super::form::Form::hint);
+        let placeholder = self.form.as_ref().map_or(
+            "Send a message or type / for commands",
+            super::form::Form::hint,
+        );
         if let Some(w) = &mut self.workspace {
             self.dirty |= w.poll();
         }
@@ -550,10 +573,7 @@ impl Console {
                     " ".repeat(prefix)
                 };
                 let input = if self.text.is_empty() {
-                    paint(
-                        Tone::Muted,
-                        clip(placeholder, width.saturating_sub(prefix)),
-                    )
+                    paint(Tone::Muted, clip(placeholder, width.saturating_sub(prefix)))
                 } else {
                     clip(
                         &self.text[row.clone()]
@@ -945,7 +965,8 @@ impl Console {
                             }
                         }
                         self.cursor = self.text.len();
-                        self.menu.hidden = true;
+                        self.menu = menu::Menu::default();
+                        self.menu.hidden = choice != "/to ";
                         if key.code == KeyCode::Tab
                             || choice.ends_with(' ')
                             || (!complete && self.home.is_none() && menu::changes_study(choice))

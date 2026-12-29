@@ -22,23 +22,71 @@ use std::{
 };
 use uuid::Uuid;
 
-const HELP: &str = "Study      /study  /goal  /status  /budget  /steps [count]  /decisions
+const HELP: &str = "Sessions   /new  /switch  /exit   (other studies keep running)
+Study      /study  /goal  /status  /budget  /steps [count]  /decisions
 Files      /files [directory]  /results [directory]
 Chat       /history [before]  /answer <number> <text>  /choose <number>  /to <recipient>
 Research   /start [steps]  /pause  /resume  /cancel  /retry-step
 Delivery   /retry (reply)  /pending  /retry-send [id]  /discard-send <id>
 Recipients Agent1, Agent2, Agent3, Agent4, Spirit or all
 
-Panel      Tab focus   F2 study   F3 files   F4 results   Esc return\nPlots      ↑↓ point   PgUp / PgDn jump   p data or plot\nReading    PgUp / PgDn scroll   End follow   Ctrl+B sidebar\nType / for commands. Use ↑↓ to select, Tab to complete or Esc to close.\nEnter sends. Alt+Enter adds a line.
+Panel      Tab focus   F2 study   F3 files   F4 results   Esc return\nPlots      ↑↓ point   PgUp / PgDn jump   p data or plot\nReading    PgUp / PgDn scroll   End follow   Ctrl+B sidebar\nActivity   F5 or /activity folds successes   /trace [before]   /tool <number>\nType / for commands. Use ↑↓ to select, Tab to complete or Esc to close.\nEnter sends. Alt+Enter adds a line.
+Sending a message in a paused workspace also requests continuation.
 Use // to send a leading slash. /exit or Ctrl+C detaches.";
 
 pub(super) use console::Home;
+
+fn select_recipient(line: &str, recipient: &mut Option<String>) -> String {
+    let target = line.trim();
+    let selected = |recipient: &Option<String>| {
+        recipient.as_deref().map(display::actor).unwrap_or("automatic").to_owned()
+    };
+    if target.eq_ignore_ascii_case("all") {
+        *recipient = None;
+    } else if let Some(actor) = ["SessionSpirit", "Agent1", "Agent2", "Agent3", "Agent4"]
+        .into_iter()
+        .find(|actor| actor.eq_ignore_ascii_case(target) || display::actor(actor).eq_ignore_ascii_case(target))
+    {
+        *recipient = Some(actor.into());
+    } else {
+        return format!(
+            "Messages → {}\n/to all      Automatic routing\n/to Spirit   Spirit\n/to Agent1   Orchestrator\n/to Agent2   Constructor\n/to Agent3   Actuator\n/to Agent4   Preceptor",
+            selected(recipient)
+        );
+    }
+    format!("Messages → {}", selected(recipient))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolState {
+    Active,
+    Succeeded,
+    Attention,
+    Waiting,
+}
+
+impl ToolState {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Active => "›",
+            Self::Succeeded => "✓",
+            Self::Attention => "!",
+            Self::Waiting => "…",
+        }
+    }
+}
 
 enum Observation {
     Workspace(Value),
     Status(String),
     Text(Vec<String>),
     Error(String),
+    Tool {
+        run: String,
+        call: String,
+        text: String,
+        state: ToolState,
+    },
     Delta {
         id: String,
         actor: String,
@@ -62,7 +110,24 @@ struct Pending {
     path: Vec<String>,
     body: Value,
     reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume_revision: Option<u64>,
 }
+
+// Bind continuation to the pause the user actually saw. Reconnecting, opening
+// a session, or retrying an older message must never clear a later pause.
+fn resume_revision(session: &Value) -> Option<u64> {
+    let domain = &session["execution_control"];
+    if matches!(field(session, "status"), "cancelled" | "cancelling")
+        || session["control"]["status"] == "pending"
+        || domain["state"] == "cancelled"
+        || (domain["state"] != "paused" && domain["interruption"].is_null())
+    {
+        return None;
+    }
+    domain["revision"].as_u64()
+}
+
 impl Pending {
     fn answer_id(&self) -> Option<&str> {
         match self.path.as_slice() {
@@ -98,9 +163,10 @@ impl Pending {
             },
             Some("messages") => {
                 let text = field(&self.body, "text");
+                let action = if self.resume_revision.is_some() { " (and resume)" } else { "" };
                 match self.body["recipient"].as_str() {
-                    Some(to) => format!("You → {}: {text}", display::actor(to)),
-                    None => format!("You: {text}"),
+                    Some(to) => format!("You → {}{action}: {text}", display::actor(to)),
+                    None => format!("You{action}: {text}"),
                 }
             }
             _ => self.path.join("/"),
@@ -113,6 +179,18 @@ impl Pending {
             path: path.iter().map(|value| (*value).to_owned()).collect(),
             body,
             reply: None,
+            resume_revision: None,
+        }
+    }
+    fn bind_continuation(&mut self, after_message: Option<u64>, revision: Option<u64>) {
+        let target = self.path.last().map(String::as_str);
+        if target == Some("messages") {
+            self.resume_revision = after_message;
+        } else if target == Some("loops") || (target == Some("control") && self.body["action"] == "resume") {
+            // A delayed control must not restart a study paused or cancelled after submission.
+            if let Some(revision) = revision {
+                self.body["expected_domain_revision"] = revision.into();
+            }
         }
     }
     fn retry_reply(api: &ResearchApi, session: &str) -> Result<Self> {
@@ -125,19 +203,94 @@ impl Pending {
         if let Some(run) = &self.reply {
             return api.reply_request(run, &["resume"], Some(&self.body));
         }
-        api.request(
+        let receipt = api.request(
             &self.path.iter().map(String::as_str).collect::<Vec<_>>(),
             &[],
             Some(&self.body),
-        )
+        )?;
+        if let ([_, session, _], Some(revision)) = (self.path.as_slice(), self.resume_revision) {
+            let resume = json!({
+                "action": "resume",
+                "command_id": format!("{}:resume", field(&self.body, "command_id")),
+                "expected_domain_revision": revision,
+            });
+            if let Err(error) = api.request(&["sessions", session, "control"], &[], Some(&resume)) {
+                if error.downcast_ref::<crate::ApiFailure>().is_some_and(|e| {
+                    e.status == reqwest::StatusCode::CONFLICT
+                        && e.code.as_deref() == Some("execution_control_conflict")
+                }) {
+                    // Another client may already have resumed this exact pause.
+                    if api.workspace(session).is_ok_and(|now| {
+                        now["execution_control"]["revision"].as_u64() > Some(revision)
+                            && now["execution_control"]["state"] == "running"
+                            && now["execution_control"]["interruption"].is_null()
+                            && !matches!(field(&now, "status"), "paused" | "cancelled" | "cancelling")
+                            && now["control"]["status"] != "pending"
+                    }) {
+                        return Ok(receipt);
+                    }
+                    return Err(error);
+                }
+                return Err(format!("Message accepted. Could not confirm continuation. {error}").into());
+            }
+        }
+        Ok(receipt)
     }
 }
 
-pub(super) fn run(api: ResearchApi, args: ChatArgs, data_dir: Option<&std::path::Path>) -> Result<()> {
+enum Navigation {
+    New(super::Scope),
+    Switch,
+    Exit,
+}
+
+pub(super) fn run(api: ResearchApi, mut args: ChatArgs, data_dir: Option<&std::path::Path>) -> Result<()> {
     let data_dir = data_dir.map(std::path::absolute).transpose()?;
-    let state = crate::service::client_state_dir(data_dir.as_deref())?;
+    let data_dir = data_dir.as_deref();
+    let state = crate::service::client_state_dir(data_dir)?;
+    loop {
+        // Close the previous terminal and finish its deliveries before opening
+        // another session. Each conversation gets its own outbox and event cursor.
+        let selected = match conversation(&api, &mut args, data_dir, &state)? {
+            Navigation::Exit => return Ok(()),
+            Navigation::Switch => super::picker::select(&api)?,
+            Navigation::New(scope) => {
+                let mut task = super::Goal {
+                    user: Some(scope.user_id),
+                    workspace: Some(scope.workspace_id),
+                    project: scope.project_id,
+                    mode: "discovery".into(),
+                    ..Default::default()
+                };
+                match super::home::read(&api, &mut task.input)? {
+                    super::home::Choice::Start(goal) => {
+                        task.input.goal = Some(goal);
+                        Some(super::prepare_study(&api, task)?)
+                    }
+                    super::home::Choice::Resume(id) => Some(id),
+                    super::home::Choice::Exit => None,
+                }
+            }
+        };
+        if let Some(id) = selected {
+            args.session = id;
+            args.result = None;
+            args.to = None;
+        }
+    }
+}
+
+fn conversation(
+    api: &ResearchApi,
+    args: &mut ChatArgs,
+    data_dir: Option<&std::path::Path>,
+    state: &std::path::Path,
+) -> Result<Navigation> {
     let mut snapshot = api.workspace(&args.session)?;
-    let outbox = Outbox::open(&api, &snapshot, &state)?;
+    let scope = snapshot["scope"].clone();
+    let mut continuation = resume_revision(&snapshot);
+    let mut domain_revision = snapshot["execution_control"]["revision"].as_u64();
+    let outbox = Outbox::open(api, &snapshot, state)?;
     let status = api.conversation_status(&snapshot);
     let mut cursor = Cursor {
         events: number(&snapshot, "last_event_seq")?,
@@ -150,12 +303,13 @@ pub(super) fn run(api: ResearchApi, args: ChatArgs, data_dir: Option<&std::path:
     let stop = Arc::new(AtomicBool::new(false));
     let signal = stop.clone();
     let poll_api = api.clone();
+    let poll_ms = args.poll_ms;
     let session_id = args.session.clone();
     let status_line = views::status_line(&snapshot, &status);
     let mut last_status = status_line.clone();
     let mut console = Console::open()?;
-    let resume = api.resume_command(&args.session, data_dir.as_deref());
-    let full = !args.inline && console.workspace(&api, &snapshot, &resume, args.result.as_deref())?;
+    let resume = api.resume_command(&args.session, data_dir);
+    let full = !args.inline && console.workspace(api, &snapshot, &resume, args.result.as_deref())?;
     if args.result.is_some() && !full {
         return Err("Opening a result in the side panel requires an interactive terminal.".into());
     }
@@ -257,22 +411,24 @@ pub(super) fn run(api: ResearchApi, args: ChatArgs, data_dir: Option<&std::path:
                     }
                 }
                 if !cursor.more_events && !cursor.more_messages {
-                    thread::park_timeout(Duration::from_millis(args.poll_ms));
+                    thread::park_timeout(Duration::from_millis(poll_ms));
                 }
             }
         }),
     };
-    let mut recipient = args.to;
+    let recipient = &mut args.to;
     let mut actions = Actions::start(api.clone(), args.session.clone(), outbox.clone());
     let pending = outbox.pending()?.len();
     if pending > 0 {
         console.write(&format!("{pending} unconfirmed commands retained on this device. /pending lists them; /retry-send repeats the original command identity."))?;
     }
-    let mut closing = false;
+    let mut closing = None;
     loop {
         for update in receiver.try_iter().take(64) {
             match update {
                 Observation::Workspace(mut snapshot) => {
+                    continuation = resume_revision(&snapshot);
+                    domain_revision = snapshot["execution_control"]["revision"].as_u64();
                     console.update(&snapshot);
                     decisions = Arc::new(snapshot["decisions"].take());
                 }
@@ -283,6 +439,9 @@ pub(super) fn run(api: ResearchApi, args: ChatArgs, data_dir: Option<&std::path:
                     }
                 }
                 Observation::Error(error) => console.write(&error)?,
+                Observation::Tool { run, call, text, state } => {
+                    console.tool(&run, &call, &text, state)?;
+                }
                 Observation::Delta { id, actor, text } => console.stream(&id, &actor, &text)?,
                 Observation::StreamEnd(id) => console.finish_stream(&id)?,
             }
@@ -307,13 +466,13 @@ pub(super) fn run(api: ResearchApi, args: ChatArgs, data_dir: Option<&std::path:
                 }
                 Completion::Failed(request, error) => {
                     console.write(&format!(
-                        "{error}\nDelivery is unconfirmed; /retry-send {} retains this input.",
+                        "{error}\nUse /retry-send {} to retry with the original command ID.",
                         field(&request.body, "command_id")
                     ))?;
                 }
             }
         }
-        if closing {
+        if closing.is_some() {
             if actions.outstanding == 0 {
                 break;
             }
@@ -328,13 +487,15 @@ pub(super) fn run(api: ResearchApi, args: ChatArgs, data_dir: Option<&std::path:
             " Answer › ".to_owned()
         } else if actions.outstanding > 0 {
             format!(" {label} (sending) › ")
+        } else if full && continuation.is_some() {
+            format!(" {label} (send & resume) › ")
         } else {
             format!(" {label} › ")
         };
         let line = match console.read(&prompt)? {
             Input::Waiting => continue,
             Input::Exit => {
-                closing = true;
+                closing = Some(Navigation::Exit);
                 continue;
             }
             Input::Line(line) if line.trim().is_empty() => continue,
@@ -346,7 +507,7 @@ pub(super) fn run(api: ResearchApi, args: ChatArgs, data_dir: Option<&std::path:
             line.as_str()
         };
         if line == "/exit" || line == "/quit" {
-            closing = true;
+            closing = Some(Navigation::Exit);
             if actions.outstanding > 0 {
                 console.write("Finishing submitted commands before disconnecting…")?;
             }
@@ -371,6 +532,23 @@ pub(super) fn run(api: ResearchApi, args: ChatArgs, data_dir: Option<&std::path:
             }
             continue;
         }
+        if matches!(line, "/new" | "/switch") {
+            if !full {
+                console.write("Open the full terminal workspace to change studies.")?;
+            } else if api.shared.as_ref().is_some_and(|route| route.session.is_some()) {
+                console.write("Omit --shared-session to change studies.")?;
+            } else if line == "/switch" {
+                closing = Some(Navigation::Switch);
+            } else if api.shared.is_some() {
+                console.write(&api.start_hint())?;
+            } else {
+                match super::scope::from_record(&scope) {
+                    Ok(scope) => closing = Some(Navigation::New(scope)),
+                    Err(error) => console.write(&error.to_string())?,
+                }
+            }
+            continue;
+        }
         if line == "/choose" || line.starts_with("/choose ") {
             let reference = line["/choose".len()..].trim();
             match form::Form::open(&decisions, reference) {
@@ -383,17 +561,8 @@ pub(super) fn run(api: ResearchApi, args: ChatArgs, data_dir: Option<&std::path:
             console.inspect(HELP)?;
             continue;
         }
-        if let Some(to) = line.strip_prefix("/to ") {
-            match to.trim() {
-                "all" => recipient = None,
-                "Spirit" => recipient = Some("SessionSpirit".into()),
-                "Agent1" | "Agent2" | "Agent3" | "Agent4" | "SessionSpirit" => {
-                    recipient = Some(to.trim().into())
-                }
-                _ => {
-                    console.write("Choose Agent1, Agent2, Agent3, Agent4, Spirit or all.")?
-                }
-            }
+        if line == "/to" || line.starts_with("/to ") {
+            console.write(&select_recipient(&line[3..], recipient))?;
             continue;
         }
         if console.panel(line) {
@@ -472,7 +641,12 @@ pub(super) fn run(api: ResearchApi, args: ChatArgs, data_dir: Option<&std::path:
             }
         } else {
             match command(&args.session, line, recipient.as_deref(), &decisions) {
-                Ok(request) => request,
+                Ok(mut request) => {
+                    if full {
+                        request.bind_continuation(continuation, domain_revision);
+                    }
+                    request
+                }
                 Err(error) => {
                     console.write(&error.to_string())?;
                     continue;
@@ -481,8 +655,11 @@ pub(super) fn run(api: ResearchApi, args: ChatArgs, data_dir: Option<&std::path:
         };
         actions.submit(Action::Send(request))?;
     }
-    console.detach()?;
+    let navigation = closing.unwrap_or(Navigation::Exit);
     let retained = outbox.pending()?;
+    if matches!(navigation, Navigation::Exit) || !retained.is_empty() {
+        console.detach()?;
+    }
     if !retained.is_empty() {
         console.write(&format!("{} unconfirmed commands saved locally. Reopen this conversation and use /pending or /retry-send.", retained.len()))?;
     }
@@ -490,7 +667,7 @@ pub(super) fn run(api: ResearchApi, args: ChatArgs, data_dir: Option<&std::path:
     if !full {
         console.write("Detached. Research remains in its current state.")?;
     }
-    Ok(())
+    Ok(navigation)
 }
 
 fn command(session: &str, line: &str, recipient: Option<&str>, decisions: &Value) -> Result<Pending> {
@@ -554,6 +731,36 @@ fn command(session: &str, line: &str, recipient: Option<&str>, decisions: &Value
 #[cfg(test)]
 mod answer_tests {
     use super::*;
+
+    #[test]
+    fn continuation_belongs_to_the_message_and_original_pause() {
+        let mut session = json!({"execution_control":{"state":"paused","revision":8}});
+        let mut recipient = None;
+        assert!(select_recipient("", &mut recipient).contains("/to Spirit"));
+        select_recipient("spirit", &mut recipient);
+        let mut message = command("here", "correction", recipient.as_deref(), &Value::Null).unwrap();
+        message.bind_continuation(resume_revision(&session), Some(8));
+        let saved: Pending = serde_json::from_value(serde_json::to_value(&message).unwrap()).unwrap();
+        assert_eq!(saved.body["recipient"], "SessionSpirit");
+        assert_eq!(saved.resume_revision, Some(8));
+        assert!(saved.body.get("expected_domain_revision").is_none());
+        let mut pause = command("here", "/pause", None, &Value::Null).unwrap();
+        pause.bind_continuation(resume_revision(&session), Some(8));
+        assert!(pause.resume_revision.is_none());
+        session["control"] = json!({"status":"pending","action":"cancel"});
+        assert_eq!(resume_revision(&session), None);
+        session["control"] = Value::Null;
+        session["execution_control"] = json!({"state":"running","revision":9});
+        assert_eq!(resume_revision(&session), None);
+        for line in ["/start", "/resume"] {
+            let mut request = command("here", line, None, &Value::Null).unwrap();
+            request.bind_continuation(resume_revision(&session), Some(9));
+            assert_eq!(request.body["expected_domain_revision"], 9);
+        }
+        session["execution_control"]["interruption"] = json!({"code":"process_restart"});
+        assert_eq!(resume_revision(&session), Some(9));
+        assert_eq!(saved.resume_revision, Some(8));
+    }
 
     #[test]
     fn pending_previews_distinguish_actions_recipients_and_literal_commands() {

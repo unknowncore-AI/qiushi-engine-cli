@@ -14,7 +14,12 @@ pub(super) fn status_line(session: &Value, status: &str) -> String {
         .to_owned();
     let main = &session["main_run"];
     let actor = field(main, "actor");
-    if !actor.is_empty() && matches!(field(main, "status"), "running" | "ready" | "waiting") {
+    if !actor.is_empty()
+        && matches!(
+            field(main, "status"),
+            "running" | "ready" | "pending_create" | "waiting"
+        )
+    {
         line.push_str(&format!(" · {}", display::actor(actor)));
     }
     line
@@ -22,23 +27,12 @@ pub(super) fn status_line(session: &Value, status: &str) -> String {
 
 fn activity(session: &Value) -> String {
     let mut rows = Vec::new();
-    for run in session["runs"].as_array().into_iter().flatten() {
-        let status = field(run, "status");
-        if !matches!(
-            status,
-            "running" | "waiting" | "ready" | "pending_create" | "paused" | "cancelling"
-        ) {
-            continue;
-        }
+    for run in display::active_runs(session) {
         let mut row = format!(
             "{} · {}",
             display::actor(field(run, "actor")),
-            status.replace('_', " ")
+            display::run_activity(run)
         );
-        let reason = field(run, "waiting_reason");
-        if status == "waiting" && !reason.is_empty() {
-            row.push_str(&format!(" ({})", reason.replace('_', " ")));
-        }
         if let Some(title) = run["title"].as_str().filter(|t| !t.is_empty()) {
             row.push_str(&format!(" · {title}"));
         }
@@ -54,6 +48,8 @@ pub(super) enum View {
     Steps(usize),
     Decisions,
     History(Option<u64>),
+    Trace(Option<u64>),
+    Tool(u64),
     Files { area: &'static str, path: String },
 }
 
@@ -74,6 +70,19 @@ impl View {
                     .filter(|n| *n > 0)
                     .ok_or("Use /steps [count].")?
             }),
+            "/trace" if arg.is_empty() => Self::Trace(None),
+            "/trace" | "/tool" => {
+                let number = arg
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n > 0 && n < i64::MAX as u64)
+                    .ok_or("Use /trace to find a call, then /tool followed by its number.")?;
+                if name == "/trace" {
+                    Self::Trace(Some(number))
+                } else {
+                    Self::Tool(number)
+                }
+            }
             "/history" => {
                 Self::History(if arg.is_empty() {
                     None
@@ -98,7 +107,10 @@ impl View {
     pub fn read(self, api: &ResearchApi, id: &str, known_decisions: &Value) -> Result<String> {
         if let Self::History(before) = self {
             // A submitted answer can be on this page before the next workspace refresh.
-            let mut query = vec![("limit", "10".into()), ("include_selections", "true".into())];
+            let mut query = vec![
+                ("limit", "10".into()),
+                ("include_selections", "true".into()),
+            ];
             if let Some(seq) = before {
                 query.push(("before", seq.to_string()));
             }
@@ -122,6 +134,11 @@ impl View {
             });
         }
 
+        match self {
+            Self::Trace(before) => return trace(api, id, before, None),
+            Self::Tool(number) => return trace(api, id, Some(number + 1), Some(number)),
+            _ => {}
+        }
         let session = api.workspace(id)?;
         let decisions = || display::decisions(&session, &api.command_prefix());
         Ok(match self {
@@ -136,26 +153,26 @@ impl View {
             }
             Self::Steps(count) => {
                 let steps = session["steps"].as_array().ok_or("Missing steps.")?;
-                if steps.is_empty() {
+                let mut rows = Vec::new();
+                if steps.len() < count && display::has_preparation(&session) {
+                    rows.push("Step 0  Spirit · Research preparation".to_owned());
+                } else if steps.is_empty() {
                     return Ok("No steps yet.".into());
                 }
-                steps[steps.len().saturating_sub(count)..]
-                    .iter()
-                    .map(|s| {
-                        let mut row = format!(
-                            "Step {}  {} · {} · {}",
-                            s["ordinal"],
-                            display::actor(field(s, "role")),
-                            field(s, "phase"),
-                            field(s, "status")
-                        );
-                        if let Some(calls) = s["tool_count"].as_u64() {
-                            row.push_str(&format!(" · {calls} tool calls"));
-                        }
-                        row
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                rows.extend(steps[steps.len().saturating_sub(count)..].iter().map(|s| {
+                    let mut row = format!(
+                        "Step {}  {} · {} · {}",
+                        s["ordinal"],
+                        display::actor(field(s, "role")),
+                        field(s, "phase"),
+                        field(s, "status")
+                    );
+                    if let Some(calls) = s["tool_count"].as_u64() {
+                        row.push_str(&format!(" · {calls} tool calls"));
+                    }
+                    row
+                }));
+                rows.join("\n")
             }
             Self::Decisions => {
                 let items = decisions();
@@ -195,9 +212,80 @@ impl View {
             .collect::<Vec<_>>()
             .join("\n"),
             Self::Files { area, path } => return files(api, &session, area, &path),
-            Self::History(_) => unreachable!(),
+            Self::History(_) | Self::Trace(_) | Self::Tool(_) => unreachable!(),
         })
     }
+}
+
+// Query only the session index until a user requests one particular receipt.
+// A cursor can be sparse across sessions. Never select a nearby call by position.
+fn trace(
+    api: &ResearchApi,
+    id: &str,
+    before: Option<u64>,
+    selected: Option<u64>,
+) -> Result<String> {
+    let limit = if selected.is_some() { "1" } else { "12" };
+    let mut query = vec![("limit", limit.to_owned())];
+    if let Some(seq) = before {
+        query.push(("before", seq.to_string()));
+    }
+    let page = api.request(&["sessions", id, "tool-history"], &query, None)?;
+    let mut rows = Vec::new();
+    for item in page["items"].as_array().ok_or("Missing tool calls.")? {
+        let actor = display::actor(field(item, "actor"));
+        let seq = item["sequence"].as_u64().ok_or("Missing call number.")?;
+        if let Some(number) = selected {
+            if number != seq {
+                break;
+            }
+            let record = api.request(
+                &[
+                    "sessions",
+                    id,
+                    "tool-history",
+                    field(item, "run_id"),
+                    field(item, "tool_call_id"),
+                ],
+                &[],
+                None,
+            )?;
+            return Ok(format!(
+                "#{seq}  {actor}  ·  {}",
+                super::streams::saved_tool(&record)
+            ));
+        }
+        let status = if item["is_error"] == true {
+            "failed"
+        } else {
+            field(item, "status")
+        };
+        let mut row = format!("#{seq}  {actor} · {}", field(item, "name"));
+        if let Some(action) = item["action"].as_str() {
+            row.push_str(&format!(" {action}"));
+        }
+        if let Some(title) = item["title"]
+            .as_str()
+            .filter(|t| !t.contains(['@', '?', '=']))
+        {
+            row.push_str(&format!("  {}", super::super::terminal::clip(title, 72)));
+        }
+        rows.push(format!("{row}  · {status}"));
+    }
+    if selected.is_some() {
+        return Err("Call not found in this study. Use /trace.".into());
+    }
+    if rows.is_empty() && page["next_before"].is_null() {
+        return Ok("No saved tool calls on this page.".into());
+    }
+    rows.insert(
+        0,
+        "Saved calls · newest first    /tool <number> for the outcome".into(),
+    );
+    if let Some(next) = page["next_before"].as_u64() {
+        rows.push(format!("Earlier calls  /trace {next}"));
+    }
+    Ok(rows.join("\n"))
 }
 
 #[derive(Clone)]

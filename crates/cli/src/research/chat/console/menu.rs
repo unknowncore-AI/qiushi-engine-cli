@@ -15,18 +15,35 @@ const HOME: &[Entry] = &[
     ("/exit", "Return to the shell"),
 ];
 
+const RECIPIENTS: &[Entry] = &[
+    ("/to all", "Default routing"),
+    ("/to Spirit", "Spirit"),
+    ("/to Agent1", "Orchestrator"),
+    ("/to Agent2", "Constructor"),
+    ("/to Agent3", "Actuator"),
+    ("/to Agent4", "Preceptor"),
+];
+
 const CHAT: &[Entry] = &[
     ("/status", "See progress and active tasks"),
     ("/study", "Open the live research overview"),
     ("/goal", "Read the full research objective"),
     ("/steps", "Review recent steps"),
+    ("/activity", "Expand or fold completed tools (F5)"),
     ("/decisions", "See questions awaiting your answer"),
     ("/results", "Open the results browser"),
     ("/files", "Open the workspace browser"),
     ("/budget", "Check steps and token use"),
     ("/history", "Read earlier messages"),
+    ("/trace", "Review saved tool calls across runs"),
+    ("/tool ", "Inspect a numbered call from /trace"),
+    ("/new", "Start another study"),
+    ("/switch", "Open another study"),
     ("/answer ", "Reply to a question by number"),
-    ("/choose ", "Select options and add notes to a group of questions"),
+    (
+        "/choose ",
+        "Select options and add notes to a group of questions",
+    ),
     ("/to ", "Choose a recipient or send to all"),
     ("/pause", "Pause research"),
     ("/resume", "Continue paused research"),
@@ -49,14 +66,24 @@ pub(super) struct Menu {
 
 impl Menu {
     pub fn options(&self, home: bool, text: &[char]) -> Vec<Entry> {
-        if self.hidden
-            || text.first() != Some(&'/')
-            || text.len() > 16
-            || text.iter().any(|c| c.is_whitespace())
-        {
+        if self.hidden || text.first() != Some(&'/') || text.len() > 16 {
             return Vec::new();
         }
         let prefix: String = text.iter().collect();
+        if !home && prefix.starts_with("/to ") {
+            let name = prefix[4..].trim_start().to_ascii_lowercase();
+            return RECIPIENTS
+                .iter()
+                .copied()
+                .filter(|(s, label)| {
+                    s[4..].to_ascii_lowercase().starts_with(&name)
+                        || label.to_ascii_lowercase().starts_with(&name)
+                })
+                .collect();
+        }
+        if prefix.contains(char::is_whitespace) {
+            return Vec::new();
+        }
         let commands = if home { HOME } else { CHAT };
         commands
             .iter()

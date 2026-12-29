@@ -73,6 +73,7 @@ impl Study {
             self.lines.push((Tone::Star, hint.into(), 1));
         }
 
+        self.activity(snapshot);
         let goal = field(snapshot, "goal").trim();
         if !goal.is_empty() {
             let original = field(snapshot, "original_goal").trim();
@@ -87,7 +88,7 @@ impl Study {
             }
         }
 
-        self.activity(snapshot);
+        self.recent_files(snapshot);
         self.steps(snapshot);
         let model = field(&snapshot["model"], "model");
         let tokens = display::token_usage(snapshot);
@@ -103,38 +104,55 @@ impl Study {
     }
 
     fn activity(&mut self, snapshot: &Value) {
+        let mut active = display::active_runs(snapshot).peekable();
         let main = &snapshot["main_run"];
-        let runs = items(&snapshot["runs"]);
-        let active = runs
-            .iter()
-            .chain(
-                std::iter::once(main)
-                    .filter(|_| main.is_object() && !runs.iter().any(|r| r["id"] == main["id"])),
-            )
-            .filter(|r| {
-                matches!(
-                    field(r, "status"),
-                    "running" | "ready" | "pending_create" | "waiting" | "paused" | "cancelling"
-                )
-            });
-        for (i, run) in active.enumerate() {
-            if i == 0 {
-                self.section("Active work");
+        if let Some(run) = active.next_if(|r| main.is_object() && r["id"] == main["id"]) {
+            self.section("Now");
+            self.run(run);
+        }
+        let parallel: Vec<_> = active.collect();
+        if !parallel.is_empty() {
+            self.section(format!("Parallel work · {}", parallel.len()));
+            for run in parallel {
+                self.run(run);
             }
-            let actor = display::actor(field(run, "actor"));
-            let status = match (field(run, "status"), field(run, "waiting_reason")) {
-                ("waiting", "model_queue") => "model queued".into(),
-                ("waiting", "human") => "waiting for you".into(),
-                ("waiting", "external_tools" | "tools" | "tool") => "waiting for tools".into(),
-                ("waiting", reason) if !reason.is_empty() => {
-                    format!("waiting · {}", reason.replace('_', " "))
-                }
-                ("pending_create", _) => "starting".into(),
-                (state, _) => state.to_owned(),
+        }
+    }
+
+    fn run(&mut self, run: &Value) {
+        let actor = display::actor(field(run, "actor"));
+        let tone = match field(run, "status") {
+            "paused" | "cancelling" => Tone::Muted,
+            "waiting" if field(run, "waiting_reason") == "human" => Tone::Star,
+            _ => Tone::Accent,
+        };
+        self.lines.push((
+            tone,
+            format!("{actor} · {}", display::run_activity(run)),
+            3,
+        ));
+        self.excerpt(field(run, "title"), 2);
+    }
+
+    fn recent_files(&mut self, snapshot: &Value) {
+        let files = items(&snapshot["conversation"])
+            .iter()
+            .rev()
+            .filter(|m| m["actor"] != "human")
+            .flat_map(|m| display::file_references(m).map(move |file| (m, file)));
+        for (index, (message, (path, snapshot_id))) in files.take(3).enumerate() {
+            if index == 0 {
+                self.section("Recent files");
+            }
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            let mode = if snapshot_id.is_some() {
+                "snapshot"
+            } else {
+                "current"
             };
+            let actor = display::actor(field(message, "actor"));
             self.lines
-                .push((Tone::Accent, format!("{actor} · {status}"), 1));
-            self.excerpt(field(run, "title"), 2);
+                .push((Tone::Normal, format!("{name} · {mode} · {actor}"), 1));
         }
     }
 
@@ -144,7 +162,8 @@ impl Study {
         let limit = budget["max_steps"]
             .as_u64()
             .or_else(|| snapshot["max_steps"].as_u64());
-        if steps.is_empty() && !budget["steps_used"].is_number() {
+        let preparation = display::has_preparation(snapshot);
+        if steps.is_empty() && !preparation && !budget["steps_used"].is_number() {
             if let Some(now) = snapshot["main_run"]["step_number"].as_u64() {
                 self.section(match limit {
                     Some(max) => format!("Step {now} / {max}"),
@@ -155,6 +174,7 @@ impl Study {
         }
         let used = budget["steps_used"].as_u64().unwrap_or(steps.len() as u64);
         self.section(match limit {
+            _ if used == 0 && preparation => "Research steps".to_owned(),
             Some(max) => format!("Steps   {used} / {max} used"),
             None => format!("Steps   {used} used"),
         });
@@ -167,12 +187,24 @@ impl Study {
                 _ => (Tone::Muted, "·"),
             };
             let actor = display::actor(field(step, "role"));
-            let mut label = format!("{mark} {}  {actor}", step["ordinal"]);
+            let mut label = format!("{mark} Step {}  {actor}", step["ordinal"]);
             if let Some(phase) = step["phase"].as_str().filter(|s| !s.is_empty()) {
                 label.push_str(&format!(" · {phase}"));
             }
             self.lines.push((tone, label, 1));
             if let Some(text) = step_text(step, messages) {
+                self.excerpt(text, 2);
+            }
+        }
+        if preparation && steps.len() < 8 {
+            self.lines
+                .push((Tone::Normal, "  Step 0  Spirit · Preparation".into(), 1));
+            if let Some(text) = messages
+                .iter()
+                .rev()
+                .filter(|m| m["actor"] == "SessionSpirit" && m["step_ordinal"] == 0)
+                .find_map(message_text)
+            {
                 self.excerpt(text, 2);
             }
         }
@@ -200,7 +232,7 @@ impl Study {
                         range.end
                     };
                     let line: String = chars[range.start..end].iter().collect();
-                    rows.push(format!("{indent}{}", clip(line.trim(), cols)));
+                    rows.push(paint(*tone, format!("{indent}{}", clip(line.trim(), cols))));
                 }
             }
             cache.0 = width;
@@ -248,12 +280,53 @@ fn step_text<'a>(step: &'a Value, messages: &'a [Value]) -> Option<&'a str> {
                     && step["role"].is_string()
                     && m["actor"] == step["role"])
         })
-        .flat_map(|m| items(&m["content"]))
-        .find_map(|block| {
-            block["text"]
-                .as_str()
-                .filter(|s| block["type"] == "text" && !s.trim().is_empty())
-        })
+        .find_map(message_text)
+}
+
+fn message_text(message: &Value) -> Option<&str> {
+    items(&message["content"]).iter().find_map(|block| {
+        block["text"]
+            .as_str()
+            .filter(|s| block["type"] == "text" && !s.trim().is_empty())
+    })
+}
+
+#[test]
+fn study_keeps_the_current_run_distinct_from_parallel_work_and_shows_file_only_outputs() {
+    let snapshot = serde_json::json!({
+        "main_run":{"id":"main","actor":"Agent1","status":"running"},
+        "runs":[
+            {"id":"other","kind":"branch","actor":"Agent1","status":"running",
+             "waiting_reason":"model_queue"},
+            {"id":"main","actor":"Agent1","status":"running","waiting_reason":"external_tools",
+             "turn_count":12,"tool_count":1},
+            {"id":"v","actor":"TTCS/Verifier","title":"Independent calculation","status":"running"},
+            {"id":"p","actor":"SessionSpirit","status":"completed","location":{"initial":true}}
+        ],
+        "steps":[{"ordinal":1,"role":"Agent1","status":"committed"}],
+        "conversation":[
+            {"actor":"SessionSpirit","step_ordinal":0,"content":[{"type":"text","text":"Measure the gap."}]},
+            {"actor":"Agent1","outputs":{"files":[
+                {"mode":"snapshot","snapshot_id":"a","snapshot_path":"plots/fit.svg"},
+                {"mode":"current","path":"work/data.csv"}
+            ]}}
+        ]
+    });
+    let study = Study::new(&snapshot);
+    let rows = study.rows(64, study.height(64), 0).join("\n");
+    for part in [
+        "Orchestrator · waiting for tools · 12 turns · 1 tool call",
+        "Parallel work · 2",
+        "Orchestrator · branch · model queued",
+        "Independent calculation",
+        "Step 0  Spirit",
+        "Measure the gap.",
+        "fit.svg · snapshot",
+        "data.csv · current",
+    ] {
+        assert!(rows.contains(part), "{rows}");
+    }
+    assert_eq!(rows.matches("waiting for tools").count(), 1);
 }
 
 #[test]
@@ -335,4 +408,5 @@ fn study_distinguishes_revised_goals_and_keeps_the_core_authors_own_summary() {
         assert!(lines.contains(part), "{lines}");
     }
     assert!(!lines.contains("Test a second band."));
+    assert!(!lines.contains("Step 0"));
 }

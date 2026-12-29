@@ -1,4 +1,7 @@
 //! Observe native Run events without putting model traffic on the input thread.
+mod activity;
+pub(super) use activity::saved_tool;
+
 use super::super::{checked, display, field, number, reply, Result};
 use super::{projection::Projection, Observation, ResearchApi, Value};
 use std::{
@@ -143,6 +146,7 @@ fn follow(
 ) {
     let mut cursor = None;
     let mut projection = Projection::default();
+    let mut tools = activity::Tools::default();
     let mut previous_error = String::new();
     let mut retry = Duration::from_millis(500);
     while !stop.load(Ordering::Acquire) {
@@ -213,13 +217,15 @@ fn follow(
                 if seq <= cursor.unwrap() {
                     continue;
                 }
+                let payload = &event["data"];
+                let kind = field(&event, "kind");
+                let activity = tools.observe(&id, &actor, kind, payload);
                 let mut replies = replies.lock().unwrap();
                 let reply = replies.entry(id.clone()).or_default();
                 if reply.canonical {
                     return Ok(true);
                 }
-                let payload = &event["data"];
-                let output = match field(&event, "kind") {
+                let output = match kind {
                     "turn_started" => {
                         projection = Projection::default();
                         reply.text.clear();
@@ -234,20 +240,9 @@ fn follow(
                             text,
                         })
                     }
-                    "tool_started" | "tool_requested" => {
-                        let name = field(payload, "name");
-                        let name = if name.is_empty() {
-                            field(&payload["tool_call"], "name")
-                        } else {
-                            name
-                        };
-                        (!name.is_empty()).then(|| {
-                            Observation::Text(vec![format!("{actor} · {}", display::plain(name))])
-                        })
-                    }
                     "model_attempt_failed" => Some(Observation::StreamEnd(id.clone())),
                     "completed" | "failed" => Some(Observation::StreamEnd(id.clone())),
-                    _ => None,
+                    _ => activity,
                 };
                 // Keep ordering with a domain message that arrives concurrently.
                 // A full output queue backpressures only this observation worker.
@@ -260,9 +255,8 @@ fn follow(
                 cursor = Some(seq);
                 retry = Duration::from_millis(500);
                 previous_error.clear();
-                if matches!(field(&event, "kind"), "completed" | "failed")
-                    || (field(&event, "kind") == "status_changed"
-                        && field(payload, "status") == "cancelled")
+                if matches!(kind, "completed" | "failed")
+                    || (kind == "status_changed" && field(payload, "status") == "cancelled")
                 {
                     return Ok(true);
                 }

@@ -67,6 +67,8 @@ qiushi --goal-file study/cloaking.md --briefing study/baseline
 
 You can edit the brief before launch and add your LaTeX templates with `--briefing ./templates`. For your own study, run `qiushi` and paste the objective. **Alt+Enter** adds a line and **Enter** submits. Use `/goal-file goal.md` to read a file into the editor.
 
+In the interactive terminal, Spirit opens **Step 0** with your objective and materials. You can discuss the problem while Spirit prepares the study. Spirit can start the research loop when ready. The first Core step is **Step 1**. To launch the loop directly from an agent or script, use [`qiushi run`](#run-from-a-script).
+
 Type `/` for commands, use ↑ and ↓ to choose, **Tab** to complete and **Esc** to return to the draft. From the shell, `qiushi -h` gives a short guide and `qiushi --help` lists every command.
 
 ### Use existing research material
@@ -94,7 +96,7 @@ With `--host`, a path in a reference belongs to the execution machine. A referen
 
 ```bash
 qiushi knowledge query "scattering cancellation" --json > sources.json
-qiushi run --goal-file goal.md --instructions-file methods.md \
+qiushi --goal-file goal.md --instructions-file methods.md \
   --sources-file sources.json --briefing ./templates
 ```
 
@@ -115,10 +117,14 @@ qiushi resume --pick
 
 `status` and `resume` use the newest unarchived session. To find an earlier study, press **Ctrl+R** on the welcome screen or run `qiushi resume --pick`. Search by title, objective or ID, then press **Enter**. **Tab** loads older sessions. For a known ID, use `qiushi resume --session ID`.
 
-`/exit` detaches from the session. Use `/pause` and `/resume` to control the research itself. Reconnecting to a paused study leaves it paused.
+`/exit` detaches from the session. Use `/pause` and `/resume` to control the research itself. Reconnecting to a paused study leaves it paused. When the prompt says **send & resume**, sending a message also requests continuation after delivery.
 
 | In the session | Action |
 | --- | --- |
+| `/new` · `/switch` | Start another study or open the study picker. The previous session keeps its state. |
+| `/to ` | Select Spirit, a Core agent or the default route with ↑ ↓ and Enter |
+| `/trace` · `/tool N` | List saved calls across runs and inspect one outcome, including after reconnecting |
+| **F5** · `/activity` | Expand or fold earlier successful tool calls in the live conversation |
 | **F2** · **F3** · **F4** | View the study, browse files or inspect results |
 | **Tab** · **Esc** | Focus the panel or return to the draft |
 | **Ctrl+B** | Hide or reopen the panel |
@@ -131,7 +137,7 @@ Open a result directly with `qiushi chat --session "$ID" --result scattering.csv
 
 **Files** and **Results** plot complete CSV and TSV tables up to 64 KiB. For curves, put increasing x values in the first column and a series in each remaining column. For a field map, put `y/x` in the first cell and evenly spaced coordinates along the top and left edges. Leave masked cells empty. Press **[ ]** to change columns and **p** to switch between the plot and the corresponding data row. Press **b** for curves in fonts without Braille characters. Larger files and small panes open as text.
 
-The study panel shows the original objective, any revision, active work, open questions and recent steps. At 100 columns or more it sits beside the conversation. In narrower terminals it opens over the conversation.
+The conversation shows live tool activity alongside replies. A running call (›) updates in place with its outcome. F5 expands grouped successes (✓). Failures (!) and waits (…) stay separate. The study panel shows active runs and waits, the objective and revisions, open questions, recent steps and results. At 100 columns or more it sits beside the conversation. In narrower terminals it opens over the conversation.
 
 <details>
 <summary>Inspect progress and answer questions</summary>

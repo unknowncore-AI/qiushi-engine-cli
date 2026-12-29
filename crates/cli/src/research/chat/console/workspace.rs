@@ -122,6 +122,7 @@ impl Workspace {
     pub(super) fn command(&mut self, line: &str) -> bool {
         match line {
             "/study" => self.select(Pane::Study),
+            "/activity" => self.transcript.toggle_tools(),
             "/files" => self.select(Pane::Files),
             "/results" => self.select(Pane::Results),
             _ => return false,
@@ -137,6 +138,10 @@ impl Workspace {
             F(2) => self.select(Pane::Study),
             F(3) => self.select(Pane::Files),
             F(4) => self.select(Pane::Results),
+            F(5) => {
+                self.focused = false;
+                self.transcript.toggle_tools();
+            }
             Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if self.focused || self.pinned && display::terminal_size().0 >= 100 {
                     self.pinned = false;
@@ -323,11 +328,11 @@ impl Workspace {
         } else if self.transcript.scrolled() {
             "PgUp / PgDn scroll    End follow latest"
         } else if self.pinned && width >= 99 {
-            "Tab focus panel    Ctrl+B hide panel    PgUp history    /exit detach"
+            "Tab panel    F5 activity    PgUp history    /to recipient    /switch study    /exit detach"
         } else if width >= 63 {
-            "F2 study   F3 files   F4 results   PgUp scroll   /exit to detach"
+            "F2 study   F3 files   F4 results   F5 activity   PgUp history"
         } else if width >= 36 {
-            "F2 study   F3 files   F4 results"
+            "Tab panel   F5 tools   / commands"
         } else {
             "Tab panel  / commands"
         }

@@ -342,7 +342,7 @@ fn connect(client: &Client, base: &reqwest::Url, args: ConnectArgs, show_next: b
         return Ok(());
     }
     println!(
-        "{} run --goal-file goal.md --connection {}",
+        "{} --goal-file goal.md --connection {}",
         crate::research::command_prefix(base, None),
         if connection.model.model.is_empty() {
             format!("{} --model MODEL_ID", connection.connection_id)

@@ -1,4 +1,4 @@
-use super::{clip, display, paint, Tone, Value, View};
+use super::{clip, display, paint, Tone, ToolState, Value, View};
 use std::{collections::VecDeque, ops::Range};
 
 #[derive(Clone, Copy)]
@@ -10,6 +10,7 @@ enum Style {
     Heading,
     Fence,
     Code,
+    Tool(Tone),
 }
 
 impl Style {
@@ -53,7 +54,8 @@ impl Style {
         let text = clip(&chars.iter().collect::<String>(), width);
         match self {
             Self::Text => text,
-            Self::Heading => paint(Tone::Title, text),
+            Self::Heading => paint(Tone::Title, text.trim_start_matches('#').trim_start()),
+            Self::Tool(tone) => paint(tone, text),
             Self::Speaker if text.chars().count() + 2 <= width => {
                 if text == "Spirit" {
                     return paint(Tone::Star, "◇ Spirit");
@@ -74,8 +76,17 @@ impl Style {
     }
 }
 
+struct Tool {
+    run: String,
+    call: String,
+    state: ToolState,
+    // None shows the action. A folded range uses just its first row for the count.
+    folded: Option<usize>,
+}
+
 #[derive(Default)]
 struct Message {
+    tool: Option<Tool>,
     run: Option<String>,
     text: Vec<char>,
     rows: Vec<(Range<usize>, Style)>,
@@ -119,6 +130,7 @@ pub(super) struct Transcript {
     chars: usize,
     dirty: bool,
     reveal: Option<usize>,
+    expanded: bool,
 }
 
 impl Transcript {
@@ -138,7 +150,12 @@ impl Transcript {
         }
         log.push(&display::panel_questions(session));
         if log.messages.is_empty() {
-            log.push(&format!("Objective\n{}", display::subject(session)));
+            let goal = session["goal"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(display::plain)
+                .unwrap_or_else(|| display::subject(session));
+            log.push(&format!("Objective\n{goal}"));
         }
         log
     }
@@ -161,6 +178,69 @@ impl Transcript {
         self.push(text);
         if self.messages.len() > next {
             self.reveal = Some(next);
+        }
+    }
+
+    pub(super) fn tool(&mut self, run: &str, call: &str, text: &str, state: ToolState) {
+        let old = self.messages.iter_mut().rev().find(|m| {
+            m.tool
+                .as_ref()
+                .is_some_and(|t| t.run == run && t.call == call)
+        });
+        let msg = if let Some(msg) = old {
+            if msg
+                .tool
+                .as_ref()
+                .is_some_and(|t| t.state != ToolState::Active)
+            {
+                return;
+            }
+            self.chars -= msg.text.len();
+            msg.text.clear();
+            msg.rows.clear();
+            msg
+        } else {
+            self.messages.push_back(Message::default());
+            self.messages.back_mut().unwrap()
+        };
+        msg.tool = Some(Tool {
+            run: run.into(),
+            call: call.into(),
+            state,
+            folded: None,
+        });
+        msg.append(&format!("{} {text}", state.marker()));
+        self.chars += msg.text.len();
+        self.dirty = true;
+    }
+
+    pub(super) fn toggle_tools(&mut self) {
+        self.expanded = !self.expanded;
+        self.dirty = true;
+    }
+
+    // Collapse only contiguous successes. A failure, an outstanding operation
+    // or a publication is always a boundary, even across parallel runs.
+    fn fold_tools(&mut self) {
+        let mut successes = 0;
+        let mut next_folded: Option<&mut Tool> = None;
+        for msg in self.messages.iter_mut().rev() {
+            if let Some(tool) = &mut msg.tool {
+                tool.folded = None;
+                if !self.expanded && tool.state == ToolState::Succeeded {
+                    successes += 1;
+                    if successes > 3 {
+                        if let Some(next) = next_folded {
+                            next.folded = Some(0);
+                        }
+                        tool.folded = Some(successes - 3);
+                        next_folded = Some(tool);
+                    }
+                    continue;
+                }
+            }
+            successes = 0;
+            next_folded = None;
         }
     }
 
@@ -230,9 +310,22 @@ impl Transcript {
             self.chars -= old.text.len();
             self.reveal = self.reveal.and_then(|i| i.checked_sub(1));
         }
+        self.fold_tools();
+        let mut previous_tool = false;
         let mut start = 0;
         let mut anchor = self.top.map(|_| 0);
         for message in &mut self.messages {
+            let is_tool = message.tool.is_some();
+            if start > 0 && !(is_tool && previous_tool) {
+                start += 1;
+            }
+            previous_tool = is_tool;
+            if let Some(count) = message.tool.as_ref().and_then(|t| t.folded) {
+                message.start = start;
+                message.rows.clear();
+                start += usize::from(count != 0);
+                continue;
+            }
             // Anchor the first visible character across reflow or an earlier stream growing.
             let offset = self
                 .top
@@ -254,10 +347,10 @@ impl Transcript {
                 anchor = Some(start + row);
             }
             message.start = start;
-            start += message.rows.len() + 1;
+            start += message.rows.len();
         }
         self.width = width;
-        self.total = start.saturating_sub(1);
+        self.total = start;
         self.top = self
             .reveal
             .take()
@@ -283,6 +376,20 @@ impl Transcript {
             .saturating_sub(1);
         let mut lines = Vec::new();
         for message in self.messages.iter().skip(first) {
+            if message.start >= top + height {
+                break;
+            }
+            if message.start > top + lines.len() {
+                lines.push(String::new());
+            }
+            if let Some(count) = message.tool.as_ref().and_then(|t| t.folded) {
+                if count > 0 && message.start >= top {
+                    let noun = if count == 1 { "action" } else { "actions" };
+                    let label = format!("  … {count} earlier {noun}   F5 expand");
+                    lines.push(paint(Tone::Muted, clip(&label, width)));
+                }
+                continue;
+            }
             let skip = top.saturating_sub(message.start);
             for (span, style) in message.rows.iter().skip(skip) {
                 let mut chars = &message.text[span.clone()];
@@ -292,17 +399,16 @@ impl Transcript {
                 {
                     chars = chars.strip_prefix(&[' ']).unwrap_or(chars);
                 }
+                let style = match &message.tool {
+                    Some(tool) if tool.state == ToolState::Attention => Style::Tool(Tone::Star),
+                    Some(tool) if tool.state != ToolState::Succeeded => Style::Tool(Tone::Accent),
+                    Some(_) => Style::Tool(Tone::Muted),
+                    None => *style,
+                };
                 lines.push(style.render(chars, width));
                 if lines.len() == height {
                     return lines;
                 }
-            }
-            if message.start + message.rows.len() == self.total {
-                break;
-            }
-            lines.push(String::new());
-            if lines.len() == height {
-                return lines;
             }
         }
         lines
@@ -351,5 +457,49 @@ fn preceptor_and_spirit_keep_their_own_publications_even_when_identical() {
         assert_eq!(rows.iter().filter(|s| s.contains("Spirit")).count(), 1);
         assert!(!rows[0].contains("Spirit"));
         assert_eq!(rows.iter().filter(|s| s.contains("The forward")).count(), 2);
+    }
+}
+
+#[test]
+fn tool_rows_follow_the_call_and_keep_failures_visible() {
+    let mut t = Transcript::default();
+    t.push("Objective\n比较两组测量");
+    t.tool("a", "1", "read data.csv", ToolState::Active);
+    t.tool("b", "1", "read reference.csv", ToolState::Active);
+    t.tool(
+        "a",
+        "1",
+        "read data.csv · permission denied",
+        ToolState::Attention,
+    );
+    t.tool("a", "1", "stale start", ToolState::Active);
+    for i in 0..8 {
+        t.tool(
+            "c",
+            &i.to_string(),
+            &format!("fit {i}"),
+            ToolState::Succeeded,
+        );
+    }
+    t.push("Spirit\nWorking with the second measurement.");
+    let rows = t.rows(70, 30).join("\n");
+    assert_eq!(rows.matches("data.csv").count(), 1);
+    assert!(rows.contains("! read data.csv · permission denied"));
+    assert!(!rows.contains("stale start"));
+    assert!(rows.contains("› read reference.csv"));
+    assert!(rows.contains("5 earlier actions"));
+    assert_eq!(rows.matches("✓ fit").count(), 3);
+    t.toggle_tools();
+    let all = t.rows(70, 30).join("\n");
+    assert_eq!(all.matches("✓ fit").count(), 8);
+    assert!(!all.contains("earlier actions"));
+    assert!(all.contains("fit 7"));
+    for width in [8, 24, 40, 72] {
+        for _ in 0..6 {
+            assert_eq!(t.rows(width, 5).len(), 5);
+            t.page(true);
+        }
+        t.latest();
+        t.toggle_tools();
     }
 }
