@@ -2626,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "origo-cli"
-version = "0.1.0-preview.32"
+version = "0.1.0-preview.33"
 dependencies = [
  "aros-execution",
  "aros-harness",
