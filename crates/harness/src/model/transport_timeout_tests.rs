@@ -107,6 +107,39 @@ async fn progressing_native_bodies_outlive_multiple_idle_periods() {
 }
 
 #[tokio::test]
+async fn only_a_failed_connect_releases_the_forecast_on_transport_error() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    let spec = spec("openai_compatible", base.clone());
+    let client = ModelClient::new().unwrap();
+    let refused = request(&client, "json", &spec).await.unwrap_err().info();
+    let embedding = client
+        .embedding(base.parse().unwrap(), &json!({"input": "text"}), None)
+        .await
+        .unwrap_err()
+        .info();
+    for error in [refused, embedding] {
+        assert_eq!(error.code, "network");
+        assert!(error.retryable);
+        assert_eq!(error.details["generation_rejected"], true);
+    }
+
+    let listener = socket.listen(1).unwrap();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut verb = [0; 5];
+        stream.read_exact(&mut verb).await.unwrap();
+        assert_eq!(&verb, b"POST ");
+    });
+    let lost = request(&client, "json", &spec).await.unwrap_err().info();
+    peer.await.unwrap();
+    assert_eq!(lost.code, "network");
+    assert!(lost.retryable);
+    assert!(!lost.details.contains_key("generation_rejected"));
+}
+
+#[tokio::test]
 async fn stalled_native_bodies_timeout_and_close_their_connections() {
     for kind in ["openai_compatible", "ollama", "bedrock_converse", "json"] {
         let mut plan = progressing(kind);
@@ -128,6 +161,7 @@ async fn stalled_native_bodies_timeout_and_close_their_connections() {
             .unwrap_err();
         assert_eq!(error.info().code, "timeout", "{kind}: {error}");
         assert!(error.info().retryable);
+        assert!(!error.info().details.contains_key("generation_rejected"));
         task.await.unwrap(); // The peer actually observes HTTP connection closure.
     }
 }

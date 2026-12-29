@@ -115,6 +115,9 @@ fn connection_error(error: aros_mcp::McpError) -> HarnessError {
 fn transport_error(error: &reqwest::Error) -> HarnessError {
     if aros_mcp::ConnectionPolicy::denied_destination(error) {
         HarnessError::Configuration("This network destination is not assigned to the research workspace".into())
+    } else if error.is_connect() {
+        // Redirects are disabled. A failed connection precedes dispatch, unlike a lost reply.
+        failure::generation_rejected(failure::transport(error, false))
     } else {
         failure::transport(error, false)
     }

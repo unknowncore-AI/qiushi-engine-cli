@@ -82,11 +82,9 @@ impl HttpErrorContext {
             .ok()
             .or_else(|| xml_error(bytes))
             .unwrap_or(Value::Null);
-        let mut error = self.provider(Some(status), &body, retry_after);
-        if let HarnessError::Model { details, .. } = &mut error {
-            if matches!(status, 401 | 402 | 403 | 429) {
-                details.insert("generation_rejected".into(), true.into());
-            }
+        let error = self.provider(Some(status), &body, retry_after);
+        if matches!(status, 401 | 402 | 403 | 429) {
+            return generation_rejected(error);
         }
         error
     }
@@ -254,6 +252,13 @@ pub(super) fn model(code: &str, message: impl Into<String>, retryable: bool) -> 
 
 pub(super) fn interrupted(message: &str) -> HarnessError {
     model("stream_interrupted", message, true)
+}
+
+pub(super) fn generation_rejected(mut error: HarnessError) -> HarnessError {
+    if let HarnessError::Model { details, .. } = &mut error {
+        details.insert("generation_rejected".into(), true.into());
+    }
+    error
 }
 
 pub(super) fn transport(error: &reqwest::Error, streaming: bool) -> HarnessError {
