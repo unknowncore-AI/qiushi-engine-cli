@@ -1,7 +1,7 @@
-//! Read-only views run on the action thread while the console continues to accept input.
+//! Terminal queries run independently of conversation writes.
 use super::{display, field, ResearchApi, Result, Value};
 use aros_protocol::{DirectoryListing, EntryKind, FileChunk};
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 
 pub(super) fn status_line(session: &Value, status: &str) -> String {
     let mut line = status
@@ -46,7 +46,7 @@ pub(super) enum View {
     Goal,
     Budget,
     Steps(usize),
-    Outputs(Option<u64>),
+    Outputs(Option<u64>, Option<NonZeroUsize>),
     Decisions,
     History(Option<u64>),
     Jobs,
@@ -64,8 +64,16 @@ impl View {
             "/goal" if arg.is_empty() => Self::Goal,
             "/budget" if arg.is_empty() => Self::Budget,
             "/decisions" if arg.is_empty() => Self::Decisions,
-            "/outputs" if arg.is_empty() => Self::Outputs(None),
-            "/outputs" => Self::Outputs(Some(arg.parse().map_err(|_| "Use /outputs [step number].")?)),
+            "/outputs" => {
+                let usage = "Use /outputs [step [file number]]. File numbers start at 1.";
+                let mut args = arg.split_whitespace();
+                let step = args.next().map(str::parse).transpose().map_err(|_| usage)?;
+                let file = args.next().map(str::parse).transpose().map_err(|_| usage)?;
+                if args.next().is_some() {
+                    return Err(usage.into());
+                }
+                Self::Outputs(step, file)
+            }
             "/steps" => Self::Steps(if arg.is_empty() {
                 8
             } else {
@@ -163,14 +171,19 @@ impl View {
                     format!("Original objective\n{original}\n\nCurrent objective\n{current}")
                 }
             }
-            Self::Outputs(number) => {
+            Self::Outputs(number, file) => {
                 let step = output_step(&session, number)?;
                 let record = api.step_record(
                     id,
                     step["id"].as_str().ok_or("Missing step ID.")?,
                     step["run_id"].as_str().ok_or("Missing step run ID.")?,
                 )?;
-                step_files(&record)?
+                if let Some(index) = file {
+                    let files = SessionFiles::new(api.clone(), &session, FileRoot::Session)?;
+                    files.preview_output(&record, index)?
+                } else {
+                    step_files(&record)?
+                }
             }
             Self::Steps(count) => {
                 let steps = session["steps"].as_array().ok_or("Missing steps.")?;
@@ -267,7 +280,7 @@ fn step_files(record: &Value) -> Result<String> {
     }
     let mut lines = vec![format!("Step {number} · Published files")];
     let mut previous = None;
-    for (path, snapshot) in files {
+    for (index, (path, snapshot)) in files.into_iter().enumerate() {
         if previous != Some(snapshot) {
             lines.push(match snapshot {
                 Some(id) => format!("Snapshot {id}"),
@@ -275,7 +288,10 @@ fn step_files(record: &Value) -> Result<String> {
             });
             previous = Some(snapshot);
         }
-        lines.push(format!("  {path}"));
+        lines.push(format!("  {}  {path}", index + 1));
+    }
+    if previous.is_some() {
+        lines.push(format!("Preview file 1 with /outputs {number} 1"));
     }
     if incomplete {
         lines.push("Some file references are incomplete and could not be listed.".into());
@@ -522,7 +538,7 @@ impl SessionFiles {
         }
     }
 
-    fn get(&self, path: &str, read: bool) -> Result<reqwest::blocking::RequestBuilder> {
+    fn file_request(&self, read: bool) -> Result<reqwest::blocking::RequestBuilder> {
         let parts: &[&str] = if read {
             &["v1", "files", "read"]
         } else {
@@ -537,24 +553,72 @@ impl SessionFiles {
             .api
             .client
             .get(url)
-            .query(&[("path", self.service_path(path))])
             .timeout(Duration::from_secs(30)))
     }
 
     pub fn list(&self, path: &str, limit: usize) -> Result<DirectoryListing> {
         let response = self
-            .get(path, false)?
+            .file_request(false)?
+            .query(&[("path", self.service_path(path))])
             .query(&[("max_entries", limit)])
             .send()?;
         Ok(crate::checked(response)?.json()?)
     }
 
     pub fn read(&self, path: &str) -> Result<FileChunk> {
-        let response = self
-            .get(path, true)?
-            .query(&[("max_bytes", 65536)])
-            .send()?;
-        Ok(crate::checked(response)?.json()?)
+        read_chunk(self.file_request(true)?.query(&[("path", self.service_path(path))]))
+    }
+
+    fn preview_output(&self, record: &Value, index: NonZeroUsize) -> Result<String> {
+        let number = record["ordinal"].as_u64().ok_or("Missing step number.")?;
+        let (path, snapshot) = display::file_references(record)
+            .nth(index.get() - 1)
+            .ok_or_else(|| format!("File not found. Use /outputs {number} to list the step files."))?;
+        // Published paths are already relative to their capture or the owning
+        // workspace. Only a shared live read needs a session-relative path.
+        let relative = if self.api.shared.is_some() && snapshot.is_none() {
+            path.strip_prefix(self.root.trim_end_matches('/'))
+                .and_then(|p| p.strip_prefix('/'))
+                .ok_or("This file is outside the shared session.")?
+        } else {
+            path
+        };
+        let mut request = self.file_request(true)?.query(&[("path", relative)]);
+        let version = if let Some(id) = snapshot {
+            request = request.query(&[("snapshot_id", id)]);
+            "snapshot"
+        } else {
+            "current"
+        };
+        let chunk = read_chunk(request)?;
+        let head = format!("Step {number} · {version} · {path}");
+        let body = match chunk_text(&chunk) {
+            None => format!("Binary file · {} bytes", chunk.total_bytes),
+            Some("") => "Empty file".into(),
+            Some(text) if chunk.truncated => {
+                format!("{text}\n… (first {} of {} bytes)", text.len(), chunk.total_bytes)
+            }
+            Some(text) => text.to_owned(),
+        };
+        Ok(display::plain(&format!("{head}\n{body}")))
+    }
+}
+
+fn read_chunk(request: reqwest::blocking::RequestBuilder) -> Result<FileChunk> {
+    let response = request.query(&[("max_bytes", 65536)]).send()?;
+    Ok(crate::checked(response)?.json()?)
+}
+
+pub(super) fn chunk_text(chunk: &FileChunk) -> Option<&str> {
+    if chunk.data.contains(&0) {
+        return None;
+    }
+    match std::str::from_utf8(&chunk.data) {
+        Ok(text) => Some(text),
+        Err(e) if chunk.truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&chunk.data[..e.valid_up_to()]).ok()
+        }
+        Err(_) => None,
     }
 }
 
@@ -594,12 +658,12 @@ mod tests {
             {"ordinal": 6, "status": "prepared"}
         ]});
         let select = |line| {
-            let Some(View::Outputs(number)) = View::parse(line)? else { panic!() };
+            let Some(View::Outputs(number, _)) = View::parse(line)? else { panic!() };
             output_step(&session, number)
         };
         assert_eq!(select("/outputs").unwrap()["ordinal"], 5);
         assert_eq!(select("/outputs 2").unwrap()["ordinal"], 2);
-        for line in ["/outputs 0", "/outputs 1", "/outputs 6", "/outputs bad"] {
+        for line in ["/outputs 0", "/outputs 1", "/outputs 6", "/outputs bad", "/outputs 2 0", "/outputs 2 2 3"] {
             assert!(select(line).is_err());
         }
         assert!(output_step(&serde_json::json!({"steps":[]}), None).is_err());
@@ -613,13 +677,66 @@ mod tests {
             {"mode": "current", "path": "live.csv"}
         ]}});
         assert_eq!(step_files(&record).unwrap(),
-            "Step 5 · Published files\nSnapshot v2\n  work/光.csv\n  work/figure.svg\nCurrent files\n  live.csv");
+            "Step 5 · Published files\nSnapshot v2\n  1  work/光.csv\n  2  work/figure.svg\nCurrent files\n  3  live.csv\nPreview file 1 with /outputs 5 1");
         record["outputs"]["files"][0]["snapshot_path"] = Value::Null;
         let partial = step_files(&record).unwrap();
         assert!(partial.contains("incomplete") && partial.contains("work/figure.svg"));
         assert!(!partial.contains("current.csv"));
         record["outputs"] = Value::Null;
         assert!(step_files(&record).unwrap().contains("/history"));
+    }
+
+    #[test]
+    fn preview_uses_the_selected_snapshot_even_when_a_live_path_exists() -> Result<()> {
+        use axum::{extract::Query, routing::get, Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let listener = server.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let base = format!("http://{}/", listener.local_addr()?).parse()?;
+        let app = Router::new().route(
+            "/v1/files/read",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let saved = q.get("snapshot_id").map(String::as_str) == Some("v2")
+                    && q["path"] == "work/光 %20.csv";
+                Json(json!({
+                    "path": q["path"], "data": if saved { b"old" } else { b"new" },
+                    "offset": 0, "next_offset": 3, "total_bytes": 3, "truncated": false,
+                }))
+            }),
+        );
+        server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
+        let files = SessionFiles::new(api, &json!({"session_directory": "Sessions/S"}), FileRoot::Session)?;
+        let record = json!({"ordinal": 2, "outputs": {"files": [
+            {"mode": "current", "path": "Sessions/S/current.csv"},
+            {"mode": "snapshot", "path": "Sessions/S/current.csv",
+             "snapshot_id": "v2", "snapshot_path": "work/光 %20.csv"}
+        ]}});
+        let Some(View::Outputs(Some(2), Some(index))) = View::parse("/outputs 2 2")? else {
+            panic!("Expected a preview");
+        };
+        assert_eq!(files.preview_output(&record, index)?, "Step 2 · snapshot · work/光 %20.csv\nold");
+        assert!(files.preview_output(&record, NonZeroUsize::MIN)?.ends_with("\nnew"));
+        assert!(files.preview_output(&record, NonZeroUsize::new(3).unwrap()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn text_preview_only_drops_an_incomplete_last_character() {
+        let mut chunk = FileChunk {
+            path: "data/光.csv".into(), data: "12光".as_bytes()[..4].to_vec(),
+            offset: 0, next_offset: 4, total_bytes: 5, truncated: true,
+        };
+        assert_eq!(chunk_text(&chunk), Some("12"));
+        chunk.truncated = false;
+        assert!(chunk_text(&chunk).is_none());
+        chunk.data = vec![65, 0, 66];
+        assert!(chunk_text(&chunk).is_none());
     }
 
     #[test]

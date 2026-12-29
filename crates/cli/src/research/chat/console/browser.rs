@@ -68,17 +68,8 @@ fn load(files: &SessionFiles, path: &str, file: bool) -> Result<Content> {
     if chunk.data.is_empty() {
         return Ok(Content::Notice("Empty file".into()));
     }
-    let text = match std::str::from_utf8(&chunk.data) {
-        Ok(s) if !s.contains('\0') => s,
-        Err(e) if e.error_len().is_none() && chunk.truncated && !chunk.data.contains(&0) => {
-            std::str::from_utf8(&chunk.data[..e.valid_up_to()])?
-        }
-        _ => {
-            return Ok(Content::Notice(format!(
-                "Binary file · {}",
-                size(chunk.total_bytes)
-            )))
-        }
+    let Some(text) = super::super::views::chunk_text(&chunk) else {
+        return Ok(Content::Notice(format!("Binary file · {}", size(chunk.total_bytes))));
     };
     Ok(Content::Text {
         chars: display::plain(text).replace('\t', "    ").chars().collect(),

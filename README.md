@@ -153,6 +153,7 @@ The conversation shows live tool activity alongside replies. A running call (›
 | Questions awaiting your input | `/decisions`, `/answer ID text` |
 | Study files and deliverables | `/files`, `/results` |
 | Files declared by the latest completed step or step 2 | `/outputs`, `/outputs 2` |
+| Preview the first file listed for step 2, using the published snapshot when available | `/outputs 2 1` |
 | Outstanding calculations and execution IDs | `/jobs` |
 | Earlier messages | `/history` |
 
@@ -276,6 +277,8 @@ Research/
 ```
 
 F3 or `/files` opens the study root. `/files scripts` lists the scripts in the working directory. F4 opens the deliverables folder. Use `/outputs` to list the latest completed step’s files, even if the closing message had no attachments. Use `/outputs 2` for step 2 or `/history` for files attached to messages, including preparation before step 1. A snapshot path belongs to the snapshot ID above it. Current files can change.
+
+To read a text result in chat, list its step with `/outputs 2` and enter `/outputs 2 1` for file 1. A **snapshot** shows the saved version. A **current** entry reads the live file. The preview shows up to 64 KiB of UTF-8 text. A missing snapshot returns an error even if a file still exists at the original path.
 
 Opening an older study fills in missing standard work folders. If a file already uses one of those names, it stays in place. Move it to another name if you want the folder created the next time you open the study. A custom working directory keeps its own layout.
 
