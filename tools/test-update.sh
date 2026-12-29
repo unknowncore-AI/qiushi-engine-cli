@@ -2,6 +2,22 @@
 set -euo pipefail
 
 source "$(dirname "$0")/../install.sh"
+"${PYTHON:-python3}" - "$bundle" "$release" <<'PY'
+import json
+from pathlib import Path
+import sys
+import tomllib
+
+root = Path(sys.argv[1])
+versions = {
+    "install.sh": sys.argv[2],
+    "package.json": json.loads((root / "package.json").read_bytes())["version"],
+    "crates/cli": tomllib.loads((root / "crates/cli/Cargo.toml").read_text())["package"]["version"],
+}
+if len(set(versions.values())) != 1:
+    sys.exit("Inconsistent CLI versions: " + ", ".join(f"{k}={v}" for k, v in versions.items()))
+PY
+
 native=$(mktemp)
 trap 'rm -f "$native"' EXIT
 release=1.0.0-preview.9

@@ -4,6 +4,7 @@ set -eu
 source "$(dirname "$0")/../install.sh"
 cd "$bundle"
 python=${PYTHON:-python3}
+bash tools/test-update.sh
 name="$archive"
 [[ $(uname -m) == x86_64 && $(uname -s) == Linux ]] || { echo "Build this package on Linux x86-64." >&2; exit 1; }
 stage=$(mktemp -d)
