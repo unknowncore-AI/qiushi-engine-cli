@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 from aros_research import support_results
 from aros_research.context_recovery import ContextRecovery
@@ -13,6 +14,7 @@ from aros_research.knowledge import KnowledgeService
 from aros_research.knowledge.request_tool import contribution
 from aros_research.tools import tool_result
 from aros_research.ttcs import TTCSService
+from aros_research.ttcs._runs import Conflict
 
 
 class ResumptionTests(TestCase):
@@ -75,6 +77,28 @@ class ResumptionTests(TestCase):
         self.assertEqual(len(support_results.list_results(self.service, self.sid)["items"]), 2)
         self.assertEqual([w["state"] for w in support_results.outstanding(self.service, self.sid, None)],
                          ["working", "working"])
+
+    def test_original_answer_link_is_limited_to_the_collected_body(self):
+        spec = self.branch("checks", "independent")
+        run = spec["run_id"]
+        link = {"run_id": run, "revision": 7, "event_cursor": 11}
+        item = {**link, "branch_id": "independent", "events_complete": True, "status": "completed"}
+        text = "α \0 and literal \\u0000. Exclude the dry series."
+        task = {"task_id": "checks", "terminal": True, "runs": [item], "integration": None,
+                "branches": [{**item, "content": [{"type": "text", "text": text}]}]}
+        with patch.object(self.ttcs, "sync", return_value=task):
+            self.ttcs.collect("checks", "reader")
+        with transaction(self.ttcs.path, write=True, owner=("ttcs", "checks")) as db:
+            self.ttcs.runs._snapshot(db, run, {"spec": spec, "revision": 8, "status": "completed",
+                "result": {"content": [{"type": "text", "text": "Later version"}]}})
+        pointer = "/result/content/0/text"
+        first = self.ttcs.read_run("checks", **link, pointer=pointer, limit=9)
+        last = self.ttcs.read_run("checks", **link, pointer=pointer, offset=first["next_offset"])
+        self.assertEqual(first["content"][0]["text"] + last["content"][0]["text"], text)
+        self.assertEqual(first["ref"], {"kind": "ttcs_run", "task_id": "checks", **link})
+        for other in ({"pointer": "/messages"}, {"event_cursor": 10}, {"revision": 8}):
+            with self.assertRaises(Conflict):
+                self.ttcs.read_run("checks", **{**link, "pointer": pointer, **other})
 
     def test_knowledge_wait_acknowledges_both_notices_with_reader_links(self):
         service = KnowledgeService(None, state_path=self.app.db_target("knowledge"))

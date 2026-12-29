@@ -3,7 +3,7 @@ import json
 from copy import deepcopy
 
 from ._runs import Conflict, NotReady, transaction
-from aros_research.storage.sql import json_int
+from aros_research.storage.sql import json_int, json_text
 from aros_research.workspace_layout import tool_location
 
 
@@ -365,6 +365,26 @@ def legacy_evidence(value, contribution):
             ("role", "status", "content", "assets", "tool_results", "error")}}
 
 
+def _collected_content(db, ref):
+    """Only the completed answer survives in a collection after a Run advances."""
+    # PostgreSQL cannot decode NUL in unrelated text. Match Run metadata
+    # on a parseable copy and read the answer from the untouched receipt.
+    runs = (r"json_array_elements(CAST(replace(c.receipt,'\u0000','\u0001') AS json)->'result'->'runs')"
+            if db.dialect == "postgresql" else "json_each(c.receipt,'$.result.runs')")
+    row = db.execute(f"""SELECT c.receipt FROM ttcs_collections c
+        WHERE c.task_id=:task_id AND EXISTS (SELECT 1 FROM {runs} r
+            WHERE {json_text(db.dialect, 'r.value', 'run_id')}=:run_id
+            AND {json_int(db.dialect, 'r.value', 'revision')}=:revision
+            AND {json_int(db.dialect, 'r.value', 'event_cursor')}=:event_cursor)
+        LIMIT 1""", ref).fetchone()
+    if row:
+        task = json.loads(row["receipt"])["result"]
+        for branch in (*task["branches"], task.get("integration")):
+            if (branch and branch["status"] == "completed" and not branch.get("partial")
+                    and branch.get("events_complete") and trace_ref(task["task_id"], branch) == ref):
+                return branch.get("content")
+
+
 def read_run(path, task_id, run_id, *, record="snapshot", revision=None, event_cursor=None,
              pointer=None, offset=0, limit=16384):
     """Page stored JSON directly, or select a node from just the requested record."""
@@ -383,26 +403,38 @@ def read_run(path, task_id, run_id, *, record="snapshot", revision=None, event_c
     end = 2**31 - 1
     start = min(offset + 1, end)
     with transaction(path) as db:
-        row = db.execute(f"""SELECT run_id,cursor,
-            {json_int(db.dialect, 'control_data', 'snapshot', 'revision')} AS revision,
+        version = json_int(db.dialect, "control_data", "snapshot", "revision")
+        answer = (revision is not None and event_cursor is not None and record == "snapshot"
+                  and (pointer == "/result/content" or (pointer or "").startswith("/result/content/")))
+        if answer:
+            selection = f"CASE WHEN COALESCE({version},0)=:revision AND cursor=:cursor THEN snapshot END"
+        row = db.execute(f"""SELECT run_id,cursor,{version} AS revision,
             length({record}) AS size,{selection} AS text
             FROM auxiliary_runs WHERE owner=:owner AND run_id=:run""",
-            {"owner": "ttcs:" + task_id, "run": run_id, "start": start, "length": min(limit, end - start)}).fetchone()
-    if row is None:
-        raise KeyError(run_id)
-    if revision is not None and revision != (row["revision"] or 0):
-        raise Conflict("Run revision changed; read the current task's trace_ref")
-    if event_cursor is not None and event_cursor != row["cursor"]:
-        raise Conflict("Run observations changed; read the current task's trace_ref")
+            {"owner": "ttcs:" + task_id, "run": run_id, "revision": revision, "cursor": event_cursor,
+             "start": start, "length": min(limit, end - start)}).fetchone()
+        if row is None:
+            raise KeyError(run_id)
+        ref = trace_ref(task_id, dict(run_id=run_id, revision=row["revision"] or 0, event_cursor=row["cursor"]))
+        changed = revision is not None and revision != ref["revision"]
+        archived = None
+        if changed or event_cursor is not None and event_cursor != ref["event_cursor"]:
+            if answer:
+                ref.update(revision=revision, event_cursor=event_cursor)
+                archived = _collected_content(db, ref)
+            if archived is None:
+                field = "revision" if changed else "observations"
+                raise Conflict(f"Run {field} changed; read the current task's trace_ref")
     if row["size"] is None:
         raise NotReady("The Run snapshot has not been observed yet")
     size, text = row["size"], row["text"]
     if pointer:
         from aros_research.knowledge.structured import select
-        value = select(json.loads(text), pointer)
+        value = (select(archived, pointer[len("/result/content"):]) if archived is not None
+                 else select(json.loads(text), pointer))
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         size, text = len(text), text[offset:offset + limit]
-    return {"ref": trace_ref(task_id, {**dict(row), "revision": row["revision"] or 0, "event_cursor": row["cursor"]}),
+    return {"ref": ref,
             "record": record, **({"pointer": pointer} if pointer is not None else {}),
             "offset": offset, "total_characters": size, "range_unit": "characters",
             "next_offset": offset + limit if offset + limit < size else None,
