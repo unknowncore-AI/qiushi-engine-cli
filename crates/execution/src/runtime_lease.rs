@@ -30,7 +30,7 @@ mod installation;
 
 fn installation_in_ancestors(path: &Path) -> io::Result<Option<PathBuf>> {
     for root in path.ancestors() {
-        if installation::matches(&root.join(installation::MARKER))? {
+        if installation::matches(root)? {
             return root.canonicalize().map(Some);
         }
     }
@@ -74,7 +74,7 @@ pub fn lease_runtime(root: &Path) -> io::Result<File> {
             error
         }
     })?;
-    if !root.join(installation::MARKER).is_file() {
+    if !installation::matches(root)? {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "The selected Runtime is no longer installed",
@@ -87,12 +87,57 @@ pub fn lease_runtime(root: &Path) -> io::Result<File> {
 mod tests {
     use super::*;
 
+    const RECEIPT: &str =
+        r#"{"format_version":1,"python":"python","universe":"universe","id":"demo","root":"."}"#;
+
+    #[test]
+    fn only_complete_installations_own_leases() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path();
+        let cli = outer.join("share/origo-cli");
+        for root in [outer, cli.as_path()] {
+            std::fs::create_dir_all(root.join("bin")).unwrap();
+            std::fs::write(root.join("bin/origo"), []).unwrap();
+        }
+        let foreign = outer.join("share/python/bin/python");
+        assert_eq!(installed_root(&foreign).unwrap(), None);
+        let supervisor = cli.join("bin/aros-execution-supervisor");
+        std::fs::write(&supervisor, []).unwrap();
+        let python = cli.join("venv/bin/python");
+        assert_eq!(
+            installed_root(&python).unwrap(),
+            Some(cli.canonicalize().unwrap())
+        );
+        assert_eq!(
+            lease_installed_runtimes([&supervisor, &python])
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::remove_file(&supervisor).unwrap();
+        assert_eq!(
+            lease_runtime(&cli).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let receipt = outer.join("runtime.json");
+        std::fs::write(&receipt, RECEIPT).unwrap();
+        assert_eq!(
+            installed_root(&foreign).unwrap(),
+            Some(outer.canonicalize().unwrap())
+        );
+        std::fs::write(receipt, "{}").unwrap();
+        assert_eq!(installed_root(&foreign).unwrap(), None);
+        assert_eq!(
+            lease_runtime(outer).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
     #[test]
     fn existing_readonly_lock_keeps_the_same_installer_exclusion() {
         let root = tempfile::tempdir().unwrap();
-        let receipt = root.path().join(installation::MARKER);
-        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
-        std::fs::write(receipt, "{}").unwrap();
+        std::fs::write(root.path().join("runtime.json"), RECEIPT).unwrap();
         // Writable installation owners can still create an absent lock.
         drop(lease_runtime(root.path()).unwrap());
         let path = root.path().join(".use.lock");

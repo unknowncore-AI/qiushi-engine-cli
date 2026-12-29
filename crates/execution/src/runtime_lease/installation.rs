@@ -1,27 +1,20 @@
 use std::{io, path::Path};
 
-pub(super) const MARKER: &str = "bin/origo";
-
-pub(super) fn matches(binary: &Path) -> io::Result<bool> {
-    // An entry point in a user's bin directory can also be an ancestor
-    // of an unrelated interpreter. Only the bundled runtime owns a lease.
-    Ok(binary.is_file() && binary.with_file_name("aros-execution-supervisor").is_file())
-}
-
-#[test]
-fn an_entry_point_does_not_claim_unrelated_interpreters() {
-    let tmp = tempfile::tempdir().unwrap();
-    let prefix = tmp.path();
-    let runtime = prefix.join("share/origo-cli");
-    for root in [prefix, runtime.as_path()] {
-        std::fs::create_dir_all(root.join("bin")).unwrap();
-        std::fs::write(root.join(MARKER), []).unwrap();
+pub(super) fn matches(root: &Path) -> io::Result<bool> {
+    // A user's bin/origo alone does not make every interpreter below it ours.
+    if root.join("bin/origo").is_file() && root.join("bin/aros-execution-supervisor").is_file() {
+        return Ok(true);
     }
-    std::fs::write(runtime.join("bin/aros-execution-supervisor"), []).unwrap();
-    let foreign = prefix.join("share/python/bin/python");
-    assert!(super::installed_root(&foreign).unwrap().is_none());
-    assert_eq!(
-        super::installed_root(&runtime.join("venv/bin/python")).unwrap(),
-        Some(runtime.canonicalize().unwrap()),
-    );
+    let receipt = root.join("runtime.json");
+    if !receipt.is_file() {
+        return Ok(false);
+    }
+    let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&std::fs::read(receipt)?) else {
+        return Ok(false);
+    };
+    let has = |key: &str| metadata[key].is_string();
+    Ok(metadata["format_version"] == 1
+        && has("python")
+        && has("universe")
+        && ((has("host_binary") && has("web_root")) || (has("id") && has("root"))))
 }
