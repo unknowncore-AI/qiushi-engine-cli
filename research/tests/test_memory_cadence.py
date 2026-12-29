@@ -8,6 +8,29 @@ from aros_research.database import transaction
 from aros_research.long_memory import LongMemoryService
 
 
+class SessionMemoryLimits(TestCase):
+    def test_new_session_uses_navigator_defaults_and_reopen_keeps_the_saved_limits(self):
+        from aros_research.api import ResearchApplication
+        root = self.enterContext(TemporaryDirectory())
+        scope = {"user_id": "u", "workspace_id": "team"}
+        gateway = Mock(spec=["budget_group", "update_budget_group"])
+        gateway.budget_group.return_value = {"scope": scope}
+        gateway.update_budget_group.return_value = {"revision": 1}
+        app = ResearchApplication(root, gateway, universe_executable="unused")
+        with app.service() as service:
+            sid = service.create_session("Calibrate", scope=scope, model={"model": "fixture"},
+                                         workspace_root=root, sync_instruction_files=False)["id"]
+        url = f"/v1/research/sessions/{sid}/memory"
+        initial = app.dispatch("POST", url, {})
+        self.assertEqual(initial["config"]["output_limits"]["sparse"], 8000)
+        for limit in (10000, 6800):
+            edited = app.dispatch("POST", url, {"output_limits": {"sparse": limit}})
+            reopened = ResearchApplication(root, gateway, universe_executable="unused")
+            current = reopened.dispatch("POST", url, {})
+            self.assertEqual(current["config"]["output_limits"]["sparse"], limit)
+            self.assertEqual(current["revision"], edited["revision"])
+
+
 class MemoryCadence(TestCase):
     def setUp(self):
         root = self.enterContext(TemporaryDirectory())

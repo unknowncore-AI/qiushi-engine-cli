@@ -120,7 +120,7 @@ def configure(application, research, session_id, *, expected_revision=None, **ch
               "budget_group_id": research.store.one("SELECT group_id FROM research_budget_groups WHERE session_id=:session", {"session": session_id})["group_id"],
               "workspace_root": session["workspace_root"], "working_directory": session["working_directory"],
               "dense_interval": old.get("dense_interval", 9), "sparse_interval": old.get("sparse_interval", 3),
-              "output_limits": old.get("output_limits", {"dense": 32000, "sparse": 10000, "review": 10000}),
+              "output_limits": old.get("output_limits"),
               "models": old.get("models", {})}
     values.update(execution(research, session))
     enabled = changes.pop("enabled", bool(current["enabled"]))
