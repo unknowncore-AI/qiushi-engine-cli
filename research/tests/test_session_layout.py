@@ -40,6 +40,21 @@ class SessionLayoutTests(unittest.TestCase):
                 directory = trace_files._native_directory(service, first, 1)
                 self.assertEqual(directory, session["session_directory"] + "/trace/Activity/Memory-Progress-01")
                 self.assertEqual(directory, trace_files._native_directory(service, admit(4), 1))
+                without_ordinal = {k: v for k, v in first.items() if k != "run_ordinal"}
+                self.assertEqual(
+                    trace_files._native_directory(service, without_ordinal, 7),
+                    session["session_directory"] + "/trace/Activity/Memory-Progress/Run-000007",
+                )
+                without_ordinal["initial"] = True
+                self.assertEqual(
+                    trace_files._native_directory(service, without_ordinal, 7),
+                    session["session_directory"] + "/trace/Step_0/Memory-Progress/Run-000007",
+                )
+                inherited = {**without_ordinal, "source_session_id": "S0000SRC", "initial": False}
+                self.assertEqual(
+                    trace_files._native_directory(service, inherited, 7),
+                    session["session_directory"] + "/trace/Inherited/S0000SRC/Activity/Memory-Progress/Run-000007",
+                )
                 first["initial"] = True
                 self.assertIn("/Step_0/", trace_files._native_directory(service, first, 1))
                 sid = session["id"]
