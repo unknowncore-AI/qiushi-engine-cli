@@ -137,6 +137,16 @@ install_origo() (
     fi
     uv venv --quiet --relocatable --python "${PYTHON:->=3.11,<3.15}" "$next/venv"
     python="$next/venv/bin/python"
+    # uv interprets a literal # in a local package path as a URL fragment.
+    # Give it the same files through a temporary path outside the install tree.
+    if [[ $PWD == *'#'* || $(pwd -P) == *'#'* ]]; then
+        alias_dir=$(mktemp -d /tmp/qiushi-XXXXXXXX)
+        trap 'rm -rf "$stage" "$alias_dir"' EXIT
+        ln -s "$PWD" "$alias_dir/source"
+        for i in "${!packages[@]}"; do
+            packages[$i]="$alias_dir/source/${packages[$i]}"
+        done
+    fi
     uv pip install --quiet --python "$python" "${packages[@]}" \
         "aros-research[tokenization,knowledge,knowledge-pdf,knowledge-epub]"
     stage_tokenizer "$python" "$next/python/tokenizer-cache" "$root/python/tokenizer-cache"

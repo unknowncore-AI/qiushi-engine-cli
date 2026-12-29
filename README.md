@@ -328,7 +328,7 @@ Preview.27 upgrades the research database on first start. Before updating, back 
 
 If an earlier installer reports that an older version is current after a reinstall, repeat the [install command](#install) once with the latest package. Starting with preview.12, updates compare published versions first. Reinstalling an older archive no longer hides a newer release. Existing installations keep the `origo` command. Both commands use the same workspace.
 
-For a custom installation, use the same prefix as before, for example `PREFIX=/path/to/prefix qiushi update`.
+For a custom installation, use the same prefix as before, for example `PREFIX=/path/to/prefix qiushi update`. If an older installer reports a missing wheel and the path contains `#`, repeat the [install command](#install) using the new package and the original prefix. You can keep the same workspace and filenames.
 
 ### How a study runs
 

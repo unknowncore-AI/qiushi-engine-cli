@@ -62,5 +62,14 @@ if (( $# )); then
             "$env/bin/python" -I -c 'from aros_sdk import ArosClient'
             "$env/bin/aros-fetch" --help >/dev/null
         done
+        # Install the actual bundle from a path with URL punctuation.
+        source_dir="$sandbox/study #1 50%"
+        prefix_dir="$sandbox/installation #2"
+        mkdir "$source_dir"
+        cp install.sh "$source_dir/"
+        ln -s "$PWD"/{bin,wheels,tokenizer-cache} "$source_dir/"
+        PREFIX="$prefix_dir" bash "$source_dir/install.sh" --local
+        "$prefix_dir/bin/qiushi" --version
+        "$prefix_dir/share/origo-cli/venv/bin/python" -I -c 'from aros_sdk import ArosClient'
     )
 fi
