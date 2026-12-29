@@ -449,13 +449,15 @@ def origin_summary(service, session_id):
     # Imported Step numbers need not be consecutive. Project the last saved
     # ordinal without transferring the conversation, checkpoints or native data.
     if service.db.dialect == "postgresql":
-        # Isolate the array before indexing. PostgreSQL 14 json #>> with a
-        # nested -1 can count a preceding array such as conversation instead.
-        fields = "CAST(payload AS json) ->> 'origin', CAST(payload AS json) -> 'steps' -> -1 ->> 'ordinal'"
+        # Extract both fields together. Index the steps array itself: PostgreSQL
+        # 14 json #>> with a nested -1 can count an earlier array instead.
+        query = """SELECT CAST(v.origin AS text),v.steps -> -1 ->> 'ordinal'
+            FROM research_inherited_context, json_to_record(CAST(payload AS json)) AS v(origin json,steps json)
+            WHERE session_id=:session"""
     else:
-        fields = "json_extract(payload,'$.origin'), json_extract(payload,'$.steps[#-1].ordinal')"
-    row = service.db.execute(f"SELECT {fields} FROM research_inherited_context WHERE session_id=:session",
-                             {"session": session_id}).fetchone()
+        query = """SELECT json_extract(payload,'$.origin'),json_extract(payload,'$.steps[#-1].ordinal')
+            FROM research_inherited_context WHERE session_id=:session"""
+    row = service.db.execute(query, {"session": session_id}).fetchone()
     if row is None or row[0] is None:
         return None
     return {"origin": json.loads(row[0]), "ordinal": int(row[1]) if row[1] is not None else None}
