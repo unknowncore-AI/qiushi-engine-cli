@@ -27,6 +27,7 @@ Study      /study  /goal  /status  /budget  /steps [count]  /decisions
 Files      /files [directory]  /results [directory]
 Chat       /history [before]  /answer <number> <text>  /choose <number>  /to <recipient>
 Research   /start [steps]  /pause  /resume  /cancel  /retry-step
+Commands   /jobs lists executions   /pause and /cancel affect the whole study
 Delivery   /retry (reply)  /pending  /retry-send [id]  /discard-send <id>
 Recipients Agent1, Agent2, Agent3, Agent4, Spirit or all
 
@@ -61,6 +62,7 @@ fn select_recipient(line: &str, recipient: &mut Option<String>) -> String {
 enum ToolState {
     Active,
     Succeeded,
+    Reported,
     Attention,
     Waiting,
 }
@@ -70,6 +72,7 @@ impl ToolState {
         match self {
             Self::Active => "›",
             Self::Succeeded => "✓",
+            Self::Reported => "↳",
             Self::Attention => "!",
             Self::Waiting => "…",
         }

@@ -54,7 +54,20 @@ impl Tools {
                 let result = &data["result"];
                 let id = result["tool_call_id"].as_str()?;
                 let call = self.pending.remove(id);
-                let (label, state) = receipt(call, result);
+                let (label, state) = if data["reconciliation"]["command_id"].is_string() {
+                    let label = call.map(|c| c.label).unwrap_or_else(|| "tool".into());
+                    let (outcome, state) = if result["is_error"] == true {
+                        ("failure", ToolState::Attention)
+                    } else {
+                        ("success", ToolState::Reported)
+                    };
+                    (
+                        format!("{label}  · reported {outcome} after an unknown outcome"),
+                        state,
+                    )
+                } else {
+                    receipt(call, result)
+                };
                 (id, label, state)
             }
             _ => return None,
@@ -179,34 +192,66 @@ pub(in crate::research::chat) fn saved_tool(record: &Value) -> String {
     if record["result"].is_null() {
         return format!("{label}  · {}", field(record, "status"));
     }
-    let (text, state) = receipt(Some(Call { label, shown: true }), &record["result"]);
-    format!("{} {text}", state.marker())
+    let result = &record["result"];
+    let body = result_body(field(&result["content"][0], "text"));
+    let (text, state) = outcome(Some(Call { label, shown: true }), result, &body);
+    let mut summary = format!("{} {text}", state.marker());
+    // Output is only shown after the user selects a particular saved call.
+    // A tool can return arbitrary JSON, so use the native execution link.
+    if let Some(id) = result["execution_id"].as_str() {
+        summary.push_str(&format!(
+            "\nExecution {}",
+            crate::research::display::plain(id)
+        ));
+        if field(call, "name") == "shell" {
+            for key in ["stdout", "stderr"] {
+                if let Some(output) = body[key].as_str().filter(|s| !s.is_empty()) {
+                    let preview: String = output.chars().take(1200).collect();
+                    summary.push_str(&format!(
+                        "\n{key}\n{}",
+                        crate::research::display::plain(preview.trim_end())
+                    ));
+                    if preview.len() < output.len() || body[format!("{key}_truncated")] == true {
+                        summary.push_str("\n… (partial output)");
+                    }
+                }
+            }
+        }
+    }
+    summary
+}
+
+// Do not deserialize a full exported dataset to render one line.
+fn result_body(text: &str) -> Value {
+    if text.len() > 512 * 1024 {
+        return Value::Null;
+    }
+    serde_json::from_str(text).unwrap_or_default()
 }
 
 fn receipt(call: Option<Call>, result: &Value) -> (String, ToolState) {
+    let body = result_body(field(&result["content"][0], "text"));
+    outcome(call, result, &body)
+}
+
+fn outcome(call: Option<Call>, result: &Value, body: &Value) -> (String, ToolState) {
     let text = field(&result["content"][0], "text");
-    // Do not deserialize a full exported dataset to render one line.
-    let body = if text.len() <= 512 * 1024 {
-        serde_json::from_str::<Value>(text).unwrap_or_default()
-    } else {
-        Value::Null
-    };
     // A new observer can join after the start event.
     let known = call.is_some();
     let mut label = match call {
         Some(call) => call.label,
         None if body["path"].is_string() => {
-            describe(body["operation"].as_str().unwrap_or("tool"), &body)
+            describe(body["operation"].as_str().unwrap_or("tool"), body)
         }
         None if body["execution_id"].is_string() => {
-            format!("execution  {}", clip(field(&body, "execution_id"), 48))
+            format!("execution  {}", clip(field(body, "execution_id"), 48))
         }
         None => "tool".into(),
     };
     let task = if body["result"]["task_id"].is_string() {
         &body["result"]
     } else {
-        &body
+        body
     };
     if let Some(id) = task["task_id"].as_str().filter(|id| !label.contains(*id)) {
         label.push_str("  · ");
@@ -240,7 +285,7 @@ fn receipt(call: Option<Call>, result: &Value) -> (String, ToolState) {
         label.push_str(&format!("  · exit {code}"));
     }
     if failed {
-        if let Some(reason) = reason(&body, text) {
+        if let Some(reason) = reason(body, text) {
             label.push_str(" · ");
             label.push_str(reason);
         } else if !skipped
@@ -458,6 +503,34 @@ mod tests {
         assert!(
             matches!(tools.observe("r", "Spirit", "tool_completed", &missed),
             Some(Observation::Tool { text, .. }) if text.contains("data/input.csv · permission denied"))
+        );
+    }
+
+    #[test]
+    fn output_is_only_shown_for_the_requested_native_command() {
+        let mut event = result(
+            "call",
+            false,
+            json!({
+                "exit_code":0, "stdout":"sample = 0.342", "stderr":"calibration pending", "stderr_truncated":true
+            }),
+        );
+        event["result"]["execution_id"] = json!("exp-34");
+        let mut tools = Tools::default();
+        let call = json!({"tool_call_id":"call","name":"shell","arguments":{"command":["fit"]}});
+        tools.observe("a", "Spirit", "tool_started", &call);
+        assert!(
+            matches!(tools.observe("a", "Spirit", "tool_completed", &event),
+            Some(Observation::Tool {text,..}) if !text.contains("sample"))
+        );
+        let saved = saved_tool(&json!({"call":call,"result":event["result"]}));
+        assert!(saved.contains("exp-34") && saved.contains("sample = 0.342"));
+        assert!(saved.contains("calibration pending") && saved.contains("partial output"));
+        event["reconciliation"] = json!({"command_id":"original-report"});
+        assert!(
+            matches!(tools.observe("a", "Spirit", "tool_completed", &event),
+            Some(Observation::Tool {text,state: ToolState::Reported,..})
+                if text.contains("reported success") && !text.contains("original-report"))
         );
     }
 

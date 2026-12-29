@@ -48,6 +48,7 @@ pub(super) enum View {
     Steps(usize),
     Decisions,
     History(Option<u64>),
+    Jobs,
     Trace(Option<u64>),
     Tool(u64),
     Files { area: &'static str, path: String },
@@ -70,6 +71,7 @@ impl View {
                     .filter(|n| *n > 0)
                     .ok_or("Use /steps [count].")?
             }),
+            "/jobs" if arg.is_empty() => Self::Jobs,
             "/trace" if arg.is_empty() => Self::Trace(None),
             "/trace" | "/tool" => {
                 let number = arg
@@ -135,6 +137,11 @@ impl View {
         }
 
         match self {
+            Self::Jobs => {
+                let work = api.request(&["sessions", id, "work"], &[], None)?;
+                let cli = api.shared.is_none().then(|| api.command_prefix());
+                return jobs(&work, cli.as_deref());
+            }
             Self::Trace(before) => return trace(api, id, before, None),
             Self::Tool(number) => return trace(api, id, Some(number + 1), Some(number)),
             _ => {}
@@ -212,9 +219,77 @@ impl View {
             .collect::<Vec<_>>()
             .join("\n"),
             Self::Files { area, path } => return files(api, &session, area, &path),
-            Self::History(_) | Self::Trace(_) | Self::Tool(_) => unreachable!(),
+            Self::History(_) | Self::Trace(_) | Self::Tool(_) | Self::Jobs => unreachable!(),
         })
     }
+}
+
+// A watched job can also be an active execution. Read the session's current
+// work once and keep one row per execution, even before the first receipt.
+fn jobs(work: &Value, command: Option<&str>) -> Result<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for key in ["active_executions", "jobs"] {
+        for job in work[key].as_array().ok_or("Execution state is unavailable.")? {
+            let id = job["execution_id"].as_str().ok_or("Missing execution ID.")?;
+            if !seen.insert(id) {
+                continue;
+            }
+            let receipt = &job["receipt"];
+            let status = match field(receipt, "status") {
+                "" => "awaiting receipt",
+                "paused" if receipt["started_at"].is_null() => "paused before start",
+                status => status,
+            };
+            let mut row = format!("{}  · {status}", display::plain(id));
+            if let Some(exit) = receipt["exit_code"].as_i64() {
+                row.push_str(&format!(" · exit {exit}"));
+            }
+            let control = field(&job["control"], "state");
+            if matches!(control, "pausing" | "resuming" | "cancelling") {
+                row.push_str(&format!(" · {control}"));
+            }
+            if job["delivery_pending"] == true {
+                row.push_str(" · result pending delivery");
+            }
+            if let Some(run) = job["origin_run_id"].as_str() {
+                row.push_str(&format!("\n  Run {}", display::plain(run)));
+            }
+            rows.push(row);
+        }
+    }
+    if rows.is_empty() {
+        return Ok("No outstanding commands in the current research loop.".into());
+    }
+    rows.insert(0, "Current commands · /jobs to refresh".to_owned());
+    if let Some(cli) = command {
+        rows.push(format!(
+            "\nInspect one command in a shell\n  {cli} exec show ID\nStop only that command\n  {cli} exec cancel ID"
+        ));
+    }
+    rows.push("/pause and /cancel apply to the whole study.".to_owned());
+    Ok(rows.join("\n"))
+}
+
+#[test]
+fn pending_and_watched_executions_share_one_row_and_keep_control_separate() {
+    let state = serde_json::json!({
+        "active_executions": [
+            {"execution_id":"a-1","receipt":{"status":"running"},"control":{"state":"cancelling"}},
+            {"execution_id":"a-2","receipt":null},
+            {"execution_id":"a-3","receipt":{"status":"paused"}}
+        ],
+        "jobs":[{"execution_id":"a-1"},{"execution_id":"a-4","receipt":{"status":"completed","exit_code":0},"delivery_pending":true}]
+    });
+    let text = jobs(&state, Some("cli")).unwrap();
+    assert_eq!(text.matches("a-1").count(), 1);
+    assert!(text.contains("running · cancelling"));
+    assert!(text.contains("a-2  · awaiting receipt"));
+    assert!(text.contains("paused before start"));
+    assert!(text.contains("exit 0 · result pending delivery"));
+    assert!(text.contains("cli exec show ID"));
+    assert!(!jobs(&state, None).unwrap().contains("exec cancel"));
+    assert!(jobs(&Value::Null, None).is_err());
 }
 
 // Query only the session index until a user requests one particular receipt.
@@ -280,7 +355,7 @@ fn trace(
     }
     rows.insert(
         0,
-        "Saved calls · newest first    /tool <number> for the outcome".into(),
+        "Saved calls · newest first    /tool <number> for details and shell output".into(),
     );
     if let Some(next) = page["next_before"].as_u64() {
         rows.push(format!("Earlier calls  /trace {next}"));
