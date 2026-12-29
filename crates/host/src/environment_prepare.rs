@@ -312,12 +312,13 @@ pub(crate) async fn prepare(
     State(host): State<Host>,
     Json(request): Json<EnvironmentPrepareRequest>,
 ) -> Result<Json<ExecutionReceipt>, ApiError> {
-    let executor = host.executor.clone();
-    let id = request.execution_id.clone();
-    if execution_blocking(move || executor.receipt_snapshot(&id))
-        .await?
-        .is_none()
+    #[cfg(feature = "licensing")]
     {
+        let executor = host.executor.clone();
+        let id = request.execution_id.clone();
+        if execution_blocking(move || executor.receipt_snapshot(&id)).await?.is_none() {
+            host.license.check_start()?;
+        }
     }
     let preparer = host.environment_preparer.ok_or_else(|| {
         ApiError::from(ExecutionError::Unsupported(

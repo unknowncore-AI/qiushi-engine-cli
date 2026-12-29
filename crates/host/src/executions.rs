@@ -202,15 +202,19 @@ pub async fn snapshot(
     headers: HeaderMap,
     Json(request): Json<aros_protocol::WorkspaceSnapshotRequest>,
 ) -> Result<Response, ApiError> {
-    snapshot_response(headers, "snapshot", move || host.executor.snapshot(&request)).await
+    let root = host.executor.workspace().root().join(&request.relative_path);
+    snapshot_response(headers, "snapshot", async move {
+        host.file_transfers.run(crate::files::Transfer::Snapshot(root), move || {
+            host.executor.snapshot(&request)
+        }).await
+    }).await
 }
 
 async fn snapshot_response<T: serde::Serialize + Send + 'static>(
     headers: HeaderMap,
     event_name: &'static str,
-    work: impl FnOnce() -> aros_execution::Result<T> + Send + 'static,
+    operation: impl std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<Response, ApiError> {
-    let operation = execution_blocking(work);
     if headers.get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok())
         == Some("text/event-stream")
     {
@@ -239,7 +243,7 @@ pub async fn restore_snapshot(
     Json(mut request): Json<aros_protocol::WorkspaceSnapshotRestoreRequest>,
 ) -> Result<Response, ApiError> {
     if request.snapshot_id!=id {return Err(ApiError::invalid("Snapshot URL and request identity differ"));}
-    snapshot_response(headers, "restore", move || {
+    snapshot_response(headers, "restore", execution_blocking(move || {
         let root = host.executor.workspace().root();
         let target = std::path::Path::new(&request.target_root);
         let target = if target.is_absolute() {
@@ -257,7 +261,7 @@ pub async fn restore_snapshot(
         })?;
         request.target_root = parent.join(name).to_string_lossy().into_owned();
         host.executor.restore_snapshot_command(&request)
-    })
+    }))
     .await
 }
 

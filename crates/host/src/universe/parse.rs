@@ -62,11 +62,14 @@ pub(super) async fn create(
             "Text checkpoint does not match the selected material size",
         ));
     }
+    #[cfg(feature = "licensing")]
     let receipt = host
         .executor
         .receipt_snapshot(&request.execution_id)
         .map_err(ApiError::from)?;
+    #[cfg(feature = "licensing")]
     if receipt.is_none() {
+        host.license.check_start()?;
     }
     execution_blocking(move || {
         host.executor

@@ -25,6 +25,10 @@ impl ApiError {
 
 impl From<HarnessError> for ApiError {
     fn from(error: HarnessError) -> Self {
+        #[cfg(feature = "licensing")]
+        if let HarnessError::License(error) = error {
+            return Self(StatusCode::FORBIDDEN, error.info());
+        }
         if matches!(error, HarnessError::Draining) {
             return Self(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -65,11 +69,25 @@ impl From<HarnessError> for ApiError {
                 },
             );
         }
+        let mut details = Default::default();
         let (status, code) = match &error {
             HarnessError::NotFound(_) | HarnessError::McpNotFound(_) => {
                 (StatusCode::NOT_FOUND, "not_found")
             }
             HarnessError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+            HarnessError::JobControlPending {
+                command_id,
+                execution_id,
+                ..
+            } => {
+                details = [
+                    ("state".into(), serde_json::json!("pending")),
+                    ("command_id".into(), serde_json::json!(command_id)),
+                    ("execution_id".into(), serde_json::json!(execution_id)),
+                ]
+                .into();
+                (StatusCode::CONFLICT, "conflict")
+            }
             HarnessError::Configuration(_)
             | HarnessError::MissingModelKey(_)
             | HarnessError::InvalidRequest(_)
@@ -88,7 +106,7 @@ impl From<HarnessError> for ApiError {
                 code: code.into(),
                 message,
                 retryable: false,
-                details: Default::default(),
+                details,
             },
         )
     }
@@ -114,7 +132,7 @@ impl From<ExecutionError> for ApiError {
             | ExecutionError::InvalidExecutionId
             | ExecutionError::EmptyCommand => (StatusCode::BAD_REQUEST, "invalid_request"),
             ExecutionError::ExecutionConflict(_)
-            | ExecutionError::ExecutionDirectoryUnavailable
+            | ExecutionError::Disconnected(_)
             | ExecutionError::FileOperationConflict(_)
             | ExecutionError::VersionConflict { .. }
             | ExecutionError::Unsupervised(_) => (StatusCode::CONFLICT, "conflict"),

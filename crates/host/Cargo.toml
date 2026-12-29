@@ -1,8 +1,12 @@
 [package]
 name = "aros-host"
+description = "Qiushi Engine CLI"
 version = "0.1.0"
 edition = "2021"
 publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("product", "licensing"))'] }
 
 [dependencies]
 aros-state-layout = { path = "../state-layout" }

@@ -65,6 +65,8 @@ pub async fn input(
     Path(id): Path<String>,
     Json(request): Json<TerminalInputRequest>,
 ) -> Result<Json<TerminalInputReceipt>, ApiError> {
+    #[cfg(feature = "licensing")]
+    host.license.check_start()?;
     terminal_command(move || host.executor.submit_terminal_input(&id, request))
         .await
         .map(Json)
@@ -197,7 +199,11 @@ async fn connection(
                 let response: BoxFuture<'static, Result<TerminalServerMessage, ApiError>> = match request {
                     Ok(TerminalClientMessage::Input { input }) => {
                         let executor = host.executor.clone(); let target = id.clone();
+                        #[cfg(feature = "licensing")]
+                        let permitted = host.license.check_start().map_err(ApiError::from);
                         Box::pin(async move {
+                            #[cfg(feature = "licensing")]
+                            permitted?;
                             terminal_command(move || executor.submit_terminal_input(&target, input)).await
                                 .map(|receipt| TerminalServerMessage::InputAck { receipt })
                         })

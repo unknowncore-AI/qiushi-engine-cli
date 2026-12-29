@@ -1,4 +1,4 @@
-use aros_execution::{ExecutionPolicy, ExecutorOptions, FilesystemPolicy, LocalExecutor};
+use aros_execution::{ExecutorOptions, FilesystemPolicy, LocalExecutor};
 use aros_protocol::ExternalAccess;
 use aros_harness::{Harness, HarnessOptions};
 use aros_host::Host;
@@ -7,12 +7,15 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 
 mod startup;
 
+fn product_name() -> &'static str {
+    #[cfg(feature = "product")]
+    { aros_updates::product_name() }
+    #[cfg(not(feature = "product"))]
+    { env!("CARGO_PKG_DESCRIPTION") }
+}
+
 #[derive(Parser)]
-#[command(
-    display_name = "Qiushi Engine CLI",
-    about = "Local control host for Qiushi Engine CLI",
-    version
-)]
+#[command(display_name = product_name(), about = "Local control host", version)]
 struct Args {
     #[arg(long, default_value = "127.0.0.1:8780")]
     listen: SocketAddr,
@@ -36,6 +39,10 @@ struct Args {
     software_read_root: Vec<PathBuf>,
     #[arg(long)]
     filesystem_access_support: bool,
+    #[cfg(feature = "product")]
+    /// Built React/static assets to serve from the same origin as the API.
+    #[arg(long, alias = "web-root", env = "AROS_WEB_ASSETS")]
+    assets: Option<PathBuf>,
     /// Local Python research service; the host forwards /v1/research without owning domain state.
     #[arg(long, env = "AROS_RESEARCH_URL")]
     research_url: Option<String>,
@@ -64,28 +71,38 @@ struct Args {
     loop_profiles: Option<PathBuf>,
 }
 
-fn private_paths(args: &Args) -> std::io::Result<Vec<PathBuf>> {
-    let Some(root) = &args.control_state_root else {
-        return Ok(vec![args.data_dir.clone()]);
-    };
-    if !matches!(args.external_access, Some(ExternalAccess::None | ExternalAccess::Read))
-        || args.data_dir != root.join("host")
-        || args.workspace == *root
-        || !args.workspace.starts_with(root)
-    {
-        return Ok(vec![root.clone()]);
+fn open_executor(args: &Args, local_concurrency: usize) -> Result<LocalExecutor, Box<dyn std::error::Error>> {
+    let state = args.data_dir.join("execution");
+    let mut options = ExecutorOptions::from_state_with_concurrency(&state, local_concurrency)?;
+    if let Some(access) = args.external_access {
+        let mut requested = FilesystemPolicy::from(access);
+        if let FilesystemPolicy::Restricted { read_only, .. } = &mut requested {
+            read_only.extend_from_slice(&args.software_read_root);
+        }
+        if options.policy.filesystem != FilesystemPolicy::Unrestricted
+            && options.policy.filesystem != requested
+        {
+            return Err("--external-access conflicts with the filesystem policy in executor-options.json".into());
+        }
+        options.policy.filesystem = requested;
     }
-
-    // The CLI keeps the workspace beside its control directories by default.
-    // Bind all four, including those created lazily by the worker and client.
-    aros_state_layout::CONTROL_DIRECTORIES
-        .into_iter()
-        .map(|name| {
-            let path = root.join(name);
+    let control = args.control_state_root.as_ref().unwrap_or(&args.data_dir);
+    if options.policy.filesystem != FilesystemPolicy::Unrestricted
+        && args.data_dir == control.join("host")
+        && args.workspace != *control
+        && args.workspace.starts_with(control)
+    {
+        // The CLI's default workspace is a sibling of the control directories.
+        // Bind the worker and client directories even before their first write.
+        for name in aros_state_layout::CONTROL_DIRECTORIES {
+            let path = control.join(name);
             std::fs::create_dir_all(&path)?;
-            Ok(path)
-        })
-        .collect()
+            options.policy.private_paths.push(std::fs::canonicalize(path)?);
+        }
+    } else {
+        options.policy.private_paths.push(std::fs::canonicalize(control)?);
+    }
+    Ok(LocalExecutor::open_with_options(&args.workspace, state, options)?)
 }
 
 #[tokio::main]
@@ -117,15 +134,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     aros_state_layout::ensure_control_state_available(&args.data_dir)?;
     std::fs::create_dir_all(&args.data_dir)?;
-    let private_paths = private_paths(&args)?;
-    let mut filesystem = args.external_access.map(FilesystemPolicy::from).unwrap_or_default();
-    if let FilesystemPolicy::Restricted { read_only, .. } = &mut filesystem {
-        read_only.extend(args.software_read_root);
-    }
     // Opening the executor restores its saved pool under a shared lock.
     // Resolve idle capacity before we acquire that lock ourselves.
     tracing::info!(phase = "resources", elapsed_ms = started.elapsed().as_millis(), "Preparing local Host");
-    let resources: aros_execution::LocalResourcePoolConfig = match args.execution_resources {
+    let resources: aros_execution::LocalResourcePoolConfig = match &args.execution_resources {
         Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
         None => aros_execution::LocalResourcePoolConfig::default(),
     };
@@ -134,19 +146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.data_dir.join("execution-resources"),
         resources,
     )?);
-    let executor = Arc::new(LocalExecutor::open_with_options(
-        &args.workspace,
-        args.data_dir.join("execution"),
-        ExecutorOptions {
-            max_concurrent: pool.local_concurrency(),
-            policy: ExecutionPolicy {
-                filesystem,
-                private_paths,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )?);
+    let executor = Arc::new(open_executor(&args, pool.local_concurrency())?);
     executor.workspace().initialize_user_research_space()?;
     if shared {
         executor.bind_local_resources(pool, &args.user_id)?;
@@ -170,6 +170,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(&migration_observer),
     )?;
     let mut host = Host::new(harness, executor.clone());
+    #[cfg(feature = "licensing")]
+    {
+        host = host.with_license(aros_licensing::License::open(&args.data_dir)?)?;
+    }
     if let Some(config) = aros_execution::PdfRendererConfig::from_environment() {
         tracing::info!(phase = "research_python", elapsed_ms = started.elapsed().as_millis(), "Preparing local Host");
         host = host
@@ -186,6 +190,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     if let Some(id) = args.instance_id {
         host = host.with_instance_id(id);
+    }
+    #[cfg(feature = "product")]
+    if let Some(assets) = args.assets {
+        host = host.with_assets(assets)?;
     }
     if let Some(url) = args.research_url {
         host = host
@@ -222,9 +230,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(std::io::Error::other)?;
     tracing::info!(phase = "recovery", elapsed_ms = started.elapsed().as_millis(), "Preparing local Host");
     let recovered = host.recover().await.map_err(std::io::Error::other)?;
-    tracing::info!(address = %listener.local_addr()?, recovered, elapsed_ms = started.elapsed().as_millis(), "Qiushi Engine CLI host ready");
+    tracing::info!(address = %listener.local_addr()?, recovered, elapsed_ms = started.elapsed().as_millis(), "{} host ready", product_name());
     let shutdown = host.clone();
-    axum::serve(listener, host.router())
+    #[cfg(feature = "licensing")]
+    let _license_refresh = host.start_license_refresh();
+    axum::serve(aros_host::http_listener(listener), host.router())
         .with_graceful_shutdown(async move {
             if let Err(error) = shutdown_signal().await {
                 tracing::error!(%error,"Shutdown signal listener failed");
@@ -260,25 +270,67 @@ async fn shutdown_signal() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aros_execution::ProcessNetwork;
 
     #[test]
-    fn cli_workspace_is_a_sibling_of_private_state() {
-        let home = tempfile::tempdir().unwrap();
-        let root = home.path().join("data");
+    fn a_managed_workspace_is_separate_from_all_control_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let data = base.join("state");
         let mut args = Args::parse_from([
-            "aros-host", "--data-dir", "host", "--workspace", "workspace",
-            "--external-access", "none",
+            "aros-host", "--workspace", "workspace", "--data-dir", "host",
+            "--external-access", "read",
         ]);
-        args.data_dir = root.join("host");
-        args.control_state_root = Some(root.clone());
-        args.workspace = root.join("workspace");
+        args.data_dir = data.join("host");
+        args.control_state_root = Some(data.clone());
+        args.workspace = data.join("workspace");
+        std::fs::create_dir_all(&args.data_dir).unwrap();
         for access in [ExternalAccess::None, ExternalAccess::Read] {
             args.external_access = Some(access);
-            let dirs = private_paths(&args).unwrap();
-            assert_eq!(dirs, ["host", "research", "client", "service"].map(|name| root.join(name)));
-            assert!(dirs.iter().all(|dir| dir.is_dir()));
+            let executor = open_executor(&args, 12).unwrap();
+            assert_eq!(executor.backend_capabilities().unwrap()[0].max_concurrent, 12);
+            for name in ["client", "service", "host", "research"] {
+                let path = data.join(name);
+                assert!(path.is_dir() && executor.policy().private_paths.contains(&path));
+            }
         }
-        args.workspace = home.path().join("project");
-        assert_eq!(private_paths(&args).unwrap(), [root]);
+        args.workspace = data.join("research");
+        assert!(open_executor(&args, 12).is_err());
+    }
+
+    #[test]
+    fn host_preserves_deployment_options_and_private_state_with_explicit_access() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let data = base.join("host");
+        let state = data.join("execution");
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&state).unwrap();
+        let config = state.join("executor-options.json");
+        let mut args = Args::parse_from([
+            "aros-host", "--workspace", workspace.to_str().unwrap(),
+            "--data-dir", data.to_str().unwrap(), "--external-access", "none",
+        ]);
+        std::fs::write(&config, r#"{"max_concurrent":3,"policy":{"network":"isolated","limits":{"pids_limit":17}}}"#).unwrap();
+        let executor = open_executor(&args, 12).unwrap();
+        assert_eq!(executor.backend_capabilities().unwrap()[0].max_concurrent, 3);
+        let policy = executor.policy();
+        assert_eq!(policy.network, ProcessNetwork::Isolated);
+        assert_eq!(policy.limits.pids_limit, Some(17));
+        assert_eq!(policy.filesystem, FilesystemPolicy::from(ExternalAccess::None));
+        assert!(policy.private_paths.contains(&data));
+        drop(executor);
+
+        std::fs::write(&config, r#"{"policy":{"filesystem":{"access":"read_only"}}}"#).unwrap();
+        args.external_access = Some(ExternalAccess::ReadWrite);
+        let conflict = open_executor(&args, 12).err().unwrap();
+        assert!(conflict.to_string().contains("--external-access conflicts"));
+        args.external_access = None;
+        let executor = open_executor(&args, 12).unwrap();
+        assert_eq!(executor.policy().filesystem, FilesystemPolicy::ReadOnly);
+        assert_eq!(executor.backend_capabilities().unwrap()[0].max_concurrent, 12);
+        drop(executor);
+        std::fs::write(&config, "{").unwrap();
+        assert!(open_executor(&args, 12).is_err());
     }
 }

@@ -5,6 +5,11 @@ mod control_admission;
 pub use controls::LoopProfile;
 mod mcp_oauth;
 pub use mcp_oauth::mcp_oauth_callback_page;
+#[cfg_attr(not(feature = "product"), rustfmt::skip)]
+#[cfg(feature = "product")]
+mod assets;
+#[cfg(feature = "product")]
+pub use assets::serve_frontend;
 mod budgets;
 mod context;
 mod environment_prepare;
@@ -28,7 +33,13 @@ mod network;
 mod user_connections;
 mod remote_files;
 mod notification_delivery;
+#[cfg_attr(not(feature = "licensing"), rustfmt::skip)]
+#[cfg(feature = "licensing")]
+mod licensing;
 mod mcp;
+#[cfg_attr(not(feature = "product"), rustfmt::skip)]
+#[cfg(feature = "product")]
+mod product;
 mod reconciliation;
 mod research;
 mod request_json;
@@ -43,15 +54,25 @@ use aros_execution::LocalExecutor;
 use aros_harness::{supported_providers, Harness};
 use aros_protocol::*;
 use axum::{
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get, post},
+    serve::{Listener, ListenerExt},
     Json, Router,
 };
 use error::{blocking, blocking_json, json_response};
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
+use tokio::net::{TcpListener, TcpStream};
+
+pub fn http_listener(listener: TcpListener) -> impl Listener<Io = TcpStream, Addr = SocketAddr> {
+    listener.tap_io(|connection| {
+        if let Err(error) = connection.set_nodelay(true) {
+            tracing::debug!(%error, "Could not enable TCP_NODELAY on HTTP connection");
+        }
+    })
+}
 
 #[derive(Clone)]
 pub struct Host {
@@ -62,6 +83,9 @@ pub struct Host {
     jobs_observer: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     seedenv_observations: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     connection_updates: Arc<tokio::sync::Mutex<()>>,
+    file_transfers: Arc<files::Transfers>,
+    #[cfg(feature = "product")]
+    assets: Option<std::path::PathBuf>,
     research: Option<research::ResearchProxy>,
     user_id: Option<String>,
     controls: Option<Arc<controls::Controls>>,
@@ -70,6 +94,14 @@ pub struct Host {
     mcp_oauth_public_origin: Option<String>,
     environment_preparer: Option<Arc<environment_prepare::Preparer>>,
     previews: Arc<file_preview::Previews>,
+    #[cfg(feature = "product")]
+    product: ProductInfo,
+    #[cfg(feature = "product")]
+    update_source: aros_updates::UpdateConfig,
+    #[cfg(feature = "licensing")]
+    license: aros_licensing::License,
+    #[cfg(feature = "licensing")]
+    license_observer: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     network_client: Arc<std::sync::OnceLock<reqwest::Client>>,
 }
 
@@ -84,6 +116,9 @@ impl Host {
             jobs_observer: Arc::default(),
             seedenv_observations: Arc::default(),
             connection_updates: Arc::default(),
+            file_transfers: Arc::default(),
+            #[cfg(feature = "product")]
+            assets: None,
             research: None,
             user_id: None,
             controls: None,
@@ -92,6 +127,14 @@ impl Host {
             mcp_oauth_public_origin: None,
             environment_preparer: None,
             previews: Arc::default(),
+            #[cfg(feature = "product")]
+            product: product::current(),
+            #[cfg(feature = "product")]
+            update_source: product::update_source(),
+            #[cfg(feature = "licensing")]
+            license: aros_licensing::License::unbound(),
+            #[cfg(feature = "licensing")]
+            license_observer: Arc::default(),
             network_client: Arc::default(),
         }
     }
@@ -155,6 +198,21 @@ impl Host {
     pub fn with_instance_id(mut self, id: impl Into<String>) -> Self {
         self.instance_id = Some(id.into());
         self
+    }
+
+    #[cfg(feature = "product")]
+    /// Serve a selected, built frontend from the same origin as the API.
+    pub fn with_assets(mut self, path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        let root = std::fs::canonicalize(path)?;
+        if !root.is_dir() || !root.join("index.html").is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "frontend assets require a directory containing index.html",
+            ));
+        }
+        self.product.frontend = product::frontend(&root);
+        self.assets = Some(root);
+        Ok(self)
     }
 
     pub fn with_research_url(mut self, url: &str) -> Result<Self, String> {
@@ -288,17 +346,27 @@ impl Host {
             .route("/v1/research", any(research::proxy))
             .route("/v1/research/{*path}", any(research::proxy))
             .merge(mcp::routes())
-            .merge(universe::routes())
-            .with_state(self.clone());
+            .merge(universe::routes());
+        #[cfg(feature = "licensing")]
+        let api = api.merge(licensing::routes());
+        #[cfg(feature = "product")]
+        let api = api
+            .route("/v1/product", get(product::get))
+            .route("/v1/product/releases", get(product::releases))
+            .route("/v1/product/updates", get(product::update));
+        let api = api.with_state(self.clone());
         let api = match &self.controls {
             Some(controls) => api.merge(controls.router()),
             None => api,
         };
-        Router::new()
+        let router = Router::new()
             .merge(api.clone())
             .nest("/api", api)
             .route("/preview/{id}/{*path}", get(file_preview::content).with_state(self.clone()))
-            .route("/api/preview/{id}/{*path}", get(file_preview::content).with_state(self.clone()))
+            .route("/api/preview/{id}/{*path}", get(file_preview::content).with_state(self.clone()));
+        #[cfg(feature = "product")]
+        let router = router.fallback(axum::routing::get(assets::frontend).with_state(self.clone()));
+        router
             .layer(DefaultBodyLimit::max(files::MAX_BODY_BYTES))
             .layer(middleware::from_fn_with_state(
                 self.clone(),
@@ -361,6 +429,8 @@ impl Host {
         }
         jobs::observe(self);
         seedenv::recover(self).await?;
+        #[cfg(feature = "licensing")]
+        licensing::observe(self);
         if let Some(controls) = &self.controls {
             controls.start(self.shutdown.subscribe());
         }
@@ -520,14 +590,26 @@ async fn connection_catalog(
     json_response(host.harness.connection_catalog(&id).await?).await
 }
 
-async fn capabilities(State(host): State<Host>) -> Result<Response, ApiError> {
+#[derive(serde::Deserialize)]
+struct CapabilityQuery {
+    include_tools: Option<bool>,
+}
+
+async fn capabilities(
+    State(host): State<Host>,
+    Query(query): Query<CapabilityQuery>,
+) -> Result<Response, ApiError> {
     blocking_json(move || {
         Ok(HostCapabilities {
             job_result_inbox: true,
             model_dependencies: true,
             extension_services: true,
             protocol: SCHEMA_VERSION,
-            tools: host.harness.available_tools()?,
+            tools: if query.include_tools.unwrap_or(true) {
+                host.harness.available_tools()?
+            } else {
+                Vec::new()
+            },
             workspace_root: host.executor.workspace().root().to_string_lossy().into(),
             model_providers: supported_providers(),
             workspace_mode: if host.user_id.is_some() {

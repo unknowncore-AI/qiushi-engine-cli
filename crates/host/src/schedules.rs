@@ -46,6 +46,8 @@ impl ScheduleService {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let external_changes = self.store.observes_external_changes();
+            #[cfg(feature = "licensing")]
+            let mut license_changed = self.host.license.subscribe();
             let mut next_scan = Some(tokio::time::Instant::now());
             let mut deliveries = tokio::task::JoinSet::new();
             loop {
@@ -58,6 +60,21 @@ impl ScheduleService {
                         None => std::future::pending::<()>().await,
                     }
                 };
+                #[cfg(feature = "licensing")]
+                let license_wait = async {
+                    let transition = self.host.license.until_transition();
+                    tokio::select! {
+                        _ = license_changed.changed() => {}
+                        _ = async {
+                            match transition {
+                                Some(delay) => tokio::time::sleep(delay).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {}
+                    }
+                };
+                #[cfg(not(feature = "licensing"))]
+                let license_wait = std::future::pending::<()>();
                 tokio::select! {
                     changed = shutdown.changed() => if changed.is_err() { break; },
                     _ = &mut changed => {
@@ -65,6 +82,7 @@ impl ScheduleService {
                         changed.as_mut().enable();
                         next_scan = Some(tokio::time::Instant::now());
                     },
+                    _ = license_wait => next_scan = Some(tokio::time::Instant::now()),
                     settled = deliveries.join_next(), if !deliveries.is_empty() => {
                         if let Some(settled) = settled { report_delivery(settled); }
                         next_scan = Some(tokio::time::Instant::now());

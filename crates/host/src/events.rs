@@ -18,9 +18,24 @@ pub struct EventQuery {
     after: Option<u64>,
     #[serde(default = "follow_default")]
     follow: bool,
+    #[serde(alias = "projection")]
+    view: Option<EventView>,
 }
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EventView {
+    Full,
+    Work,
+    Receipts,
+}
+
 fn follow_default() -> bool {
     true
+}
+
+fn stream_error(error: ApiError) -> Event {
+    Event::default().event("stream_error").json_data(error.1).expect("ErrorInfo is JSON serializable")
 }
 
 pub async fn stream(
@@ -29,6 +44,11 @@ pub async fn stream(
     Query(query): Query<EventQuery>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
+    let view = query.view.unwrap_or(EventView::Full);
+    let projected = !matches!(view, EventView::Full);
+    if projected && query.follow {
+        return Err(ApiError::invalid("Filtered events require follow=false"));
+    }
     let mut cursor = match headers.get("last-event-id") {
         Some(value) => value
             .to_str()
@@ -47,7 +67,13 @@ pub async fn stream(
     let mut shutdown = host.shutdown.subscribe();
     let stream = async_stream::stream! {
         loop {
-            if *shutdown.borrow() || (!query.follow && cursor >= last_seq) { break; }
+            if !query.follow && cursor >= last_seq { break; }
+            if *shutdown.borrow() {
+                if projected {
+                    yield Ok(stream_error(aros_harness::HarnessError::Draining.into()));
+                }
+                break;
+            }
             // Subscribe before reading. SQLite is authoritative; a notification
             // only wakes readers and may combine several committed events.
             let changed = notify.notified();
@@ -60,7 +86,12 @@ pub async fn stream(
             let batch = blocking(move || {
                 // Created/message/tool events may contain large native data.
                 // Encode alongside the bounded read, off the HTTP workers.
-                harness.read_events_bounded(&run_id, cursor, count, 1024 * 1024).map(|events| events.into_iter().map(|event| {
+                let events = match view {
+                    EventView::Work => harness.read_work_events(&run_id, cursor, last_seq, count, 1024 * 1024),
+                    EventView::Receipts => harness.read_receipt_events(&run_id, cursor, last_seq, count, 1024 * 1024),
+                    EventView::Full => harness.read_events_bounded(&run_id, cursor, count, 1024 * 1024),
+                };
+                events.map(|events| events.into_iter().map(|event| {
                     let seq = event.seq;
                     let frame = Event::default().id(seq.to_string())
                         .event(event.kind.as_str()).json_data(event)
@@ -84,8 +115,7 @@ pub async fn stream(
                     }
                 }
                 Err(error) => {
-                    yield Ok(Event::default().event("stream_error").json_data(error.1)
-                        .expect("ErrorInfo is JSON serializable"));
+                    yield Ok(stream_error(error));
                     break;
                 }
             }

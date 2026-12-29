@@ -15,7 +15,59 @@ use axum::{
 use futures_util::TryStreamExt;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Deserialize;
+use std::{path::PathBuf, sync::Mutex};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::watch;
+
+pub(crate) enum Transfer {
+    Snapshot(PathBuf),
+    Upload(PathBuf),
+}
+
+impl Transfer {
+    fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Snapshot(root), Self::Upload(file)) | (Self::Upload(file), Self::Snapshot(root)) => {
+                file.starts_with(root)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Transfers(Mutex<Vec<(Transfer, watch::Sender<()>)>>);
+
+impl Transfers {
+    pub(crate) async fn run<T: Send + 'static>(
+        &self,
+        transfer: Transfer,
+        work: impl FnOnce() -> aros_execution::Result<T> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let (done, owner) = watch::channel(());
+        let mut prior = Vec::new();
+        {
+            let mut active = self.0.lock().unwrap();
+            active.retain(|(entry, end)| {
+                if end.is_closed() {
+                    return false;
+                }
+                if transfer.overlaps(entry) {
+                    prior.push(end.clone());
+                }
+                true
+            });
+            active.push((transfer, done));
+        }
+        for end in prior {
+            end.closed().await;
+        }
+        execution_blocking(move || {
+            let _owner = owner;
+            work()
+        }).await
+    }
+}
 
 // Only Rust callers can inject this extension. Public HTTP input cannot select
 // a filesystem root. Shared project routes reuse these same file operations.
@@ -294,8 +346,10 @@ pub async fn upload(
     }
     let stream = body.into_data_stream().map_err(std::io::Error::other);
     let mut reader = tokio_util::io::StreamReader::new(stream);
-    let mut upload = execution_blocking(move || {
-        selected_workspace(&host, scope).begin_upload(&query.path, query.expected_sha256.as_deref())
+    let workspace = selected_workspace(&host, scope);
+    let path = workspace.root().join(&query.path);
+    let mut upload = host.file_transfers.run(Transfer::Upload(path.clone()), move || {
+        workspace.begin_upload(&query.path, query.expected_sha256.as_deref())
     })
     .await?;
     // Waiting for the network occupies no blocking thread. File I/O and hashing
@@ -316,7 +370,7 @@ pub async fn upload(
         })
         .await?;
     }
-    execution_blocking(move || upload.finish()).await.map(Json)
+    host.file_transfers.run(Transfer::Upload(path), move || upload.finish()).await.map(Json)
 }
 
 #[derive(Deserialize)]

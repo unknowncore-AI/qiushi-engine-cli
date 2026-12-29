@@ -77,6 +77,10 @@ impl Host {
             profiles,
             storage,
         )?;
+        #[cfg(feature = "licensing")]
+        schedules.bind_license(self.license.clone())?;
+        #[cfg(feature = "licensing")]
+        loops.bind_license(self.license.clone())?;
         self.controls = Some(Arc::new(Controls {
             schedules: ScheduleService::new(self.clone(), schedules),
             loops: AgentLoopService::new(self.clone(), loops),
@@ -88,6 +92,8 @@ impl Host {
     pub async fn shutdown(&self) -> Result<(), String> {
         let admission_result = self.begin_shutdown();
         let jobs_result = crate::jobs::join(self).await;
+        #[cfg(feature = "licensing")]
+        let jobs_result = jobs_result.and(crate::licensing::join(self).await);
         let controls_result = match &self.controls { Some(controls) => controls.join().await, None => Ok(()) };
         let commands_result = self.control_executor.drain().await.map_err(|error| error.1.message);
         let harness_result = self.harness.finish_shutdown().await.map_err(|error| error.to_string());

@@ -72,6 +72,8 @@ struct JobsQuery {
     origin_run_id: Option<String>,
     #[serde(default)]
     outstanding_only: bool,
+    #[serde(default)]
+    include_details: bool,
     after: Option<String>,
     limit: Option<usize>,
 }
@@ -80,9 +82,13 @@ async fn list(State(host): State<Host>, Query(query): Query<JobsQuery>) -> Resul
     host.validate_user(&query.user_id)?;
     blocking_json(move || {
         let scope = Scope { user_id: query.user_id, workspace_id: query.workspace_id, project_id: query.project_id };
-        host.harness.selected_jobs(&scope, &query.session_id, query.loop_id.as_deref(),
+        let mut page = host.harness.selected_jobs(&scope, &query.session_id, query.loop_id.as_deref(),
             query.domain_id.as_deref(), query.origin_run_id.as_deref(),
-            query.outstanding_only, query.after.as_deref(), query.limit.unwrap_or(100))
+            query.outstanding_only, query.after.as_deref(), query.limit.unwrap_or(100))?;
+        if query.include_details {
+            page.execution_details = Some(host.executor.job_details(&page)?);
+        }
+        Ok(page)
     }).await
 }
 
@@ -131,6 +137,8 @@ async fn extend(
     Path(id): Path<String>,
     Json(request): Json<ExecutionExtendRequest>,
 ) -> Result<Json<ExecutionExtension>, ApiError> {
+    #[cfg(feature = "licensing")]
+    host.license.check_start()?;
     execution_blocking(move || host.executor.extend(&id, request.timeout_ms))
         .await
         .map(Json)
