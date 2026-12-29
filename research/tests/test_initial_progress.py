@@ -105,3 +105,39 @@ class InitialProgressTests(TestCase):
         saved = context.retained_update(service, snapshot)
         self.assertEqual([row["text"] for row in json.loads(saved["content"][0]["text"])["fresh"]],
                          [answer["text"], details])
+
+    def test_source_numbers_recover_the_version_attached_to_each_human_input(self):
+        from aros_research.progress import context, sources
+        from aros_research.progress.tools import research_read
+
+        root = self.enterContext(TemporaryDirectory())
+        db = connect(Path(root) / "research.sqlite")
+        self.addCleanup(db.close)
+        service = ResearchService(db, None)
+        goal = "Estimate the response only in the recorded range."
+        scope = {"user_id": "u", "workspace_id": "lab"}
+        sid = service.create_session(goal, scope=scope, workspace_root=root, model={"model": "fixture"},
+                                     sync_instruction_files=False)["id"]
+        after = service.store.event_cursor(sid)
+        data = []
+        for version, text in [("first", "Use this range."), ("second", "Use this range."), ("third", "")]:
+            ref = {"origin": "lab", "object_id": "sensor", "version_id": version}
+            attachment = {"scope": scope, "title": "Range", "ref": ref, "location": {"ref": ref, "offset": 17}}
+            content = [{"type": "text", "text": text}]
+            service.store.message(sid, "human", content, sources=[attachment])
+            data.append((content, attachment))
+        items = sources.collect(service, sid, after, include_native=False)["items"]
+        request, messages, count = context.prepare({"id": sid, "original_goal": goal},
+            {"goal": goal, "revision": 1}, None, items)
+        self.assertEqual(count, len(data))
+        snapshot = {"spec": {"domain": {"session_id": sid}}, "messages": messages}
+        read = research_read(service, {"request": json.dumps(request), "session_id": sid})
+        retained = context.retained_update(service, snapshot)
+        restored = json.loads(retained["content"][0]["text"])["fresh"]
+        self.assertEqual(len(restored), len(data))
+        for entry, (content, attachment) in zip(restored, data):
+            result = read(snapshot, {"name": "research_read", "tool_call_id": entry["id"],
+                "arguments": {"action": "source", "source_id": entry["id"], "limit": 2048}})
+            record = json.loads(json.loads(result["content"][0]["text"])["text"])
+            self.assertEqual(record, {"actor": "human", "content": content, "sources": [attachment]})
+            self.assertEqual(json.loads(entry["text"]), record)

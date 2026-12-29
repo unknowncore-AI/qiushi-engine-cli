@@ -42,7 +42,7 @@ def _event_record(service, session_id, source):
         return data
     if kind == "message":
         from .sources import message_record
-        row = required("SELECT id,kind,actor,content FROM research_messages WHERE session_id=:session AND id=:id",
+        row = required("SELECT id,kind,actor,content,sources FROM research_messages WHERE session_id=:session AND id=:id",
                        {**values, "id": data["message_id"]})
         return message_record(service, session_id, row, source["event_seq"])
     if kind == "goal_revised":

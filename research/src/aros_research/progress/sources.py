@@ -38,9 +38,12 @@ def goal_record(row, data):
 def message_record(service, session_id, row, event_seq):
     content = json.loads(row["content"])
     question = answered_question(service, session_id, row, event_seq)
-    if question is None:
+    sources = json.loads(row["sources"]) if row.get("sources") else []
+    if question is None and not sources:
         return content
-    return {"actor": message_author(row), "content": content, "in_reply_to": question}
+    return {"actor": message_author(row), "content": content,
+            **({"in_reply_to": question} if question is not None else {}),
+            **({"sources": sources} if sources else {})}
 
 
 def _render(value):
@@ -157,7 +160,7 @@ def human_updates(service, session_id, fresh, sources=()):
     params = {f"seq{i}": item["event_seq"] for i, item in enumerate(candidates)}
     keys = ",".join(":" + key for key in params)
     message_id = json_text(service.db.dialect, "e.data", "message_id")
-    rows = service.store.all(f"""SELECT e.seq,m.id,m.actor,m.kind,m.recipient,m.source_run_id,m.content
+    rows = service.store.all(f"""SELECT e.seq,m.id,m.actor,m.kind,m.recipient,m.source_run_id,m.content,m.sources
         FROM research_events e
         JOIN research_messages m ON m.session_id=e.session_id AND m.id={message_id}
         WHERE e.session_id=:session AND e.kind='message' AND e.seq IN ({keys})""",
@@ -340,8 +343,18 @@ class _Sources:
             return None
         if row.get("source_run_id") and not self.main(self.run(row["source_run_id"])):
             return None
-        content = message_record(self.service, self.session_id, row, event_seq)
-        return content if isinstance(content, dict) else _text(content)
+        record = message_record(self.service, self.session_id, row, event_seq)
+        if isinstance(record, dict):
+            # The original goal already has a dedicated input. Keep its citations
+            # here and leave the complete message available by source number.
+            if row["kind"] == "original_goal" and record.get("sources"):
+                blocks = record["content"]
+                if len(blocks) == 1 and blocks[0].get("type") == "text" and self.one(
+                        "SELECT 1 FROM research_sessions WHERE id=:session AND original_goal=:goal",
+                        goal=blocks[0]["text"]):
+                    return {"text_ref": "original_goal", "sources": record["sources"]}
+            return record
+        return _text(record)
 
     def select(self, event, *, previews=None, message_ref=None):
         data, kind = metadata(event["data"]), EVENTS.get(event["kind"], event["kind"])
@@ -361,10 +374,9 @@ class _Sources:
                 return None
             if not text:
                 content = json.loads(row["content"])
-                sources = json.loads(row["sources"]) if row.get("sources") else []
-                if not sources and not content:
+                if not content:
                     return None
-                text = {"content_types": [block.get("type") for block in content], "sources": sources}
+                text = {"content_types": [block.get("type") for block in content], "sources": []}
             ref = {"kind": "research_message", "session_id": self.session_id, "message_id": row["id"]}
             if row["kind"] == "original_goal":
                 ref["field"] = "original_goal"
