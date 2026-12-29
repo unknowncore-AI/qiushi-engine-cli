@@ -77,10 +77,22 @@ impl Study {
         if !goal.is_empty() {
             let original = field(snapshot, "original_goal").trim();
             if !original.is_empty() && original != goal {
-                self.section("Current objective");
-                self.excerpt(goal, 3);
-                self.section("Original objective");
-                self.excerpt(original, 3);
+                let common: usize = goal
+                    .chars()
+                    .zip(original.chars())
+                    .take_while(|(a, b)| a == b)
+                    .map(|(ch, _)| ch.len_utf8())
+                    .sum();
+                for (title, text) in [
+                    ("Current objective", goal),
+                    ("Original objective", original),
+                ] {
+                    self.section(title);
+                    self.lines
+                        .push((Tone::Normal, revision_excerpt(text, common), 3));
+                }
+                self.lines
+                    .push((Tone::Muted, "/goal · full text".into(), 1));
             } else {
                 self.section("Objective");
                 self.excerpt(goal, 3);
@@ -254,6 +266,24 @@ impl Study {
     }
 }
 
+// Keep the first difference in view even if a shared preamble fills the panel.
+fn revision_excerpt(text: &str, common: usize) -> String {
+    let pivot = text.len() - text[common..].trim_start().len();
+    let mut start = pivot;
+    for (index, ch) in text[..pivot].char_indices().rev().take(12) {
+        if ch == '\n' {
+            break;
+        }
+        start = index;
+    }
+    let rest = text[start..].trim_start();
+    let mut lines = rest.lines();
+    let first = lines.next().unwrap_or_default();
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if lines.next().is_some() { "…" } else { "" };
+    format!("{prefix}{}{suffix}", clip(first, 512))
+}
+
 fn items(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
@@ -393,6 +423,45 @@ fn answer_completion_keeps_the_optional_number_when_promoted() {
         .rows(45, 8, 0)
         .join("\n")
         .contains("Awaiting your answer"));
+}
+
+#[test]
+fn revised_objectives_show_the_first_change_beyond_a_shared_opening() {
+    let lead = format!(
+        "# Measurement\n\nUse the same setup.\n{}",
+        "保持原方案。".repeat(120)
+    );
+    for (original, current) in [
+        (format!("{lead}干燥时 12°C"), format!("{lead}潮湿时 35°C")),
+        (
+            "# Alpha\nShared line".to_owned(),
+            "# Beta\nShared line".to_owned(),
+        ),
+        (
+            "Shared line".to_owned(),
+            "Shared line\n\nSecond test".to_owned(),
+        ),
+        (
+            "Shared line\n\nSecond test".to_owned(),
+            "Shared line".to_owned(),
+        ),
+    ] {
+        let study = Study::new(&serde_json::json!({"original_goal":original,"goal":current}));
+        let text = study.rows(22, 24, 0).join("\n");
+        assert!(text.contains("/goal"), "{text}");
+        for key in [
+            "12°C",
+            "35°C",
+            "Alpha",
+            "Beta",
+            "Shared line",
+            "Second test",
+        ] {
+            if original.contains(key) != current.contains(key) {
+                assert!(text.contains(key), "{key} missing in {text}");
+            }
+        }
+    }
 }
 
 #[test]
