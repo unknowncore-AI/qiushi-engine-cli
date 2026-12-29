@@ -50,9 +50,14 @@ def pending(service, *, limit=100, positions=None):
         )""", {"limit": limit}, positions)
     values = {"limit": limit, "quiet": (datetime.now(timezone.utc) - QUIET).isoformat(),
               "oldest": (datetime.now(timezone.utc) - MAX_DELAY).isoformat()}
+    # Keep a saved goal for naming the Session when work or discussion starts.
     sessions = page(service, "progress_admit", """SELECT s.id,s.created_at FROM research_sessions s
         LEFT JOIN research_progress_state p ON p.session_id=s.id
         WHERE s.paused=0 AND s.cancelled=0 AND p.active_job_id IS NULL
+          AND (p.session_id IS NOT NULL OR s.current_loop IS NOT NULL OR s.goal_revision>1
+            OR EXISTS(SELECT 1 FROM research_runs r WHERE r.session_id=s.id)
+            OR EXISTS(SELECT 1 FROM research_messages m WHERE m.session_id=s.id
+                AND m.actor='human' AND m.kind<>'original_goal'))
           AND NOT EXISTS(SELECT 1 FROM research_deleted_objects d
             WHERE d.kind='session' AND d.id=s.id AND d.deleted_at IS NOT NULL)
           AND (EXISTS(SELECT 1 FROM research_events e WHERE e.session_id=s.id
