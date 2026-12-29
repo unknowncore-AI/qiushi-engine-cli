@@ -99,3 +99,31 @@ class WaitDependencies(TestCase):
         result = self.wait(peer, not_before=4000000000)
         self.assertEqual(result["status"], "human_input")
         self.assertEqual(result["human_message"]["id"], message["id"])
+
+    def test_wait_distinguishes_a_goal_edit_from_a_message_with_the_same_text(self):
+        from aros_research.human_identity import human_request
+
+        session = self.session()
+        peer = self.observe(session)
+        until = 4_000_000_000
+        self.assertEqual(self.wait(peer, not_before=until)["status"], "waiting_for_condition")
+        text = "Use calibrated measurements only above 8 degrees."
+        with human_request("participant"):
+            question = self.service.message(session, text, recipient=peer["actor"])
+        with human_request("editor"):
+            self.service.revise_goal(session, text, reason="Narrow the range", expected_revision=1,
+                                     source_message_id=question["id"], include_snapshot=False)
+        result = self.wait(peer, not_before=until)
+        message, revision = result["human_messages"]
+        self.assertEqual((message["id"], message["kind"], message["human_user_id"], message["recipient"]),
+                         (question["id"], "communication", "participant", peer["actor"]))
+        self.assertEqual((revision["kind"], revision["human_user_id"], revision["source_message_id"]),
+                         ("goal_revision", "editor", question["id"]))
+        self.assertEqual(message["created_at"], question["created_at"])
+        self.assertLess(message["seq"], revision["seq"])
+        self.assertEqual(message["content"], revision["content"])
+        self.assertEqual(revision["content"], [{"type": "text", "text": text}])
+        self.assertEqual(result["human_message"], revision)
+        self.service.revise_goal(session, "Use the wider interval.", reason="New data", expected_revision=2,
+                                 include_snapshot=False)
+        self.assertEqual(self.wait(peer, not_before=until), result)

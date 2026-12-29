@@ -285,8 +285,9 @@ def _human_inputs(service, run, tool_call_id, after, native):
     if not selected:
         return []
     params = {f"message{index}": identifier for index, identifier in enumerate(selected)}
-    return service.store.all("SELECT id,kind,content,sources FROM research_messages WHERE id IN ("
-                             + ",".join(":" + key for key in params) + ") ORDER BY seq", params)
+    keys = ",".join(":" + key for key in params)
+    return service.store.all(f"""SELECT id,seq,created_at,kind,human_user_id,recipient,source_message_id,content,sources
+        FROM research_messages WHERE id IN ({keys}) ORDER BY seq""", params)
 
 
 def _pending_notice(service, run_id, condition):
@@ -382,7 +383,6 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, 
             from ..core.decisions import annotate
             annotate(service, session_id, humans, for_model=True)
             for human in humans:
-                human.pop("kind")
                 human["content"] = json.loads(human["content"])
                 sources = json.loads(human.pop("sources"))
                 if sources:
