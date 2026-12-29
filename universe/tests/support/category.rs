@@ -344,6 +344,30 @@ pub fn parsed_sources_and_scope(store: &mut Store) {
     assert_eq!(exact["items"], json!([]));
     let outsider = execute(store,json!({"op":"find","scope":{"user_id":"outsider","workspace_id":"workspace"},"category":"all"})).unwrap();
     assert_eq!(outsider["items"], json!([]));
+
+    let revised = publish(store, "replacement", json!({"scope":other,"title":"Same",
+        "object_id":"private-paper","expected_version":private["ref"]["version_id"]}));
+    publish(store, "reading", json!({"kind":"material_overview","title":"Same",
+        "metadata":{"material_ref":private["ref"]},"sources":[{"ref":private["ref"]}]}));
+    publish(store, "separate", json!({"kind":"material_overview","title":"Same",
+        "metadata":{"material_ref":shared["ref"]}}));
+    let mut missing = private["ref"].clone();
+    missing["version_id"] = json!("absent");
+    publish(store, "unknown", json!({"kind":"material_overview","title":"Same",
+        "metadata":{"material_ref":missing}}));
+    for reader in [p, other.clone()] {
+        let found = execute(store, json!({"op":"find","scope":reader,
+            "kind":"material_overview","query":"spectral"})).unwrap();
+        assert_eq!(found["items"].as_array().unwrap().len(), 3);
+        for item in found["items"].as_array().unwrap() {
+            if reader == other && item["ref"]["object_id"] == "reading" {
+                assert_eq!(item["metadata"]["material_ref"], private["ref"]);
+                assert_eq!(item["current_material_ref"], revised["ref"]);
+            } else {
+                assert!(item.get("current_material_ref").is_none());
+            }
+        }
+    }
 }
 
 pub fn current_source_snapshot(store: &mut Store) {
@@ -366,6 +390,8 @@ pub fn current_source_snapshot(store: &mut Store) {
     let page = execute(store, request.clone()).unwrap();
     assert_eq!(page["items"][0]["ref"], old_parts[0]["ref"]);
     assert_eq!(page["index_coverage"]["objects"], 3);
+    let earlier = execute(store, json!({"op":"find","scope":scope(),
+        "kind":"representation_part","limit":1})).unwrap();
     let revised = publish(
         store,
         "source-revision",
@@ -445,6 +471,18 @@ pub fn current_source_snapshot(store: &mut Store) {
     assert_eq!(parsed["items"][0]["ref"], new_parsed["ref"]);
     let history = execute(store,json!({"op":"find","scope":scope(),"kind":"representation_part","current_sources_only":false})).unwrap();
     assert_eq!(history["items"].as_array().unwrap().len(), 6);
+    for item in history["items"].as_array().unwrap() {
+        if item["metadata"]["material_ref"] == original["ref"] {
+            assert_eq!(item["current_material_ref"], revised["ref"]);
+        } else {
+            assert!(item.get("current_material_ref").is_none());
+        }
+    }
+    let remaining = execute(store, json!({"op":"find","scope":scope(),
+        "kind":"representation_part","cursor":earlier["next_cursor"]})).unwrap();
+    assert_eq!(remaining["items"].as_array().unwrap().len(), 2);
+    assert!(remaining["items"].as_array().unwrap().iter()
+        .all(|item| item.get("current_material_ref").is_none()));
     assert!(matches!(
         execute(
             store,

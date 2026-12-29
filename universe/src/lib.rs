@@ -1048,7 +1048,13 @@ impl Store {
                 ))
             },
         )?;
+        let through = page.through;
         let mut result = self.object_page_selected(rows, scope, page, limit, selected, !current_sources_only)?;
+        if !current_sources_only {
+            records::annotate_material_revisions(
+                &self.connection, result["items"].as_array_mut().unwrap(), scope, through,
+            )?;
+        }
         result["index_coverage"] = json!({"objects":coverage.0,"complete_bodies":coverage.1,"prefix_bodies":coverage.2,"unindexed_bodies":coverage.3,"body_complete":coverage.0 == coverage.1,"title_complete":true});
         Ok(result)
     }

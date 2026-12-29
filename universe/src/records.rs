@@ -1,7 +1,8 @@
 //! Exact-version catalog projections. Page reads share one database round trip;
 //! their order and references are chosen by the owning cursor query.
-use crate::{queries::QueryId as Q, Error, ObjectRef, ReadScope, Result};
-use aros_storage::{params, Connection, Row};
+use crate::{category, queries::QueryId as Q, Error, ObjectRef, ReadScope, Result};
+use aros_storage::{params, Connection, Row, Sql};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub(crate) fn content_page(
@@ -64,6 +65,55 @@ pub(crate) fn page_selected(
     let mut items = references.iter().zip(&rows).map(|(r, row)| project(r, row)).collect::<Result<Vec<_>>>()?;
     crate::collections::annotate(connection, &mut items, scope, through, selected, include_history)?;
     Ok(items)
+}
+
+/// Keep the source cited by each hit. Only show a newer material version
+/// visible at the search cursor's cut, even when the source changed again.
+pub(crate) fn annotate_material_revisions(
+    connection: &Connection, items: &mut [Value], scope: ReadScope<'_>, through: i64,
+) -> Result<()> {
+    let requested: Vec<_> = items.iter().enumerate().filter_map(|(position, item)| {
+        let source = match item["kind"].as_str()? {
+            "representation" => {
+                let [only] = item["sources"].as_array()?.as_slice() else { return None };
+                &only["ref"]
+            }
+            "representation_part" | "material_overview" | "overview_view" => &item["metadata"]["material_ref"],
+            _ => return None,
+        };
+        Some((position, ObjectRef::deserialize(source).ok()?))
+    }).collect();
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let query = |pg| {
+        let (input, cut) = if pg {
+            ("jsonb_array_elements(($1::text)::jsonb) r", "$3")
+        } else {
+            ("json_each(?1) r", "?3")
+        };
+        let position = category::json("r.value", &["0"], pg);
+        let field = |name| category::json("r.value", &["1", name], pg);
+        let visible = category::visible(pg, "o", 2);
+        format!("SELECT CAST({position} AS BIGINT),v.origin,v.object_id,h.version_id
+            FROM {input} JOIN versions v ON v.origin={} AND v.object_id={} AND v.version_id={}
+            JOIN objects o ON o.origin=v.origin AND o.object_id=v.object_id
+            JOIN versions h ON h.seq=(SELECT w.seq FROM versions w
+                WHERE w.origin=v.origin AND w.object_id=v.object_id AND w.seq<={cut}
+                AND w.revision>v.revision ORDER BY w.revision DESC LIMIT 1)
+            WHERE v.seq<={cut} AND o.kind='material' AND {visible}",
+            field("origin"), field("object_id"), field("version_id"))
+    };
+    for row in connection.query(
+        Sql::new("Find updated source materials", &query(false), &query(true)),
+        params![serde_json::to_string(&requested)?, scope.key()?, through],
+    )? {
+        let position = row.get::<_, i64>(0)? as usize;
+        items[position]["current_material_ref"] = json!(ObjectRef {
+            origin: row.get(1)?, object_id: row.get(2)?, version_id: row.get(3)?,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn project(reference: &ObjectRef, row: &Row) -> Result<Value> {
