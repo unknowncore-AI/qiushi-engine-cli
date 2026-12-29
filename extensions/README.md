@@ -718,4 +718,3 @@ user edits/removal across preparation, and the installed CSV generator with
 original data and missing values. The starter package was also read over the
 actual Research service using a built wheel; its generated HTML was exercised
 in Chromium at desktop and narrow widths without network or model calls.
-

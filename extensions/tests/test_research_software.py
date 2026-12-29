@@ -787,4 +787,3 @@ Write-Output '安装完成，中文可读'
 
 if __name__ == '__main__':
     unittest.main()
-

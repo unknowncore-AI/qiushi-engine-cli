@@ -15,7 +15,13 @@ cargo build --release --locked --bins
 native="${CARGO_TARGET_DIR:-target}/release"
 install -m 755 "$native"/{origo,aros-host,aros-execution-supervisor,aros-universe} "$package/bin/"
 cp README.md install.sh package.json "$package/"
-cp -R examples sdk "$package/"
+mkdir -p "$package"/sdk/python/{aros_sdk,tests}
+mkdir -p "$package/examples"
+cp examples/*.{md,png,py} "$package/examples/"
+cp sdk/README.md "$package/sdk/"
+cp sdk/python/{fetch.py,pyproject.toml} "$package/sdk/python/"
+cp sdk/python/aros_sdk/*.py "$package/sdk/python/aros_sdk/"
+cp sdk/python/tests/*.py "$package/sdk/python/tests/"
 cp tools/qiushi "$package/tools/"
 cp universe/vendor/hayagriva/{LICENSE-APACHE,LICENSE-MIT,NOTICE} "$package/notices/hayagriva/"
 "$python" -m pip wheel --disable-pip-version-check --quiet --no-deps --wheel-dir "$package/wheels" \
