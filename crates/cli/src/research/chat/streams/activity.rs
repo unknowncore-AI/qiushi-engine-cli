@@ -12,6 +12,7 @@ pub(super) struct Tools {
 struct Call {
     label: String,
     shown: bool,
+    document: bool,
     remote_content: bool,
 }
 
@@ -20,6 +21,7 @@ impl Call {
         Self {
             label: describe(name, args),
             shown: false,
+            document: detail::document_request(name, args),
             remote_content: name.starts_with("mcp_")
                 || matches!(
                     (name, field(args, "action")),
@@ -293,6 +295,7 @@ fn receipt(call: Option<Call>, result: &Value) -> (String, ToolState) {
 fn outcome(call: Option<Call>, result: &Value, body: &Value) -> (String, ToolState) {
     let text = field(&result["content"][0], "text");
     let known = call.is_some();
+    let document = call.as_ref().is_some_and(|call| call.document);
     let mut label = match call {
         Some(remote) if remote.remote_content && result["is_error"] != true => {
             return (remote.label, ToolState::Succeeded);
@@ -357,6 +360,9 @@ fn outcome(call: Option<Call>, result: &Value, body: &Value) -> (String, ToolSta
             label.push_str("  · failed");
         }
         return (label, ToolState::Attention);
+    }
+    if document && status == "partial" && !waiting && detail::is_document(body) {
+        return (format!("{label}  · partial"), ToolState::Reported);
     }
     if body["waiting_reason"] == "resources" {
         label.push_str("  · waiting for resources");
@@ -656,9 +662,12 @@ mod tests {
         record["call"] =
             json!({"name":"files","arguments":{"action":"read_pdf","path":"report.pdf"}});
         let saved = saved_tool(&record);
+        assert!(saved.lines().next().unwrap().ends_with("· partial"));
         assert!(saved.contains("Page 3\na paragraph") && saved.contains("page_limit"));
         assert!(saved.contains("partial") && saved.contains("truncated"));
         assert!(saved.contains("source-5") && saved.contains("next_page: 4"));
+        record["call"] = json!({"name":"read","arguments":{"ref":{"kind":"asset"}}});
+        assert!(!saved_tool(&record).starts_with("↳"));
     }
 
     #[test]

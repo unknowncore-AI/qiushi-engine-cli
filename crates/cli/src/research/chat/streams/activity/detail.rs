@@ -3,6 +3,18 @@ use std::fmt::Write;
 
 const MAX_PREVIEW: usize = 128 * 1024;
 
+pub(super) fn document_request(name: &str, args: &Value) -> bool {
+    args.get("ref").is_none()
+        && (name == "read"
+            || name == "files" && matches!(field(args, "action"), "read_pdf" | "read_document"))
+}
+
+pub(super) fn is_document(value: &Value) -> bool {
+    value["execution_id"].is_string()
+        && value["coverage"].is_object()
+        && (value["parser"].is_object() || value["reader"].is_object())
+}
+
 pub(super) fn append(out: &mut String, call: &Value, result: &Value, first: &Value) {
     let name = field(call, "name");
     out.push_str("\nArguments\n");
@@ -30,12 +42,7 @@ pub(super) fn append(out: &mut String, call: &Value, result: &Value, first: &Val
                     other = result_body(raw);
                     &other
                 };
-                if matches!(name, "read" | "files")
-                    && call["arguments"].get("ref").is_none()
-                    && value["execution_id"].is_string()
-                    && value["coverage"].is_object()
-                    && (value["parser"].is_object() || value["reader"].is_object())
-                {
+                if document_request(name, &call["arguments"]) && is_document(value) {
                     document(out, value);
                 } else if value.is_object() {
                     fields(out, value, name);
