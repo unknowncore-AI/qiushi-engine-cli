@@ -475,7 +475,7 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
         .owner_lock()?
         .ok_or("A service supervisor already owns this data directory")?;
     let config = store.config()?.ok_or("Missing service configuration")?;
-    let _runtime_lease = super::runtime::lease(config.runtime_root.as_deref())?;
+    let _runtime_lease = config.lease_runtime()?;
     if config.instance_id != instance_id {
         return Err("Service startup identity changed".into());
     }

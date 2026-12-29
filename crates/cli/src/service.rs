@@ -171,7 +171,7 @@ fn up(data_dir: &Path, mut binding: Binding, args: &UpArgs) -> Result<ServiceRec
     if aros_state_layout::resolve_state_directory(data_dir)? != data_dir {
         return Err("Control state moved while this command was waiting; repeat service up".into());
     }
-    let old = binding.startup_config(data_dir, &store)?;
+    let old = store.bound_config(data_dir, &binding)?;
     let existing = observe(data_dir)?;
     if matches!(existing.state.as_str(), "ready" | "starting") {
         let config = old.ok_or("The running instance has no saved startup configuration")?;
@@ -204,7 +204,7 @@ fn up(data_dir: &Path, mut binding: Binding, args: &UpArgs) -> Result<ServiceRec
         })
         .transpose()?;
     let (mut config, initial) = config::resolve(data_dir, args, old.as_ref())?;
-    let _runtime_lease = runtime::lease(config.runtime_root.as_deref())?;
+    let _runtime_lease = config.lease_runtime()?;
     let (_workspace_start, workspace_owner) = workspace::prepare_start(
         &config.workspace,
         &mut config.workspace_identity,

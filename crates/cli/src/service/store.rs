@@ -1,4 +1,4 @@
-use super::{config::Config, Result};
+use super::{config::Config, Binding, Result};
 use aros_execution::{read_published_file, ExecutionError, Workspace};
 use aros_protocol::{ServiceMigration, ServiceReceipt};
 use fs2::FileExt;
@@ -86,11 +86,38 @@ impl Store {
     pub fn config(&self) -> Result<Option<Config>> {
         self.read("config.json")
     }
+
+    pub fn bound_config(&self, root: &Path, binding: &Binding) -> Result<Option<Config>> {
+        let Some(bytes) = read_bytes(&self.root.join("config.json"))? else {
+            binding.verify(root, None)?;
+            return Ok(None);
+        };
+        let config = match serde_json::from_slice::<Config>(&bytes) {
+            Ok(config) => config,
+            Err(error) => {
+                #[derive(Deserialize)]
+                struct Owner {
+                    workspace_identity: String,
+                }
+                if let Ok(owner) = serde_json::from_slice::<Owner>(&bytes) {
+                    binding.verify(root, Some(&owner.workspace_identity))?;
+                }
+                return Err(error.into());
+            }
+        };
+        binding.verify(root, config.workspace_identity.as_deref())?;
+        Ok(Some(config))
+    }
 }
 
 pub(super) fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
+    let bytes = read_bytes(path)?;
+    Ok(bytes.as_deref().map(serde_json::from_slice).transpose()?)
+}
+
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     match read_published_file(path) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Ok(bytes) => Ok(Some(bytes)),
         Err(ExecutionError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("Reading service state {}: {error}", path.display()).into()),
     }

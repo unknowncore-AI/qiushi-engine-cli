@@ -40,9 +40,10 @@ impl Binding {
             return Ok(());
         }
         let saved = store::read::<Config>(&root.join("service/config.json"))?;
-        let missing = self.verify(root, saved.as_ref())?;
-        if let Some(id) = saved.and_then(|c| c.workspace_identity) {
-            match self.write(&id, &missing) {
+        let identity = saved.as_ref().and_then(|c| c.workspace_identity.as_deref());
+        let missing = self.verify(root, identity)?;
+        if let Some(id) = identity {
+            match self.write(id, &missing) {
                 Err(ExecutionError::Io(e))
                     if matches!(
                         e.kind(),
@@ -57,8 +58,7 @@ impl Binding {
         Ok(())
     }
 
-    pub fn verify(&self, root: &Path, config: Option<&Config>) -> Result<Vec<&str>> {
-        let id = config.and_then(|c| c.workspace_identity.as_deref());
+    pub fn verify(&self, root: &Path, id: Option<&str>) -> Result<Vec<&str>> {
         let mut missing = Vec::new();
         for key in &self.keys {
             match store::read::<String>(&self.directory.join(key))? {
@@ -81,19 +81,14 @@ impl Binding {
         store::Store::open(root)
     }
 
-    pub fn startup_config(&self, root: &Path, store: &store::Store) -> Result<Option<Config>> {
-        let config = store.config()?;
-        self.verify(root, config.as_ref())?;
-        Ok(config)
-    }
-
     pub fn reconnect(&self, config: &Config) -> Result<()> {
-        self.verify(&config.data_dir, Some(config)).map(|_| ())
+        self.verify(&config.data_dir, config.workspace_identity.as_deref())
+            .map(|_| ())
     }
 
     pub fn remember(&mut self, config: &Config) -> Result<()> {
         if let Some(id) = config.workspace_identity.as_deref() {
-            self.write(id, &self.verify(&config.data_dir, Some(config))?)?;
+            self.write(id, &self.verify(&config.data_dir, Some(id))?)?;
         }
         Ok(())
     }

@@ -60,9 +60,8 @@ pub(super) fn relocate(selected: &Path, requested_destination: &Path) -> Result<
         .try_lock_exclusive()
         .map_err(|error| format!("Cannot hold the stopped service owner: {error}"))?;
     let config = store
-        .config()?
+        .bound_config(owner_root, &binding)?
         .ok_or("The service has no saved configuration")?;
-    binding.verify(owner_root, Some(&config))?;
     let receipt = super::observe(owner_root)?;
     if receipt.state != "stopped" || super::supervisor::owned_endpoint_alive(&receipt) {
         return Err("Stop the managed service before relocating control state".into());

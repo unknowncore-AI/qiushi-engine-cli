@@ -33,6 +33,15 @@ pub(super) struct Config {
     pub startup_timeout_secs: u64,
 }
 
+impl Config {
+    pub(super) fn lease_runtime(&self) -> std::io::Result<Option<fs::File>> {
+        self.runtime_root
+            .as_deref()
+            .map(aros_execution::lease_runtime)
+            .transpose()
+    }
+}
+
 fn personal_user_id() -> String {
     "local".into()
 }

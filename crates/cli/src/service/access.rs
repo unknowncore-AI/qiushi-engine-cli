@@ -47,7 +47,10 @@ pub(super) fn support(selected: &Path, args: &AccessSupportArgs) -> Result<()> {
             Some(record) => store::read(&record.destination.join("service/config.json"))?,
             None => None,
         });
-    binding.verify(&root, saved.as_ref())?;
+    binding.verify(
+        &root,
+        saved.as_ref().and_then(|c| c.workspace_identity.as_deref()),
+    )?;
     let selected = runtime::selected_path(
         args.runtime.as_deref(),
         args.host_binary.is_none() && saved.is_none(),

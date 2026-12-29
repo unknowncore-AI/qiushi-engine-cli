@@ -40,9 +40,3 @@ pub(super) fn selected_path(explicit: Option<&Path>, discover: bool) -> Result<O
         root,
     }))
 }
-
-pub(super) fn lease(root: Option<&Path>) -> Result<Option<fs::File>> {
-    root.map(aros_execution::lease_runtime)
-        .transpose()
-        .map_err(Into::into)
-}
