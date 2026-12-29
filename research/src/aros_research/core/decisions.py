@@ -120,6 +120,37 @@ def prompt(decision):
     return fields
 
 
+def attach_selections(research, rows, *, interval=None):
+    """Only resolved replies inside this source cut identify an actual choice."""
+    replies = {row["id"]: row for row in rows if row["kind"] == "decision_reply" and not row.get("in_reply_to")}
+    if not replies:
+        return
+    from aros_research.storage.sql import json_text
+    reply = json_text(research.db.dialect, "e.data", "message_id")
+    decision = json_text(research.db.dialect, "e.data", "decision_id")
+    if interval is None:
+        row, = replies.values()
+        condition = f"{reply}=:id"
+        params = {"session": row["session_id"], "id": row["id"]}
+    else:
+        condition = "e.seq>:after AND e.seq<=:through"
+        params = interval
+    for item in research.store.all(f"""SELECT {reply} AS reply,d.actor,d.question,d.questions,d.answers
+            FROM research_events e JOIN research_decisions d ON d.session_id=e.session_id AND d.id={decision}
+            WHERE e.session_id=:session AND {condition}
+                AND e.kind='decision_resolved' AND d.status='resolved'""", params):
+        if item["reply"] not in replies:
+            continue
+        context = {"actor": item["actor"], "question": item["question"]}
+        answers = {a["question_id"]: a["selected_options"] for a in json.loads(item["answers"] or "[]") or []}
+        for question in json.loads(item["questions"] or "[]") or []:
+            options = {option_value(o): o for o in question["options"]}
+            chosen = [options[key] for key in answers.get(question["id"], []) if key in options]
+            context.setdefault("questions", []).append({"id": question["id"], "question": question["question"],
+                                                         "selected_options": chosen})
+        replies[item["reply"]]["in_reply_to"] = context
+
+
 def annotate(service, sid, messages, *, for_model=False, include_selections=False):
     """Join replies to their original publication, even on a reply-only page."""
     replies = {row["id"]: row for row in messages if row["kind"] == "decision_reply"}

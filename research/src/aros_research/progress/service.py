@@ -258,9 +258,8 @@ def admit(service, session_id):
     native_tools = runs.read_tools(service)
     tools = [*native_tools, RESEARCH_READ]
     model, fallbacks, selection = models.select(service, session_id)
-    from aros_research.context.capacity import input_limit
     output_tokens = models.explanation_output_tokens(model, *fallbacks)
-    capacity, _ = input_limit(model)
+    capacity = models.trace_capacity(model, *fallbacks, selection=selection)
     while True:
         request, messages, count = context.prepare(prepared["session"], prepared["goal"],
             prepared["previous"], queued, tools=tools, trace_capacity=capacity,
@@ -324,7 +323,7 @@ def _start_job(service, session_id, state, request, messages, model, fallbacks, 
                          follow_session_control=context.automatic(request),
                          messages=messages, tools=[RESEARCH_READ], native_tools=native_tools,
                          allowed_tools=allowed,
-                         model=model, fallback_models=fallbacks, budget={"max_total_tokens": 80_000},
+                         model=model, fallback_models=fallbacks, budget={"max_total_tokens": context.RUN_TOKENS},
                          checkpoint={"derived_message_ids": context.derived_message_ids(messages)},
                          finalization=finalization.policy(explanations_only=request.get("explanations_only", False),
                                                          output_tokens=models.explanation_output_tokens(model, *fallbacks)))

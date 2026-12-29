@@ -40,9 +40,10 @@ def _event_record(service, session_id, source):
     if kind in {"spirit_completion_reviewed", "loop_started"}:
         return data
     if kind == "message":
-        row = required("SELECT content FROM research_messages WHERE session_id=:session AND id=:id",
+        from .sources import message_record
+        row = required("SELECT * FROM research_messages WHERE session_id=:session AND id=:id",
                        {**values, "id": data["message_id"]})
-        return json.loads(row["content"])
+        return message_record(service, row)
     if kind == "goal_revised":
         from aros_research.goal_access import goal_record
         goal = required("SELECT goal,reason FROM research_goals WHERE session_id=:session AND revision=:revision",

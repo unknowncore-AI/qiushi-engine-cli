@@ -115,6 +115,11 @@ def recover(application, service, snapshot, checkpoint):
         return _result(continuation, job, snapshot, checkpoint,
                        status="resumed" if owner.get("state") == "resumed" else "held")
     request = _submission(snapshot, checkpoint)
+    if "progress-update" in request["derived_message_ids"]:
+        from ..progress.context import retained_update
+        correction = retained_update(service, snapshot)
+        if correction:
+            request["retained_messages"] = [correction]
     fingerprint = planning_fingerprint(snapshot, request)
     if owner.get("blocked_plan") == fingerprint:
         return _result(continuation, job, snapshot, checkpoint, status="needs_capacity", error=owner["blocked_error"])

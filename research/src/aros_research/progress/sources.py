@@ -97,12 +97,39 @@ def trace_text(service, session_id, ref, *, frozen=None):
     return _render(step["meta_trace"])
 
 
+def message_record(service, row):
+    """Keep the chosen option, even when different answers share a label."""
+    content = json.loads(row["content"])
+    if row["kind"] != "decision_reply":
+        return content
+    from aros_research.core.decisions import attach_selections
+    attach_selections(service, [row])
+    return {"actor": message_author(row), "content": content,
+            **({"in_reply_to": row["in_reply_to"]} if row.get("in_reply_to") else {})}
+
+
+def human_updates(service, session_id, fresh):
+    """Reload only the cited events, without trusting copied or superseded excerpts."""
+    seqs = dict.fromkeys(item["event_seq"] for item in fresh if isinstance(item, dict)
+                         and item.get("kind") == "human_message" and type(item.get("event_seq")) is int)
+    if not seqs:
+        return []
+    reader = _Sources(service, session_id, {})
+    updates = []
+    for seq in seqs:
+        item = reader.human_event(seq)
+        if item and item["ref"].get("field") != "original_goal":
+            updates.append(item)
+    return updates
+
+
 def record_text(service, session_id, item):
     ref = item["ref"]
     if item["kind"] == "human_message" and ref.get("kind") == "research_message":
-        message = service.store.one("SELECT content FROM research_messages WHERE session_id=:session AND id=:id",
-                                    {"session": session_id, "id": ref["message_id"]})
-        return _text(json.loads(message["content"])) if message else None
+        source = _Sources(service, session_id, {}).human_event(item["event_seq"])
+        if source and source["ref"]["message_id"] == ref["message_id"] and ref.get("session_id") == session_id:
+            return source["text"]
+        return None
     if item["kind"] == "meta_trace":
         return trace_text(service, session_id, ref)
     if item["kind"] != "spirit_record" or ref.get("kind") not in {"native_observation", "run_result"}:
@@ -271,6 +298,32 @@ class _Sources:
         return {"id": ident, "event_seq": event["seq"], "kind": "spirit_record",
                 "text": record, "excerpt": False, "ref": ref}
 
+    def human_event(self, seq):
+        event = self.one("SELECT seq,data FROM research_events WHERE session_id=:session AND seq=:seq AND kind='message'",
+                         seq=seq)
+        if event:
+            return self.human_message(event, json.loads(event["data"]), full=True)
+
+    def human_message(self, event, data, *, full=False):
+        row = self.one("SELECT * FROM research_messages WHERE id=:id AND session_id=:session",
+                       id=data.get("message_id"))
+        if not row or message_author(row) != "human" or _observer(row.get("recipient")) or _observer(row["kind"]):
+            return None
+        if row.get("source_run_id") and not self.main(self.run(row["source_run_id"])):
+            return None
+        content = message_record(self.service, row)
+        text = _text(content) if isinstance(content, list) else content
+        sources = json.loads(row["sources"]) if row.get("sources") else []
+        if not text and not sources and not content:
+            return None
+        item = self.item(event, "human_message", f"e{event['seq']}",
+            text or {"content_types": [block.get("type") for block in content], "sources": sources},
+            {"kind": "research_message", "session_id": self.session_id, "message_id": row["id"],
+             **({"field": "original_goal"} if row["kind"] == "original_goal" else {})})
+        if full and text:
+            item.update(text=_render(text), excerpt=False)
+        return item
+
     def select(self, event, *, previews=None):
         data, kind = metadata(event["data"]), EVENTS.get(event["kind"], event["kind"])
         if kind in {"spirit_completion_reviewed", "loop_started"}:
@@ -283,21 +336,7 @@ class _Sources:
                 {"kind": "research_event", "session_id": self.session_id, "event_seq": event["seq"],
                  **{key: data[key] for key in ("step_id", "run_id") if key in data}})
         if kind == "message":
-            row = self.one("SELECT * FROM research_messages WHERE id=:id AND session_id=:session",
-                           id=data.get("message_id"))
-            if not row or message_author(row) != "human" or _observer(row.get("recipient")) or _observer(row["kind"]):
-                return None
-            if row.get("source_run_id") and not self.main(self.run(row["source_run_id"])):
-                return None
-            content = json.loads(row["content"])
-            text = _text(content)
-            sources = json.loads(row["sources"]) if row.get("sources") else []
-            if not text and not sources and not content:
-                return None
-            return self.item(event, "human_message", f"e{event['seq']}",
-                text or {"content_types": [block.get("type") for block in content], "sources": sources},
-                {"kind": "research_message", "session_id": self.session_id, "message_id": row["id"],
-                 **({"field": "original_goal"} if row["kind"] == "original_goal" else {})})
+            return self.human_message(event, data)
         if kind == "goal_revised":
             from aros_research.goal_access import goal_record
             row = self.one("SELECT * FROM research_goals WHERE session_id=:session AND revision=:revision",
@@ -518,6 +557,13 @@ def read_frozen(service, session_id, refs, *, step=None, previews=None):
                 if actions:
                     text = {"text": text, "actions": actions}
                 item = reader.item(event, "authored_changes", saved["id"], text, ref)
+        elif ref.get("kind") == "research_message":
+            if (event["kind"] != "message" or ref.get("session_id") != session_id
+                    or event["data"].get("message_id") != ref.get("message_id")):
+                raise KeyError(saved["id"])
+            item = reader.human_message(event, event["data"], full=True)
+            if not item or item["id"] != saved["id"]:
+                raise KeyError(saved["id"])
         elif ref.get("kind") == "run_result":
             run = reader.run(ref["run_id"])
             if not reader.main(run) or run["kind"] != "spirit":

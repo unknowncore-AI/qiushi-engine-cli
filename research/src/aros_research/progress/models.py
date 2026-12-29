@@ -10,7 +10,7 @@ from aros_research.core import models
 from aros_research.core.store import encode, identity
 from aros_research.observers.runs import with_output_limit
 from aros_research.storage.sql import json_text
-from .context import INPUT_TOKENS, OUTPUT_TOKENS
+from .context import INPUT_TOKENS, OUTPUT_TOKENS, RUN_TOKENS
 
 ACTOR = "Memory/Progress"
 ROUTE_FIELDS = ("provider", "base_url", "api_key_env", "credential_ref",
@@ -33,6 +33,23 @@ def explanation_output_tokens(*choices):
         output_limit(choice), (choice.get("capabilities") or {}).get("max_output_tokens"))
         if type(value) is int and value > 0]
     return min([OUTPUT_TOKENS, *limits])
+
+
+def trace_capacity(*choices, selection=None):
+    """Use the smallest usable input window across routes for this progress update."""
+    room = RUN_TOKENS - OUTPUT_TOKENS
+    if selection and selection.get("input_token_limit"):
+        room = min(room, selection["input_token_limit"])
+    for choice in choices:
+        window = choice.get("context_window")
+        declared = choice.get("input_token_limit")
+        if window:
+            room = min(room, window - (output_limit(for_run(choice)) or OUTPUT_TOKENS))
+        if declared:
+            room = min(room, declared)
+        elif not window:
+            room = min(room, INPUT_TOKENS)
+    return max(room, 0)
 
 
 def _price(metadata):
@@ -175,6 +192,8 @@ def select(service, session_id):
     if not comparable:
         return base, fallbacks, key
     _, ident, declared = min(comparable, key=lambda item: (item[0], item[1]))
+    if declared.get("input_token_limit"):
+        key["input_token_limit"] = declared["input_token_limit"]
     if ident == base["model"]:
         return base, fallbacks, key
     choice = {field: deepcopy(base[field]) for field in ROUTE_FIELDS if field in base}

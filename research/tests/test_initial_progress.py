@@ -71,3 +71,37 @@ class InitialProgressTests(TestCase):
         self.assertIn("gauge pressure", page["text"])
         self.assertEqual(page["text"], encode({"phases": [], "summary": earlier["summary"]})[
             page["offset"]:page["next_offset"]])
+
+    def test_queued_correction_restores_the_actual_answer_and_source(self):
+        from aros_research.progress import context, sources
+
+        root = self.enterContext(TemporaryDirectory())
+        db = connect(Path(root) / "answers.sqlite")
+        self.addCleanup(db.close)
+        service = ResearchService(db, None)
+        session = service.create_session("Estimate the drift.", scope={"user_id": "u", "workspace_id": "w"},
+            model={"model": "fixture"}, workspace_root=root, sync_instruction_files=False)
+        sid = session["id"]
+        question = service.request_decision(sid, "Choose a clock.", [], actor="SessionSpirit",
+            questions=[{"id": "clock", "question": "Which clock?", "options": [
+                {"label": "Reference", "value": "primary"}, {"label": "Reference", "value": "backup"}]}])
+        service.resolve_decision(question["id"], "Calibrate first.", answers=[
+            {"question_id": "clock", "selected_options": ["backup"]}])
+        details = "Observation. " * 360 + "Use the negative slope." + " Reading." * 500
+        service.message(sid, details)
+        items = [row for row in sources.collect(service, sid, include_native=False)["items"]
+                 if row["kind"] == "human_message" and not row["ref"].get("field")]
+        self.assertTrue(items[-1]["excerpt"])
+        refs = [dict(row["ref"], id=row["id"], event_seq=row["event_seq"]) for row in items]
+        service.message(sid, "A later, unrelated update.")
+        answer, correction = sources.read_frozen(service, sid, refs)
+        selected = json.loads(answer["text"])["in_reply_to"]["questions"][0]["selected_options"]
+        self.assertEqual(selected, [{"label": "Reference", "value": "backup"}])
+        self.assertEqual(correction["text"], details)
+        with self.assertRaises(KeyError):
+            sources.read_frozen(service, sid, [{**refs[0], "message_id": refs[1]["message_id"]}])
+        snapshot = {"spec": {"domain": {"session_id": sid}}, "messages": [
+            {"message_id": "progress-update", "content": [{"text": json.dumps({"session_id": sid, "fresh": items})}]}]}
+        saved = context.retained_update(service, snapshot)
+        self.assertEqual([row["text"] for row in json.loads(saved["content"][0]["text"])["fresh"]],
+                         [answer["text"], details])
