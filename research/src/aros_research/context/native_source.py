@@ -7,7 +7,7 @@ from aros_research.core.run_identity import registered, same_owner
 from aros_research.core.store import encode
 from aros_research.database import connect
 from aros_research.spirit.observations import project
-from aros_research.storage.sql import json_int
+from aros_research.storage.sql import json_int, json_text
 
 
 KIND = "native_observation"
@@ -46,10 +46,31 @@ def inherited_steps(service, context):
     return [(session_id, step, cuts[session_id]) for session_id, step in records if session_id in cuts]
 
 
+def _prior_copilot_owner(service, session_id, source_run, caller):
+    """Match an earlier answer through the stored questions and thread root."""
+    thread = json_text(service.db.dialect, "r.checkpoint", "thread_id")
+    answers = service.store.all(f"""SELECT r.run_id,r.owner_id,root.id AS thread_id
+        FROM research_observer_runs r
+        JOIN research_observer_copilot_messages a ON a.id=r.owner_id AND a.run_id=r.run_id
+            AND a.session_id=r.session_id AND a.actor='copilot'
+        JOIN research_observer_copilot_messages q ON q.id=a.question_id AND q.session_id=r.session_id
+            AND q.actor='human' AND COALESCE(q.human_user_id,'')=COALESCE(a.human_user_id,'')
+        JOIN research_observer_copilot_messages root ON root.id={thread} AND root.session_id=r.session_id
+            AND root.actor='human' AND COALESCE(root.human_user_id,'')=COALESCE(q.human_user_id,'')
+        WHERE r.session_id=:session AND r.role='copilot' AND r.run_id IN (:source,:reader)
+        ORDER BY q.seq""", {"source": source_run, "reader": caller["run_id"], "session": session_id})
+    if (len(answers) != 2 or answers[0]["run_id"] != source_run
+            or answers[0]["thread_id"] != answers[1]["thread_id"]
+            or answers[1]["owner_id"] != caller["domain"].get("id")):
+        return None
+    # The archived snapshot must belong to that answer under the reader's scope.
+    return {"scope": caller["scope"], "domain": {"kind": "observer", "id": answers[0]["owner_id"],
+                                                   "session_id": session_id}}
+
+
 def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_id=None, through=None, observer=None):
     if observer:
-        # Observer continuations are private to that Run and have no entry in
-        # the main Session's context requests.
+        # Observer continuations have no entry in Main's context requests.
         owners = {job_id}
     else:
         query = "SELECT id FROM research_context_requests WHERE session_id=:session AND run_id=:run"
@@ -226,10 +247,14 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
         raise missing
     observer = None
     if run is None:
-        if (caller["domain"].get("kind") != "observer" or caller.get("run_id") != ref["run_id"]
+        if (caller["domain"].get("kind") != "observer" or not caller.get("run_id")
                 or "continuation_job_id" not in ref or not registered(service, session_id, caller)):
             raise missing
         observer = caller
+        if caller["run_id"] != ref["run_id"]:
+            observer = _prior_copilot_owner(service, session_id, ref["run_id"], caller)
+            if not observer:
+                raise missing
         run = {"session_id": session_id}
     current = json.loads(service.store.require("research_sessions", session_id)["scope"])
     scope = caller["scope"]

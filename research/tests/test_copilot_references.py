@@ -4,9 +4,11 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock
 
+from aros_research.context.native_source import read_source
+from aros_research.continuation import ContinuationService
 from aros_research.core.models import configure
 from aros_research.core.service import ResearchService
-from aros_research.database import connect
+from aros_research.database import connect, transaction
 from aros_research.human_identity import human_request
 from aros_research.observers import copilot
 from aros_research.observers.tools import messages
@@ -55,6 +57,44 @@ class CopilotReferenceTests(TestCase):
         wire = self.gateway.create.call_args.args[0]["messages"][-1]["content"][0]["text"]
         self.assertIn("What changed?", wire)
         self.assertIn("The slope changed.", wire)
+
+    def test_earlier_archive_follows_only_the_same_conversation_after_reopen(self):
+        def reply(spec, command):
+            return {"spec": spec, "status": "completed", "revision": 1, "messages": spec["messages"],
+                    "result": {"content": [{"type": "text", "text": "A local observation."}]}}
+
+        def ask(user, command):
+            with human_request(user):
+                asked = copilot.ask(self.service, self.sid, command, command_id=command)
+            copilot.advance(self.service, asked["answer"]["id"])
+            return self.gateway.create.call_args.args[0]
+
+        self.gateway.create.side_effect = reply
+        first = ask("owner", "Original question")
+        self.gateway.get.return_value = reply(first, None)
+        source = self.path.with_name("continuation.sqlite")
+        ContinuationService(source, self.gateway, None)
+        ref = {"kind": "native_observation", "run_id": first["run_id"], "revision": 1,
+               "continuation_job_id": "observer-context:original"}
+        with transaction(source, write=True, owner=("continuation", first["run_id"])) as db:
+            db.execute("""INSERT INTO continuation_jobs(job_id,run_id,request,status,record)
+                VALUES (:job,:run,'{}','applied',:record)""",
+                {"job": ref["continuation_job_id"], "run": first["run_id"],
+                 "record": json.dumps({"snapshot": reply(first, None)})})
+        self.service = self.open()
+        follow = ask("owner", "Which condition?")
+        other = ask("visitor", "Is the experiment finished?")
+        directory = read_source(self.service, ref, caller=first)
+        self.assertEqual(read_source(self.service, ref, caller=follow), directory)
+        ref["message_id"] = first["messages"][-1]["message_id"]
+        self.assertIn("Original question", read_source(self.service, ref, caller=follow)["text"])
+        with self.assertRaises(KeyError):
+            read_source(self.service, ref, caller=other)
+        self.service.db.execute("UPDATE research_observer_runs SET checkpoint='{}' WHERE run_id=:run",
+                                {"run": first["run_id"]})
+        with self.assertRaises(KeyError):
+            read_source(self.service, ref, caller=follow)
+        self.assertIn("Original question", read_source(self.service, ref, caller=first)["text"])
 
     def test_a_question_that_cannot_fit_keeps_its_receipt_and_does_not_block_the_next_one(self):
         model = {"model": "small", "provider": "openai_compatible", "base_url": "http://127.0.0.1",
