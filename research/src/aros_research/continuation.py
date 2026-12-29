@@ -464,11 +464,12 @@ class ContinuationService:
                 {"job": job_id, "record": encode(record), "status": status})
         return self.get(job_id)
 
-    def _selection(self, row, current):
+    def _selection(self, row, current, fit_retained=None):
         record, original = row["record"], row["record"]["snapshot"]
         if (current.get("context_version", 0) != original.get("context_version", 0)
                 or current["messages"][:len(original["messages"])] != original["messages"]):
             raise Conflict("another context selection or source edit requires a new source cut")
+        projections = {}
         if record.get("retained_context"):
             messages, memory_message = deepcopy(current["messages"]), record["previous_message"]
         else:
@@ -484,6 +485,7 @@ class ContinuationService:
                     if message["message_id"] in retained:
                         projection = deepcopy(retained[message["message_id"]])
                         projection["message_id"] = row["job_id"] + ":retained:" + message["message_id"]
+                        projections[message["message_id"]] = projection
                         messages.append(projection)
                     if not inserted:
                         messages.append(memory_message)
@@ -495,7 +497,12 @@ class ContinuationService:
         _groups(messages)
         model = _model(current)
         limit = self._limit(model, row["request"]["continuation_reserve"])
-        measurement = self._measurement(model, messages, current["spec"].get("tools", []))
+
+        def measure():
+            return self._measurement(model, messages, current["spec"].get("tools", []))
+
+        measurement = (fit_retained(projections, current, limit, measure)
+                       if projections and fit_retained and limit is not None else measure())
         if measurement["measure"] == "exact" and limit is not None and measurement["tokens"] > limit:
             raise CapacityUnknown(f"complete selected context needs {measurement['tokens']} tokens; actual input allowance is {limit}")
         reserved_output, reserve_basis = output_reserve(model)
@@ -504,7 +511,7 @@ class ContinuationService:
             "output_reserve_basis": reserve_basis,
             "continuation_reserve": row["request"]["continuation_reserve"], "model": model}
 
-    def apply(self, job_id: str) -> dict:
+    def apply(self, job_id: str, *, fit_retained=None) -> dict:
         """Publish provenance and update context only; NEVER implicitly resume.
 
         Expected revisions prevent loss of concurrent inputs/control. A lost
@@ -522,7 +529,7 @@ class ContinuationService:
             if current["status"] not in {"paused", "waiting"}:
                 raise NotReady("the original Run must reach its stopped boundary")
             try:
-                messages, memory_message, measure = self._selection(row, current)
+                messages, memory_message, measure = self._selection(row, current, fit_retained)
             except (CapacityUnknown, Conflict) as exc:
                 with transaction(self.path, write=True, owner=("continuation", row["run_id"])) as db:
                     record = row["record"]

@@ -67,6 +67,58 @@ class ProgressRecovery(TestCase):
         self.assertEqual(request["source_refs"], sample["source_refs"])
         self.assertLessEqual(context.text_size(encode(messages)) + context.text_size(encode(tools)), limit)
 
+    def test_recovery_keeps_the_issued_source_number_without_expanding_an_oversized_correction(self):
+        from aros_research.progress.tools import RESEARCH_READ, research_read
+
+        service, sid = self.service, self.sid
+        after = service.store.event_cursor(sid)
+        change = "Do not subtract the reference."
+        correction = "Baseline. " * 5000 + change + " Reading." * 5000
+        service.message(sid, correction)
+        items = sources.collect(service, sid, after, include_native=False)["items"]
+        tools = [RESEARCH_READ]
+        capacity = 10_000
+        request, messages, _ = context.prepare({"id": sid, "original_goal": "Measure drift."},
+            {"goal": "Measure drift.", "revision": 1}, None, items, tools=tools, trace_capacity=capacity,
+            read_record=lambda item: sources.record_text(service, sid, item))
+        update = next(m for m in messages if m["message_id"] == "progress-update")
+        sent, = json.loads(update["content"][0]["text"])["fresh"]
+        self.assertTrue(sent["excerpt"])
+        self.assertNotIn(change, sent["text"])
+        service.message(sid, "A later observation.")
+        snapshot = {"spec": {"domain": {"session_id": sid}, "tools": tools,
+                             "model": {"context_window": capacity + 2048, "max_output_tokens": 2048}},
+                    "messages": messages}
+        retained = context.retained_update(service, snapshot)
+        row, = json.loads(retained["content"][0]["text"])["fresh"]
+        self.assertEqual(row["id"], sent["id"])
+        self.assertTrue(row["excerpt"])
+        self.assertLessEqual(len(row["text"]), len(sent["text"]))
+        self.assertLess(context.text_size(encode([retained if m is update else m for m in messages])) +
+                        context.text_size(encode(tools)), capacity)
+        # The selected fallback has a smaller input window. Include the final read
+        # and the archive directory in the same request as the correction.
+        from aros_research.context.measurement import measure
+        spec = snapshot["spec"]
+        spec["fallback_models"] = [{"context_window": 9000, "max_output_tokens": 2000}]
+        spec["finalization"] = {"context_reserve_tokens": 1200}
+        selected = {**snapshot, "model_index": 1, "messages": [retained if m is update else m for m in messages]}
+        selected["messages"].append(context.text_message("directory", "user", "Previous material. " * 50))
+
+        def count():
+            return measure({"messages": selected["messages"], "tools": tools})
+
+        fitted = context.fit_retained({"progress-update": retained}, selected, 7000, count)
+        self.assertEqual(fitted, count())
+        self.assertLess(fitted["tokens"], 7000 - 1200)
+        kept, = json.loads(retained["content"][0]["text"])["fresh"]
+        self.assertEqual(kept["id"], sent["id"])
+        self.assertEqual(kept["source_characters"], len(correction))
+        read = research_read(service, {"session_id": sid, "request": encode(request)})
+        reply = read(selected, {"name": "research_read", "tool_call_id": "recover",
+            "arguments": {"action": "source", "source_id": kept["id"], "query": change, "limit": 90}})
+        self.assertIn(change, json.loads(reply["content"][0]["text"])["text"])
+
     def pages(self, *, correcting=False):
         service, sid = self.service, self.sid
         target = {"source_id": "observation", "ordinal": 0, "step_id": None, "languages": ["en", "de"]}

@@ -115,8 +115,9 @@ def recover(application, service, snapshot, checkpoint):
         return _result(continuation, job, snapshot, checkpoint,
                        status="resumed" if owner.get("state") == "resumed" else "held")
     request = _submission(snapshot, checkpoint)
+    fit_retained = None
     if "progress-update" in request["derived_message_ids"]:
-        from ..progress.context import retained_update
+        from ..progress.context import fit_retained, retained_update
         correction = retained_update(service, snapshot)
         if correction:
             request["retained_messages"] = [correction]
@@ -168,7 +169,7 @@ def recover(application, service, snapshot, checkpoint):
         follow_parent(continuation, job_id, service.gateway.get(run_id))
     snapshot = service.gateway.get(run_id)
     if job["ready_for_apply"] and at_capacity(snapshot):
-        job = continuation.apply(job_id)
+        job = continuation.apply(job_id, fit_retained=fit_retained)
         snapshot = service.gateway.get(run_id)
     if job["status"] == "applied":
         return _resume(continuation, job, snapshot, checkpoint)

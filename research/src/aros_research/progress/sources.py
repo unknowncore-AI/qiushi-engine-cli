@@ -108,18 +108,32 @@ def message_record(service, row):
             **({"in_reply_to": row["in_reply_to"]} if row.get("in_reply_to") else {})}
 
 
-def human_updates(service, session_id, fresh):
-    """Reload only the cited events, without trusting copied or superseded excerpts."""
-    seqs = dict.fromkeys(item["event_seq"] for item in fresh if isinstance(item, dict)
-                         and item.get("kind") == "human_message" and type(item.get("event_seq")) is int)
-    if not seqs:
-        return []
+def human_excerpt(item, width):
+    text = item["text"]
+    if len(text) <= width:
+        return item
+    return {**item, "text": _clip(text, width, marker="…") if width else "", "excerpt": True,
+            "source_characters": item.get("source_characters", len(text))}
+
+
+def human_updates(service, session_id, fresh, sources=()):
+    """Restore human events from storage under the numbers issued to this Run."""
+    cited = {row["event_seq"]: row["id"] for row in sources if isinstance(row, dict)
+             and type(row.get("event_seq")) is int and isinstance(row.get("id"), str)}
+    records = {row["event_seq"]: row for row in fresh if isinstance(row, dict)
+               and row.get("kind") == "human_message" and type(row.get("event_seq")) is int}
     reader = _Sources(service, session_id, {})
     updates = []
-    for seq in seqs:
+    for seq, saved in records.items():
         item = reader.human_event(seq)
-        if item and item["ref"].get("field") != "original_goal":
-            updates.append(item)
+        if not item or item["ref"].get("field") == "original_goal":
+            continue
+        if seq in cited:
+            item["id"] = cited[seq]
+            del item["ref"]
+            if saved.get("excerpt") and isinstance(saved.get("text"), str):
+                item = human_excerpt(item, len(saved["text"]))
+        updates.append(item)
     return updates
 
 

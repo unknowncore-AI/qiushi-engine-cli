@@ -111,7 +111,7 @@ def retained_update(service, snapshot):
         return None
     session = snapshot["spec"]["domain"]["session_id"]
     if isinstance(wire, dict) and wire.get("session_id") == session and isinstance(wire.get("fresh"), list):
-        inputs = human_updates(service, session, wire["fresh"])
+        inputs = human_updates(service, session, wire["fresh"], wire.get("sources") or ())
         if inputs:
             return text_message("progress-update", "user", encode({"fresh": inputs}))
     return None
@@ -160,8 +160,8 @@ def expand_traces(request, messages, tools, read, *, capacity=None):
     return messages
 
 
-def _fit(upper, capacity, render):
-    best = render(0)
+def _fit(upper, capacity, render, *, minimum=None):
+    best = render(0) if minimum is None else minimum
     if best[-1] > capacity:
         raise ValueError("Progress source references exceed the remaining input capacity")
     lower = 0
@@ -173,6 +173,46 @@ def _fit(upper, capacity, render):
         else:
             upper = middle - 1
     return best
+
+
+def fit_retained(projections, snapshot, limit, measure):
+    """Leave the Tracer its existing final-read allowance after context recovery."""
+    from ..auxiliary_recovery import route
+    from ..context.capacity import input_limit
+    from ..continuation import CapacityUnknown
+    from .sources import TEXT_LIMIT, human_excerpt
+
+    spec = snapshot["spec"]
+    target, _ = input_limit(route(snapshot)[0], spec.get("context_policy"))
+    limit = min(limit, target)
+    reserve = (spec.get("finalization") or {}).get("context_reserve_tokens", 0)
+    measured = measure()
+    if measured["tokens"] is None or measured["tokens"] < limit - reserve:
+        return measured
+    update = projections["progress-update"]["content"][0]
+    fresh = json.loads(update["text"])["fresh"]
+    fits = measured["tokens"] < limit
+    if fits and not any(item.get("excerpt") for item in fresh):
+        return measured
+
+    def shorten(item, width):
+        # A legacy raw event has no issued short ID for fetching an omitted passage.
+        if "ref" in item or (not item.get("excerpt") and (fits or len(item["text"]) <= TEXT_LIMIT)):
+            return item
+        return human_excerpt(item, width)
+
+    def render(width):
+        update["text"] = encode({"fresh": [shorten(item, width) for item in fresh]})
+        result = measure()
+        return update["text"], result, result["tokens"]
+
+    minimum = render(0)
+    if minimum[-1] >= limit:
+        raise CapacityUnknown("The retained corrections and their source references fill the input window")
+    capacity = limit - reserve - 1 if minimum[-1] < limit - reserve else limit - 1
+    longest = max(len(item["text"]) for item in fresh)
+    update["text"], measurement, _ = _fit(longest, capacity, render, minimum=minimum)
+    return measurement
 
 
 def rewrite_messages(request, tools, originals, previews, *, trace_capacity=None):
