@@ -433,13 +433,39 @@ fn failed_command_guidance_preserves_paths_and_program_diagnostics() {
     assert_eq!(project(&request, missing_err, false), (false, json!(missing_err)));
     request.command = vec!["ls".into(), "--".into(), "ls".into()];
     assert_eq!(project(&request, ls_err, false), (false, json!(ls_err)));
-    let mut missing_python = receipt.clone();
-    missing_python.exit_code = Some(127);
-    request.command = vec!["sh".into(), "-c".into(), "python solver.py".into()];
-    let mut view = model_receipt(&missing_python);
-    let mut sh_err = json!("sh: 1: python: not found\n");
-    command_failure(&Default::default(), &request, &missing_python, &mut view, Some(&mut sh_err), false);
-    assert!(view["hint"].as_str().unwrap().contains("environment_ref"));
+}
+
+#[test]
+fn missing_python_guidance_requires_a_bare_interpreter_name() {
+    let receipt = ExecutionReceipt {
+        status: ExecutionStatus::Failed,
+        exit_code: Some(127),
+        ..Default::default()
+    };
+    for (program, error, expected) in [
+        ("python", "sh: 1: python: not found", true),
+        ("python3", "sh: 1: python3: not found", true),
+        ("python3", "bash: line 1: python3: command not found", true),
+        ("python", "time: cannot run python: No such file or directory", true),
+        ("mypython", "sh: 1: mypython: not found", false),
+        ("./python", "sh: 1: ./python: not found", false),
+        ("/missing/python3", "bash: /missing/python3: command not found", false),
+        ("python", "sh: 1: python: not found-extra", false),
+    ] {
+        let mut request = ExecutionRequest {
+            command: vec!["sh".into(), "-c".into(), format!("{program} solver.py")],
+            ..Default::default()
+        };
+        for selected in [false, true] {
+            request.environment_ref = selected.then(Default::default);
+            let mut view = model_receipt(&receipt);
+            let mut stderr = json!(format!("{error}\n"));
+            command_failure(&Default::default(), &request, &receipt, &mut view, Some(&mut stderr), false);
+            let hint = view["hint"].as_str().unwrap_or_default();
+            assert_eq!(hint.contains("environment_ref"), expected && !selected, "{error} {selected}");
+            assert_eq!(stderr, format!("{error}\n"));
+        }
+    }
 }
 
 #[test]

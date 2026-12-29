@@ -34,6 +34,17 @@ fn command_schema() -> Value {
     })
 }
 
+fn missing_python(text: &str) -> bool {
+    text.lines().any(|line| {
+        let mut fields = line.rsplit(": ");
+        matches!(
+            (fields.next(), fields.next()),
+            (Some("not found" | "command not found"), Some("python" | "python3"))
+                | (Some("No such file or directory"), Some("cannot run python" | "cannot run python3"))
+        )
+    })
+}
+
 pub(crate) fn command_failure(
     policy: &aros_execution::ExecutionPolicy,
     request: &ExecutionRequest,
@@ -65,13 +76,8 @@ pub(crate) fn command_failure(
         summary["hint"] = json!(r#"If these are separate commands, run one program per array. Use separate calls or an explicit shell, e.g. ["sh","-c","pwd && ls -la"]."#);
         return;
     }
-    if receipt.exit_code == Some(127)
-        && request.environment_ref.is_none()
-        && (text.contains("python: not found")
-            || text.contains("python: command not found")
-            || text.contains("cannot run python: No such file"))
-    {
-        summary["hint"] = json!(r#"Pass environment_ref (from job environments) so shell or wrapper commands put the selected Python environment on PATH, or invoke ["python","-c","..."] directly."#);
+    if receipt.exit_code == Some(127) && request.environment_ref.is_none() && missing_python(text) {
+        summary["hint"] = json!(r#"Invoke ["python","-c","..."] directly, or select an environment_ref from job(action="environments") and keep its PATH in the shell."#);
         return;
     }
     if !program.split_whitespace().skip(1).any(|word| word.len() > 1 && word.starts_with('-') || word.starts_with("<<")) {
