@@ -375,6 +375,7 @@ pub(super) enum FileRoot {
 pub(super) struct SessionFiles {
     api: ResearchApi,
     root: String,
+    results_at: Option<&'static str>,
 }
 
 impl SessionFiles {
@@ -403,7 +404,20 @@ impl SessionFiles {
             }
             None => return Err("Missing working directory.".into()),
         };
-        Ok(Self { api, root })
+        let results_at = match area {
+            Some("deliverables") => Some(""),
+            None if session["session_directory"].is_string() => Some("deliverables"),
+            _ => None,
+        };
+        Ok(Self { api, root, results_at })
+    }
+
+    pub fn empty_folder(&self, relative: &str) -> &'static str {
+        if self.results_at == Some(relative) {
+            "Empty folder\n/history for attachments"
+        } else {
+            "Empty folder"
+        }
     }
 
     pub fn path(&self, relative: &str) -> String {
@@ -464,7 +478,7 @@ fn files(api: &ResearchApi, session: &Value, root: FileRoot, subdir: &str) -> Re
     let listing = files.list(subdir, 100)?;
     let mut lines = vec![files.path(subdir)];
     if listing.entries.is_empty() {
-        lines.push("  No files yet.".into());
+        lines.extend(files.empty_folder(subdir).lines().map(|line| format!("  {line}")));
     }
     for entry in listing.entries {
         let name = entry.path.rsplit('/').next().unwrap_or_default();
@@ -504,6 +518,8 @@ mod tests {
         };
         let (files, path) = open(&api, &session, "/files");
         assert_eq!(files.service_path(&path), "Studies/a");
+        assert!(files.empty_folder("deliverables").contains("/history"));
+        assert_eq!(files.empty_folder("workspace/deliverables"), "Empty folder");
         let (files, path) = open(&api, &session, "/files raw data");
         assert_eq!(files.service_path(&path), "Studies/a/inputs/raw data");
         let (personal, _) = open(&api, &session, "/results");
@@ -522,6 +538,7 @@ mod tests {
         assert!(route.area.is_none());
         let (shared, _) = open(&api, &session, "/results");
         assert_eq!(shared.service_path(""), ".");
+        assert!(shared.empty_folder("").contains("/history"));
         assert_eq!(shared.service_path("Run A"), "Run A");
         assert!(shared.api.command_prefix().contains("--shared-session=S101 --shared-area=deliverables"));
         api.shared = None;

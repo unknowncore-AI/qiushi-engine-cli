@@ -360,7 +360,11 @@ impl Browser {
                     rows.push(entry_row(entry, width, i == at));
                 }
                 if count == 0 {
-                    rows.push(paint(Tone::Muted, clip("No files yet", width)));
+                    if let Some(files) = &self.files {
+                        for line in files.empty_folder(&self.page.path).lines().take(self.height) {
+                            rows.push(paint(Tone::Muted, clip(line, width)));
+                        }
+                    }
                     String::new()
                 } else {
                     let more = if listing.truncated { "+" } else { "" };
@@ -499,6 +503,33 @@ mod tests {
         assert!(browser.rows(38, 16).join("").contains("2/32"));
         assert_eq!(browser.rows(24, 8)[1], "1,31");
         assert!(browser.rows(38, 16).join("").contains("2/32"));
+    }
+
+    #[test]
+    fn empty_results_point_to_history_even_without_the_transcript() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let roots = serde_json::json!({
+            "id": "S1", "session_directory": "Sessions/S1",
+            "working_directory": "Sessions/S1/workspace"
+        });
+        let mut browser = Browser {
+            files: Some(SessionFiles::new(api, &roots, FileRoot::Results).unwrap()),
+            parents: vec![],
+            page: Page {
+                content: folder(&[]),
+                ..Page::new(String::new(), false)
+            },
+            pending: None,
+            height: 1,
+        };
+        let rows = browser.rows(28, 6).join("\n");
+        assert!(rows.contains("Empty folder") && rows.contains("/history for attachments"));
+        assert!(browser.openable().is_none());
+        browser.page.content = folder(&["notes.txt"]);
+        assert!(!browser.rows(28, 6).join("").contains("/history"));
     }
 
     #[test]

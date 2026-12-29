@@ -272,7 +272,7 @@ Research/
 └── Universe/
 ```
 
-F3 or `/files` opens the study root. `/files scripts` lists the scripts in the working directory. F4 opens deliverables.
+F3 or `/files` opens the study root. `/files scripts` lists the scripts in the working directory. F4 opens deliverables. A reply can also attach a file from another folder or a saved snapshot. Use `/history` to find the attachment path and version, even when the deliverables folder is empty.
 
 Opening an older study fills in missing standard work folders. If a file already uses one of those names, it stays in place. Move it to another name if you want the folder created the next time you open the study. A custom working directory keeps its own layout.
 
