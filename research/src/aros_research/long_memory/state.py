@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from copy import deepcopy
 
 from aros_research.database import migrate
@@ -12,6 +13,22 @@ from aros_research.ttcs._runs import Conflict, digest, encode, transaction
 
 def initialize(db):
     migrate(db, HEADS["long_memory"])
+
+
+def _schedule(dialect):
+    dense = json_int(dialect, "s.config", "dense_interval")
+    sparse = json_int(dialect, "s.config", "sparse_interval")
+    # Hand off a fresh Dense anchor to Sparse before the next periodic rebuild.
+    # A correction invalidates the anchor and must still rebuild it first.
+    return f"""SELECT s.session_id,s.rowid AS position,s.enabled,s.active_job,s.revision,s.source_revision,s.dense_job,
+        COALESCE(p.source_revision,0) AS sparse_revision,
+        (s.dense_invalid=1 OR (COALESCE(d.source_revision,0)<=COALESCE(p.source_revision,0)
+            AND s.source_revision-COALESCE(d.source_revision,0)>={dense})) AS dense_due,
+        (s.source_revision-COALESCE(p.source_revision,0)>={sparse}
+            OR COALESCE(d.source_revision,0)>COALESCE(p.source_revision,0)) AS sparse_due
+        FROM long_memory_sessions s
+        LEFT JOIN long_memory_jobs d ON d.job_id=s.dense_job
+        LEFT JOIN long_memory_jobs p ON p.job_id=s.sparse_job"""
 
 
 def interpretation_key(coverage):
@@ -29,16 +46,17 @@ class LongMemoryState:
             raise KeyError(session_id)
         return {**dict(row), "scope": json.loads(row["scope"]), "config": json.loads(row["config"])}
 
-    def _job(self, job_id):
-        with transaction(self.path) as db:
-            row = db.execute("SELECT * FROM long_memory_jobs WHERE job_id=:job", {"job": job_id}).fetchone()
+    def _job(self, job_id, *, fields="*", db=None):
+        with nullcontext(db) if db is not None else transaction(self.path) as reader:
+            row = reader.execute(f"SELECT {fields} FROM long_memory_jobs WHERE job_id=:job", {"job": job_id}).fetchone()
         if row is None:
             raise KeyError(job_id)
         result = dict(row)
         for key in ("request", "outputs", "errors", "publication_request", "publication_ref"):
-            result[key] = json.loads(row[key]) if row[key] else None
+            if key in result:
+                result[key] = json.loads(result[key]) if result[key] else None
         from aros_research.loop_compat import metadata
-        plan = result["request"].get("plan", {})
+        plan = result.get("request", {}).get("plan", {})
         if plan.get("parent"):
             plan["parent"] = metadata(plan["parent"])
         return result
@@ -71,6 +89,7 @@ class LongMemoryState:
             raise ValueError("Run limits are positive integers or explicitly unlimited")
         if any(type(value) is not int or value <= 0 for value in (dense_interval, sparse_interval)):
             raise ValueError("Dense/Sparse intervals count positive saved-source changes")
+        # Each of the three Sparse modules writes independently. Aim for 24k in total.
         limits = {"dense": 32000, "sparse": 8000, "review": 10000, **(output_limits or {})}
         if set(limits) != {"dense", "sparse", "review"} or any(type(v) is not int or v <= 0 for v in limits.values()):
             raise ValueError("Output limits must be positive for dense, sparse and review")
@@ -250,73 +269,51 @@ class LongMemoryState:
 
     def plan(self, session_id, *, force=False):
         """Read source receipts and module pointers; no provider or source-body I/O."""
-        state = self._session(session_id)
-        from .revisions import latest
-        authored = latest(self, session_id)
+        with transaction(self.path) as db:
+            state = db.execute(f"""SELECT s.*,a.status AS active_status,
+                r.revision AS authored_revision,r.status AS authored_status
+                FROM ({_schedule(db.dialect)}) s
+                LEFT JOIN long_memory_jobs a ON a.job_id=s.active_job
+                LEFT JOIN (SELECT session_id,revision,status FROM long_memory_revisions
+                    WHERE session_id=:session ORDER BY revision DESC LIMIT 1) r ON r.session_id=s.session_id
+                WHERE s.session_id=:session""", {"session": session_id}).fetchone()
+        if state is None:
+            raise KeyError(session_id)
         base = {"session_id": session_id, "source_revision": state["source_revision"], "revision": state["revision"],
                 "status": "disabled", "kind": None, "job_id": None}
         if not state["enabled"]:
             return base
-        if authored and authored["status"] != "published":
-            return {**base, "status": "blocked", "revision_pending": authored["revision"]}
+        if state["authored_revision"] and state["authored_status"] != "published":
+            return {**base, "status": "blocked", "revision_pending": state["authored_revision"]}
         if state["active_job"]:
-            with transaction(self.path) as db:
-                row = db.execute("SELECT status FROM long_memory_jobs WHERE job_id=:job", {"job": state["active_job"]}).fetchone()
-            return {**base, "status": "active" if row["status"] in {"running", "ready", "publishing"} else "blocked",
+            if state["active_status"] is None:
+                raise KeyError(state["active_job"])
+            return {**base, "status": "active" if state["active_status"] in {"running", "ready", "publishing"} else "blocked",
                     "job_id": state["active_job"]}
-        with transaction(self.path) as db:
-            positions = {row["kind"]: row["source_revision"] for row in db.execute(
-                "SELECT kind,source_revision FROM long_memory_jobs WHERE job_id IN (:dense,:sparse)",
-                {"dense": state["dense_job"], "sparse": state["sparse_job"]})}
         if not state["source_revision"]:
             return {**base, "status": "up_to_date"}
-        dense = positions.get("dense", 0)
-        sparse = positions.get("sparse", 0)
-        pending = state["source_revision"] - sparse
-        # A corrected source takes priority. Otherwise let Sparse consume a
-        # new anchor even if more than a full interval arrived during its run.
-        if state["dense_invalid"]:
-            kind = "dense"
-        elif dense > sparse:
-            kind = "sparse"
-        elif state["source_revision"] - dense >= state["config"]["dense_interval"]:
-            kind = "dense"
-        elif pending >= state["config"]["sparse_interval"] or (force and pending > 0):
-            kind = "sparse"
-        else:
-            return {**base, "status": "not_due" if pending else "up_to_date"}
+        sparse_due = state["sparse_due"] or (force and state["source_revision"] > state["sparse_revision"])
+        kind = "dense" if state["dense_due"] else "sparse" if sparse_due else None
+        if kind is None:
+            return {**base, "status": "up_to_date" if state["source_revision"] == state["sparse_revision"] else "not_due"}
         with transaction(self.path) as db:
             rows = db.execute("""SELECT r.ref,r.coverage FROM long_memory_sources s
                 JOIN long_memory_raw r USING(version_id) WHERE s.session_id=:session ORDER BY s.position""", {"session": session_id}).fetchall()
         refs = [json.loads(row["ref"]) for row in rows]
         coverage = [json.loads(row["coverage"]) for row in rows]
-        anchor = self._job(state["dense_job"]) if kind == "sparse" and state["dense_job"] else None
+        anchor = self._job(state["dense_job"], fields="request") if kind == "sparse" and state["dense_job"] else None
         anchored = {interpretation_key(item) for item in anchor["request"]["plan"]["coverage"]} if anchor else set()
         plan = {**base, "status": "ready", "kind": kind, "coverage": coverage, "coverage_sha256": digest(coverage),
                 "source_refs": refs, "raw_refs": [ref for ref, claim in zip(refs, coverage) if interpretation_key(claim) not in anchored],
                 "anchor_job": state["dense_job"] if anchor else None}
-        edits = {}
-        if self.inherited_bundles and any(c.get("source", {}).get("session_id", session_id) != session_id for c in coverage):
-            from .revisions import frozen_edits
-            edits = frozen_edits(self, state["scope"], self.inherited_bundles(session_id))
-        if authored:
-            from .revisions import module_edits
-            plan["authored_revision"] = authored["revision"]
-            edits.update(module_edits(self, authored))
-        if edits:
-            plan["applied_edits"] = edits
+        if state["authored_revision"]:
+            plan["authored_revision"] = state["authored_revision"]
         plan["job_id"] = "long-memory-" + digest(plan)
         return plan
 
     def due_sessions(self):
         """Indexed metadata polling; full manifests are built only for due work."""
         with transaction(self.path) as db:
-            dense = json_int(db.dialect, "s.config", "dense_interval")
-            sparse = json_int(db.dialect, "s.config", "sparse_interval")
-            return [row[0] for row in db.execute(f"""SELECT s.session_id FROM long_memory_sessions s
-                LEFT JOIN long_memory_jobs d ON d.job_id=s.dense_job
-                LEFT JOIN long_memory_jobs p ON p.job_id=s.sparse_job
-                WHERE s.enabled=1 AND s.active_job IS NULL AND s.source_revision>0 AND
-                (s.dense_invalid=1 OR s.source_revision-COALESCE(d.source_revision,0)>={dense}
-                OR s.source_revision-COALESCE(p.source_revision,0)>={sparse}
-                OR COALESCE(d.source_revision,0)>COALESCE(p.source_revision,0)) ORDER BY s.rowid""")]
+            return [row[0] for row in db.execute(f"""SELECT session_id FROM ({_schedule(db.dialect)}) schedule
+                WHERE enabled=1 AND active_job IS NULL AND source_revision>0 AND (dense_due OR sparse_due)
+                ORDER BY position""")]

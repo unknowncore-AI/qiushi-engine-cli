@@ -1,7 +1,8 @@
-"""Memory tasks read retained observations and work in their own draft directories."""
+"""Memory reads saved records and keeps draft notes in its own workspace."""
 from copy import deepcopy
 import json
 
+from aros_research.source_tools import can_read_ref
 from aros_research.context.compiler import native_observations, text_message
 from aros_research.context.meta_trace import result_text
 from aros_research.ttcs import NotReady
@@ -29,32 +30,26 @@ def source_message_ids(snapshot, declared=(), *, matches=None):
                 else message == trusted[message["message_id"]])]
 
 
-TASK_GUIDANCE = """This is a finite research-memory task over the supplied source cut.
-When the records suffice, write the memory directly. Inspect original sources
-only to resolve gaps or ambiguities. A reference is an access
-path, not evidence that its content was read. Additional readings do not extend
-the program's declared coverage. Preserve original human corrections, conditions,
-failed routes and useful unfinished ideas. Do not conduct experiments or
-choose a research direction for Main. Use working_directory only for drafts.
-Paths are relative to that directory. source_working_directory locates the
-original research files and memory_directory holds shared memory inputs.
-Progress.md and tracer/graph.json, when present under memory_directory, are Tracer's
-human-oriented interpretation. Read them only as a small optional reference;
-original research remains the evidence and defines this task's coverage. Your
-memory work continues independently when those files are absent.
-The final response is the complete requested memory, not a promise to organize it.
-Finish this task when its contribution is complete; do not start a new research
-goal or keep an autonomous loop running after completion.
+TASK_GUIDANCE = """Use the supplied records directly. If a gap changes their meaning, read
+the relevant originals together. Use working_directory for drafts only.
+Paths are relative to it. The runtime publishes your final account.
 """
 
 
-_MEMORY_TOOLS = {"read", "grep", "glob", "image", "list", "search", "write", "edit", "read_source",
-                 "read_file", "read_image", "list_files", "write_file", "edit_file"}
-_FILE_READS = {"find", "asset", "read_pdf", "read_document"}
+def finalization(model, capacity):
+    from aros_research.context.contribution import closing_policy
+
+    policy = closing_policy(model)
+    if capacity:
+        policy["context_reserve_tokens"] = min(policy["context_reserve_tokens"], max(1, capacity // 8))
+    return {**policy, "close_at_working_target": True,
+            "last_work_instructions": (
+                "Finish the account. Check only decisive gaps in one last batch of reads."),
+            "final_response_instructions": "Return the complete account now without tools."}
 
 
 def public_tools(catalog):
-    """Select only source access and scoped draft tools from the Session."""
+    """Select source reads and private drafts from the Session's tools."""
     from aros_research.source_tools import READ_SOURCE_TOOL, available
 
     if isinstance(catalog, str):
@@ -62,20 +57,39 @@ def public_tools(catalog):
     selected = []
     for tool in catalog:
         name = tool["name"]
-        if name in _MEMORY_TOOLS:
+        if name in {"read_source", "read", "list", "image", "search", "glob", "grep", "write", "edit",
+                    "read_file", "list_files", "read_image", "write_file", "edit_file"}:
             selected.append(deepcopy(tool))
         elif name in {"files", "knowledge"}:
             actions = tool.get("input_schema", {}).get("properties", {}).get("action", {}).get("enum", [])
             if name == "knowledge":
-                # Older Sessions exposed saved sources through knowledge(read).
+                # Older catalogs exposed exact source reads only through knowledge(read).
                 if "read" in actions and not available(catalog):
                     selected.append(deepcopy(READ_SOURCE_TOOL))
-            elif reads := [action for action in actions if action in _FILE_READS]:
-                # The Harness projects the corresponding fields and descriptions.
-                projected = deepcopy(tool)
-                projected["input_schema"]["properties"]["action"]["enum"] = reads
-                selected.append(projected)
+                continue
+            reads = [action for action in actions if action in {"find", "asset", "read_pdf", "read_document"}]
+            if reads:
+                files = deepcopy(tool)
+                fields = files["input_schema"]["properties"]
+                fields["action"]["enum"] = reads
+                for field in ("source", "destination", "recursive", "backend_id", "execution_id", "local_path"):
+                    fields.pop(field, None)
+                if "path" in fields:
+                    fields["path"]["description"] = "Relative to the working directory or absolute within the research root."
+                instructions = {
+                    "find": "Find names by query under path (default current directory).",
+                    "asset": "Return the original file reference for path.",
+                    "read_pdf": "Read selected PDF pages by path or source_id.",
+                    "read_document": "Extract text by path or source_id. Continue with next_cursor as cursor.",
+                }
+                files["description"] = " ".join(f"{action}: {instructions[action]}" for action in reads)
+                selected.append(files)
     return selected
+
+
+def memory_tools(catalog):
+    tools = public_tools(catalog)
+    return {"tools": tools, "external_tools": [tool["name"] for tool in tools if can_read_ref(tool)]}
 
 
 def work_directory(config, module):
@@ -85,21 +99,17 @@ def work_directory(config, module):
 
 
 def execution(service, session, *, spirit=False):
-    """Navigator and Spirit memory share source access but keep separate drafts."""
+    """Keep Spirit's own drafts separate from Navigator's module workspaces."""
     from aros_research.workspace_layout import support_directory
     from aros_research.core.context_policy import configuration
-    from aros_research.source_tools import is_reader
 
-    tools = public_tools(session["tools"])
     root = support_directory(session["id"], "memory", session_root=session.get("session_directory"))
     working = root + ("/Spirit/workspace" if spirit else "/Navigator/workspace")
-    result = {"tools": tools,
-              "external_tools": [tool["name"] for tool in tools if is_reader(tool)],
-              "working_directory": working, "memory_directory": root,
-              "source_working_directory": session["working_directory"],
-              "write_scope": {"roots": [working]},
-              "context_policy": configuration(service, session["id"])["context_policy"]}
-    return result
+    return {**memory_tools(session["tools"]),
+            "working_directory": working, "memory_directory": root,
+            "source_working_directory": session["working_directory"],
+            "write_scope": {"roots": [working]},
+            "context_policy": configuration(service, session["id"])["context_policy"]}
 
 
 def has_work(snapshot):
@@ -157,5 +167,5 @@ def successor(snapshot, run_id, feedback: str | None, *, usage=None):
             "Continue the same memory task from these saved observations and candidate. "
             "Completed tools must not be repeated. Repair the reported issue and return the complete narrative.\n"
             + feedback))
-    spec.update(run_id=run_id, messages=messages)
+    spec.update(run_id=run_id, messages=messages, **memory_tools(spec.get("tools", [])))
     return spec

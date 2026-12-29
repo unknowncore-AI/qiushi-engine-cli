@@ -11,7 +11,7 @@ from .batching import BatchedMemory, model_for
 from .observations import PendingRuns
 from .prompts import MODULES, SOURCE, system_prompt
 from .state import LongMemoryState, initialize
-from .agent import TASK_GUIDANCE, work_directory
+from .agent import TASK_GUIDANCE, finalization, memory_tools, work_directory
 
 
 class LongMemoryService(BatchedMemory, LongMemoryState):
@@ -24,10 +24,10 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
     def __init__(self, db_path, gateway, publisher, *, token_counter=None, on_run_prepared=None, child_work=None,
                  publication_guard=None, child_work_view=None, inherited_bundles=None):
         self.path, self.publisher, self.count = db_path, publisher, token_counter
-        self.inherited_bundles = inherited_bundles
         self.on_run_prepared = on_run_prepared
         self.child_work = child_work
         self.child_work_view = child_work_view
+        self.inherited_bundles = inherited_bundles
         self.publication_guard = publication_guard or (lambda session_id: nullcontext())
         from .inputs import MemoryBindings
         self.runs = MemoryBindings(db_path, gateway, before_create=self._register_run)
@@ -84,13 +84,14 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
                   "source_refs": plan["source_refs"], "prompt_source": SOURCE}
         if self.child_work is not None:
             intent["child_work_required"] = True
-        identity = {key: value for key, value in intent.items() if key != "child_work_required"}
+        derived = {"base_ref", "capacities", "batching", "child_work_required", "inherited_edits"}
+        identity = {key: value for key, value in intent.items() if key not in derived}
         owner = "long-memory:" + job_id
         with transaction(self.path) as db:
             existing = db.execute("SELECT request FROM long_memory_jobs WHERE job_id=:job", {"job": job_id}).fetchone()
         if existing:
             old = json.loads(existing["request"])
-            if {key: value for key, value in old.items() if key not in {"base_ref", "capacities", "batching", "child_work_required"}} != identity:
+            if {key: value for key, value in old.items() if key not in derived} != identity:
                 raise Conflict("The job identity already names different memory inputs")
             self.runs.flush(owner)
             return self.get(job_id)
@@ -101,17 +102,19 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         except KeyError:
             current = None
         request = {**intent, "base_ref": current["ref"] if current else None}
-        batches = self._batch_layout(request)
+        cache = {}
+        batches = self._batch_layout(request, cache)
         prepared = []
         for module in (("review",) if kind == "review" else MODULES):
             first = next(row for row in batches if row["module"] == module)
-            body = self._input_body(request, first)
+            body = self._input_body(request, first, cache=cache)
             prepared.append((first["batch_id"], self._run_spec(request, module, body, first["output_limit"], first["stage"])))
+        cache.clear()
         with transaction(self.path, write=True, owner=("long-memory-session", plan["session_id"])) as db:
             existing = db.execute("SELECT request FROM long_memory_jobs WHERE job_id=:job", {"job": job_id}).fetchone()
             if existing:
                 old = json.loads(existing["request"])
-                if {key: value for key, value in old.items() if key not in {"base_ref", "capacities", "batching", "child_work_required"}} != identity:
+                if {key: value for key, value in old.items() if key not in derived} != identity:
                     raise Conflict("The job identity already names different memory inputs")
             else:
                 live = db.execute("SELECT * FROM long_memory_sessions WHERE session_id=:session", {"session": plan["session_id"]}).fetchone()
@@ -140,24 +143,27 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         config, plan = request["config"], request["plan"]
         run_id = "long-memory-" + uuid4().hex
         directory = work_directory(config, module)
+        catalog = memory_tools(config.get("tools", []))
         spec = {"run_id": run_id, "scope": request["scope"],
                 "domain": task_domain(plan["session_id"], "long-memory:" + plan["job_id"], plan.get("parent")),
                 "model": model_for(config, plan["kind"], module), "fallback_models": config["fallback_models"],
-                "tools": config.get("tools", []), "external_tools": config.get("external_tools", []),
+                **catalog,
                 "budget": config["budget"], "budget_group_id": config["budget_group_id"],
                 "workspace_root": config["workspace_root"], "working_directory": directory,
                 "messages": [
                     {"message_id": run_id + ":role", "role": "system", "content": [{"type": "text",
-                        "text": system_prompt(plan["kind"], module, output_limit, stage, tools=config.get("tools")) +
-                            ("\n\n" + TASK_GUIDANCE if config.get("tools") else "")}]},
+                        "text": system_prompt(plan["kind"], module, output_limit, stage, tools=catalog["tools"]) +
+                            ("\n\n" + TASK_GUIDANCE if catalog["tools"] else "")}]},
                     {"message_id": run_id + ":task", "role": "user", "content": [{"type": "text", "text": encode(task(body))}]},
                     {"message_id": run_id + ":sources", "role": "user", "content": [{"type": "text", "text": encode(sources(body))}]},
                 ]}
         for key in ("context_policy", "write_scope"):
             if key in config:
                 spec[key] = config[key]
-        if config.get("tools") and config.get("memory_directory"):
-            spec["write_scope"] = {"roots": [directory]}
+        if config.get("tools"):
+            spec["finalization"] = finalization(spec["model"], (request.get("capacities") or {}).get(module, {}).get("input_tokens"))
+            if config.get("memory_directory"):
+                spec["write_scope"] = {"roots": [directory]}
         from .inputs import append
         return append(self, spec, plan["job_id"])
 
@@ -292,7 +298,7 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         if job["kind"] == "review":
             result.update(question=plan["question"], answer=texts["review"])
         else:
-            anchor = self._job(plan["anchor_job"]) if plan["anchor_job"] else None
+            anchor = self._job(plan["anchor_job"], fields="outputs,publication_ref") if plan["anchor_job"] else None
             result["dense"] = texts if job["kind"] == "dense" else {
                 key: value["text"] for key, value in anchor["outputs"].items()} if anchor else {}
             if anchor:
@@ -300,10 +306,9 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
             result["sparse"] = texts if job["kind"] == "sparse" else {}
         if plan.get("applied_edits"):
             result["applied_edits"] = plan["applied_edits"]
-            result["incorporated_modules"] = sorted(plan["applied_edits"])
         if plan.get("authored_revision"):
             from .revisions import read
-            authored = read(self, job["session_id"], plan["authored_revision"])
+            authored = read(self, job["session_id"], plan["authored_revision"], fields="revision,ref")
             result.update(authored_revision=authored["revision"], authored_ref=authored["ref"])
         return result
 
@@ -339,13 +344,13 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
                     db.execute(f"UPDATE long_memory_sessions SET {column}=:job,published_job=:job,active_job=NULL WHERE session_id=:session",
                                {"job": job_id, "session": job["session_id"]})
                     if job["kind"] == "dense":
-                        # Each new source adds one revision and one row. A revision
-                        # without a new row is an edit that still needs a rebuild.
-                        edits = job["source_revision"] - len(job["request"]["plan"]["source_refs"])
+                        # Appends advance both the source count and revision. Only an
+                        # intervening correction advances the revision alone.
                         db.execute("""UPDATE long_memory_sessions SET dense_invalid=0
-                            WHERE session_id=:session AND dense_invalid=1 AND source_revision=:edits +
-                                (SELECT COUNT(*) FROM long_memory_sources WHERE session_id=:session)""",
-                            {"session": job["session_id"], "edits": edits})
+                            WHERE session_id=:session AND dense_invalid=1 AND source_revision-:revision=
+                                (SELECT COUNT(*) FROM long_memory_sources WHERE session_id=:session)-:covered""",
+                            {"session": job["session_id"], "revision": job["source_revision"],
+                             "covered": len(job["request"]["plan"]["coverage"])})
         return self.get(job_id)
 
     def _admit_publication(self, job_id, *, check=None):
@@ -378,17 +383,16 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         if not job["publication_request"]:
             request = job["request"]
             sources = list(request["source_refs"])
-            if request["plan"]["anchor_job"]:
-                sources.append({"kind": "dense_anchor", "ref": self._job(request["plan"]["anchor_job"])["publication_ref"]})
-            edits = request["plan"].get("applied_edits")
-            if edits:
-                refs = {encode(entry["ref"]): entry["ref"] for entry in edits.values()}
-                sources.extend(refs.values())
-            elif request["plan"].get("authored_revision"):
-                from .revisions import read
-                sources.append(read(self, job["session_id"], request["plan"]["authored_revision"])["ref"])
+            bundle = self._bundle(job)
+            if "dense_ref" in bundle:
+                sources.append({"kind": "dense_anchor", "ref": bundle["dense_ref"]})
+            if "authored_ref" in bundle:
+                sources.append(bundle["authored_ref"])
+            for edit in request.get("inherited_edits", request["plan"].get("applied_edits", {})).values():
+                if edit.get("ref") and edit["ref"] not in sources:
+                    sources.append(edit["ref"])
             publication = {"scope": request["scope"], "kind": "memory_reading" if job["kind"] == "review" else "history_memory",
-                "title": f"{job['session_id']} {job['kind']} memory", "text": encode(self._bundle(job)), "sources": sources,
+                "title": f"{job['session_id']} {job['kind']} memory", "text": encode(bundle), "sources": sources,
                 "object_id": "long-memory-" + digest([request["scope"], job["session_id"], job["kind"], job_id if job["kind"] == "review" else None]),
                 "base_version": request["base_ref"]["version_id"] if request["base_ref"] else None,
                 "operation_id": "long-memory-publish:" + job_id}
@@ -409,12 +413,8 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
 
     def context(self, session_id):
         """Exact B4 published_memory payload; no draft or inferred covers range."""
-        state = self._session(session_id)
-        if not state["published_job"]:
-            return None
-        job = self._job(state["published_job"])
         from .revisions import context
-        return context(self, state, {**json.loads(job["publication_request"]["text"]), "ref": job["publication_ref"]})
+        return context(self, session_id)
 
     def revise(self, session_id, *, expected_ref, modules, command_id, source, scope=None):
         from .revisions import revise

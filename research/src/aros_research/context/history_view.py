@@ -11,12 +11,7 @@ def _pick(value, fields):
 def publication(value):
     result = {key: deepcopy(item) for key, item in value.items()
               if key not in {"schema", "session_id", "status", "coverage", "coverage_sha256", "ref",
-                             "authored_ref", "authored_revision", "amendment", "incorporated_modules", "corrections"}}
-    if value.get("corrections"):
-        result["corrections"] = {
-            name: {"text": edit["text"], "kind": edit["source"]["kind"]}
-            for name, edit in value["corrections"].items()
-        }
+                             "authored_ref", "authored_revision", "amendment"}}
     # Sparse can stand in for its Dense anchor. Keep that one exact expansion
     # address; the fully inline publication does not need another object ledger.
     if isinstance(result.get("dense_ref"), dict):
@@ -34,10 +29,10 @@ def inherited(value, *, tools=None):
         result["goal_versions"] = [_pick(goal, ("goal", "reason", "actor", "source_actor")) if isinstance(goal, dict) else deepcopy(goal)
                                    for goal in value["goal_versions"]]
     if isinstance(value.get("conversation"), list):
-        result["conversation"] = [_pick(message, ("actor", "kind", "content", "recipient", "human_user_id", "in_reply_to"))
+        result["conversation"] = [_pick(message, ("actor", "kind", "content", "in_reply_to", "recipient", "human_user_id"))
                                   for message in value["conversation"]]
     if memory := value.get("spirit_memory"):
-        fields = ("session_id", "revision", "content") if memory.get("session_id") else ("content",)
+        fields = ("content", "session_id", "revision") if memory.get("session_id") else ("content",)
         result["spirit_memory"] = _pick(memory, fields)
     return result
 

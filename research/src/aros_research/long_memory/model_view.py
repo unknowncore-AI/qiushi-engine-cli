@@ -75,7 +75,8 @@ def record(value, representation=READING_VIEW):
     result["artifacts"] = [artifact(item) for item in value.get("artifacts", [])]
     if isinstance(result.get("human_inputs"), list):
         result["human_inputs"] = [{key: deepcopy(item) for key, item in message.items()
-                                   if key in {"actor", "kind", "content", "recipient", "human_user_id", "sources", "in_reply_to"}}
+                                   if key in {"actor", "kind", "content", "recipient", "human_user_id", "sources",
+                                              "in_reply_to"}}
                                   for message in result["human_inputs"]]
     return result
 

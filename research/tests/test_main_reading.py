@@ -137,10 +137,9 @@ class MainReading(TestCase):
         self.edit(1, history="Indoor series", evidence="Limit 8")
         self.edit(2, source={"kind": "file"}, evidence="Limit 6")
         self.memory.record_steps(self.sid, self.steps)
-        plan = self.memory.plan(self.sid, force=True)
-        self.assertEqual({k: v["ref"]["version_id"] for k, v in plan["applied_edits"].items()},
-                         {"history": "1", "evidence": "2"})
         frozen = self.read().checkpoint
+        self.assertEqual({k: v["ref"]["version_id"] for k, v in frozen["published_memory"]["corrections"].items()},
+                         {"history": "1", "evidence": "2"})
         self.edit(3, evidence="Not part of this fork")
         root = self.memory.path.parent
         db = connect(root / "research.sqlite")
@@ -166,7 +165,7 @@ class MainReading(TestCase):
             request = {"scope": scope, "plan": plan, "config": self.memory.configuration(child)["config"],
                        "goal": "Revisit"}
             selected = {}
-            for row in self.memory._batch_layout(request):
+            for row in self.memory._batch_layout(request, {}):
                 body = self.memory._batch_body(request, row["module"], row["inputs"], {})
                 edit, = body["authored_memory"]
                 selected[row["module"]] = (edit["source"]["kind"], edit["ref"]["version_id"], edit["text"])
@@ -174,7 +173,10 @@ class MainReading(TestCase):
                                         "evidence": ("file", "2", "Limit 6"),
                                         "trajectory": ("human", "4", "Repeat at noon")})
             if child == "followup":
-                self.save("sparse", 7, applied_edits=plan["applied_edits"], authored_revision=1)
+                # The older job format retained only the references, including the ancestor's.
+                refs = {k: {"ref": v["ref"], "session_id": v["session_id"]}
+                        for k, v in request["inherited_edits"].items()}
+                self.save("sparse", 7, applied_edits=refs, authored_revision=1)
                 frozen = self.read().checkpoint
                 self.assertNotIn("applied_edits", self.read().render())
 
@@ -186,6 +188,7 @@ class MainReading(TestCase):
         self.edit(2, evidence="Reject the outlier")
         self.save("sparse", 5, authored_revision=2)
         saved = self.read().checkpoint["published_memory"]
+        saved.pop("applied_edits")  # Recreate the pre-module checkpoint carrying only authored_ref.
         self.edit(3, evidence="Later correction")
         scope = self.memory.configuration(self.sid)["scope"]
         self.assertEqual(frozen_edits(self.memory, scope, [saved]),
@@ -244,7 +247,7 @@ class MainReading(TestCase):
         self.assertNotIn("parent reading", settled.render())
         self.assertIn("parent procedure", settled.render())
         self.assertEqual(settled.render().count("sensor A"), 1)
-        self.assertEqual(settled.checkpoint["published_memory"]["incorporated_modules"], ["evidence"])
+        self.assertEqual(sorted(settled.checkpoint["published_memory"]["applied_edits"]), ["evidence"])
         self.assertNotIn("incorporated_modules", settled.render())
         self.assertNotIn("corrections", settled.payload["published_memory"])
         self.edit(2, history="revised child history")

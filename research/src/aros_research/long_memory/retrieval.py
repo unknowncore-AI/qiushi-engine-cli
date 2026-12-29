@@ -1,12 +1,11 @@
 """Task-directed original-history readings for the existing context compiler."""
 from __future__ import annotations
 
-import json
 import re
 
-from aros_research.human_identity import message_author
+import json
+
 from aros_research.ttcs._runs import digest, encode, transaction
-from .model_view import reference
 
 
 # Natural task text is not FTS syntax. Common connective words should not make
@@ -107,117 +106,74 @@ def _hits(service, session_id, terms, limit, excluded):
     return sorted(ranked.values(), key=lambda hit: -hit["score"])[:limit]
 
 
-def _main_reading(service, session_id):
-    """Only a completed Sparse publication can replace original Steps for Main."""
-    with transaction(service.path) as db:
-        row = db.execute("""SELECT j.publication_request,j.publication_ref
-            FROM long_memory_sessions s JOIN long_memory_jobs j
-              ON j.session_id=s.session_id AND j.job_id=s.sparse_job
-            WHERE s.session_id=:session AND j.status='published'""", {"session": session_id}).fetchone()
-        bundle = None
-        if row:
-            bundle = json.loads(json.loads(row["publication_request"])["text"])
-            bundle.pop("dense", None)  # Keep dense_ref, including in frozen Main checkpoints.
-            bundle["ref"] = json.loads(row["publication_ref"])
-
-        # Edits can target either layer. Keep the latest version of each changed
-        # module until Sparse has incorporated it, without extending coverage.
-        cutoff = (bundle or {}).get("authored_revision", 0)
-        changes = {}
-        for edit in db.execute("""SELECT revision,ref,
-                    CASE WHEN revision=:cutoff THEN modules ELSE request END AS payload
-                FROM long_memory_revisions WHERE session_id=:session AND status='published'
-                  AND revision>=:cutoff ORDER BY revision DESC""", {"session": session_id, "cutoff": cutoff}):
-            if edit["revision"] == cutoff:
-                # The cumulative module names keep superseded parent edits hidden
-                # after the child has incorporated the correction into Sparse.
-                if not bundle.get("applied_edits"):
-                    bundle["incorporated_modules"] = sorted(json.loads(edit["payload"]))
-                break
-            request = json.loads(edit["payload"])
-            ref = json.loads(edit["ref"])
-            if bundle is None:
-                bundle = {"session_id": session_id, "ref": ref, "coverage": []}
-            for name, text in request["modules"].items():
-                changes.setdefault(name, {"text": text, "source": request["source"], "ref": ref})
-        if changes:
-            bundle["corrections"] = changes
-        return bundle
-
-
-def _passage(item, text, start, end, fits):
-    excerpt = text[start:end]
-    first = len(text[:start].encode("utf-8"))
-    item.update(complete=False, excerpt=excerpt, excerpt_kind="source_range", character_range=[start, end],
-                byte_range=[first, first + len(excerpt.encode("utf-8"))])
-    if fits(item):
-        return item
-    del item["byte_range"]
-    return item if fits(item) else None
-
-
-def _human_match(row, pattern):
-    if (message_author(row) != "human" or row.get("recipient") is not None
-            or row.get("kind") == "original_goal"):
-        return None
-    # Prefer a specific match, then the later mention over a repeated heading.
-    return max((match for block in row.get("content", ()) if block.get("type") == "text"
-                for match in pattern.finditer(block["text"])),
-               key=lambda m: (len(m.group()), m.start()), default=None)
-
-
-def _archived(state, pattern, limit):
-    from aros_research.spirit.memory import published_context
-    memory = published_context(state.get("spirit_memory"))
-    if not memory or memory["session_id"] != state["id"]:
-        return {}
-    through = (memory["source_cut"] or {}).get("through_message", 0)
-    visible = set(state.get("pending_human_message_ids", ()))
-    rows = state.get("conversation", ())
-    # The latest broadcast is kept verbatim for every Main. A later directed
-    # message can change which broadcast each recipient still sees.
-    latest = next((row for row in reversed(rows) if message_author(row) == "human"), None)
-    if latest and latest.get("recipient") is None:
-        visible.add(latest["id"])
-    matches = {}
-    for row in reversed(rows):
-        if (row["id"] in visible or row.get("seq", through + 1) > through
-                or row.get("session_id") != state["id"]):
+def _candidates(service, session_id, terms, limit, excluded, retained):
+    heads = _hits(service, session_id, terms, limit, encode(sorted(excluded)))
+    offered = set()
+    empty = digest([])
+    for hit in heads:
+        shown = bool(retained) and digest(hit["coverage"]["source"]) in retained
+        if shown and hit["coverage"].get("human_inputs_sha256") in (None, empty):
             continue
-        match = _human_match(row, pattern)
-        if match:
-            matches[row["id"]] = (row, match)
-            if len(matches) == limit:
-                break
-    return matches
+        if not shown:
+            offered.add(hit["ref"]["version_id"])
+        yield hit, shown
+    if len(heads) == limit and len(offered) < limit:
+        for hit in _hits(service, session_id, terms, limit, encode(sorted(excluded | retained))):
+            if hit["ref"]["version_id"] not in offered:
+                yield hit, False
 
 
-def _human_passage(item, record, pattern, archived, fits):
-    for row in reversed(record.get("human_inputs", ())):
-        if archived is None:
-            match = _human_match(row, pattern)
-        else:
-            current, match = archived.get(row["id"], (None, None))
-            if not current or any(row.get(k) != current.get(k)
-                                  for k in ("session_id", "kind", "actor", "human_user_id", "content")):
+def _human_match(record, terms, archived):
+    from aros_research.human_identity import message_author
+    for row in reversed(record.get("human_inputs", [])):
+        if message_author(row) != "human" or row.get("recipient") is not None or row.get("kind") == "original_goal":
+            continue
+        if archived is not None:
+            original = archived.get(row["id"])
+            if not original or original.get("session_id") != row["session_id"] or original["content"] != row.get("content"):
                 continue
-        if not match:
-            continue
-        text, original, body = encode(record), encode(row), encode(match.string)
-        start = text.index(original) + original.index('"text":' + body) + len('"text":"')
-        position = start + len(encode(match.string[:match.start()])) - 2
-        end = start + len(body) - 2
-        candidate = {**item, "ref": reference(item["ref"]), "actor": "human", "human_message_id": row["id"]}
-        if row.get("human_user_id"):
-            candidate["human_user_id"] = row["human_user_id"]
-        radius = 120
-        while radius:
-            passage = _passage(candidate, text, max(start, position - radius),
-                               min(end, position + len(match.group()) + radius), fits)
-            if passage:
-                return passage
-            radius //= 2
-    return None
+        for block in reversed(row.get("content", [])):
+            if not isinstance(block, dict) or block.get("type") != "text" or not block.get("text"):
+                continue
+            words = {word for group in task_terms(block["text"]) for word in group}
+            anchor = max((word for group in terms for word in group if word in words), key=len, default=None)
+            if anchor:
+                matches = re.finditer(re.escape(anchor), encode(block["text"]), re.IGNORECASE)
+                if match := max(matches, key=re.Match.start, default=None):
+                    return row, block, match
+
+
+def _human_excerpt(record, hit, item, fits):
+    row, block, match = hit
+    text, message, part = encode(record), encode(row), encode(block)
+    start = text.index(message, text.index('"human_inputs":')) + message.index(part)
+    start += part.index('"text":') + len('"text":')
+    first, last = start + 1, start + len(match.string) - 1
+
+    def window(radius):
+        left = max(first, start + match.start() - radius)
+        right = min(last, start + match.end() + radius)
+        excerpt = text[left:right]
+        byte_start = len(text[:left].encode("utf-8"))
+        return {**item, "complete": False, "actor": "human", "excerpt_kind": "source_range",
+                **({"human_user_id": row["human_user_id"]} if row.get("human_user_id") else {}),
+                "excerpt": excerpt, "character_range": [left, right],
+                "byte_range": [byte_start, byte_start + len(excerpt.encode("utf-8"))]}
+
+    whole = window(last - first)
+    if fits(whole):
+        return whole, text
+    low, high = 0, 160
+    best = window(high)
+    if fits(best):
+        return best, text
+    while low < high:
+        radius = (low + high + 1) // 2
+        if fits(window(radius)):
+            low = radius
+        else:
+            high = radius - 1
+    return window(low), text
 
 
 def select_memory(service, session_id, *, task, limit=6, max_tokens=4096, exclude_sources=(), history_state=None):
@@ -233,70 +189,70 @@ and freezes it in its checkpoint. Reading does not attest new Step coverage.
         raise ValueError("History reading limit must be in 1..100")
     if type(max_tokens) is not int or max_tokens <= 0:
         raise ValueError("Original-history reading allocation must be positive")
-    retained = set()
+    retained, archived = set(), None
+    excluded = {digest(source) for source in exclude_sources}
     if history_state is None:
         published = service.context(session_id)
     else:
-        published = _main_reading(service, session_id)
-        from aros_research.context.history_selection import select_history
+        from .revisions import context
+        published = context(service, session_id, for_main=True, inherited=bool(history_state.get("inherited_context")))
+        from aros_research.context.history_selection import archived_inputs, select_history
         if history_state["id"] != session_id:
             raise ValueError("History selection belongs to another Session")
         # All Mains retain the same Step sources; actor filtering only changes
         # inherited conversation. Use this exact published version for both views.
         selection = select_history({**history_state, "published_memory": published}, actor="SessionSpirit")
         retained = {digest(item["source"]) for item in selection.checkpoint["retained"]}
-    excluded = {digest(source) for source in exclude_sources}
+        archived = archived_inputs(history_state, "SessionSpirit")
+        if not archived:
+            excluded.update(retained)
+            retained.clear()
     terms = task_terms(task)
     result = {"schema": "research-history-retrieval.v1", "session_id": session_id,
               "query": {"method": "literal_words_and_substrings", "term_count": sum(map(len, terms))},
               "items": [], "max_tokens": max_tokens,
               "token_measure": "estimated" if service.count else "utf8_byte_estimate"}
 
-    def fits(candidate=None):
-        items = result["items"] if candidate is None else [*result["items"], candidate]
+    def fits(items):
         return service._tokens(encode({**result, "items": items})) <= max_tokens
 
-    # The FTS current-head join excludes superseded records. Hydrate only bounded
-    # ranked hits. Exclude already-rendered sources before limiting candidates,
-    # so they cannot displace relevant originals absent from the current context.
-    selected = {"published_memory": published, "retrieved_history": result}
-    if not any(terms) or not fits():
-        return selected
-    bound = min(100, limit * 4)
-    hits = _hits(service, session_id, terms, bound, encode(sorted(excluded | retained)))
-    if not hits and not retained:
-        return selected
-    words = sorted(set().union(*terms), key=len, reverse=True)
-    pattern = re.compile("|".join(map(re.escape, words)), re.IGNORECASE)
-    archived = None
-    if history_state is not None:
-        archived = _archived(history_state, pattern, bound)
-        if archived and retained:
-            # Step coverage excludes human inputs. Use their indexed IDs so
-            # already-visible Step text cannot displace other ranked originals.
-            candidates = _hits(service, session_id, (list(archived), [], []), bound, encode(sorted(excluded)))
-            hits = [h for h in candidates if digest(h["coverage"]["source"]) in retained] + hits
-    for hit in hits:
+    hits = _candidates(service, session_id, terms, min(100, limit * 4), excluded, retained) if fits([]) else ()
+    byte_ranges = {}
+    for hit, already_shown in hits:
         source = service.read_source(session_id, hit["ref"])
-        fields = {"ref": source["ref"], "source": source["coverage"]["source"],
-                  "step_id": source["coverage"]["step_id"], "ordinal": source["coverage"]["ordinal"]}
-        visible = digest(fields["source"]) in retained
-        item = {**fields, "complete": True, "record": source["record"]}
-        if visible or not fits(item):
+        item = {"ref": source["ref"], "source": source["coverage"]["source"],
+                "step_id": source["coverage"]["step_id"], "ordinal": source["coverage"]["ordinal"],
+                "complete": True, "record": source["record"]}
+        if already_shown or not fits([*result["items"], item]):
             # Use the matching passage, not an arbitrary prefix or another lossy
             # model summary. This is explicitly an excerpt, never full coverage.
-            item = _human_passage(fields, source["record"], pattern, archived, fits)
-            if not item and not visible:
-                if hit["excerpt"] is not None:
-                    item = {**fields, "complete": False, "excerpt": hit["excerpt"], "excerpt_kind": "fts_snippet"}
-                    if not fits(item):
-                        continue
-                else:
-                    text = encode(source["record"])
-                    position = text.index(hit["pair"])
-                    item = _passage(fields, text, max(0, position - 120), min(len(text), position + 160), fits)
-        if item:
+            item = {key: value for key, value in item.items() if key != "record"}
+            match = _human_match(source["record"], terms, archived)
+            if match:
+                if archived is not None:
+                    item["human_message_id"] = match[0]["id"]
+                item, text = _human_excerpt(source["record"], match, item, lambda part: fits([*result["items"], part]))
+            elif already_shown:
+                continue
+            elif hit["excerpt"] is not None:
+                item.update(complete=False, excerpt=hit["excerpt"], excerpt_kind="fts_snippet")
+            else:
+                text = encode(source["record"])
+                position = text.index(hit["pair"])
+                start, end = max(0, position - 120), min(len(text), position + 160)
+                item.update(complete=False, excerpt=text[start:end], excerpt_kind="source_range",
+                            character_range=[start, end])
+        if fits([*result["items"], item]):
+            if "character_range" in item and "byte_range" not in item:
+                start = item["character_range"][0]
+                byte_start = len(text[:start].encode("utf-8"))
+                byte_ranges[len(result["items"])] = [byte_start, byte_start + len(item["excerpt"].encode("utf-8"))]
             result["items"].append(item)
             if len(result["items"]) == limit:
                 break
-    return selected
+    if byte_ranges:
+        indexed = [dict(item, byte_range=byte_ranges[i]) if i in byte_ranges else item
+                   for i, item in enumerate(result["items"])]
+        if fits(indexed):
+            result["items"] = indexed
+    return {"published_memory": published, "retrieved_history": result}

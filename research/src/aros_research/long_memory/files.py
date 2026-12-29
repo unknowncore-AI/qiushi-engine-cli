@@ -38,7 +38,7 @@ def synchronize(gateway, path, base, current, *, adopt, acknowledge, check):
     file_changed = text is not None and (not base or actual != base["sha256"])
     version_changed = not base or target != base["sha256"]
     if file_changed:
-        if version_changed:
+        if version_changed or not text.strip():
             return {**result, "status": "conflict"}
         try:
             updated = adopt(text, state["ref"])

@@ -2,12 +2,14 @@
 from copy import deepcopy
 import json
 
-from aros_research.core.decisions import attach_selections
+from aros_research.core.decisions import answered_question
+from aros_research.history import step_event_bounds
 from aros_research.human_identity import message_author
 from aros_research.storage.sql import json_text
 
 
-FIELDS = ("id", "session_id", "actor", "recipient", "kind", "created_at", "human_user_id", "content", "sources", "in_reply_to")
+FIELDS = ("id", "session_id", "actor", "recipient", "kind", "created_at", "human_user_id", "content", "sources",
+          "in_reply_to")
 CAPTURE_COMMAND = "history-human-inputs-v2:"
 
 
@@ -36,18 +38,9 @@ def attach(research, session_id, steps, *, inherited=None):
         source_session = step.get("source", {}).get("session_id", session_id)
         groups.setdefault(source_session, {})[step["id"]] = step
     for source_session, selected in groups.items():
-        values = {f"step{i}": key for i, key in enumerate(selected)}
-        parameters = ",".join(f":{key}" for key in values)
-        step_id = json_text(research.db.dialect, "data", "step_id")
-        bounds = research.store.all(f"""WITH commits AS (
-            SELECT {step_id} AS id,MIN(seq) AS through_event FROM research_events
-            WHERE session_id=:session AND kind='step_committed' GROUP BY {step_id}
-        ), cuts AS (
-            SELECT id,through_event,COALESCE(LAG(through_event) OVER (ORDER BY through_event),0) AS after_event
-            FROM commits
-        ) SELECT s.id,c.through_event,c.after_event FROM cuts c JOIN research_steps s ON s.id=c.id
-            WHERE s.session_id=:session AND s.status='committed' AND s.id IN ({parameters})
-            ORDER BY c.through_event""", {**values, "session": source_session})
+        frozen = (inherited or {}).get("input_events", {}).get(source_session)
+        bounds = ([row for row in frozen["steps"] if row["id"] in selected] if frozen is not None
+                  else step_event_bounds(research, source_session, selected))
         if not bounds:
             continue
         message_id = json_text(research.db.dialect, "e.data", "message_id")
@@ -60,17 +53,22 @@ def attach(research, session_id, steps, *, inherited=None):
                 AND e.seq>:after AND e.seq<=:through ORDER BY e.seq""", interval)
             rows = [{**row, "content": json.loads(row["content"])} for row in rows]
         else:
-            event_seqs = {row["id"]: row["seq"] for row in research.store.all(f"""SELECT {message_id} AS id,e.seq
-                FROM research_events e WHERE e.session_id=:session AND e.kind='message'
-                AND e.seq>:after AND e.seq<=:through ORDER BY e.seq""", interval)}
+            event_seqs = frozen["messages"] if frozen is not None else {
+                row["id"]: row["seq"] for row in research.store.all(f"""SELECT {message_id} AS id,e.seq
+                    FROM research_events e WHERE e.session_id=:session AND e.kind='message'
+                    AND e.seq>:after AND e.seq<=:through ORDER BY e.seq""", interval)}
             rows = [{**row, "event_seq": event_seqs[row["id"]]} for row in inherited.get("conversation", [])
                     if row.get("actor") == "human" and row.get("recipient") is None
                     and row.get("id") in event_seqs
+                    and interval["after"] < event_seqs[row["id"]] <= interval["through"]
                     and row.get("session_id", row.get("source_session_id", inherited["origin"]["session_id"])) == source_session]
             rows.sort(key=lambda row: row["event_seq"])
         rows = [row for row in rows if message_author(row) == "human"]
-        attach_selections(research, rows, interval=interval)
         for row in rows:
+            if frozen is None and "in_reply_to" not in row:
+                question = answered_question(research, source_session, row, row["event_seq"])
+                if question is not None:
+                    row["in_reply_to"] = question
             if isinstance(row.get("sources"), str):
                 row["sources"] = json.loads(row["sources"])
         for bound in bounds:

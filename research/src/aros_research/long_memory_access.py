@@ -3,7 +3,7 @@ import json
 
 from .core.models import resolve
 from .database import StorageConfig
-from .storage.sql import json_array_length
+from .storage.sql import json_array_length, json_text
 from .views import decode
 
 
@@ -15,15 +15,14 @@ def owner(application):
     from .long_memory.child_view import read
     from .long_memory.sources import frozen_bundles
 
-    def inherited_bundles(session_id):
-        with application.service() as research:
+    def inherited(session_id):
+        with application.service(sql_only=True) as research:
             return frozen_bundles(research, session_id)
 
     api = SupportAPI(application)
     return LongMemoryService(application.db_target("long_memory"), application.gateway,
                              DreamingPublisher(api.universe()), token_counter=summary_counter(),
-                             inherited_bundles=inherited_bundles,
-                             on_run_prepared=api.register_run,
+                             on_run_prepared=api.register_run, inherited_bundles=inherited,
                              child_work=lambda binding, snapshot: children(application, binding, snapshot),
                              child_work_view=lambda binding: read(application, binding),
                              publication_guard=lambda session_id: publication(application, session_id))
@@ -83,14 +82,8 @@ def read_source(data_dir, gateway, ref, *, scope, offset=0, limit=65536, storage
     chunk = content[offset:offset + limit]
     try:
         text = chunk.decode("utf-8")
-    except UnicodeDecodeError as error:
-        # A model can follow a shorter text page. Raw requests and ranges too
-        # small for even one character still return the exact requested bytes.
-        if caller is not None and error.start and error.end == len(chunk):
-            chunk = chunk[:error.start]
-            text = chunk.decode("utf-8")
-        else:
-            text = None
+    except UnicodeDecodeError:
+        text = None
     return {"ref": ref, "media_type": "application/json", "size_bytes": len(content), "offset": offset,
             "text": text, "data_base64": base64.b64encode(chunk).decode("ascii"),
             "next_offset": offset + len(chunk) if offset + len(chunk) < len(content) else None}
@@ -241,15 +234,15 @@ def advance(application, research, job_id, *, on_run_observed=None):
     job = memory.sync(job_id)
     observe(application, research, job, on_run_observed=on_run_observed)
     from .long_memory.revisions import latest, resume
-    authored = latest(memory, job["session_id"])
-    if authored and authored["status"] == "publishing":
-        resume(memory, job["session_id"], authored["revision"])
+    authored = latest(memory, job["session_id"], fields="revision,status")
+    publishing = job["status"] in {"ready", "publishing"}
+    if authored and (publishing or authored["status"] == "publishing"):
+        if authored["status"] == "publishing":
+            resume(memory, job["session_id"], authored["revision"])
         _revision_feedback(research, memory, job["session_id"])
-    result = memory.publish(job_id) if job["status"] in {"ready", "publishing"} else job
+    result = memory.publish(job_id) if publishing else job
     if result["status"] == "published":
-        from .long_memory.files import sync
-        sync(memory, job["session_id"], scope=_session_scope(research, job["session_id"]))
-        _revision_feedback(research, memory, job["session_id"])
+        sync_files(application, research, job["session_id"], memory=memory)
     return result
 
 
@@ -258,67 +251,81 @@ def _author():
     return {"kind": "human", "user_id": current_user_id()}
 
 
+def _pending_revisions(research, memory, session_id):
+    from .long_memory.revisions import latest, read
+
+    fields = "revision,status,base_job,ref"
+    record = latest(memory, session_id, fields=fields)
+    pending = []
+    while record:
+        revision = record["revision"]
+        if record["status"] == "published":
+            command = f"memory-revision-feedback:{session_id}:{revision}"
+            request = {"ref": record["ref"]}
+            if research.store.replay(command, "memory_revision_feedback", request):
+                break
+            change = read(memory, session_id, revision, fields="request")["request"]
+            pending.append((command, request, revision, change))
+        if revision == 1:
+            break
+        previous = read(memory, session_id, revision - 1, fields=fields)
+        if previous["base_job"] != record["base_job"]:
+            break
+        record = previous
+    return pending
+
+
 def _revision_feedback(research, memory, session_id):
-    from .long_memory.revisions import pending_feedback
-    prefix = f"memory-revision-feedback:{session_id}:"
-
-    def received(revision, ref):
-        return research.store.replay(prefix + str(revision), "memory_revision_feedback", {"ref": ref})
-
-    for record in pending_feedback(memory, session_id, received):
-        _notify_revision(research, session_id, prefix + str(record["revision"]), record)
-
-
-def _notify_revision(research, session_id, command, record):
+    from . import source_tools
     from .context.compiler import text_message
     from .core.store import encode
-    request = {"ref": record["ref"]}
-    with research.store.transaction(session_id, command_id=command):
-        if research.store.replay(command, "memory_revision_feedback", request):
-            return
-        for run in research.store.all("""SELECT id FROM research_runs WHERE session_id=:session
+
+    pending = _pending_revisions(research, memory, session_id)
+    if not pending:
+        return
+    with research.store.transaction(session_id, owners=[("command", key) for key, *_ in pending]):
+        catalog = json_text(research.db.dialect, "spec", "tools")
+        runs = research.store.all(f"""SELECT id, {catalog} AS tools FROM research_runs WHERE session_id=:session
                 AND kind IN ('core','spirit','dialogue') AND consumed=0
-                AND status IN ('pending_create','ready','running','waiting','paused')""", {"session": session_id}):
-            notice = {"revision": record["revision"], "source": record["request"]["source"],
-                      "changed_modules": list(record["request"]["modules"]),
-                      "previous_ref": record["request"]["expected_ref"],
-                      "read": {"action": "read", "ref": record["ref"]},
-                      "changes": {"action": "read", "ref": record["ref"], "pointer": "/amendment"}}
-            ident = command + ":" + run["id"]
-            message = text_message(ident, "user", "The formal memory for this Session was revised. "
-                "Read the exact amendment and published version for the current work. Original human input, "
-                "goal, conditions and completed tool observations remain authoritative.\n" + encode(notice))
-            research.store.enqueue(session_id, run["id"], "input", message, ident)
-        research.store.remember(command, "memory_revision_feedback", request, {"accepted": True})
-
-
-def _session_scope(research, session_id):
-    row = research.store.one("SELECT scope FROM research_sessions WHERE id=:id", {"id": session_id})
-    if row is None:
-        raise KeyError(session_id)
-    return json.loads(row["scope"])
+                AND status IN ('pending_create','ready','running','waiting','paused')""", {"session": session_id})
+        readers = [(run["id"], json.loads(run["tools"] or "[]")) for run in runs]
+        for command, request, revision, change in reversed(pending):
+            if research.store.replay(command, "memory_revision_feedback", request):
+                continue
+            for run_id, tools in readers:
+                read = source_tools.arguments(request, tools)
+                notice = {"revision": revision, "source": change["source"], "changed_modules": list(change["modules"]),
+                          "previous_ref": change["expected_ref"], "read_tool": source_tools.name(tools), "read": read,
+                          "changes": {**read, "pointer": "/amendment"}}
+                ident = command + ":" + run_id
+                message = text_message(ident, "user", "The formal memory for this Session was revised. "
+                    "Read the exact amendment and published version for the current work. Original human input, "
+                    "goal, conditions and completed tool observations remain authoritative.\n" + encode(notice))
+                research.store.enqueue(session_id, run_id, "input", message, ident)
+            research.store.remember(command, "memory_revision_feedback", request, {"accepted": True})
 
 
 def revise(application, research, session_id, *, expected_ref, modules, command_id):
-    scope = _session_scope(research, session_id)
+    session = research.store.require("research_sessions", session_id)
     memory = owner(application)
     result = memory.revise(session_id, expected_ref=expected_ref, modules=modules, command_id=command_id,
-                           source=_author(), scope=scope)
+                           source=_author(), scope=json.loads(session["scope"]))
     _revision_feedback(research, memory, session_id)
     application.wake(session_id)
     return result
 
 
-def sync_files(application, research, session_id):
+def sync_files(application, research, session_id, *, memory=None):
     """Run at file-change/active-Session boundaries, not a whole-tree scan."""
     from .long_memory.files import sync
-    scope = _session_scope(research, session_id)
-    memory = owner(application)
-    try:
-        memory.configuration(session_id)
-    except KeyError:
-        return []  # No Navigator publication/configuration yet.
-    result = sync(memory, session_id, scope=scope)
+    session = research.store.require("research_sessions", session_id)
+    if memory is None:
+        memory = owner(application)
+        try:
+            memory.configuration(session_id)
+        except KeyError:
+            return []
+    result = sync(memory, session_id, scope=json.loads(session["scope"]))
     _revision_feedback(research, memory, session_id)
     return result
 

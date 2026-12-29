@@ -78,6 +78,18 @@ class HistorySelection:
     checkpoint: dict
     artifacts: list
 
+    def additional_readings(self, items, session, actor):
+        retained = {_json(item["source"]) for item in self.checkpoint["retained"]}
+        archived = None
+        for item in items:
+            if message_id := item.get("human_message_id"):
+                if archived is None:
+                    archived = archived_inputs(session, actor)
+                if message_id in archived and item["source"]["session_id"] == session["id"]:
+                    yield item
+            elif _json(item["source"]) not in retained:
+                yield item
+
     def render(self, *, tools=None) -> str:
         if not self.payload:
             return ""
@@ -104,6 +116,23 @@ def _source(session_id, step_id, snapshot_id=None) -> dict:
     if snapshot_id is not None:
         source["snapshot_id"] = snapshot_id
     return source
+
+
+def archived_inputs(session, actor):
+    """Broadcast inputs in working memory, absent from the current conversation."""
+    from .conversation import is_conversation_input, select_conversation
+    from aros_research.spirit.memory import published_context
+
+    memory = session.get("spirit_memory")
+    if not session.get("conversation") or not memory or memory.get("session_id") != session["id"]:
+        return {}
+    published = published_context(memory)
+    if not published or not published.get("source_cut"):
+        return {}
+    visible = {row["id"] for row in select_conversation(session, actor, published)}
+    return {row["id"]: row for row in session["conversation"]
+            if row["id"] not in visible and row.get("recipient") is None and attributed(row)["actor"] == "human"
+            and row["kind"] != "original_goal" and is_conversation_input(session, actor, row)}
 
 
 def history_step_is_complete(record):
@@ -168,13 +197,14 @@ def _inherited(context, actor):
         group_record = ((row.get("kind") == "group_updated" and sender == "research_group") or
                         (row.get("kind") == "group_exchange" and isinstance(sender, str) and "/" in sender
                          and sender.rsplit("/", 1)[-1] in (*MAIN_ACTORS, "research_group")))
-        if sender not in MAIN_ACTORS and not group_record and not (sender == "runtime" and row.get("kind") == "mode_revision"):
-            raise ValueError("Unsupported inherited message author or kind")
+        mode_notice = sender == "runtime" and row.get("kind") == "mode_revision"
+        if sender not in MAIN_ACTORS and not group_record and not mode_notice:
+            raise ValueError("Inherited conversation contains an unsupported author or message kind")
         if row.get("recipient") not in (None, actor):
             continue
         row = attributed(row)
         conversation.append({key: deepcopy(row[key]) for key in
-                             ("id", "actor", "kind", "content", "recipient", "in_reply_to", "step_id", "run_id", "seq", "created_at",
+                             ("id", "actor", "kind", "content", "in_reply_to", "recipient", "step_id", "run_id", "seq", "created_at",
                               "session_id", "source_session_id", "source_record", "source_run_id", "source_message_id", "human_user_id")
                              if key in row})
     view = {"kind": "legacy_import" if legacy else "historical_fork", "origin": deepcopy(origin),
@@ -203,6 +233,29 @@ def _has_content(value):
     return False
 
 
+def visible_publication(memory):
+    if any(key in memory for key in ("applied_edits", "incorporated_modules", "pending_edits", "corrections")):
+        from aros_research.long_memory.sources import publication_edits
+        memory = dict(memory)
+        pending = memory.pop("pending_edits", None)
+        corrections = memory.pop("corrections", {})
+        memory.pop("applied_edits", None)
+        memory.pop("incorporated_modules", None)
+        if pending:
+            corrections = publication_edits({"session_id": memory["session_id"], "pending_edits": pending,
+                                             "sparse": memory.get("sparse", {})})
+            memory["authored_ref"] = pending["ref"]
+        if corrections:
+            memory["sparse"] = {**memory.get("sparse", {}), **{k: e["text"] for k, e in corrections.items()}}
+            memory["correction_sources"] = {k: e["source"]["kind"] for k, e in corrections.items()
+                                            if e.get("source", {}).get("kind")}
+    dense, sparse = memory.get("dense"), memory.get("sparse")
+    if not isinstance(dense, Mapping) or not isinstance(sparse, Mapping):
+        return memory
+    uncovered = {name: text for name, text in dense.items() if not _has_content(sparse.get(name))}
+    return {**memory, "dense": uncovered}
+
+
 def inherited_records(context):
     """All frozen inherited originals, independent of model-visible selection."""
     return _inherited(context, "SessionSpirit")[0]
@@ -219,8 +272,8 @@ def _published(memory, session_id):
     if (not isinstance(ref, dict) or not ref.get("object_id")
             or not (ref.get("version_id") or ref.get("revision"))):
         raise ValueError("Published history memory requires an immutable object/version reference")
-    if not any(_has_content(memory.get(layer)) for layer in ("dense", "sparse", "corrections")):
-        raise ValueError("Published history memory has no content")
+    if not any(_has_content(memory.get(key)) for key in ("dense", "sparse", "pending_edits", "corrections")):
+        raise ValueError("Published history memory has no Dense/Sparse content")
     coverage = memory.get("coverage")
     if not isinstance(coverage, list):
         raise ValueError("Published history memory needs explicit per-Step coverage")
@@ -238,28 +291,20 @@ def _published(memory, session_id):
         covered[key] = {"ordinal": ordinal, "sha256": digest}
     # The full coverage manifest is frozen in the checkpoint, not repeated as
     # thousands of model-visible entries alongside the published interpretation.
-    view = deepcopy({key: value for key, value in memory.items()
-                     if key not in {"schema", "session_id", "status", "coverage", "coverage_sha256",
-                                    "authored_revision", "incorporated_modules", "applied_edits"}})
+    view = deepcopy({key: value for key, value in visible_publication(memory).items()
+                     if key not in {"schema", "session_id", "status", "coverage", "coverage_sha256", "authored_revision"}})
     from aros_research.long_memory.model_view import reference
     for name in ("ref", "dense_ref", "authored_ref"):
         if isinstance(view.get(name), dict):
             view[name] = reference(view[name])
-    dense, sparse = view.get("dense"), view.get("sparse")
-    if isinstance(dense, Mapping) and isinstance(sparse, Mapping):
-        # Sparse is the published reading of its Dense anchor plus later raw
-        # sources. Keep uncovered modules, not a second full copy of each layer.
-        view["dense"] = {name: text for name, text in dense.items() if not _has_content(sparse.get(name))}
-    for module in view.get("corrections", {}):
-        for layer in ("dense", "sparse"):
-            if isinstance(view.get(layer), Mapping):
-                view[layer].pop(module, None)
     return view, covered
 
 
 def _frozen_publications(context):
     if not context:
         return [], {}, {}
+    from aros_research.long_memory.sources import publication_edits
+
     saved = (context.get("checkpoint") or {}).get("history_selection") or {}
     parent = saved.get("published_memory")
     if parent and parent.get("session_id") != context["origin"]["session_id"]:
@@ -277,7 +322,7 @@ def _frozen_publications(context):
             continue
         seen.add(key)
         index = len(bundles)
-        bundles.append((bundle, view))
+        bundles.append((bundle, view, publication_edits(bundle)))
         for key, claim in coverage.items():
             source = json.loads(key)
             candidates.setdefault((source.get("session_id"), source["step_id"]), []).append((index, source, claim))
@@ -295,17 +340,6 @@ def _inherited_claim(source, original, claim, bundle, lineage):
     # Older fork rows may omit an ancestor snapshot qualifier. Only its saved
     # checkpoint can supply that qualifier, never an ordinal/latest alias.
     return original == base and lineage.get(_json(source)) == claim
-
-
-def _revised_modules(publication):
-    publication = publication or {}
-    revised = set(publication.get("incorporated_modules", ()))
-    revised.update(publication.get("corrections", {}))
-    change = publication.get("amendment") or {}
-    source = change.get("source") if isinstance(change, Mapping) else None
-    if isinstance(source, Mapping) and source.get("kind") in {"human", "file"}:
-        revised.update(change.get("modules", {}))
-    return revised
 
 
 def select_history(session: Mapping, *, actor: str, policy: HistoryPolicy | Mapping | None = None) -> HistorySelection:
@@ -329,10 +363,11 @@ already-published bundle and frozen fork payload, without external I/O here.
         seen.add(key)
     memory, covered = _published(session.get("published_memory"), session["id"])
     inherited_bundles, inherited_claims, lineage = _frozen_publications(session.get("inherited_context"))
-    # An edit before the first Sparse publication has no covered Step to match.
-    used_bundles = {i for i, (bundle, _) in enumerate(inherited_bundles)
-                    if not bundle["coverage"] and bundle.get("corrections")}
-    visible_bundles = set()
+    # Edits preceding the first Sparse publication cover no Steps. They still
+    # belong to the frozen fork, and cannot suppress a single original.
+    used_bundles = {i for i, (bundle, _, edits) in enumerate(inherited_bundles)
+                    if edits and not bundle["coverage"]}
+    visible_bundles = used_bundles.copy()
     recent = {index for index, record in enumerate(records) if history_step_is_complete(record)}
     recent = set(sorted(recent)[-policy.recent_full_steps:])
     kept, represented, retained = [], [], []
@@ -348,12 +383,12 @@ already-published bundle and frozen fork payload, without external I/O here.
             expected = {"ordinal": record["ordinal"], "sha256": digest}
             source_key = (record["source"]["session_id"], record["id"])
             for bundle_index, source, inherited_claim in inherited_claims.get(source_key, []):
-                bundle = inherited_bundles[bundle_index][0]
+                bundle, _, edits = inherited_bundles[bundle_index]
                 if (inherited_claim == expected
                         and _inherited_claim(source, record["source"], expected, bundle, lineage)):
                     matches = True
                     used_bundles.add(bundle_index)
-                    if index not in recent:
+                    if index not in recent or edits or (bundle.get("authored_revision") and bundle.get("authored_ref")):
                         visible_bundles.add(bundle_index)
                     identity.update(memory_ref=deepcopy(bundle["ref"]), memory_source=deepcopy(source))
                     break
@@ -369,20 +404,21 @@ already-published bundle and frozen fork payload, without external I/O here.
         payload["published_memory"] = memory
     if inherited_view is not None:
         payload["inherited_context"] = inherited_view
-    revised = _revised_modules(session.get("published_memory"))
-    for index in sorted(used_bundles):
-        bundle, view = inherited_bundles[index]
-        edits = _revised_modules(bundle)
-        authored = bool(edits or (bundle.get("authored_revision") and bundle.get("authored_ref")))
-        if not authored and index not in visible_bundles:
-            continue
-        if authored and revised:
-            for layer in ("dense", "sparse", "corrections"):
-                if isinstance(view.get(layer), Mapping):
-                    for name in revised:
-                        view[layer].pop(name, None)
-        revised.update(edits)
-        if view.get("dense") or view.get("sparse") or view.get("corrections"):
+    if visible_bundles:
+        from aros_research.long_memory.sources import publication_edits
+        newer = set(publication_edits(session["published_memory"])) if memory else set()
+        for index in sorted(visible_bundles):
+            bundle, view, edits = inherited_bundles[index]
+            replaced = newer.intersection(edits)
+            if replaced:
+                for layer in ("sparse", "dense", "correction_sources"):
+                    if isinstance(view.get(layer), Mapping):
+                        view[layer] = {name: text for name, text in view[layer].items() if name not in replaced}
+                if not view.get("sparse") and not view.get("dense"):
+                    if not bundle["coverage"]:
+                        used_bundles.discard(index)
+                    continue
+            newer.update(edits)
             payload.setdefault("inherited_publications", []).append(view)
     if kept:
         payload["steps"] = kept

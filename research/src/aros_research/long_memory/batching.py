@@ -8,12 +8,13 @@ from __future__ import annotations
 import json
 from contextlib import nullcontext
 
-from aros_research.context.capacity import input_limit
+from aros_research.context.capacity import input_limit, output_limit
 from aros_research.context.measurement import needs_initial_refresh
 from aros_research.ttcs._runs import NotReady, RunBindings, digest, encode, project_run, transaction
 from aros_research.storage.sql import json_int, json_text
 from aros_research.ttcs.run_projection import pending_projection as pending_run
 from .prompts import MODULES, system_prompt
+from .revisions import amendment, frozen_edits, module_revisions
 from .agent import TASK_GUIDANCE, completed_text, has_work, source_read, successor, work_directory
 from .model_view import READING_VIEW, READING_VIEWS, material, record, source, sources
 
@@ -22,12 +23,26 @@ def model_for(config, kind, module):
     return config["models"].get(f"{kind}.{module}", config["models"].get(kind, config["model"]))
 
 
+def _fitting_end(low, high, fits):
+    while low < high:
+        middle = (low + high + 1) // 2
+        if fits(middle):
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def _reading_key(item):
+    return "reading", item["representation"], item["raw"]
+
+
 def capacity(config, kind, module):
     """Plan within selected working targets and known model capacity."""
     routes, limits = [], []
     output = config["output_limits"][kind]
     for model in [model_for(config, kind, module), *config["fallback_models"]]:
-        window, completion = model.get("context_window"), model.get("max_output_tokens")
+        window, completion = model.get("context_window"), output_limit(model)
         if completion is not None:
             output = min(output, completion)
         reserve = None
@@ -59,12 +74,14 @@ class BatchedMemory:
     def _fits(self, request, module, body, output_limit, stage="direct", input_limit=None):
         limit = input_limit if input_limit is not None else request["capacities"][module]["input_tokens"]
         text = encode(body)
-        tool_size = self._tokens(encode(request["config"].get("tools", [])))
-        guidance_size = self._tokens(TASK_GUIDANCE) if request["config"].get("tools") else 0
         return (len(text) <= self._char_limit(request, module, limit)
                 and (limit is None or self._tokens(system_prompt(request["plan"]["kind"], module, output_limit, stage,
                                                                tools=request["config"].get("tools")))
-                     + self._tokens(text) + tool_size + guidance_size <= limit))
+                     + self._tokens(text) + self._tool_tokens(request) <= limit))
+
+    def _tool_tokens(self, request):
+        tools = request["config"].get("tools")
+        return self._tokens(encode(tools)) + self._tokens("\n\n" + TASK_GUIDANCE) if tools else 0
 
     def _source_meta(self, request, version_id, cache, *, db=None):
         key = ("meta", version_id)
@@ -90,16 +107,19 @@ class BatchedMemory:
 
     def _material(self, request, item, cache, *, db=None):
         if "authored" in item:
+            from .revisions import read
             key = ("authored", item["authored"], item["module"])
             if key not in cache:
-                from .revisions import amendment, read
                 edit = request["plan"].get("applied_edits", {}).get(item["module"])
+                if item["authored"] == "inherited":
+                    edit = request["inherited_edits"][item["module"]]
                 if edit:
-                    saved = amendment(self, request["scope"], edit)
-                    cache[key] = {"ref": edit["ref"], "source": saved["source"],
-                                  "text": saved["modules"][item["module"]]}
+                    if "text" not in edit:
+                        saved = amendment(self, request["scope"], edit, db=db)
+                        edit = {**edit, "text": saved["modules"][item["module"]], "source": saved["source"]}
+                    cache[key] = edit
                 else:
-                    saved = read(self, request["plan"]["session_id"], item["authored"])
+                    saved = read(self, request["plan"]["session_id"], item["authored"], fields="request,modules,ref", db=db)
                     cache[key] = {"ref": saved["ref"], "source": saved["request"]["source"],
                                   "text": saved["modules"][item["module"]]}
             value = cache[key]
@@ -108,23 +128,26 @@ class BatchedMemory:
                         "text": value["text"][item["start"]:item["end"]]}, value["text"]
             return value, value["text"]
         if "raw" in item:
-            meta = self._source_meta(request, item["raw"], cache, db=db)
             if item.get("representation") in READING_VIEWS:
                 representation = item["representation"]
-                key = ("reading", representation, item["raw"])
+                key = _reading_key(item)
                 if key not in cache:
                     with nullcontext(db) if db is not None else transaction(self.path) as reader:
-                        saved = reader.execute("SELECT record FROM long_memory_raw WHERE session_id=:session AND version_id=:version",
+                        saved = reader.execute("SELECT record,ref,coverage FROM long_memory_raw WHERE session_id=:session AND version_id=:version",
                             {"session": request["plan"]["session_id"], "version": item["raw"]}).fetchone()
+                    if saved is None:
+                        raise KeyError(item["raw"])
+                    ref = json.loads(saved["ref"])
+                    meta = {"source": ref["source"], "ref": ref, "ordinal": json.loads(saved["coverage"])["ordinal"],
+                            "representation": representation}
                     view = record(json.loads(saved["record"]), representation=representation)
-                    cache[key] = (view, encode(view))
-                view, text = cache[key]
-                value = {"source": meta["source"], "ref": meta["ref"], "ordinal": meta["ordinal"],
-                         "representation": representation}
+                    cache[key] = (meta, view, encode(view))
+                value, view, text = cache[key]
                 if "start" in item:
                     return {**value, "character_range": [item["start"], item["end"]],
                             "reading_fragment": text[item["start"]:item["end"]]}, text
                 return {**value, "record": view}, text
+            meta = self._source_meta(request, item["raw"], cache, db=db)
             if "start" in item:
                 with nullcontext(db) if db is not None else transaction(self.path) as reader:
                     text = reader.execute("SELECT substr(record,:start,:length) FROM long_memory_raw WHERE session_id=:session AND version_id=:version",
@@ -142,7 +165,7 @@ class BatchedMemory:
         if "anchor" in item:
             key = ("anchor", item["anchor"], item["module"])
             if key not in cache:
-                anchor = self._job(item["anchor"])
+                anchor = self._job(item["anchor"], fields="outputs,publication_ref", db=db)
                 cache[key] = {"ref": anchor["publication_ref"], "text": anchor["outputs"][item["module"]]["text"]}
             value = cache[key]
             if "start" in item:
@@ -198,43 +221,46 @@ class BatchedMemory:
         char_limit = self._char_limit(request, module, input_limit)
         owner = {"db": db} if db is not None else {}
         def fits(items):
-            if sum(self._material_length(request, item, cache, **owner) for item in items) > char_limit:
-                return False
+            length = 0
+            for item in items:
+                length += self._material_length(request, item, cache, **owner)
+                if length > char_limit:
+                    return False
             return self._fits(request, module, self._batch_body(request, module, items, cache, **owner),
                               output_limit, stage, input_limit)
         if not fits([]):
             raise ValueError("Model capacity cannot hold the Navigator instructions and research goal")
-        groups, group = [], []
-        for item in inputs:
-            if fits([*group, item]):
-                group.append(item)
+        groups, cursor = [], 0
+        while cursor < len(inputs):
+            low, high = cursor, cursor + 1
+            while fits(inputs[cursor:high]):
+                if high == len(inputs):
+                    groups.append(inputs[cursor:])
+                    return groups
+                low = high
+                high = min(len(inputs), low + (low - cursor))
+            low = _fitting_end(low, high - 1, lambda end: fits(inputs[cursor:end]))
+            if low > cursor:
+                groups.append(inputs[cursor:low])
+                cursor = low
+                for item in groups[-1]:
+                    if item.get("representation") not in READING_VIEWS:
+                        cache.clear()
+                        break
+                    cache.pop(_reading_key(item), None)
                 continue
-            if group:
-                groups.append(group)
-                group = []
-                cache.clear()
-            if fits([item]):
-                group = [item]
-                continue
-            # Split the declared reading representation. Legacy raw ranges still
-            # address canonical stored JSON; no existing offsets are reinterpreted.
+            item = inputs[cursor]
             start = item.get("start", 0)
             end = item.get("end", start + self._material_length(request, item, cache, **owner))
             while start < end:
-                low, high = start, min(end, start + char_limit)
-                while low < high:
-                    middle = (low + high + 1) // 2
-                    if fits([{**item, "start": start, "end": middle}]):
-                        low = middle
-                    else:
-                        high = middle - 1
+                low = _fitting_end(start, min(end, start + char_limit),
+                    lambda stop: fits([{**item, "start": start, "end": stop}]))
                 if low == start:
                     raise ValueError("Model capacity cannot hold a source identity and original fragment")
                 groups.append([{**item, "start": start, "end": low}])
                 start = low
-                cache.clear()
-        if group:
-            groups.append(group)
+            cursor += 1
+            cache.clear()
         return groups
 
     def _intermediate_limit(self, request, module, input_limit=None):
@@ -244,14 +270,23 @@ class BatchedMemory:
             return limits["output_limit"]
         overhead = self._tokens(system_prompt(request["plan"]["kind"], module, limits["output_limit"], "merge",
                                              tools=request["config"].get("tools")))
-        overhead += self._tokens(encode(self._batch_body(request, module, [], {})))
+        overhead += self._tokens(encode(self._batch_body(request, module, [], {}))) + self._tool_tokens(request)
         ceiling = min(limits["output_limit"], (available - overhead - 256) // 4)
         if ceiling <= 0:
             raise ValueError("Model capacity leaves no room for extraction and fusion")
         return ceiling
 
-    def _batch_layout(self, request):
-        modules = ("review",) if request["plan"]["kind"] == "review" else MODULES
+    def _batch_layout(self, request, cache):
+        plan = request["plan"]
+        modules = ("review",) if plan["kind"] == "review" else MODULES
+        authored = module_revisions(self, plan["session_id"], plan.get("authored_revision"))
+        if (self.inherited_bundles and plan["kind"] != "review" and len(authored) < len(MODULES)
+                and any(c["source"]["session_id"] != plan["session_id"] for c in plan["coverage"])):
+            frozen = frozen_edits(self, request["scope"], self.inherited_bundles(plan["session_id"]))
+            edits = {name: frozen[name] for name in MODULES if name not in authored and name in frozen}
+            if edits:
+                request["inherited_edits"] = edits
+                authored.update(dict.fromkeys(edits, "inherited"))
         request["capacities"] = {module: capacity(request["config"], request["plan"]["kind"], module) for module in modules}
         for limits in request["capacities"].values():
             limits["input_measure"] = "estimated" if self.count else "utf8_byte_estimate"
@@ -261,17 +296,11 @@ class BatchedMemory:
             inputs = [{"raw": ref["version_id"], "representation": READING_VIEW} for ref in request["plan"]["raw_refs"]]
             if request["plan"]["anchor_job"]:
                 inputs.insert(0, {"anchor": request["plan"]["anchor_job"], "module": module})
-            edits = request["plan"].get("applied_edits")
-            if edits and module in edits:
-                inputs.insert(0, {"authored": edits[module]["ref"]["version_id"], "module": module})
-            elif not edits and request["plan"].get("authored_revision"):
-                from .revisions import read
-                authored = read(self, request["plan"]["session_id"], request["plan"]["authored_revision"])
-                if module in authored["modules"]:
-                    inputs.insert(0, {"authored": authored["revision"], "module": module})
+            if module in authored:
+                inputs.insert(0, {"authored": authored[module], "module": module})
             ceiling = self._intermediate_limit(request, module)
             limits["intermediate_limit"] = ceiling
-            groups = self._pack(request, module, inputs, ceiling, "extract", {}) or [[]]
+            groups = self._pack(request, module, inputs, ceiling, "extract", cache) or [[]]
             stage = "extract"
             if len(groups) == 1 and all("start" not in item for item in groups[0]):
                 stage, ceiling = "direct", limits["output_limit"]
@@ -389,8 +418,8 @@ class BatchedMemory:
         from aros_research.context.compiler import text_message
         return [text_message("memory-refresh:" + digest([job["job_id"], batch["batch_id"], body]) + ":sources", "user", encode(body))]
 
-    def _input_body(self, request, batch, *, db=None):
-        body = self._batch_body(request, batch["module"], batch["inputs"], {}, db=db)
+    def _input_body(self, request, batch, *, db=None, cache=None):
+        body = self._batch_body(request, batch["module"], batch["inputs"], {} if cache is None else cache, db=db)
         if batch["stage"] != "direct":
             return body
         candidate = {**body, "covered_steps": [
@@ -563,6 +592,18 @@ class BatchedMemory:
                 RunBindings.reserve(db, "long-memory:" + job["job_id"], branch, spec, **delivery,
                     initial_context_refresh=has_work(snapshot) and needs_initial_refresh(spec))
 
+    def _notice_backlog(self, job, batch, run):
+        """One advisory per working Run when a further increment is ready."""
+        from aros_research.context.compiler import text_message
+        identifier = "memory-backlog:" + run["run_id"]
+        if any(message.get("message_id") == identifier for message in run["messages"]):
+            return
+        notice = text_message(identifier, "user",
+            "Runtime: another memory increment is waiting. Finish the current sources, "
+            "checking only gaps that affect accuracy. Later records belong to the next pass.")
+        with self._write_job(job["job_id"]) as db:
+            RunBindings.enqueue(db, "long-memory:" + job["job_id"], batch["branch_id"], "input", notice, identifier)
+
     def _sync_batches(self, job_id):
         owner = "long-memory:" + job_id
         job = self._job(job_id)
@@ -575,8 +616,10 @@ class BatchedMemory:
             if batch["split"] or batch["output"] is not None or batch["error"] or not batch["branch_id"]:
                 continue
             with transaction(self.path) as db:
-                row = dict(db.execute("SELECT * FROM auxiliary_runs WHERE owner=:owner AND branch_id=:branch",
-                                      {"owner": owner, "branch": batch["branch_id"]}).fetchone())
+                row = dict(db.execute("""SELECT r.*,s.source_revision AS latest_source FROM auxiliary_runs r
+                    LEFT JOIN long_memory_sessions s ON s.session_id=:session AND s.active_job=:job AND s.enabled=1
+                    WHERE r.owner=:owner AND r.branch_id=:branch""",
+                    {"session": job["session_id"], "job": job_id, "owner": owner, "branch": batch["branch_id"]}).fetchone())
             run = project_run(row)
             observed.add(batch["branch_id"])
             snapshot = json.loads(row["snapshot"]) if row["snapshot"] else None
@@ -599,6 +642,10 @@ class BatchedMemory:
             elif run["status"] == "waiting" and run["waiting_reason"] in {"context_limit", "context_refresh"}:
                 if not has_work(json.loads(row["snapshot"])):
                     self._repartition(job, batch, run, json.loads(row["spec"]))
+            elif (run["status"] in {"running", "ready"} and run["tool_results"] and not children["pending"]
+                  and not snapshot.get("finalization") and row["latest_source"] is not None
+                  and row["latest_source"] - job["source_revision"] >= job["request"]["config"]["sparse_interval"]):
+                self._notice_backlog(job, batch, run)
             if output is not None or error is not None:
                 continue_inputs = False
                 with self._write_job(job_id) as db:
