@@ -320,6 +320,8 @@ For a current file, paste its `workspace:///` link directly into `qiushi files d
 
 Run `qiushi update` to check for published Linux packages, including updates within this preview. If the service is running, let active work finish and run `qiushi service down` before installing. Sessions and model connections stay in the data directory.
 
+Preview.27 upgrades the research database on first start. Before updating, back up the stopped installation, including the full data directory and workspace, and any external PostgreSQL database. An older CLI needs the matching pre-upgrade backup. It cannot open a database upgraded to `research_0046`.
+
 If an earlier installer reports that an older version is current after a reinstall, repeat the [install command](#install) once with the latest package. Starting with preview.12, updates compare published versions first. Reinstalling an older archive no longer hides a newer release. Existing installations keep the `origo` command. Both commands use the same workspace.
 
 For a custom installation, use the same prefix as before, for example `PREFIX=/path/to/prefix qiushi update`.
