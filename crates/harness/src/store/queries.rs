@@ -765,6 +765,26 @@ pub const FAIL_ATTEMPT: Sql<'static> = Sql::new(
     r#"UPDATE model_attempts SET status=$2,finished_at=$3,error=$4 WHERE attempt_id=$1"#,
 );
 
+pub const EXPIRE_RETRY_AFTER: Sql<'static> = Sql::new(
+    "expire provider deadlines",
+    "DELETE FROM model_retry_after WHERE until_ms<=?1",
+    "DELETE FROM model_retry_after WHERE until_ms<=$1",
+);
+
+pub const SAVE_RETRY_AFTER: Sql<'static> = Sql::new(
+    "retain provider deadline",
+    "INSERT INTO model_retry_after(attempt_id,until_ms) VALUES(?1,?2)",
+    "INSERT INTO model_retry_after(attempt_id,until_ms) VALUES($1,$2)",
+);
+
+// Start from the small set of unexpired deadlines. A join on a newly
+// created table can scan the entire attempt history before its first ANALYZE.
+pub const ACTIVE_RETRY_AFTER: Sql<'static> = Sql::new(
+    "restore provider deadlines",
+    "SELECT until_ms,(SELECT config FROM attempt_models WHERE attempt_id=r.attempt_id) FROM model_retry_after r WHERE until_ms>?1",
+    "SELECT until_ms,(SELECT config FROM attempt_models WHERE attempt_id=r.attempt_id) FROM model_retry_after r WHERE until_ms>$1",
+);
+
 pub const ATTEMPT_ERROR_SETTLED: Sql<'static> = Sql::new(
     "settled model attempt error",
     "SELECT EXISTS(SELECT 1 FROM model_attempts a JOIN turns t ON t.turn_id=a.turn_id WHERE t.run_id=?1 AND t.turn_id=?2 AND a.attempt_id=?3 AND a.status=?4 AND a.error=?5)",
@@ -977,6 +997,10 @@ CREATE TABLE IF NOT EXISTS run_messages(run_id TEXT NOT NULL REFERENCES runs(run
                attempt_id TEXT PRIMARY KEY REFERENCES model_attempts(attempt_id), config TEXT NOT NULL,
                request_text_bytes INTEGER
              );
+             CREATE TABLE IF NOT EXISTS model_retry_after (
+               attempt_id TEXT PRIMARY KEY REFERENCES attempt_models(attempt_id) ON DELETE CASCADE,
+               until_ms INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS tool_calls (
                tool_call_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id),
                turn_id TEXT NOT NULL REFERENCES turns(turn_id), position INTEGER NOT NULL,
@@ -1015,6 +1039,7 @@ CREATE TABLE IF NOT EXISTS model_operations(operation_key TEXT PRIMARY KEY,reque
 CREATE INDEX IF NOT EXISTS model_operations_budget ON model_operations(budget_group_id);
 CREATE TABLE IF NOT EXISTS model_attempts(attempt_id TEXT PRIMARY KEY,turn_id TEXT REFERENCES turns(turn_id),operation_key TEXT REFERENCES model_operations(operation_key),status TEXT NOT NULL,started_at TEXT NOT NULL,finished_at TEXT,response TEXT,error TEXT,request TEXT,request_source TEXT,row_order BIGSERIAL NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS attempt_models(attempt_id TEXT PRIMARY KEY REFERENCES model_attempts(attempt_id),config TEXT NOT NULL,request_text_bytes BIGINT);
+CREATE TABLE IF NOT EXISTS model_retry_after(attempt_id TEXT PRIMARY KEY REFERENCES attempt_models(attempt_id) ON DELETE CASCADE,until_ms BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS tool_calls(tool_call_id TEXT PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs(run_id),turn_id TEXT NOT NULL REFERENCES turns(turn_id),position BIGINT NOT NULL,call TEXT NOT NULL,execution_id TEXT,status TEXT NOT NULL,result TEXT,row_order BIGSERIAL NOT NULL UNIQUE);
 CREATE INDEX IF NOT EXISTS model_attempts_by_turn ON model_attempts(turn_id,row_order);
 CREATE INDEX IF NOT EXISTS tools_by_run ON tool_calls(run_id,turn_id,position);

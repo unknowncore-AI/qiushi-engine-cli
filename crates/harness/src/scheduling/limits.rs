@@ -48,6 +48,28 @@ impl Probe {
 }
 
 impl Limits {
+    // Only the provider's explicit window survives a restart. The attempt
+    // retains the route that was rejected even if the Run has since switched.
+    pub fn restore(&self, db: &aros_storage::Connection) -> crate::Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let started = Instant::now();
+        let mut rows = db.prepare(crate::store::queries::ACTIVE_RETRY_AFTER)?.query([now])?;
+        let mut windows = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(row) = rows.next()? {
+            let remaining = row.get::<_, i64>(0)? - now;
+            let model: aros_protocol::ModelConfig = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            if let Some(until) = started.checked_add(Duration::from_millis(remaining as u64)) {
+                let window = windows.entry((&model).into()).or_insert(Window {
+                    until,
+                    delay_ms: 0,
+                    trial: None,
+                });
+                window.until = window.until.max(until);
+            }
+        }
+        Ok(())
+    }
+
     pub fn rejected(&self, pool: ModelPool, policy: &RecoveryPolicy, retry_after_ms: Option<u64>) {
         let max_ms = policy.max_delay_ms;
         let now = Instant::now();

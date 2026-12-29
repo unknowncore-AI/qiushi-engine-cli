@@ -222,7 +222,7 @@ mod tests {
                 .unwrap(),
         );
         let harness = Harness::open_with_storage(
-            root.path().join("harness.sqlite"), executor.clone(), Default::default(), storage,
+            root.path().join("harness.sqlite"), executor.clone(), Default::default(), storage.clone(),
         ).unwrap();
         harness
             .submit_run(RunSpec {
@@ -383,6 +383,26 @@ mod tests {
         assert_eq!(harness.read_model_attempt("admission", &attempt).unwrap().request, body);
         assert_eq!(harness.read_model_attempt("admission", &second).unwrap().request, wire);
         assert_eq!(harness.get_run("admission").unwrap().turn_count, 1);
+
+        // Only the rejected physical route carries a deadline across restart.
+        // Replaying the same failure must not record a second deadline.
+        let limited = HarnessError::Model {
+            code: "rate_limited".into(), message: "Busy".into(), retryable: true,
+            retry_after_ms: Some(60_000), details: Default::default(),
+        };
+        let until = chrono::Utc::now().timestamp_millis() + 60_000;
+        for _ in 0..2 {
+            harness.settle_attempt_error("admission", &turn, &second, &limited, "failed", Some(until)).unwrap();
+        }
+        drop(harness);
+        let reopened = Harness::open_with_storage(
+            root.path().join("harness.sqlite"), executor, Default::default(), storage,
+        ).unwrap();
+        let limits = &reopened.inner.scheduler.limits;
+        assert!(limits.admission(&(&alternate).into(), false).is_err());
+        assert!(limits.admission(&(&retry.spec.model).into(), false).is_ok());
+        alternate.credential_ref = Some("connection:independent".into());
+        assert!(limits.admission(&(&alternate).into(), false).is_ok());
     }
 
     #[test]

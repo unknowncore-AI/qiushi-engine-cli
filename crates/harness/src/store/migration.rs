@@ -491,6 +491,7 @@ const TABLES: &[Table] = &[
         ordered
     ),
     table!("attempt_models", "attempt_id,config,request_text_bytes", "attempt_id"),
+    table!("model_retry_after", "attempt_id,until_ms", "attempt_id"),
     table!(
         "tool_calls",
         "tool_call_id,run_id,turn_id,position,call,execution_id,status,result,index_data",
@@ -640,7 +641,7 @@ fn fingerprint(db: &rusqlite::Connection) -> Result<(String, BTreeMap<String, u6
     let mut counts = BTreeMap::new();
     for table in TABLES {
         // Already-transferred older SQLite ledgers retain their original receipt.
-        if matches!(table.name,"budget_session_owners"|"run_contexts"|"run_messages"|"research_run_bindings"|"run_closing_reservations") && !has_table(db, table.name)? {
+        if matches!(table.name,"budget_session_owners"|"run_contexts"|"run_messages"|"research_run_bindings"|"run_closing_reservations"|"model_retry_after") && !has_table(db, table.name)? {
             continue;
         }
         let table = source_definition(db, table)?;

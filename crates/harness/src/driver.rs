@@ -462,13 +462,17 @@ impl Harness {
                     }
                 }
             }.await;
-            if let Ok(Some(Err(HarnessError::Model {
-                code, retryable: true, retry_after_ms, ..
-            }))) = &response {
-                if code == "rate_limited" {
+            let retry_until = match &response {
+                Ok(Some(Err(HarnessError::Model {
+                    code, retryable: true, retry_after_ms, ..
+                }))) if code == "rate_limited" => {
                     self.inner.scheduler.limits.rejected((&selected_model).into(), &recovery, *retry_after_ms);
+                    retry_after_ms.filter(|ms| *ms > 0).and_then(|ms| {
+                        chrono::Utc::now().timestamp_millis().checked_add(ms.try_into().ok()?)
+                    })
                 }
-            }
+                _ => None,
+            };
             if let (Some(probe), Ok(Some(Ok(_)))) = (&probe, &response) { probe.accept(); }
             drop(probe);
             let settling = self.inner.settlements.begin(budgets::BudgetOwner::Run(id.to_owned()));
@@ -488,8 +492,8 @@ impl Harness {
                     let error = Arc::new(stream_error.unwrap_or(error));
                     let turn = turn_id.clone();
                     let attempt = attempt_id.clone();
-                    self.persist_received(id, (turn, attempt, error.clone()), |harness, id, (turn, attempt, error)| {
-                        harness.record_attempt_error(id, turn, attempt, error, "failed")
+                    self.persist_received(id, (turn, attempt, error.clone()), move |harness, id, (turn, attempt, error)| {
+                        harness.settle_attempt_error(id, turn, attempt, error, "failed", retry_until)
                     }).await?;
                     drop(settling);
                     self.blocking_run(id, Self::apply_pending_model_update).await?;
@@ -862,6 +866,18 @@ impl Harness {
         error: &HarnessError,
         status: &str,
     ) -> Result<()> {
+        self.settle_attempt_error(id, turn_id, attempt_id, error, status, None)
+    }
+
+    fn settle_attempt_error(
+        &self,
+        id: &str,
+        turn_id: &str,
+        attempt_id: &str,
+        error: &HarnessError,
+        status: &str,
+        retry_until: Option<i64>,
+    ) -> Result<()> {
         let info = error.info();
         let error_body = serde_json::to_string(&info)?;
         let settled = |db: &aros_storage::Connection| -> Result<bool> {
@@ -874,6 +890,13 @@ impl Harness {
             transaction.execute(crate::store::queries::FAIL_ATTEMPT,
                 params![attempt_id, status, now(), error_body])?;
             transaction.execute(crate::store::queries::RETRY_TURN, [turn_id])?;
+            if let Some(until) = retry_until {
+                let at = chrono::Utc::now().timestamp_millis();
+                transaction.execute(crate::store::queries::EXPIRE_RETRY_AFTER, [at])?;
+                if until > at {
+                    transaction.execute(crate::store::queries::SAVE_RETRY_AFTER, params![attempt_id, until])?;
+                }
+            }
             let reported = budgets::recover_attempt_usage(transaction, attempt_id)?;
             costs::record(transaction, attempt_id)?;
             if let Some(usage) = reported {
@@ -1019,6 +1042,7 @@ impl Harness {
         self.recover_restart_domains()?;
         let ids = {
             let connection = self.inner.store.reader()?;
+            self.inner.scheduler.limits.restore(&connection)?;
             let mut statement = connection.prepare(crate::store::queries::RECOVERY_RUN_IDS)?;
             let rows = statement
                 .query_map([], |row| row.get::<_, String>(0))?
