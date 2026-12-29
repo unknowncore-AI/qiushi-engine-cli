@@ -33,6 +33,29 @@ class SupportUpdates(TestCase):
         return wait_notice(self.service, self.spec, "ttcs" if task else "knowledge", "check",
                            snapshot={"messages": self.messages}, scaling=task)
 
+    def test_missing_support_identifiers_are_reported_by_field(self):
+        from aros_research.external_tools import ExternalTools
+        from aros_research.knowledge.structured import select
+
+        calls = [{"name": "knowledge", "tool_call_id": "lookup",
+                  "arguments": {"action": "status", "task_id": "absent"}},
+                 {"name": "ttcs", "tool_call_id": "page",
+                  "arguments": {"action": "read", "pointer": "/result/content"}}]
+        snapshot = {"spec": {"run_id": "parent", "external_tools": ["knowledge", "ttcs"]},
+                    "status": "waiting", "waiting_reason": "external_tools",
+                    "messages": [{"role": "assistant", "tool_calls": calls}]}
+        results = []
+        gateway = SimpleNamespace(state=lambda _: snapshot, tool_result=lambda _, value, key: results.append(value))
+        tasks = {}
+        handlers = {"knowledge": lambda _, c: tasks[c["arguments"]["task_id"]],
+                    "ttcs": lambda _, c: select({}, c["arguments"]["pointer"])}
+        ExternalTools(gateway, handlers).advance(snapshot, admitted_calls=calls)
+        self.assertEqual([r["tool_call_id"] for r in results], ["lookup", "page"])
+        for reply, field in zip(results, ("task_id", "pointer")):
+            detail = json.loads(reply["content"][0]["text"])
+            self.assertEqual(detail["error"], "not_found")
+            self.assertIn(field, detail["message"])
+
     def test_file_only_result_survives_wait_and_context_organization(self):
         task = {"task_id": "check", "terminal": False, "integration": {"status": "ready"},
                 "branches": [{"branch_id": "A", "role": "Generator", "run_id": "first",

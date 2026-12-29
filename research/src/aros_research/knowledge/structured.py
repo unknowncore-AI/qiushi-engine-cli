@@ -47,7 +47,7 @@ def _parts(pointer):
 
 def select(value, pointer):
     for key in _parts(pointer):
-        if isinstance(value, dict):
+        if isinstance(value, dict) and key in value:
             value = value[key]
         elif isinstance(value, list) and re.fullmatch(r"0|[1-9][0-9]*", key):
             try:

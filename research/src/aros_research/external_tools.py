@@ -49,6 +49,20 @@ def can_advance_tools(state: RunControlState | RunSnapshot) -> bool:
     )
 
 
+def _argument_error(call, error):
+    name = call["name"]
+    if isinstance(error, KeyError) and name in {"knowledge", "ttcs"}:
+        args = call["arguments"]
+        for field, hint in (
+            ("task_id", f"Use the task_id returned by {name} in this Session."),
+            ("run_id", "Use a run_id belonging to the selected task."),
+            ("pointer", "Check which fields exist in this version of the record."),
+        ):
+            if args.get(field) and error.args == (args[field],):
+                return {"error": "not_found", "message": f"{name} could not find this {field}. {hint}"}
+    return {"error": str(error)}
+
+
 class ExternalTools:
     def __init__(self, gateway: RunGateway, handlers: dict[str, ToolHandler], *, state_path=None):
         self.gateway = gateway
@@ -135,7 +149,7 @@ class ExternalTools:
                       "content": [{"type": "text", "text": json.dumps(detail)}]}
         except (ValueError, KeyError) as exc:
             result = {"tool_call_id": call["tool_call_id"], "is_error": True,
-                      "content": [{"type": "text", "text": json.dumps({"error": str(exc)})}]}
+                      "content": [{"type": "text", "text": json.dumps(_argument_error(call, exc))}]}
         if result is not None:
             if result["tool_call_id"] != call["tool_call_id"]:
                 raise ValueError("Research result belongs to another tool call")
