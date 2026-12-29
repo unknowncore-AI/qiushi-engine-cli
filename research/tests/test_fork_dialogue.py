@@ -1,0 +1,53 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from aros_research.context.conversation import goal_editor
+from aros_research.context.history_selection import select_history
+from aros_research.core import ResearchService
+from aros_research.database import connect
+from aros_research.history import _step_dialogue
+
+
+class ForkDialogueTests(unittest.TestCase):
+    def test_choice_is_frozen_at_commit_and_mode_has_no_human_author(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        db = connect(root / "research.sqlite")
+        self.addCleanup(db.close)
+        service = ResearchService(db, None)
+        sid = service.create_session("Measure", workspace_root=str(root), model={"model": "local"},
+            scope={"user_id": "owner", "workspace_id": "w"}, sync_instruction_files=False)["id"]
+        service.store.message(sid, "human", [{"type": "text", "text": "Mode changed."}], kind="mode_revision")
+        service.store.message(sid, "runtime", [{"type": "text", "text": "Mode restored."}], kind="mode_revision")
+        choices = [{"label": "Reference", "value": scale} for scale in ("dry", "wet")]
+        decision = service.request_decision(sid, "Choose", [], actor="Agent2", questions=[
+            {"id": "reference", "question": "Which sample?", "options": choices}])
+        service.resolve_decision(decision["id"], answers=[{"question_id": "reference",
+            "selected_options": ["wet"], "text": "Only below 300 K."}])
+        step = {"session_id": sid, "id": "s", "ordinal": 1, "role": "Agent2", "phase": "Explore", "artifacts": [],
+                "meta_trace": {"Deep-Reasoning": "Calibrated.",
+                               "Research-Relay": {"tx_task": "Read", "rx_task": "Compare"}}}
+        service.store.event(sid, "step_committed", {"step_id": step["id"]})
+        service.message(sid, "A later correction.")
+        rows, _ = _step_dialogue(service, step)
+        inherited = {"origin": {"session_id": sid, "step_id": step["id"], "snapshot_id": "snap"},
+                     "steps": [step], "conversation": rows}
+        prompt = select_history({"id": "copy", "inherited_context": inherited}, actor="Agent3").render()
+        visible = json.loads(prompt.split("\n", 1)[1])["inherited_context"]["conversation"]
+        self.assertEqual([m["actor"] for m in visible if m["kind"] == "mode_revision"], ["runtime"] * 2)
+        reply, = [m for m in visible if m["kind"] == "decision_reply"]
+        self.assertEqual(reply["in_reply_to"]["questions"][0]["selected_options"], choices[1:])
+        self.assertIn("Only below 300 K.", prompt)
+        self.assertNotIn("later correction", prompt)
+
+    def test_source_is_not_guessed_from_equal_goal_text(self):
+        source = {"actor": None, "source_message_id": None}
+        goal = {"revision": 5, "goal": "Use the cold sample."}
+        session = {"goal_revision": 2, "goal_source": source, "goal": goal["goal"], "original_goal": "Measure",
+                   "inherited_context": {"origin": {"step_id": "chosen"}, "goal_versions": [goal],
+                                         "checkpoint": {"goal_revision": 5}}}
+        self.assertEqual(goal_editor(session), source)
+        goal.update(actor="Agent4", source_actor="human")
+        self.assertEqual(goal_editor(session), {**source, "actor": "Agent4", "source_actor": "human"})
+        self.assertEqual(goal_editor({**session, "goal_revision": 3}), source)

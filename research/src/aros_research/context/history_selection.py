@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 
+from aros_research.human_identity import attributed
+
 
 def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -166,13 +168,13 @@ def _inherited(context, actor):
         group_record = ((row.get("kind") == "group_updated" and sender == "research_group") or
                         (row.get("kind") == "group_exchange" and isinstance(sender, str) and "/" in sender
                          and sender.rsplit("/", 1)[-1] in (*MAIN_ACTORS, "research_group")))
-        if sender not in MAIN_ACTORS and not group_record:
-            raise ValueError("Inherited conversation contains a record outside human, Main or Group dialogue")
+        if sender not in MAIN_ACTORS and not group_record and not (sender == "runtime" and row.get("kind") == "mode_revision"):
+            raise ValueError("Unsupported inherited message author or kind")
         if row.get("recipient") not in (None, actor):
             continue
-        # Native tool exchanges are supplied only by the separate source-trace API.
+        row = attributed(row)
         conversation.append({key: deepcopy(row[key]) for key in
-                             ("id", "actor", "kind", "content", "recipient", "step_id", "run_id", "seq", "created_at",
+                             ("id", "actor", "kind", "content", "recipient", "in_reply_to", "step_id", "run_id", "seq", "created_at",
                               "session_id", "source_session_id", "source_record", "source_run_id", "source_message_id", "human_user_id")
                              if key in row})
     view = {"kind": "legacy_import" if legacy else "historical_fork", "origin": deepcopy(origin),

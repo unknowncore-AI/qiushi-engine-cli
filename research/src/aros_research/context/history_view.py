@@ -31,14 +31,13 @@ def inherited(value, *, tools=None):
     if isinstance(value.get("legacy_origin"), dict):
         result["legacy_origin"] = _pick(value["legacy_origin"], ("session_id", "format", "archive"))
     if isinstance(value.get("goal_versions"), list):
-        result["goal_versions"] = [_pick(goal, ("goal", "reason")) if isinstance(goal, dict) else deepcopy(goal)
+        result["goal_versions"] = [_pick(goal, ("goal", "reason", "actor", "source_actor")) if isinstance(goal, dict) else deepcopy(goal)
                                    for goal in value["goal_versions"]]
     if isinstance(value.get("conversation"), list):
-        result["conversation"] = [_pick(message, ("actor", "kind", "content", "recipient", "human_user_id"))
+        result["conversation"] = [_pick(message, ("actor", "kind", "content", "recipient", "human_user_id", "in_reply_to"))
                                   for message in value["conversation"]]
     if value.get("spirit_memory"):
-        from aros_research.spirit.memory_feedback import context_view
-        result["spirit_memory"] = context_view(value["spirit_memory"], tools=tools)
+        result["spirit_memory"] = _pick(value["spirit_memory"], ("session_id", "revision", "content"))
     return result
 
 

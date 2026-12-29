@@ -11,7 +11,7 @@ from .core.session_ids import allocate_session_id
 from .database import migrate
 from .outputs import capture_matches
 from .storage.locks import OperationBusy
-from .storage.sql import json_text
+from .storage.sql import json_int, json_text
 from .trace_files import file_lock
 
 
@@ -167,6 +167,55 @@ def fork(service, source_session, step_id, *, command_id, max_steps=None, max_to
                      target_directory=target_directory, model=model)
 
 
+def _step_dialogue(service, step):
+    """Recover the dialogue and the last published memory at the commit event."""
+    from .core.decisions import attach_selections
+    from .core.service import decoded
+
+    dialect = service.db.dialect
+    sid = step["session_id"]
+    commit = service.store.one(f"""SELECT seq FROM research_events
+        WHERE session_id=:session AND kind='step_committed' AND {json_text(dialect, 'data', 'step_id')}=:step""",
+        {"session": sid, "step": step["id"]})
+    if commit:
+        params = {"session": sid, "through": commit["seq"]}
+        rows = service.store.all(f"""SELECT m.* FROM research_events e JOIN research_messages m
+            ON m.id={json_text(dialect, 'e.data', 'message_id')} AND m.session_id=e.session_id
+            WHERE e.session_id=:session AND e.kind='message' AND e.seq<=:through ORDER BY e.seq""", params)
+        attach_selections(service, rows, interval={**params, "after": 0})
+        memory = service.store.one(f"""SELECT * FROM research_spirit_memory WHERE session_id=:session AND revision=(
+            SELECT {json_int(dialect, 'data', 'revision')} FROM research_events
+            WHERE session_id=:session AND kind IN ('spirit_memory_published','spirit_memory_revised')
+                AND seq<=:through ORDER BY seq DESC LIMIT 1)""", params)
+    else:
+        # Legacy Steps have only a timestamp. Their response was written within
+        # the commit transaction, just after that timestamp.
+        params = {"session": sid, "committed": step["committed_at"]}
+        rows = service.store.all("""SELECT * FROM research_messages WHERE session_id=:session
+            AND (created_at<=:committed OR (step_id=:step AND kind='response')) ORDER BY seq""",
+            {**params, "step": step["id"]})
+        memory = service.store.one("""SELECT * FROM research_spirit_memory
+            WHERE session_id=:session AND created_at<=:committed ORDER BY revision DESC LIMIT 1""", params)
+    return ([decoded(row, "content", "sources") for row in rows],
+            decoded(memory, "content", "artifacts", "source_cut"))
+
+
+def _step_goals(service, session_id, revision):
+    from .goal_access import goal_record
+    event_revision = json_int(service.db.dialect, "e.data", "revision")
+    goals = service.store.all(f"""SELECT g.*,e.data AS change FROM research_goals g LEFT JOIN research_events e
+        ON e.session_id=g.session_id AND e.kind='goal_revised' AND {event_revision}=g.revision
+        WHERE g.session_id=:session AND g.revision<=:revision ORDER BY g.revision""",
+        {"session": session_id, "revision": revision})
+    for goal in goals:
+        event = goal.pop("change")
+        if event:
+            goal.update(goal_record(goal, json.loads(event)))
+    if not goals or goals[-1]["revision"] != revision:
+        raise ValueError("The selected Step has no matching goal revision")
+    return goals
+
+
 def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_total_tokens=None,
           session_id=None, target_directory=None, model=None):
     if not command_id:
@@ -229,8 +278,8 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
     _validate_target(target)
     restored = service.gateway.restore_workspace(reference["snapshot_id"], target, "fork-files:" + command_id)
     config = deepcopy(checkpoint["session_config"])
-    selected_goal = service.store.one("SELECT goal FROM research_goals WHERE session_id=:session AND revision=:revision",
-                                      {"session": source_session, "revision": checkpoint["goal_revision"]})["goal"]
+    goals = _step_goals(service, source_session, checkpoint["goal_revision"])
+    selected = goals[-1]
     creation = service.store.one("SELECT request FROM research_commands WHERE id=:id AND operation='create_session'",
                                 {"id": "fork-session:" + command_id})
     # A pre-upgrade creation may already be committed. Replay its exact request;
@@ -268,9 +317,10 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
         if restored_session_directory is not None:
             service.db.execute("UPDATE research_sessions SET session_directory=:root WHERE id=:id",
                                {"root": restored_session_directory, "id": destination})
-        if selected_goal != config["original_goal"]:
+        if selected["goal"] != config["original_goal"]:
             session = service.store.require("research_sessions", destination)
-            service._revise_goal(session, selected_goal, "Continue the human-aligned goal at the selected historical Step", None)
+            service._revise_goal(session, selected["goal"], selected["reason"], None,
+                                 actor=selected.get("actor"), source_actor=selected.get("source_actor"))
         history = [dict(row) for row in service.db.execute(
             f"""SELECT id,loop_id,run_id,ordinal,role,phase,status,meta_trace,artifacts,
                 {json_text(service.db.dialect, 'checkpoint', 'execution_environments')} AS execution_environments
@@ -286,26 +336,16 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
             history = prior["steps"] + history
         native_id = checkpoint["completed_run_snapshot"]["id"]
         native = json.loads(service.store.require("research_native_snapshots", native_id)["snapshot"])
-        # The selected Main response is written later in the same commit
-        # transaction than committed_at, but still belongs to this Step.
-        conversation = [dict(row) for row in service.db.execute("""SELECT * FROM research_messages
-            WHERE session_id=:session AND (created_at<=:committed OR (step_id=:step AND kind='response')) ORDER BY seq""",
-            {"session": source_session, "committed": step["committed_at"], "step": step_id})]
-        for message in conversation:
-            message["content"] = json.loads(message["content"])
-            message["sources"] = json.loads(message["sources"])
+        conversation, mind = _step_dialogue(service, step)
         if prior:
             conversation = prior.get("conversation", []) + conversation
-        mind = service.store.one("SELECT * FROM research_spirit_memory WHERE session_id=:session AND created_at<=:committed ORDER BY revision DESC LIMIT 1",
-                                 {"session": source_session, "committed": step["committed_at"]})
-        if mind:
-            mind.update(content=json.loads(mind["content"]), artifacts=json.loads(mind["artifacts"]))
+            if mind is None:
+                mind = prior.get("spirit_memory")
         payload = {"origin": {"session_id": source_session, "step_id": step_id, "snapshot_id": reference["snapshot_id"],
                               "source_directory": reference["relative_path"], "target_directory": target,
                               "working_directory": working_directory},
                    "steps": history, "conversation": conversation, "spirit_memory": mind,
-                   "goal_versions": service.store.all("SELECT * FROM research_goals WHERE session_id=:session AND revision<=:revision ORDER BY revision",
-                                                       {"session": source_session, "revision": checkpoint["goal_revision"]}),
+                   "goal_versions": goals,
                    "checkpoint": checkpoint, "restored_files": restored}
         if prior:
             for name in ("memories", "legacy_pending_decisions", "legacy_origin"):

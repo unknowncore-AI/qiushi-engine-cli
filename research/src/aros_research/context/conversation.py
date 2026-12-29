@@ -7,6 +7,16 @@ from aros_research.spirit.communication import MAIN_ACTORS
 def goal_editor(session):
     """The source of an instruction and the editor of its wording can differ."""
     source = session["goal_source"]
+    if session["goal_revision"] == 2 and not source.get("source_message_id"):
+        # A fork creates the original goal and, if different, the selected revision.
+        # A message ID from the parent cannot be a source in the child.
+        inherited = session.get("inherited_context") or {}
+        goals = inherited.get("goal_versions")
+        if goals and inherited.get("origin", {}).get("step_id"):
+            selected = goals[-1]
+            if (selected.get("revision") == inherited.get("checkpoint", {}).get("goal_revision")
+                    and selected.get("goal") == session["goal"] != session["original_goal"]):
+                return {**source, **{key: selected[key] for key in ("actor", "source_actor") if key in selected}}
     if source.get("actor") == "human" and source.get("source_message_id") and session["goal_revision"] > 1:
         edit = next((m for m in reversed(session["conversation"]) if m["kind"] == "goal_revision"), None)
         if (edit and edit["actor"] in MAIN_ACTORS and edit["source_message_id"] == source["source_message_id"]
