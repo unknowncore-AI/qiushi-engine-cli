@@ -114,3 +114,29 @@ class WorkFairnessTests(unittest.TestCase):
         self.assertEqual(admitted(active={older}), independent)
         self.assertEqual(admitted(requested={newer}, age=2), independent | {newer})
         self.assertEqual(admitted(age=3), independent | {newer})
+
+    def test_trace_discovery_bounds_waiting_targets_and_honours_concurrent_admission(self):
+        worker = ResearchWorker(Application(), workers=1)
+        self.addCleanup(worker.close)
+        source = "trace_files"
+        keys = [("trace_export", str(i)) for i in range(worker.discovery.TRACE_PAGE_SIZE + 1)]
+        owners = {key: {"trace_session_id": key[1]} for key in keys}
+        calls = []
+
+        def discover():
+            calls.append(None)
+            if len(calls) == 1:
+                return ScopedWork(keys[:-1], owners, paged=True)
+            # While discovery reads the next page, another command is admitted.
+            with worker.lock:
+                worker.discovered[source].remove(keys[1])
+            return ScopedWork(keys[-1:], owners, paged=True)
+
+        worker._discovery_sources = lambda: {source: discover}
+        worker._advance_admitted(("discover", source))
+        worker._advance_admitted(("discover", source))
+        self.assertEqual(len(calls), 1)
+        worker.discovered[source].remove(keys[0])
+        worker._advance_admitted(("discover", source))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(worker.discovered[source], set(keys[2:]))

@@ -26,6 +26,8 @@ class KnowledgeWork(ScopedWork):
 
 
 class PendingResearch:
+    TRACE_PAGE_SIZE = 100
+
     def __init__(self, application, *, background_capacity=16, work_snapshot=None, requested_work=None):
         self.app = application
         self.work_snapshot = work_snapshot or (lambda: (set(), set()))
@@ -127,8 +129,8 @@ class PendingResearch:
     def trace_files(self):
         from .trace_files import pending
         with self.app.service(sql_only=True) as service:
-            exports = pending(service, ready_only=True, positions=self.trace_positions)
-            return self._research(service, (("trace_export", ident) for ident in exports))
+            exports = pending(service, limit=self.TRACE_PAGE_SIZE, ready_only=True, positions=self.trace_positions)
+            return self._research(service, (("trace_export", ident) for ident in exports), paged=True)
 
     def notifications(self):
         from .notifications.worker import pending

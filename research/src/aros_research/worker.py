@@ -313,6 +313,18 @@ class ResearchWorker:
                     keys.add((work, json.dumps({"operation_id": task["operation_id"], "scope": task["scope"]}, sort_keys=True)))
         return keys
 
+    def _waiting_exports(self, retained):
+        # Only one command per target can take its file lock. Keep its oldest
+        # unserved candidate across scans without caching every page of a study.
+        heads = {}
+        for key in retained:
+            scope = self.discovery.work_scopes.get(key) or {}
+            target = scope.get("trace_session_id") or key
+            entry = (self.work_at.get(key, float("inf")), key not in self.requested, key)
+            if target not in heads or entry < heads[target]:
+                heads[target] = entry
+        return {entry[2] for entry in heads.values()}
+
     def _advance(self, key):
         with self.maintenance.operation() as admitted:
             if not admitted:
@@ -334,8 +346,13 @@ class ResearchWorker:
             if kind == "discover":
                 with self.lock:
                     retained = self.discovered.get(ident)
+                    waiting = set()
                     if ident in self.paged_sources and retained:
-                        return
+                        if ident != "trace_files":
+                            return
+                        waiting = self._waiting_exports(retained)
+                        if len(waiting) >= self.discovery.TRACE_PAGE_SIZE:
+                            return
                 observed_at = time.monotonic()
                 discovered = self._discovery_sources()[ident]()
                 pending = set(discovered)
@@ -349,6 +366,9 @@ class ResearchWorker:
                         self.knowledge_demand = discovered.demanded & (pending | self.active)
                     elif isinstance(discovered, DiscoveryPage) or (isinstance(discovered, ScopedWork) and discovered.paged):
                         self.paged_sources.add(ident)
+                        # Admission can drain the previous page during the SQL read.
+                        if waiting:
+                            pending.update(waiting & retained)
                         pending = {item for item in pending - self.active
                                    if self.poll_at.get(item, 0) <= observed_at
                                    and self.retry_at.get(item, 0) <= time.monotonic()}
