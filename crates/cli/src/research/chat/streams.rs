@@ -234,11 +234,15 @@ fn follow(
                     "model_delta" => {
                         let text = projection.append(field(payload, "text_delta"));
                         reply.text.push_str(&text);
-                        (!text.is_empty()).then(|| Observation::Delta {
-                            id: id.clone(),
-                            actor: actor.clone(),
-                            text,
-                        })
+                        if !text.is_empty() {
+                            Some(Observation::Delta { id: id.clone(), actor: actor.clone(), text })
+                        } else if payload["repeated_output"] == true {
+                            Some(Observation::Text(vec![format!(
+                                "{actor} · The model is repeating itself. The request is still running."
+                            )]))
+                        } else {
+                            None
+                        }
                     }
                     "model_attempt_failed" => Some(Observation::StreamEnd(id.clone())),
                     "completed" | "failed" => Some(Observation::StreamEnd(id.clone())),
