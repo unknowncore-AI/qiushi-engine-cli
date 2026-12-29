@@ -530,7 +530,11 @@ mod tests {
             command: vec!["never-launched".into()],
             ..Default::default()
         };
-        let owner = executor.reserve(&request, crate::process::ExecutionIo::Pipes).unwrap();
+        let crate::process::Reservation::New(reserved) =
+            executor.reserve(&request, crate::process::ExecutionIo::Pipes).unwrap()
+        else {
+            panic!("expected a fresh execution");
+        };
         let dir = executor.execution_dir(id).unwrap();
         let mut receipt = crate::process::new_receipt(&request);
         receipt.started_at = Some(crate::process::now());
@@ -546,7 +550,9 @@ mod tests {
         };
         rejected();
         enable_force_cancel(&dir).unwrap();
-        drop(owner);
+        // A concurrent fork can retain a duplicate descriptor until exec.
+        FileExt::unlock(&reserved.owner).unwrap();
+        drop(reserved);
         rejected();
         assert_eq!(executor.receipt_snapshot(id).unwrap().unwrap().status, ExecutionStatus::Unknown);
     }
