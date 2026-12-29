@@ -181,8 +181,10 @@ def human_updates(service, session_id, fresh, sources=()):
         # address the reader cannot retrieve a missing passage.
         item = {**item, "id": cited.get(seq, item["id"]), "text": original}
         item.pop("source_characters", None)
-        if item.pop("excerpt", False) and seq in cited:
-            item = human_excerpt(item, len(text))
+        if item.get("excerpt"):
+            item["excerpt"] = False
+            if seq in cited:
+                item = human_excerpt(item, len(text))
         retained.append(item)
         del originals[seq]
     return retained
