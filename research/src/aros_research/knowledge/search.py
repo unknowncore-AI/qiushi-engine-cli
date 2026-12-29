@@ -389,7 +389,6 @@ class SearchService:
                         **({"url": item["url"], "query": report["query"], "query_index": report["query_index"]}
                            if "query_index" in report else {})}
             if previous is not None:
-                report["merged_results"] = report.get("merged_results", 0) + 1
                 if item["source"] not in previous["sources"]:
                     previous["sources"].append(item["source"])
                 previous["discovery"].append(evidence)
@@ -402,6 +401,7 @@ class SearchService:
         return {"operation_id": operation_id, "scope": scope, "status": status,
                 **{name: request[name] for name in ("query", "queries") if name in request},
                 "providers": reports, "results": list(results.values()), "retrieval": "network_discovery",
+                **({"merged_results": len(ranked) - len(results)} if len(ranked) > len(results) else {}),
                 "content_status": "discovered_not_fetched"}
 
     def pending(self):
