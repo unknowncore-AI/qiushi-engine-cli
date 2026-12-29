@@ -103,7 +103,8 @@ impl Store {
                 transaction.query_row(crate::store::queries::NEXT_EVENT_SEQUENCE, [id], |row| {
                     row.get(0)
                 })?;
-            let batch = transaction.is_postgres() && deltas.len() > 1;
+            let postgres = transaction.is_postgres();
+            let batch = postgres && deltas.len() > 1;
             let mut fields = Vec::new();
             for data in deltas {
                 let event = RunEvent {
@@ -116,7 +117,8 @@ impl Store {
                     data: data.clone(),
                 };
                 let raw = serde_json::to_string(&event)?;
-                let index = content_index::event(&event)?;
+                // SQLite indexes the original event. Transfers build PostgreSQL's projection.
+                let index = postgres.then(|| content_index::event(&event)).transpose()?;
                 if batch {
                     if fields.is_empty() {
                         fields.push(Cell::Text(id.to_owned()));
@@ -875,6 +877,15 @@ mod stream_tests {
         let paused = harness.pause("stream").unwrap();
         assert!(paused.last_event_seq > streamed.last_event_seq);
         drop(harness);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let unprojected: u64 = db.query_row(
+            "SELECT count(*) FROM events WHERE run_id='stream' AND index_data IS NULL
+             AND json_extract(event, '$.kind')='model_delta'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(unprojected, 64);
+        drop(db);
         let reopened = Harness::open(&path, executor).unwrap();
         let current = reopened.get_run("stream").unwrap();
         assert_eq!(current.status, RunStatus::Paused);

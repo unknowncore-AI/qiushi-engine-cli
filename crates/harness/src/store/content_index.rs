@@ -47,20 +47,25 @@ pub(crate) fn event(value: &RunEvent) -> Result<String> {
     let usage = ["/data/usage", "/data/usageMetadata", "/data/message/usage", "/data/delta/usage",
         "/data/response/usage", "/data/metadata/usage"].into_iter()
         .find_map(|path| data.pointer(path).filter(|value| !value.is_null()));
-    let mut indexed = json!({
-        "kind":value.kind,
-        "occurred_at":value.occurred_at,
-        "data":{
-            "status":text(&data["status"]),
-            "turn_id":text(&data["turn_id"]),
-            "attempt_id":text(&data["attempt_id"]),
-            "initial_context_refresh":data["initial_context_refresh"].as_bool(),
-            "message":message_value(&data["message"])
-        },
-        "usage_json":usage.map(Value::to_string)
+    let mut fields = json!({
+        "turn_id":text(&data["turn_id"]),
+        "attempt_id":text(&data["attempt_id"])
     });
+    if let Some(status) = text(&data["status"]) {
+        fields["status"] = json!(status);
+    }
+    if let Some(refresh) = data["initial_context_refresh"].as_bool() {
+        fields["initial_context_refresh"] = Value::Bool(refresh);
+    }
+    if let Some(message) = data.get("message").filter(|m| !m.is_null()) {
+        fields["message"] = message_value(message);
+    }
     if data.get("import_source").is_some() {
-        indexed["data"]["import_source"] = json!({});
+        fields["import_source"] = json!({});
+    }
+    let mut indexed = json!({"kind": value.kind, "occurred_at": value.occurred_at, "data": fields});
+    if let Some(usage) = usage {
+        indexed["usage_json"] = Value::String(usage.to_string());
     }
     Ok(indexed.to_string())
 }
@@ -202,4 +207,27 @@ fn project(table: &str, raw: &str, result: Option<&str>) -> Result<String> {
         }
         _ => return Err(crate::HarnessError::Configuration("unknown content index table".into())),
     })
+}
+
+#[test]
+fn stream_projection_distinguishes_absence_from_false_or_empty_values() {
+    let index = |data: Value| {
+        let source = json!({
+            "schema_version":1, "event_id":"event", "run_id":"run", "seq":1,
+            "occurred_at":"2026-01-01T00:00:00Z", "kind":"model_delta", "data":data,
+        });
+        serde_json::from_str::<Value>(&project("events", &source.to_string(), None).unwrap()).unwrap()
+    };
+    let sparse = index(json!({"turn_id":"t","attempt_id":"a"}));
+    assert_eq!(sparse["data"], json!({"turn_id":"t","attempt_id":"a"}));
+    assert!(sparse.get("usage_json").is_none());
+    let recorded = index(json!({
+        "status":"", "initial_context_refresh":false, "message":{"message_id":"m"},
+        "data":{"usage":{}}, "import_source":null,
+    }));
+    assert_eq!(recorded["data"]["status"], "");
+    assert_eq!(recorded["data"]["initial_context_refresh"], false);
+    assert_eq!(recorded["data"]["message"]["message_id"], "m");
+    assert_eq!(recorded["usage_json"], "{}");
+    assert!(recorded["data"].get("import_source").is_some());
 }
