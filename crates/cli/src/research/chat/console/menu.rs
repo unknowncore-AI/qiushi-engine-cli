@@ -86,11 +86,13 @@ impl Menu {
             return Vec::new();
         }
         let commands = if home { HOME } else { CHAT };
-        commands
+        let mut matches: Vec<_> = commands
             .iter()
             .copied()
             .filter(|(s, _)| s.starts_with(&prefix))
-            .collect()
+            .collect();
+        matches.sort_by_key(|(command, _)| command.trim_end() != prefix);
+        matches
     }
 
     pub fn rows(&self, items: &[Entry], width: usize, count: usize) -> Vec<String> {
@@ -130,4 +132,15 @@ pub(super) fn changes_study(command: &str) -> bool {
         command,
         "/cancel" | "/pause" | "/resume" | "/start" | "/retry" | "/retry-step" | "/retry-send"
     )
+}
+
+#[test]
+fn complete_commands_take_precedence_over_longer_matches() {
+    let menu = Menu::default();
+    for (home, commands) in [(true, HOME), (false, CHAT)] {
+        for entry in commands {
+            let typed: Vec<_> = entry.0.trim_end().chars().collect();
+            assert_eq!(menu.options(home, &typed).first(), Some(entry));
+        }
+    }
 }
