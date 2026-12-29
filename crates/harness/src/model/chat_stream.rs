@@ -9,7 +9,7 @@ pub(super) struct ChatStream {
     raw: Map<String, Value>,
     choices: BTreeMap<u64, Choice>,
     pub done: bool,
-    checked_bytes: usize,
+    checked_bytes: [usize; 2],
     reported_repetition: bool,
 }
 
@@ -94,20 +94,23 @@ impl ChatStream {
             return false;
         }
         let Some(first) = self.choices.get(&0) else { return false };
-        let Some(text) = first.message.get("reasoning_content").and_then(Value::as_str) else {
-            return false;
-        };
-        if text.len() < REPEAT_WINDOW || text.len() < self.checked_bytes + REPEAT_WINDOW / 4 {
-            return false;
+        for (key, checked) in ["reasoning", "reasoning_content"].into_iter().zip(&mut self.checked_bytes) {
+            let Some(text) = first.message.get(key).and_then(Value::as_str) else { continue };
+            if text.len() < REPEAT_WINDOW || text.len() < *checked + REPEAT_WINDOW / 4 {
+                continue;
+            }
+            *checked = text.len();
+            if !first.calls.is_empty() || ["content", "refusal", "function_call"].iter()
+                .any(|key| first.message.get(*key).is_some_and(|v| !v.is_null() && v != ""))
+            {
+                return false;
+            }
+            if repeated_tail(text) {
+                self.reported_repetition = true;
+                return true;
+            }
         }
-        self.checked_bytes = text.len();
-        if !first.calls.is_empty() || ["content", "refusal", "function_call"].iter()
-            .any(|key| first.message.get(*key).is_some_and(|v| !v.is_null() && v != ""))
-        {
-            return false;
-        }
-        self.reported_repetition = repeated_tail(text);
-        self.reported_repetition
+        false
     }
 
     pub fn finish(mut self, provider: &str) -> Result<ModelReply> {

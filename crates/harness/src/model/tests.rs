@@ -273,7 +273,7 @@ async fn chat_repetition_marks_one_envelope_without_changing_response_or_usage()
     let text = block.repeat(7);
     let pieces = [&text[..13], &text[13..16383], &text[16383..16384], &text[16384..]];
     let mut frames: Vec<_> = pieces.iter().map(|piece| {
-        chat(json!({"choices":[{"index":0,"delta":{"reasoning_content":piece,"content":null}}]}))
+        chat(json!({"choices":[{"index":0,"delta":{"reasoning":piece,"content":null}}]}))
     }).collect();
     frames.extend([
         chat(json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]})),
@@ -298,7 +298,7 @@ async fn chat_repetition_marks_one_envelope_without_changing_response_or_usage()
         assert!(event.get("text_delta").is_none());
         assert!(event["data"].get("repeated_output").is_none());
     }
-    assert_eq!(reply.raw["choices"][0]["message"]["reasoning_content"], text);
+    assert_eq!(reply.raw["choices"][0]["message"]["reasoning"], text);
     assert!(reply.raw.get("repeated_output").is_none());
     assert_eq!(reply.raw["choices"][0]["finish_reason"], "length");
     assert_eq!(reply.finish_reason, "output_limit");
@@ -328,6 +328,8 @@ fn chat_repetition_requires_exact_bytes_and_an_unanswered_first_choice() {
     assert!(!stream.repeated_output());
     stream.push(&chunk(&"雪".repeat(5500))).unwrap();
     assert!(stream.repeated_output());
+    stream.push(&json!({"choices":[{"index":0,"delta":{"reasoning":repeated}}]})).unwrap();
+    assert!(!stream.repeated_output());
 }
 
 #[tokio::test]
