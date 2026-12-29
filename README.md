@@ -73,7 +73,7 @@ Type `/` for commands, use ↑ and ↓ to choose, **Tab** to complete and **Esc*
 
 Press **F6** or use `/trace` to inspect saved calls without leaving your draft. Select a call with **↑ ↓** and press **Enter** for its output or error. **← →** page through calls, **r** refreshes and **Esc** goes back. Use `/tool N` to read a specific call by number. Inspection never runs a tool again.
 
-Use `/goal` to read the objective. In the full terminal workspace, `/revise` opens the current objective for editing. **Enter** saves, **Alt+Enter** inserts a line and **Esc** discards the edit. Editing does not send a chat message to the selected agent or resume a paused study. If another client changes the objective first, the terminal shows your unapplied text so you can reconcile the two.
+When the objective changes, **F2** shows where the current text first differs from the original. Use `/goal` to read both in full. In the full terminal workspace, `/revise` opens the current objective for editing. **Enter** saves, **Alt+Enter** inserts a line and **Esc** discards the edit. Editing does not send a chat message to the selected agent or resume a paused study. If another client changes the objective first, the terminal shows your unapplied text so you can reconcile the two.
 
 ### Use existing research material
 
