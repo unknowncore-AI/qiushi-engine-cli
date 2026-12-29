@@ -37,7 +37,7 @@ const CHAT: &[Entry] = &[
     ("/history", "Read earlier messages"),
     ("/jobs", "See commands and their execution IDs"),
     ("/trace", "Review saved tool calls across runs"),
-    ("/tool ", "Inspect a call and saved shell output"),
+    ("/tool ", "Inspect saved arguments and results"),
     ("/new", "Start another study"),
     ("/switch", "Open another study"),
     ("/answer ", "Reply to a question by number"),

@@ -144,7 +144,7 @@ impl Transcript {
             log.push("Use /history for earlier messages.");
         }
         for message in &messages[start..] {
-            if message["kind"] != "original_goal" && !display::pending_message(session, message) {
+            if !display::pending_message(session, message) {
                 log.push(&display::history_message(message, &session["decisions"]));
             }
         }
@@ -434,6 +434,23 @@ fn opening_a_study_shows_each_pending_question_once_and_preserves_extra_content(
     session["conversation"][0]["sources"] = json!([]);
     session["decisions"][0]["message_id"] = json!("m2");
     assert_eq!(Transcript::open(&session).messages.len(), 2);
+}
+
+#[test]
+fn reopening_a_recent_study_preserves_the_request_and_its_sources_before_the_reply() {
+    let snapshot = serde_json::json!({
+        "goal":"Use the later calibration.",
+        "conversation":[
+            {"actor":"human","kind":"original_goal",
+             "content":[{"type":"text","text":"Compare both samples."}],
+             "sources":[{"title":"Calibration sheet","ref":{"origin":"workspace","object_id":"sheet","version_id":"1"}}]},
+            {"actor":"SessionSpirit","kind":"response","content":[{"type":"text","text":"Which units?"}]}
+        ]
+    });
+    let text = Transcript::open(&snapshot).rows(40, 18).join("\n");
+    assert_eq!(text.matches("Compare both samples.").count(), 1);
+    assert!(text.find("Calibration sheet").unwrap() < text.find("Which units?").unwrap());
+    assert!(!text.contains("Use the later calibration."));
 }
 
 #[test]

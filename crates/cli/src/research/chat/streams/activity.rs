@@ -1,8 +1,8 @@
-//! A tool can be deferred after admission, or declined before it starts.
-//! Keep its short description across reconnects without retaining arguments.
 use super::{field, Observation, Value};
 use crate::research::{chat::ToolState, terminal::clip};
 use std::collections::HashMap;
+
+mod detail;
 
 #[derive(Default)]
 pub(super) struct Tools {
@@ -12,6 +12,21 @@ pub(super) struct Tools {
 struct Call {
     label: String,
     shown: bool,
+    remote_content: bool,
+}
+
+impl Call {
+    fn new(name: &str, args: &Value) -> Self {
+        Self {
+            label: describe(name, args),
+            shown: false,
+            remote_content: name.starts_with("mcp_")
+                || matches!(
+                    (name, field(args, "action")),
+                    ("mcp", "request") | ("extensions", "call")
+                ),
+        }
+    }
 }
 
 impl Tools {
@@ -83,10 +98,11 @@ impl Tools {
     fn remember(&mut self, call: &Value) -> Option<&mut Call> {
         let id = call["tool_call_id"].as_str()?;
         let name = call["name"].as_str()?;
-        Some(self.pending.entry(id.into()).or_insert_with(|| Call {
-            label: describe(name, &call["arguments"]),
-            shown: false,
-        }))
+        Some(
+            self.pending
+                .entry(id.into())
+                .or_insert_with(|| Call::new(name, &call["arguments"])),
+        )
     }
 }
 
@@ -97,7 +113,19 @@ fn describe(name: &str, args: &Value) -> String {
         label.push(' ');
         label.push_str(&clip(action, 24));
     }
-    let target = if let Some(argv) = args["command"].as_array() {
+    let compact = |s: &&str| !s.is_empty() && !s.contains(['?', '@', '=']);
+    let target = if matches!(name, "mcp" | "extensions") && args["server"].is_string() {
+        [
+            field(args, "server"),
+            field(args, "method"),
+            field(&args["params"], "name"),
+        ]
+        .into_iter()
+        .filter(compact)
+        .map(|part| clip(part, 36))
+        .collect::<Vec<_>>()
+        .join(" · ")
+    } else if let Some(argv) = args["command"].as_array() {
         command(argv)
     } else if let Some(encoded) = args["command"].as_str() {
         serde_json::from_str::<Vec<Value>>(encoded)
@@ -110,12 +138,19 @@ fn describe(name: &str, args: &Value) -> String {
             "task_id",
             "operation_id",
             "branch_id",
+            "source_id",
+            "invocation_id",
             "glob",
         ]
         .iter()
         .find_map(|key| args[*key].as_str())
-        .or_else(|| matches!(name, "list" | "list_files" | "search").then_some("."))
-        .filter(|s| !s.contains(['?', '@', '=']))
+        .or_else(|| args["ref"]["object_id"].as_str())
+        .or_else(|| args["ref"]["task_id"].as_str())
+        .or_else(|| args["ref"]["kind"].as_str())
+        .or_else(|| (name == "extensions").then(|| field(args, "name")))
+        .or_else(|| (name == "glob").then(|| field(args, "pattern")))
+        .or_else(|| matches!(name, "list" | "list_files" | "search" | "grep").then_some("."))
+        .filter(compact)
         .map(|s| clip(s, 72))
         .unwrap_or_default()
     };
@@ -188,22 +223,43 @@ fn command(argv: &[Value]) -> String {
 
 pub(in crate::research::chat) fn saved_tool(record: &Value) -> String {
     let call = &record["call"];
-    let label = describe(field(call, "name"), &call["arguments"]);
-    if record["result"].is_null() {
-        return format!("{label}  · {}", field(record, "status"));
-    }
+    let name = field(call, "name");
+    let saved = Call::new(name, &call["arguments"]);
     let result = &record["result"];
     let body = result_body(field(&result["content"][0], "text"));
-    let (text, state) = outcome(Some(Call { label, shown: true }), result, &body);
-    let mut summary = format!("{} {text}", state.marker());
-    // Output is only shown after the user selects a particular saved call.
-    // A tool can return arbitrary JSON, so use the native execution link.
+    let mut summary = if result.is_null() {
+        format!("{}  · {}", saved.label, field(record, "status"))
+    } else {
+        let (text, state) = outcome(Some(saved), result, &body);
+        format!("{} {text}", state.marker())
+    };
+    if matches!(
+        name,
+        "read"
+            | "read_file"
+            | "read_image"
+            | "image"
+            | "read_source"
+            | "grep"
+            | "glob"
+            | "search"
+            | "extensions"
+            | "mcp"
+    ) || name.starts_with("mcp_")
+        || name == "files"
+            && matches!(
+                field(&call["arguments"], "action"),
+                "read_pdf" | "read_document" | "find"
+            )
+    {
+        detail::append(&mut summary, call, result, &body);
+    }
     if let Some(id) = result["execution_id"].as_str() {
         summary.push_str(&format!(
             "\nExecution {}",
             crate::research::display::plain(id)
         ));
-        if field(call, "name") == "shell" {
+        if name == "shell" {
             for key in ["stdout", "stderr"] {
                 if let Some(output) = body[key].as_str().filter(|s| !s.is_empty()) {
                     let preview: String = output.chars().take(1200).collect();
@@ -236,9 +292,15 @@ fn receipt(call: Option<Call>, result: &Value) -> (String, ToolState) {
 
 fn outcome(call: Option<Call>, result: &Value, body: &Value) -> (String, ToolState) {
     let text = field(&result["content"][0], "text");
-    // A new observer can join after the start event.
     let known = call.is_some();
     let mut label = match call {
+        Some(remote) if remote.remote_content && result["is_error"] != true => {
+            return (remote.label, ToolState::Succeeded);
+        }
+        Some(remote) if remote.remote_content => {
+            let why = reason(body, text).unwrap_or("failed");
+            return (format!("{}  · {why}", remote.label), ToolState::Attention);
+        }
         Some(call) => call.label,
         None if body["path"].is_string() => {
             describe(body["operation"].as_str().unwrap_or("tool"), body)
@@ -329,10 +391,20 @@ fn outcome(call: Option<Call>, result: &Value, body: &Value) -> (String, ToolSta
         && task["terminal"] != true
         && body["path"].is_null()
     {
-        (
-            format!("{label}  · result details unavailable"),
-            ToolState::Attention,
-        )
+        if result["content"]
+            .as_array()
+            .is_some_and(|blocks| !blocks.is_empty())
+        {
+            (
+                format!("{label} result received  · /trace"),
+                ToolState::Reported,
+            )
+        } else {
+            (
+                format!("{label}  · result details unavailable"),
+                ToolState::Attention,
+            )
+        }
     } else {
         (label, ToolState::Succeeded)
     }
@@ -535,6 +607,46 @@ mod tests {
     }
 
     #[test]
+    fn extension_payload_is_not_a_process_status() {
+        for (name, action) in [("extensions", "call"), ("mcp", "request")] {
+            let args = json!({"action":action,"server":"spectra","method":"tools/call",
+                "params":{"name":"fit","arguments":{"zone":"R6"}}});
+            let mut event = result("fit", false, json!({"exit_code":8,"status":"failed"}));
+            let content = event["result"]["content"].as_array_mut().unwrap();
+            content.push(json!({"type":"image","source":{"media_type":"image/png","uri":"data:image/png;base64,hidden"}}));
+            content.push(json!({"type":"text","text":"{\"mcp_receipt\":\"received\"}"}));
+            let (label, state) = receipt(Some(Call::new(name, &args)), &event["result"]);
+            assert!(matches!(state, ToolState::Succeeded));
+            assert!(label.contains("spectra") && label.contains("fit") && !label.contains("R6"));
+            event["call"] = json!({"name":name,"arguments":args});
+            let saved = saved_tool(&event);
+            assert!(saved.contains("R6") && saved.contains("status: failed"));
+            assert!(saved.contains("image/png") && !saved.contains("hidden"));
+            assert!(saved.contains("mcp_receipt: received"));
+        }
+    }
+
+    #[test]
+    fn selected_search_keeps_parameters_matches_and_continuation() {
+        for name in ["grep", "search"] {
+            let mut record = result(
+                "x",
+                false,
+                json!({"next_offset":14, "matches":[
+                    {"path":"data.csv","line_number":7,"text":"oxygen","text_truncated":true}
+                ]}),
+            );
+            record["call"] = json!({"name":name, "arguments":{"pattern":"oxy.*"}});
+            let saved = saved_tool(&record);
+            assert!(saved.contains("pattern: oxy.*") && saved.contains("data.csv:7  oxygen…"));
+            assert!(saved.contains("next_offset: 14"));
+        }
+        let pending = saved_tool(&json!({"status":"running","call":{"name":"read_source",
+            "arguments":{"ref":{"object_id":"document-3"}}}}));
+        assert!(pending.contains("document-3") && !pending.contains("Result"));
+    }
+
+    #[test]
     fn a_job_status_query_can_succeed_while_the_job_itself_did_not() {
         for body in [
             json!({"exit_code": 2}),
@@ -543,16 +655,18 @@ mod tests {
             json!({"status":"failed"}),
             json!({"executed":false}),
         ] {
-            let call = Call {
-                label: "job status".into(),
-                shown: true,
-            };
+            let call = Call::new("job", &json!({"action":"status"}));
             let data = result("a", false, body);
             assert!(matches!(
                 receipt(Some(call), &data["result"]).1,
                 ToolState::Attention
             ));
         }
+        let late = result("x", false, json!({"status":"recorded"}));
+        assert!(matches!(
+            receipt(None, &late["result"]).1,
+            ToolState::Reported
+        ));
         let missing = json!({"is_error": false, "content":[]});
         assert!(matches!(receipt(None, &missing).1, ToolState::Attention));
         let raw = json!({"is_error":true,"content":[{"text":"private: Permission denied (os error 13)"}]});

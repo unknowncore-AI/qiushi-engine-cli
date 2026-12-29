@@ -357,7 +357,7 @@ fn trace(
     }
     rows.insert(
         0,
-        "Saved calls · newest first    /tool <number> for details and shell output".into(),
+        "Saved calls · newest first    /tool <number> for arguments and results".into(),
     );
     if let Some(next) = page["next_before"].as_u64() {
         rows.push(format!("Earlier calls  /trace {next}"));
