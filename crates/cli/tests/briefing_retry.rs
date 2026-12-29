@@ -1,3 +1,5 @@
+mod support;
+
 use aros_execution::LocalExecutor;
 use aros_harness::Harness;
 use aros_host::Host;
@@ -14,7 +16,6 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::Path,
-    process::Command,
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -62,11 +63,8 @@ async fn client(
             .await
             .unwrap()
     });
-    let cli = option_env!("CARGO_BIN_EXE_origo")
-        .or(option_env!("CARGO_BIN_EXE_aros"))
-        .unwrap();
     let submit = move |dir: &Path| {
-        let output = Command::new(cli)
+        let output = support::cli()
             .env_clear()
             .current_dir(dir)
             .args(["--host", &url, "session", "create", "Compare"])

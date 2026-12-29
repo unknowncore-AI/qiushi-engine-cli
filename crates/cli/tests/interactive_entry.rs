@@ -1,10 +1,11 @@
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
 use serde_json::json;
 use std::{
     fs::OpenOptions,
-    process::Command,
     sync::{Arc, Mutex},
 };
 
@@ -47,7 +48,7 @@ async fn first_request_after_creation_depends_on_the_entry_point() {
             .write(true)
             .open("/dev/ptmx")
             .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_origo"))
+        let output = support::cli()
             .env_clear()
             .env("HOME", root.path())
             .current_dir(root.path())

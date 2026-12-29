@@ -1,10 +1,12 @@
+mod support;
+
 use aros_execution::LocalExecutor;
 use aros_harness::Harness;
 use aros_host::Host;
 use aros_protocol::{DirectoryListing, WorkspaceSnapshotRequest};
 use axum::{routing::get, Json, Router};
 use serde_json::json;
-use std::{fs, process::Command, sync::Arc};
+use std::{fs, sync::Arc};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn published_outputs_use_the_snapshot_path_even_after_the_live_file_changes() {
@@ -47,7 +49,7 @@ async fn published_outputs_use_the_snapshot_path_even_after_the_live_file_change
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let cli = |command: &str, args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_origo"))
+        support::cli()
             .env_clear()
             .current_dir(root)
             .args(["--host", &url, command])
