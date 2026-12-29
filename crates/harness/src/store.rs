@@ -5,7 +5,7 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, Weak};
 
 use aros_protocol::{RunEvent, RunEventKind, RunSnapshot, RunStatus, ServiceMigration};
 use aros_storage::{
-    params, BackendConfig, Connection, OptionalExtension, Sql, StoreConfig, Transaction,
+    params, BackendConfig, Cell, Connection, OptionalExtension, Params, Sql, StoreConfig, Transaction,
 };
 use fs2::FileExt;
 use serde_json::Value;
@@ -103,7 +103,8 @@ impl Store {
                 transaction.query_row(crate::store::queries::NEXT_EVENT_SEQUENCE, [id], |row| {
                     row.get(0)
                 })?;
-            let mut insert = transaction.prepare(crate::store::queries::INSERT_EVENT)?;
+            let batch = transaction.is_postgres() && deltas.len() > 1;
+            let mut fields = Vec::new();
             for data in deltas {
                 let event = RunEvent {
                     schema_version: 1,
@@ -114,8 +115,25 @@ impl Store {
                     occurred_at: now(),
                     data: data.clone(),
                 };
-                insert.execute(params![id, seq, serde_json::to_string(&event)?, content_index::event(&event)?])?;
+                let raw = serde_json::to_string(&event)?;
+                let index = content_index::event(&event)?;
+                if batch {
+                    if fields.is_empty() {
+                        fields.push(Cell::Text(id.to_owned()));
+                    }
+                    fields.extend(params![seq, raw, index].values()?);
+                } else {
+                    transaction.execute(queries::INSERT_EVENT, params![id, seq, raw, index])?;
+                }
                 seq += 1;
+            }
+            if batch {
+                // One statement for the pending fragments. All rows share the Run binding.
+                let mut sql = queries::INSERT_EVENT.postgres.to_owned();
+                for i in (5..fields.len()).step_by(3) {
+                    sql.push_str(&format!(",($1,${i},${},${})", i + 1, i + 2));
+                }
+                transaction.execute(Sql::new("insert streamed events", "", &sql), fields)?;
             }
             Ok(())
         })();
