@@ -69,6 +69,26 @@ class SupportUpdates(TestCase):
         for child in (None, task):
             self.assertIsNone(self.wait(child))
 
+    def test_only_a_synchronous_result_from_the_open_group_yields_other_waits(self):
+        wait = {"name": "knowledge", "tool_call_id": "open", "arguments": {"action": "wait", "task_id": "check"}}
+        other = {"name": "ttcs", "tool_call_id": "other", "arguments": {"action": "wait", "task_id": "task"}}
+        call = {"role": "assistant", "tool_calls": [wait, other]}
+        receipt = {"role": "tool", "tool_call_id": "other", "content": []}
+        self.messages = [call]
+        self.assertIsNone(self.wait())
+        self.messages.append(receipt)
+        self.assertEqual(self.wait(), {"task_id": "check", "terminal": False, "status": "support_update",
+                                       "reason": "another_wait_returned"})
+        other["arguments"]["action"] = "status"
+        self.assertIsNone(self.wait())
+        other.update(name="knowledge", arguments={"request": "Compare two sources.", "background": True})
+        self.assertIsNone(self.wait())
+        other["arguments"]["background"] = False
+        self.assertFalse(self.wait()["terminal"])
+        self.messages.extend([{"role": "tool", "tool_call_id": "open", "content": []},
+                              {"role": "assistant", "tool_calls": [{**wait, "tool_call_id": "next"}]}])
+        self.assertIsNone(self.wait())
+
     def test_branch_directory_preserves_reserved_characters(self):
         view = result_view("check", {"run_id": "first", "_working_directory": "data/#1%2F"})
         self.assertEqual(view["working_directory"], "workspace:///data/%231%252F")

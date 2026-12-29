@@ -220,6 +220,26 @@ def report_resumption(app, service, request, spec):
         publish(service, kind, task, result, source_version=NO_RESULT)
 
 
+def _partial_wait_group(messages):
+    returned = set()
+    for message in reversed(messages):
+        if message["role"] == "tool":
+            returned.add(message.get("tool_call_id"))
+        elif message["role"] == "assistant":
+            if not returned:
+                return False
+            waits = set()
+            for call in message.get("tool_calls", ()):
+                args = call.get("arguments")
+                if not isinstance(args, dict) or call["name"] not in ("ttcs", "knowledge"):
+                    continue
+                if args.get("action") == "wait" or (call["name"] == "knowledge"
+                        and args.get("action", "investigate") == "investigate" and not args.get("background")):
+                    waits.add(call["tool_call_id"])
+            return bool(waits & returned and waits - returned)
+    return False
+
+
 def wait_notice(service, spec, kind, task, *, snapshot=None, scaling=None):
     """A synchronous call can yield to Main without cancelling the active work."""
     session = spec["domain"].get("session_id")
@@ -255,6 +275,9 @@ def wait_notice(service, spec, kind, task, *, snapshot=None, scaling=None):
             # the wait, not the child task. Harness delivers the original input.
             if queued - visible:
                 return {"task_id": task, "terminal": False, "status": "input_pending"}
+        if _partial_wait_group(messages):
+            return {"task_id": task, "terminal": False, "status": "support_update",
+                    "reason": "another_wait_returned"}
 
 
 def publish_ttcs(service, collection):
