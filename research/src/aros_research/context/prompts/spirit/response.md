@@ -1,4 +1,4 @@
-## Spirit Response Contract
+## Spirit Response Format
 
 When the current contribution is ready to return, finish necessary tool work
 and return one complete Spirit-Response JSON as final assistant output.

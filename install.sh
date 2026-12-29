@@ -102,7 +102,7 @@ install_origo() (
             cd "$bundle"
             cargo build --release --locked --bins
             binaries="${CARGO_TARGET_DIR:-target}/release"
-            packages=(./contracts/generated/python ./extensions ./research)
+            packages=(./contracts/generated/python ./sdk/python ./extensions ./research)
             ;;
         --npm|download|--local)
             if [[ -n $bundle && -d $bundle/wheels && $# == 1 ]]; then

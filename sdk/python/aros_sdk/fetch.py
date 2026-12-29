@@ -1,0 +1,70 @@
+"""Fetch every declared file in one message, keeping each result or error separate."""
+import argparse
+import os
+from http.client import HTTPException
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from shutil import copyfileobj
+
+from aros_research.client import HarnessError, HttpHarnessClient
+from aros_research.results import ResearchResults
+
+
+def download(results, file, target):
+    with TemporaryDirectory(dir=target.parent) as scratch:
+        partial = Path(scratch) / "data"
+        with results.open_file(file) as source, partial.open("wb") as output:
+            copyfileobj(source, output)
+            size = source.headers.get("Content-Length")
+            if source.status != 200 or (size is not None and output.tell() != int(size)):
+                raise OSError("Incomplete download")
+        partial.replace(target)
+
+
+def fetch(results, session_id, message_id, destination, *, tree=False):
+    message = results.message(session_id, message_id)
+    files = (message.get("outputs") or {}).get("files", [])
+    if not files:
+        raise ValueError("The message declares no files")
+    destination.mkdir()
+    failures = 0
+    for file in files:
+        try:
+            path = Path(file["path"])
+            if tree:
+                if path.anchor or ".." in path.parts or not path.name:
+                    raise ValueError("Expected a workspace-relative filename")
+                target = destination / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    raise FileExistsError("Multiple declarations use this path. Use the indexed download instead.")
+            else:
+                target = destination / f"{file['artifact_index']}-{path.name}"
+            download(results, file, target)
+        except (HarnessError, HTTPException, OSError, ValueError) as error:
+            failures += 1
+            print(f"{file['path']}: {error}")
+        else:
+            print(f"{file['mode']} {target}")
+    return failures
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host_url")
+    parser.add_argument("session_id")
+    parser.add_argument("message_id")
+    parser.add_argument("destination", type=Path, help="New directory for this publication")
+    parser.add_argument("--tree", action="store_true", help="Preserve workspace-relative paths for project files")
+    args = parser.parse_args()
+    host = HttpHarnessClient(args.host_url, bearer_token=os.getenv("QIUSHI_TOKEN", ""))
+    try:
+        failures = fetch(ResearchResults(host), args.session_id, args.message_id, args.destination, tree=args.tree)
+    except (HarnessError, HTTPException, OSError, LookupError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+    if failures:
+        parser.exit(1, f"{failures} file(s) could not be downloaded.\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,121 @@
+"""Verify local service discovery, session operations, SSE streaming, and tree downloads."""
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+
+from aros_sdk import ArosClient, discover_local_service
+
+
+class _MockHostHandler(BaseHTTPRequestHandler):
+    recorded: list[tuple[str, str, object]] = []
+
+    def log_message(self, fmt, *args):
+        return
+
+    def do_GET(self):
+        self.recorded.append(("GET", self.path, None))
+        if self.path == "/v1/health":
+            self._send_json({"status": "ok"})
+        elif self.path.startswith("/v1/research/sessions/S1/messages?message_ids=m1"):
+            self._send_json({
+                "items": [{
+                    "id": "m1",
+                    "session_id": "S1",
+                    "seq": 1,
+                    "outputs": {
+                        "files": [
+                            {"artifact_index": 0, "mode": "current", "path": "Sessions/S1/workspace/paper/main.tex"},
+                            {"artifact_index": 1, "mode": "current", "path": "Sessions/S1/workspace/paper/notes/ref.bib"},
+                        ]
+                    },
+                }],
+                "has_more": False,
+            })
+        elif self.path.startswith("/v1/files/content?"):
+            body = b"% manuscript content\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/v1/runs/run-1/events?"):
+            payload = b'data: {"seq": 1, "kind": "status_changed"}\n\ndata: {"seq": 2, "kind": "completed"}\n\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(payload)
+        else:
+            self._send_json({"items": [], "has_more": False})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8")) if length else None
+        self.recorded.append(("POST", self.path, body))
+        self._send_json({"id": "S1", "status": "accepted", "request": body})
+
+    def _send_json(self, obj):
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class ArosSdkTests(unittest.TestCase):
+    def test_from_local_discovers_research_home_and_service_config(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root) / "home"
+            state = home / ".aros" / "state"
+            (state / "service").mkdir(parents=True)
+            (home / "Research").mkdir(parents=True)
+            (state / "service" / "config.json").write_text(
+                json.dumps({
+                    "data_dir": str(state),
+                    "workspace": str(home / "Research"),
+                    "host_port": 18780,
+                    "research_port": 18781,
+                }),
+                encoding="utf-8",
+            )
+            assoc = Path(root) / "assoc"
+            assoc.mkdir()
+            (assoc / "research-home.json").write_text(
+                json.dumps({"format_version": 1, "home": str(home), "data_dir": ".aros/state"}),
+                encoding="utf-8",
+            )
+            cfg = discover_local_service(assoc)
+            self.assertEqual(cfg.host_url, "http://127.0.0.1:18780")
+            self.assertEqual(cfg.workspace, home / "Research")
+
+    def test_session_operations_sse_stream_and_tree_download(self):
+        _MockHostHandler.recorded = []
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _MockHostHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            client = ArosClient(url, bearer_token="test-token")
+            self.assertEqual(client.health()["status"], "ok")
+            created = client.create_session("3D Ising critical exponents", max_steps=12)
+            self.assertEqual(created["id"], "S1")
+            client.start_loop("S1", mode="discovery")
+            client.control_session("S1", "pause")
+            events = list(client.stream_run_events("run-1", follow=False))
+            self.assertEqual([e["seq"] for e in events], [1, 2])
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "project"
+                failures = client.download_publication("S1", "m1", dest, tree=True)
+                self.assertEqual(failures, 0)
+                self.assertTrue((dest / "Sessions/S1/workspace/paper/main.tex").is_file())
+                self.assertTrue((dest / "Sessions/S1/workspace/paper/notes/ref.bib").is_file())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

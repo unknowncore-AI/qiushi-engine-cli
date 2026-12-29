@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aros-sdk"
+version = "0.1.0"
+description = "Programmatic Python SDK for Agentic Research OS and Qiushi Engine CLI"
+requires-python = ">=3.11"
+dependencies = ["aros-protocol>=0.1.0,<0.2", "aros-research>=0.1.0,<0.2"]
+
+[project.scripts]
+aros-fetch = "aros_sdk.fetch:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["aros_sdk*"]
