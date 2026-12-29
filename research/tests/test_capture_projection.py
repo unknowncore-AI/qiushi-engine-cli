@@ -48,6 +48,47 @@ class CaptureProjectionTests(unittest.TestCase):
         current = service.store.require("research_runs", run)
         self.assertEqual([snap["revision"] for _, snap in snapshots(service, current, sid)], [1, 2])
 
+    def test_merged_observation_survives_parent_completion_but_is_not_added_twice(self):
+        from aros_research.context.step_events import read_steps
+        from aros_research.context.native_source import read_source
+        from aros_research.core.dispatch import observe
+
+        service, sid, run, step, _ = self.prepare_step()
+        spec = json.loads(service.store.require("research_runs", run)["spec"])
+        parent = dict(spec=spec, status="running", revision=1, messages=spec["messages"], last_event_seq=1, turn_count=0)
+        observe(service, parent)
+        service.gateway = Mock()
+        service.gateway.get.return_value = parent
+        branch = service.branch(sid, run, "Check the reference voltage.")
+        sub = json.loads(service.store.require("research_runs", branch["run_id"])["spec"])
+        measurement = {"message_id": "measured", "role": "tool", "tool_call_id": "sensor",
+                       "content": [{"type": "text", "text": "Supply is 12.4 V"}]}
+        result = {"content": [{"type": "text", "text": "Measured the supply."}]}
+        observe(service, dict(parent, spec=sub, status="completed", result=result, messages=sub["messages"] + [
+            {"message_id": "probe", "role": "assistant", "tool_calls": [
+                {"name": "read", "tool_call_id": "sensor", "arguments": {"path": "measurement.txt"}}]},
+            measurement, dict(result, role="assistant", message_id="answer")]))
+        service.merge_branch(branch["id"])
+        command = {"id": "branch-result:" + branch["id"]}
+        wire = service.store.one("SELECT payload FROM research_outbox WHERE command_id=:id", command)
+        service.db.execute("UPDATE research_outbox SET state='retained' WHERE command_id=:id", command)
+        service.db.execute("UPDATE research_steps SET status='committed' WHERE id=:step", {"step": step})
+
+        def observations():
+            state = service.context_state(sid)
+            return [event for _, events in read_steps(service, state, visible_conversation_ids=set())
+                    for event in events if "12.4 V" in str(event.get("content"))]
+
+        observe(service, dict(parent, status="completed", revision=2))
+        missing, = observations()
+        self.assertEqual(missing["kind"], "tool_result")
+        ref = missing["source"]["read_ref"]
+        self.assertEqual(ref["run_id"], branch["run_id"])
+        self.assertEqual(json.loads(read_source(service, ref, caller=spec)["text"])["content"], measurement["content"])
+        observe(service, dict(parent, status="completed", revision=3, messages=parent["messages"] + [json.loads(wire["payload"])]))
+        delivered, = observations()
+        self.assertEqual(delivered["kind"], "input_observation")
+
     def test_source_search_and_media_refs_use_the_same_saved_observation(self):
         from aros_research.core.dispatch import observe
         from aros_research.api import ResearchApplication

@@ -185,6 +185,20 @@ def _run_source(run):
             "working_directory": run["spec"].get("working_directory", ".")}
 
 
+def _retained_branches(service, session_id):
+    """Index only merged receipts which could have missed their terminal parent."""
+    result = {}
+    for row in service.store.all("""SELECT b.source_run_id,b.run_id,b.receipt_message_id
+            FROM research_runs r JOIN research_branches b ON b.run_id=r.id AND b.session_id=r.session_id
+            JOIN research_outbox o ON o.command_id='branch-result:' || b.id
+                AND o.session_id=b.session_id AND o.run_id=b.source_run_id
+            WHERE r.session_id=:session AND r.kind='branch' AND b.status='merged'
+                AND b.receipt_message_id IS NOT NULL AND o.operation='input' AND o.state IN ('retained','pending')
+            ORDER BY o.seq""", {"session": session_id}):
+        result.setdefault(row["source_run_id"], []).append(row)
+    return result
+
+
 def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(), recent_limit=None):
     """Yield newest first; load native payloads only as selection consumes Steps.
 
@@ -197,6 +211,7 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
     steps = inherited_steps(service, inherited) + [
         (session["id"], step, None) for step in sorted(session["steps"], key=lambda row: row["ordinal"])
         if step["status"] == "committed"]
+    from aros_research.core.service import TERMINAL
     from aros_research.storage.sql import json_text
     run_id = json_text(service.db.dialect, "e.data", "run_id")
     step_order = {row["step_id"]: row["source_seq"] for row in service.store.all(f"""SELECT r.step_id,MAX(e.seq) AS source_seq
@@ -211,6 +226,7 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
     conversation = inherited.get("conversation", []) + session["conversation"]
     from aros_research.spirit.native_coverage import NativeCoverage
     coverage = NativeCoverage(service, session["id"], session.get("spirit_memory"))
+    branches = _retained_branches(service, session["id"]) if sources else {}
     selected = {"step": 0, "dialogue": 0}
     for _, _, session_id, step, through, dialogue in sources:
         kind = "step" if step else "dialogue"
@@ -219,22 +235,18 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
         selected[kind] += 1
         if dialogue:
             # Independent work retains its Run source, not a synthetic Step.
-            row = service.store.require("research_runs", dialogue["id"])
-            run = {**row, "spec": json.loads(row["spec"])}
-            events = _run_events(run, native_snapshots(service, run, session_id), conversation,
-                                 visible_conversation_ids, coverage=coverage)
-            yield {"kind": "dialogue_source", "session_id": session_id,
-                   "run_id": run["id"], "runs": [_run_source(run)], "events_available": len(events)}, events
-            continue
-        source = {"kind": "step_source", "session_id": session_id, "step_id": step["id"],
-                  "ordinal": step["ordinal"], "role": step["role"], "phase": step["phase"],
-                  "step_ref": f"/v1/research/sessions/{quote(session_id, safe='')}/steps/{quote(step['id'], safe='')}",
-                  "runs": []}
+            source = {"kind": "dialogue_source", "session_id": session_id, "run_id": dialogue["id"], "runs": []}
+            rows = [service.store.require("research_runs", dialogue["id"])]
+        else:
+            source = {"kind": "step_source", "session_id": session_id, "step_id": step["id"],
+                      "ordinal": step["ordinal"], "role": step["role"], "phase": step["phase"],
+                      "step_ref": f"/v1/research/sessions/{quote(session_id, safe='')}/steps/{quote(step['id'], safe='')}",
+                      "runs": []}
+            snapshot_column = "snapshot" if through is None else "NULL AS snapshot"
+            rows = service.store.all(f"""SELECT id,actor,kind,step_id,spec,{snapshot_column},revision,status FROM research_runs
+                WHERE session_id=:session AND step_id=:step AND kind IN ('core','spirit')
+                ORDER BY created_at,id""", {"session": session_id, "step": step["id"]})
         events, seen = [], set()
-        snapshot_column = "snapshot" if through is None else "NULL AS snapshot"
-        rows = service.store.all(f"""SELECT id,actor,kind,step_id,spec,{snapshot_column},revision,status FROM research_runs
-            WHERE session_id=:session AND step_id=:step AND kind IN ('core','spirit')
-            ORDER BY created_at,id""", {"session": session_id, "step": step["id"]})
         for row in rows:
             if row["id"] in excluded_run_ids:
                 continue
@@ -248,6 +260,21 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
             source["runs"].append(_run_source(run))
             events.extend(_run_events(run, snapshots, conversation, visible_conversation_ids, seen=seen,
                                       coverage=coverage if session_id == session["id"] else None))
+            if through is not None or run["status"] not in TERMINAL or run["id"] not in branches:
+                continue
+            # A lost delivery acknowledgement can leave a retained command
+            # whose observation already occurs in the parent's original input.
+            inputs = {m["message_id"] for _, snapshot in snapshots for m in snapshot.get("messages", [])
+                      if m["role"] == "user"}
+            for receipt in branches[run["id"]]:
+                if receipt["receipt_message_id"] in inputs or receipt["run_id"] in excluded_run_ids:
+                    continue
+                child = service.store.require("research_runs", receipt["run_id"])
+                child["spec"] = json.loads(child["spec"])
+                prefix = {m["message_id"] for m in child["spec"]["messages"]}
+                source["runs"].append(_run_source(child))
+                events.extend(_run_events(child, native_snapshots(service, child, session_id),
+                                          conversation, visible_conversation_ids, seen=prefix, coverage=coverage))
         source["events_available"] = len(events)
         yield source, events
 
