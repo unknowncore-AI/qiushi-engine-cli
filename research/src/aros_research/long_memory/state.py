@@ -295,8 +295,16 @@ class LongMemoryState:
         plan = {**base, "status": "ready", "kind": kind, "coverage": coverage, "coverage_sha256": digest(coverage),
                 "source_refs": refs, "raw_refs": [ref for ref, claim in zip(refs, coverage) if interpretation_key(claim) not in anchored],
                 "anchor_job": state["dense_job"] if anchor else None}
+        edits = {}
+        if self.inherited_bundles and any(c.get("source", {}).get("session_id", session_id) != session_id for c in coverage):
+            from .revisions import frozen_edits
+            edits = frozen_edits(self, state["scope"], self.inherited_bundles(session_id))
         if authored:
+            from .revisions import module_edits
             plan["authored_revision"] = authored["revision"]
+            edits.update(module_edits(self, authored))
+        if edits:
+            plan["applied_edits"] = edits
         plan["job_id"] = "long-memory-" + digest(plan)
         return plan
 

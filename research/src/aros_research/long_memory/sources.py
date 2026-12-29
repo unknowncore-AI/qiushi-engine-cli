@@ -21,22 +21,28 @@ def _readable_session(research, scope, session_id):
             or registered_scope(research, session_id, scope)))
 
 
-def _inherited_publications(research, session_id, *, include_edits=False):
+def frozen_bundles(research, session_id):
     selection = json_text(research.db.dialect, "payload", "checkpoint", "history_selection")
     saved = research.store.one(f"SELECT {selection} AS selection FROM research_inherited_context WHERE session_id=:session",
                                {"session": session_id})
+    if not saved or not saved["selection"]:
+        return []
+    selection = json.loads(saved["selection"])
+    return [bundle for bundle in [selection.get("published_memory"), *selection.get("inherited_publications", [])]
+            if bundle and bundle.get("status", "published") == "published" and bundle.get("session_id")]
+
+
+def _inherited_publications(research, session_id, *, include_edits=False):
     publications = []
-    if saved and saved["selection"]:
-        selection = json.loads(saved["selection"])
-        bundles = [selection.get("published_memory"), *selection.get("inherited_publications", [])]
-        for bundle in bundles:
-            if bundle and bundle.get("status", "published") == "published" and bundle.get("session_id"):
-                publications.extend((bundle["session_id"], bundle[key]) for key in ("ref", "dense_ref") if bundle.get(key))
-                if include_edits:
-                    if bundle.get("authored_ref"):
-                        publications.append((bundle["session_id"], bundle["authored_ref"]))
-                    publications.extend((bundle["session_id"], edit["ref"]) for edit in
-                                        bundle.get("corrections", {}).values() if edit.get("ref"))
+    for bundle in frozen_bundles(research, session_id):
+        publications.extend((bundle["session_id"], bundle[key]) for key in ("ref", "dense_ref") if bundle.get(key))
+        if include_edits:
+            if bundle.get("authored_ref"):
+                publications.append((bundle["session_id"], bundle["authored_ref"]))
+            publications.extend((bundle["session_id"], edit["ref"]) for edit in
+                                bundle.get("corrections", {}).values() if edit.get("ref"))
+            publications.extend((edit["session_id"], edit["ref"]) for name, edit in
+                                bundle.get("applied_edits", {}).items() if name not in bundle.get("corrections", {}))
     return publications
 
 

@@ -131,6 +131,68 @@ class MainReading(TestCase):
         external = self.memory.select_memory(self.sid, task="Calibrate", max_tokens=1)
         self.assertEqual(external["published_memory"], original)
 
+    def test_navigator_uses_the_actual_author_of_each_module_across_forks(self):
+        from aros_research.long_memory.sources import frozen_bundles
+        self.save("dense", 3)
+        self.edit(1, history="Indoor series", evidence="Limit 8")
+        self.edit(2, source={"kind": "file"}, evidence="Limit 6")
+        self.memory.record_steps(self.sid, self.steps)
+        plan = self.memory.plan(self.sid, force=True)
+        self.assertEqual({k: v["ref"]["version_id"] for k, v in plan["applied_edits"].items()},
+                         {"history": "1", "evidence": "2"})
+        frozen = self.read().checkpoint
+        self.edit(3, evidence="Not part of this fork")
+        root = self.memory.path.parent
+        db = connect(root / "research.sqlite")
+        self.addCleanup(db.close)
+        service = ResearchService(db, None)
+        scope = self.memory.configuration(self.sid)["scope"]
+        self.memory.inherited_bundles = lambda sid: frozen_bundles(service, sid)
+        for child in ("followup", "replication"):
+            parent, self.sid = self.sid, child
+            service.create_session("Revisit", session_id=child, scope=scope, workspace_root=str(root),
+                                   model={"model": "fixture"}, sync_instruction_files=False)
+            with service.store.transaction(child):
+                db.execute("INSERT INTO research_inherited_context(session_id,payload,native) VALUES(:id,:saved,'{}')",
+                           {"id": child, "saved": json.dumps({"checkpoint": {"history_selection": frozen}})})
+            self.memory.configure(child, scope=scope, goal="Revisit", model={"model": "fixture"},
+                                  workspace_root=str(root), budget_group_id="lab")
+            self.memory.record_steps(child, [{**s, "source": {"session_id": parent, "step_id": s["id"]}}
+                                             for s in self.steps])
+            if child == "followup":
+                self.save("dense", 4)
+                self.edit(4, trajectory="Repeat at noon")
+            plan = self.memory.plan(child, force=True)
+            request = {"scope": scope, "plan": plan, "config": self.memory.configuration(child)["config"],
+                       "goal": "Revisit"}
+            selected = {}
+            for row in self.memory._batch_layout(request):
+                body = self.memory._batch_body(request, row["module"], row["inputs"], {})
+                edit, = body["authored_memory"]
+                selected[row["module"]] = (edit["source"]["kind"], edit["ref"]["version_id"], edit["text"])
+            self.assertEqual(selected, {"history": ("human", "1", "Indoor series"),
+                                        "evidence": ("file", "2", "Limit 6"),
+                                        "trajectory": ("human", "4", "Repeat at noon")})
+            if child == "followup":
+                self.save("sparse", 7, applied_edits=plan["applied_edits"], authored_revision=1)
+                frozen = self.read().checkpoint
+                self.assertNotIn("applied_edits", self.read().render())
+
+    def test_legacy_sparse_receipt_proves_only_the_named_amendment(self):
+        from aros_research.long_memory.revisions import frozen_edits
+        from aros_research.ttcs import NotReady
+        self.save("dense", 2)
+        self.edit(1, history="Initial protocol")
+        self.edit(2, evidence="Reject the outlier")
+        self.save("sparse", 5, authored_revision=2)
+        saved = self.read().checkpoint["published_memory"]
+        self.edit(3, evidence="Later correction")
+        scope = self.memory.configuration(self.sid)["scope"]
+        self.assertEqual(frozen_edits(self.memory, scope, [saved]),
+                         {"evidence": {"session_id": self.sid, "ref": saved["authored_ref"]}})
+        with self.assertRaises(NotReady):
+            frozen_edits(self.memory, {**scope, "user_id": "another"}, [saved])
+
     def test_dense_does_not_replace_steps_or_the_previous_sparse(self):
         self.save("dense", 3)
         self.assertEqual(len(self.read().payload["steps"]), 7)

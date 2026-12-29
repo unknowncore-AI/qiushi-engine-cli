@@ -238,7 +238,7 @@ def _published(memory, session_id):
     # thousands of model-visible entries alongside the published interpretation.
     view = deepcopy({key: value for key, value in memory.items()
                      if key not in {"schema", "session_id", "status", "coverage", "coverage_sha256",
-                                    "authored_revision", "incorporated_modules"}})
+                                    "authored_revision", "incorporated_modules", "applied_edits"}})
     from aros_research.long_memory.model_view import reference
     for name in ("ref", "dense_ref", "authored_ref"):
         if isinstance(view.get(name), dict):

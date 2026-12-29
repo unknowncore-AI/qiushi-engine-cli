@@ -22,8 +22,9 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
     """
 
     def __init__(self, db_path, gateway, publisher, *, token_counter=None, on_run_prepared=None, child_work=None,
-                 publication_guard=None, child_work_view=None):
+                 publication_guard=None, child_work_view=None, inherited_bundles=None):
         self.path, self.publisher, self.count = db_path, publisher, token_counter
+        self.inherited_bundles = inherited_bundles
         self.on_run_prepared = on_run_prepared
         self.child_work = child_work
         self.child_work_view = child_work_view
@@ -297,6 +298,9 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
             if anchor:
                 result["dense_ref"] = anchor["publication_ref"]
             result["sparse"] = texts if job["kind"] == "sparse" else {}
+        if plan.get("applied_edits"):
+            result["applied_edits"] = plan["applied_edits"]
+            result["incorporated_modules"] = sorted(plan["applied_edits"])
         if plan.get("authored_revision"):
             from .revisions import read
             authored = read(self, job["session_id"], plan["authored_revision"])
@@ -376,7 +380,11 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
             sources = list(request["source_refs"])
             if request["plan"]["anchor_job"]:
                 sources.append({"kind": "dense_anchor", "ref": self._job(request["plan"]["anchor_job"])["publication_ref"]})
-            if request["plan"].get("authored_revision"):
+            edits = request["plan"].get("applied_edits")
+            if edits:
+                refs = {encode(entry["ref"]): entry["ref"] for entry in edits.values()}
+                sources.extend(refs.values())
+            elif request["plan"].get("authored_revision"):
                 from .revisions import read
                 sources.append(read(self, job["session_id"], request["plan"]["authored_revision"])["ref"])
             publication = {"scope": request["scope"], "kind": "memory_reading" if job["kind"] == "review" else "history_memory",

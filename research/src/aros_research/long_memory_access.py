@@ -13,9 +13,16 @@ def owner(application):
     from .universe_adapter import DreamingPublisher
     from .support_parent import children, publication
     from .long_memory.child_view import read
+    from .long_memory.sources import frozen_bundles
+
+    def inherited_bundles(session_id):
+        with application.service() as research:
+            return frozen_bundles(research, session_id)
+
     api = SupportAPI(application)
     return LongMemoryService(application.db_target("long_memory"), application.gateway,
                              DreamingPublisher(api.universe()), token_counter=summary_counter(),
+                             inherited_bundles=inherited_bundles,
                              on_run_prepared=api.register_run,
                              child_work=lambda binding, snapshot: children(application, binding, snapshot),
                              child_work_view=lambda binding: read(application, binding),

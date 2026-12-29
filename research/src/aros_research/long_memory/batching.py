@@ -90,12 +90,18 @@ class BatchedMemory:
 
     def _material(self, request, item, cache, *, db=None):
         if "authored" in item:
-            from .revisions import read
             key = ("authored", item["authored"], item["module"])
             if key not in cache:
-                saved = read(self, request["plan"]["session_id"], item["authored"])
-                cache[key] = {"ref": saved["ref"], "source": saved["request"]["source"],
-                              "text": saved["modules"][item["module"]]}
+                from .revisions import amendment, read
+                edit = request["plan"].get("applied_edits", {}).get(item["module"])
+                if edit:
+                    saved = amendment(self, request["scope"], edit)
+                    cache[key] = {"ref": edit["ref"], "source": saved["source"],
+                                  "text": saved["modules"][item["module"]]}
+                else:
+                    saved = read(self, request["plan"]["session_id"], item["authored"])
+                    cache[key] = {"ref": saved["ref"], "source": saved["request"]["source"],
+                                  "text": saved["modules"][item["module"]]}
             value = cache[key]
             if "start" in item:
                 return {**value, "character_range": [item["start"], item["end"]],
@@ -255,7 +261,10 @@ class BatchedMemory:
             inputs = [{"raw": ref["version_id"], "representation": READING_VIEW} for ref in request["plan"]["raw_refs"]]
             if request["plan"]["anchor_job"]:
                 inputs.insert(0, {"anchor": request["plan"]["anchor_job"], "module": module})
-            if request["plan"].get("authored_revision"):
+            edits = request["plan"].get("applied_edits")
+            if edits and module in edits:
+                inputs.insert(0, {"authored": edits[module]["ref"]["version_id"], "module": module})
+            elif not edits and request["plan"].get("authored_revision"):
                 from .revisions import read
                 authored = read(self, request["plan"]["session_id"], request["plan"]["authored_revision"])
                 if module in authored["modules"]:

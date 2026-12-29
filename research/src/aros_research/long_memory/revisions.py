@@ -53,6 +53,56 @@ def read(memory, session_id, revision):
     return decode(row)
 
 
+def module_edits(memory, authored):
+    """Cumulative text does not establish who edited each module or when."""
+    session_id = authored["session_id"]
+    edits = {}
+    with transaction(memory.path) as db:
+        for name in authored["modules"]:
+            if name in authored["request"]["modules"]:
+                ref = authored["ref"]
+            else:
+                text = json_text(db.dialect, "request", "modules", name)
+                row = db.execute(f"""SELECT ref FROM long_memory_revisions
+                    WHERE session_id=:session AND status='published' AND revision<:revision
+                        AND {text} IS NOT NULL ORDER BY revision DESC LIMIT 1""",
+                    {"session": session_id, "revision": authored["revision"]}).fetchone()
+                ref = json.loads(row["ref"])
+            edits[name] = {"session_id": session_id, "ref": ref}
+    return edits
+
+
+def amendment(memory, scope, edit):
+    with transaction(memory.path) as db:
+        owner = json_text(db.dialect, "publication", "scope")
+        row = db.execute(f"""SELECT request,{owner} AS scope FROM long_memory_revisions
+            WHERE session_id=:session AND status='published' AND ref=:ref""",
+            {"session": edit["session_id"], "ref": encode(edit["ref"])}).fetchone()
+    owner = json.loads(row["scope"]) if row else {}
+    if any(owner.get(key) != scope[key] for key in ("user_id", "workspace_id")):
+        raise NotReady("The original memory amendment is unavailable")
+    return json.loads(row["request"])
+
+
+def frozen_edits(memory, scope, bundles):
+    """The nearest fork wins per module, even before its first Sparse publication."""
+    edits = {}
+    for bundle in reversed(bundles):
+        for name in bundle.get("incorporated_modules", ()):
+            edits.pop(name, None)
+        if bundle.get("applied_edits"):
+            edits.update(bundle["applied_edits"])
+        elif bundle.get("authored_ref"):
+            # Older publications identify only the last amendment. Do not
+            # attribute the entire cumulative set to that one author.
+            edit = {"session_id": bundle["session_id"], "ref": bundle["authored_ref"]}
+            edits.update(dict.fromkeys(amendment(memory, scope, edit)["modules"], edit))
+        for name, correction in bundle.get("corrections", {}).items():
+            if correction.get("ref"):
+                edits[name] = {"session_id": bundle["session_id"], "ref": correction["ref"]}
+    return edits
+
+
 def view(record):
     return {"session_id": record["session_id"], "revision": record["revision"], "status": record["status"],
             "ref": record["ref"], "coverage": record["bundle"]["coverage"]}

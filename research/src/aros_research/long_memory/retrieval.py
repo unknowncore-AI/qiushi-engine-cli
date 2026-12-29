@@ -130,7 +130,8 @@ def _main_reading(service, session_id):
             if edit["revision"] == cutoff:
                 # The cumulative module names keep superseded parent edits hidden
                 # after the child has incorporated the correction into Sparse.
-                bundle["incorporated_modules"] = sorted(json.loads(edit["payload"]))
+                if not bundle.get("applied_edits"):
+                    bundle["incorporated_modules"] = sorted(json.loads(edit["payload"]))
                 break
             request = json.loads(edit["payload"])
             ref = json.loads(edit["ref"])
