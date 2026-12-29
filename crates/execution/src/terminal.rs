@@ -525,6 +525,7 @@ fn supervise(
     })?;
     let status = process.child.wait()?;
     process.reaped = true;
+    receipt.exit_code = status.signal().is_none().then(|| status.exit_code() as i32);
     resource_launch.finish()?;
     control.close();
     if let Some(commands) = commands {
@@ -556,11 +557,6 @@ fn supervise(
     });
     receipt.stderr = None; // A terminal intentionally merges both output streams.
     receipt.stdout_truncated = truncated || !captured.eof;
-    receipt.exit_code = if status.signal().is_some() {
-        None
-    } else {
-        Some(status.exit_code() as i32)
-    };
     receipt.status = stopping
         .map(|(cause, _)| cause)
         .unwrap_or(if status.success() {
@@ -843,6 +839,22 @@ impl StartupCursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn output_index_failure_keeps_the_observed_exit_code() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = crate::Workspace::open(root.path()).unwrap();
+        let mut task = TerminalRequest::default();
+        task.execution.execution_id = "pty".into();
+        // Move the index before the process exits, without writing to the PTY.
+        task.execution.command = vec!["/bin/sh".into(), "-c".into(),
+            "mv terminal-output/index.json saved && exit 7".into()];
+        let mut receipt = crate::process::new_receipt(&task.execution);
+        let error = supervise(&task, &workspace, root.path(), root.path(), &mut receipt, None).unwrap_err();
+        assert!(matches!(error, ExecutionError::Io(e) if e.kind() == io::ErrorKind::NotFound));
+        assert_eq!(receipt.exit_code, Some(7));
+    }
 
     #[cfg(unix)]
     #[test]
