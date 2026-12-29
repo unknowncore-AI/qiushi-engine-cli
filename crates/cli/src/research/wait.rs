@@ -3,6 +3,15 @@ use super::{
 };
 use std::io::{self, IsTerminal, Write};
 
+pub(super) fn unresolved_tool(session: &Value) -> Option<&Value> {
+    let main = &session["main_run"];
+    let pending = |run: &Value| run["status"] == "waiting" && run["waiting_reason"] == "uncertain_tool";
+    if !main.is_null() {
+        return pending(main).then_some(main);
+    }
+    session["pending_work"]["runs"].as_array()?.iter().find(|run| pending(run))
+}
+
 // A session outlives its work. A completed research loop can still have a
 // scheduled handoff to another loop, including writing the final report.
 pub(super) fn outcome(session: &Value) -> Option<&'static str> {
@@ -42,10 +51,10 @@ pub(super) fn outcome(session: &Value) -> Option<&'static str> {
             Some("completed")
         }
         "idle" => Some("idle"),
+        _ if unresolved_tool(session).is_some() => Some("needs_attention"),
         _ => match field(main, "waiting_reason") {
             "human" => Some("needs_input"),
             "human_pause" => Some("paused"),
-            "uncertain_tool" if main["status"] == "waiting" => Some("needs_attention"),
             "configuration"
             | "model_error"
             | "model_limit"
@@ -398,8 +407,10 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         }
     } else if let Some(error) = closing_conflict(session) {
         data["error"] = error.clone();
-    } else if result == "needs_attention" && main["waiting_reason"] == "uncertain_tool" {
-        data["run_id"] = main["id"].clone();
+    } else if let ("needs_attention", Some(run)) = (result, unresolved_tool(session)) {
+        data["run_id"] = run["id"].clone();
+        data["actor"] = run["actor"].clone();
+        data["waiting_reason"] = run["waiting_reason"].clone();
     } else if result == "needs_attention" && configuration_wait(session) {
         let error = &main["error"];
         data["run_id"] = main["id"].clone();
@@ -568,7 +579,13 @@ pub(super) fn finish(
                     format!("Run {run_id}: {reason}\nInspect with {command} session show {id}")
                 }
             }
-            _ => format!("Inspect with {command} session show {id}"),
+            _ => match unresolved_tool(&session).and_then(|run| run["id"].as_str()) {
+                Some(run) if result == "needs_attention" => format!(
+                    "Inspect the original call with {command} tools reconciliations {}",
+                    super::routing::shell_arg(run)
+                ),
+                _ => format!("Inspect with {command} session show {id}"),
+            },
         };
         let prefix = if json || output.jsonl || output.print {
             format!("{}\n", display::status(&session))
@@ -776,6 +793,32 @@ mod tests {
         assert_eq!(outcome(&session), None);
         session["main_run"]["status"] = json!("waiting");
         session["main_run"]["waiting_reason"] = json!("external_tools");
+        assert_eq!(outcome(&session), None);
+    }
+
+    #[test]
+    fn follow_stops_for_an_unresolved_tool_at_the_loop_boundary() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://127.0.0.1/".parse().unwrap(),
+        );
+        let mut session = json!({
+            "status":"waiting_for_condition", "main_run":null,
+            "pending_work":{"runs":[
+                {"id":"other","status":"running"},
+                {"id":"child","actor":"Verifier","status":"waiting","waiting_reason":"uncertain_tool"}
+            ]}
+        });
+        let value = summary(&api, &session).unwrap();
+        assert_eq!(value["outcome"], "needs_attention");
+        assert_eq!(value["actor"], "Verifier");
+        assert_eq!(value["run_id"], "child");
+        assert_eq!(value["waiting_reason"], "uncertain_tool");
+        assert!(display::status(&session).contains("Tool outcome unknown"));
+        session["execution_control"] = json!({"state":"paused"});
+        assert_eq!(outcome(&session), Some("paused"));
+        session["execution_control"] = json!({"state":"running"});
+        session["pending_work"]["runs"][1]["waiting_reason"] = json!("external_tools");
         assert_eq!(outcome(&session), None);
     }
 

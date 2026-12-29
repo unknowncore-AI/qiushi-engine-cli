@@ -339,6 +339,9 @@ fn status_label(session: &Value) -> &str {
         if !main["delivery_error"].is_null() {
             return "Research delivery needs attention";
         }
+        if super::wait::unresolved_tool(session).is_some() {
+            return "Tool outcome unknown. Check the original call";
+        }
         let status = field(main, "status");
         if matches!(reason, "context_limit" | "context_refresh")
             && !matches!(status, "failed" | "cancelled")
@@ -361,7 +364,6 @@ fn status_label(session: &Value) -> &str {
         }
         if status == "waiting" {
             match (reason, field(&main["error"], "code")) {
-                ("uncertain_tool", _) => return "Tool outcome unknown. Review the Run before retrying",
                 ("budget_group", "budget_headroom_reserved") => {
                     return "Waiting for reserved tokens to be released"
                 }
