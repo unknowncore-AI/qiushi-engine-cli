@@ -152,6 +152,9 @@ The conversation shows live tool activity alongside replies. A running call (›
 | Activity, steps and limits | `/study`, `/status`, `/steps 5`, `/budget` |
 | Questions awaiting your input | `/decisions`, `/answer ID text` |
 | Study files and deliverables | `/files`, `/results` |
+| Read the saved progress overview and next steps | `/progress` |
+| See the fork origin, active branches and delegated results | `/branches` |
+| Open result 1 on the last displayed page, including branch directories and reports | `/branch 1` |
 | Files declared by the latest completed step or step 2 | `/outputs`, `/outputs 2` |
 | Preview the first file listed for step 2, using the published snapshot when available | `/outputs 2 1` |
 | Outstanding calculations and execution IDs | `/jobs` |

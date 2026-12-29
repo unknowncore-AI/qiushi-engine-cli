@@ -42,10 +42,16 @@ impl Actions {
         let read_api = api.clone();
         let read_session = session.clone();
         thread::spawn(move || {
+            let mut branches = super::overview::Branches::default();
             for (dispatched, view, decisions) in requests {
-                let mut result = view.clone().read(&read_api, &read_session, &decisions);
-                if view.is_live_snapshot() && read_epoch.load(Ordering::Acquire) != dispatched {
-                    result = view.read(&read_api, &read_session, &decisions);
+                let mut result =
+                    view.clone()
+                        .read(&read_api, &read_session, &decisions, &mut branches);
+                if result.is_ok()
+                    && view.is_live_snapshot()
+                    && read_epoch.load(Ordering::Acquire) != dispatched
+                {
+                    result = view.read(&read_api, &read_session, &decisions, &mut branches);
                 }
                 let text = result.unwrap_or_else(|error| error.to_string());
                 if texts.send(text).is_err() {
@@ -309,7 +315,10 @@ fn blocked_history_allows_correction_then_pause() -> super::Result<()> {
 
 #[test]
 fn slow_goal_view_refreshes_after_concurrent_revise() -> super::Result<()> {
-    use axum::{routing::{get, post}, Json, Router};
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
     use serde_json::json;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -380,12 +389,19 @@ fn slow_goal_view_refreshes_after_concurrent_revise() -> super::Result<()> {
             if let Some(result) = actions.next_result()? {
                 return Ok(result);
             }
-            assert!(Instant::now() < deadline, "timed out waiting for completion");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for completion"
+            );
             thread::sleep(Duration::from_millis(1));
         }
     };
-    assert!(matches!(next(&mut actions)?, Completion::Sent(_, value) if value["goal"] == "v2 revised objective"));
+    assert!(
+        matches!(next(&mut actions)?, Completion::Sent(_, value) if value["goal"] == "v2 revised objective")
+    );
     release.notify_one();
-    assert!(matches!(next(&mut actions)?, Completion::Text(text) if text.contains("v2 revised objective")));
+    assert!(
+        matches!(next(&mut actions)?, Completion::Text(text) if text.contains("v2 revised objective"))
+    );
     Ok(())
 }

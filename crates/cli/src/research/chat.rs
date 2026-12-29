@@ -7,6 +7,7 @@ use actions::{Action, Actions, Completion};
 mod console;
 pub(crate) use console::demo::demo;
 mod outbox;
+mod overview;
 mod views;
 use super::{display, field, number, reply, ChatArgs, Cursor, ResearchApi, Result, Value};
 use console::{Console, Input};
@@ -23,7 +24,8 @@ use std::{
 use uuid::Uuid;
 
 const HELP: &str = "Sessions   /new  /switch  /exit   (other studies keep running)
-Study      /study  /goal  /revise  /progress  /branches  /status  /budget  /steps [count]  /decisions
+Study      /study  /goal  /revise  /progress  /status  /budget  /steps [count]  /decisions
+Parallel   /branches [cursor]  /branch <number>
 Files      /files [directory]  /results [directory]  /outputs [step [file number]]
 Chat       /history [before]  /answer <number> <text>  /choose <number>  /to <recipient>
 Research   /start [steps]  /pause  /resume  /cancel  /retry-step
@@ -86,7 +88,7 @@ impl ToolState {
 }
 
 enum Observation {
-    Workspace(Value),
+    Workspace(Value, String),
     Status(String),
     Text(Vec<String>),
     Error(String),
@@ -311,6 +313,32 @@ pub(super) fn run(
     }
 }
 
+struct Study {
+    event: u64,
+    goal: (Option<u64>, Value),
+    continuation: Option<u64>,
+    execution: Option<Value>,
+    decisions: Arc<Value>,
+}
+
+impl Study {
+    // A poll and a write can finish in either order. Their snapshots use
+    // the same session event sequence, independent of the message cursor.
+    fn accepts(&self, snapshot: &Value) -> Result<bool> {
+        Ok(number(snapshot, "last_event_seq")? >= self.event)
+    }
+
+    fn take(snapshot: &mut Value) -> Result<Self> {
+        Ok(Self {
+            event: number(snapshot, "last_event_seq")?,
+            continuation: resume_revision(snapshot),
+            execution: snapshot.get_mut("execution_control").map(Value::take),
+            goal: (snapshot["goal_revision"].as_u64(), snapshot["goal"].take()),
+            decisions: Arc::new(snapshot["decisions"].take()),
+        })
+    }
+}
+
 fn conversation(
     api: &ResearchApi,
     args: &mut ChatArgs,
@@ -319,8 +347,6 @@ fn conversation(
 ) -> Result<Navigation> {
     let mut snapshot = api.workspace(&args.session)?;
     let scope = snapshot["scope"].clone();
-    let mut continuation = resume_revision(&snapshot);
-    let mut goal = (snapshot["goal_revision"].as_u64(), snapshot["goal"].clone());
     let outbox = Outbox::open(api, &snapshot, state)?;
     let status = api.conversation_status(&snapshot);
     let mut cursor = Cursor {
@@ -337,7 +363,6 @@ fn conversation(
     let poll_ms = args.poll_ms;
     let session_id = args.session.clone();
     let status_line = views::status_line(&snapshot, &status);
-    let mut last_status = status_line.clone();
     let mut console = Console::open()?;
     let mut resume = api.resume_command(&args.session, data_dir);
     if cfg!(windows) && super::routing::needs_powershell(&resume) {
@@ -366,9 +391,7 @@ fn conversation(
             console.write("In research trash")?;
         }
     }
-    let mut decisions = Arc::new(snapshot["decisions"].take());
-    let mut revision = snapshot["execution_control"]["revision"].as_u64();
-    let mut execution = snapshot.get_mut("execution_control").map(Value::take);
+    let mut study = Study::take(&mut snapshot)?;
     let initial = snapshot;
     let poller = Poller {
         stop,
@@ -379,7 +402,7 @@ fn conversation(
             let mut last_error = String::new();
             while !signal.load(Ordering::Acquire) {
                 let mut next = cursor.clone();
-                match poll_api.poll_update(&session_id, &mut next, false) {
+                match poll_api.poll_update(&session_id, &mut next, !last_error.is_empty()) {
                     Ok(update) => {
                         let mut lines: Vec<String> = update
                             .messages
@@ -395,35 +418,15 @@ fn conversation(
                                 lines.push(line);
                             }
                         }
-                        let mut refresh = !last_error.is_empty();
-                        if let Some(snapshot) = &update.snapshot {
-                            streams.observe(snapshot);
-                            let status = views::status_line(snapshot, &next.status);
-                            refresh |= last_status != status;
-                            last_status = status;
-                        }
                         if let Some(snapshot) = update.snapshot {
-                            let current = snapshot["execution_control"]["revision"].as_u64();
-                            if full
-                                || current != revision
-                                || cursor.decisions != next.decisions
-                                || update
-                                    .messages
-                                    .iter()
-                                    .any(|item| item["kind"] == "decision_request")
-                            {
-                                if updates.send(Observation::Workspace(snapshot)).is_err() {
-                                    break;
-                                }
-                            }
-                            revision = current;
-                        }
-                        if refresh
-                            && updates
-                                .send(Observation::Status(last_status.clone()))
+                            streams.observe(&snapshot);
+                            let status = views::status_line(&snapshot, &next.status);
+                            if updates
+                                .send(Observation::Workspace(snapshot, status))
                                 .is_err()
-                        {
-                            break;
+                            {
+                                break;
+                            }
                         }
                         if !last_error.is_empty() {
                             lines.insert(0, "Conversation updates resumed.".into());
@@ -469,12 +472,12 @@ fn conversation(
     loop {
         for update in receiver.try_iter().take(64) {
             match update {
-                Observation::Workspace(mut snapshot) => {
-                    continuation = resume_revision(&snapshot);
-                    console.update(&snapshot);
-                    goal = (snapshot["goal_revision"].as_u64(), snapshot["goal"].take());
-                    execution = snapshot.get_mut("execution_control").map(Value::take);
-                    decisions = Arc::new(snapshot["decisions"].take());
+                Observation::Workspace(mut snapshot, status) => {
+                    if study.accepts(&snapshot)? {
+                        console.update(&snapshot);
+                        console.status(status);
+                        study = Study::take(&mut snapshot)?;
+                    }
                 }
                 Observation::Status(text) => console.status(text),
                 Observation::Text(lines) => {
@@ -499,18 +502,14 @@ fn conversation(
             match completed {
                 Completion::Text(text) => console.inspect(&text)?,
                 Completion::Sent(request, mut value) => {
-                    let mut summary = None;
-                    if value.get("goal_revision").is_some() {
-                        let status = api.conversation_status(&value);
-                        summary = Some(display::status(&value));
-                        continuation = resume_revision(&value);
+                    let summary = display::status(&value);
+                    if value["id"] == args.session
+                        && value.get("goal_revision").is_some()
+                        && study.accepts(&value)?
+                    {
                         console.update(&value);
-                        console.status(views::status_line(&value, &status));
-                        goal = (value["goal_revision"].as_u64(), value["goal"].take());
-                        execution = value.get_mut("execution_control").map(Value::take);
-                        if value.get("decisions").is_some() {
-                            decisions = Arc::new(value["decisions"].take());
-                        }
+                        console.status(views::status_line(&value, &summary));
+                        study = Study::take(&mut value)?;
                     }
                     if request.reply.is_some() {
                         console.write("Continuing the current reply.")?;
@@ -520,8 +519,7 @@ fn conversation(
                             display::question_ref(&value)
                         ))?;
                     } else if request.path.last().is_some_and(|part| part != "messages") {
-                        let text = summary.unwrap_or_else(|| display::status(&value));
-                        console.write(&text)?;
+                        console.write(&summary)?;
                     }
                     poller.thread.thread().unpark();
                 }
@@ -552,7 +550,7 @@ fn conversation(
             " Answer › ".to_owned()
         } else if let Some(activity) = actions.activity() {
             format!(" {label} ({activity}) › ")
-        } else if full && continuation.is_some() {
+        } else if full && study.continuation.is_some() {
             format!(" {label} (send & resume) › ")
         } else {
             format!(" {label} › ")
@@ -587,7 +585,7 @@ fn conversation(
             continue;
         }
         if console.form.is_some() {
-            if let Some(request) = console.form_input(&decisions, line)? {
+            if let Some(request) = console.form_input(&study.decisions, line)? {
                 actions.submit(Action::Send(request))?;
             }
             continue;
@@ -615,16 +613,18 @@ fn conversation(
         }
         if line == "/choose" || line.starts_with("/choose ") {
             let reference = line["/choose".len()..].trim();
-            match form::Form::open(&decisions, reference) {
+            match form::Form::open(&study.decisions, reference) {
                 Ok(form) => console.open_form(form)?,
                 Err(error) => console.write(&error.to_string())?,
             }
             continue;
         }
         if line == "/revise" {
-            match (full, goal.0, goal.1.as_str()) {
+            match (full, study.goal.0, study.goal.1.as_str()) {
                 (true, Some(revision), Some(text)) => console.edit_goal(revision, text),
-                (false, _, _) => console.write("Open the terminal workspace to edit the objective.")?,
+                (false, _, _) => {
+                    console.write("Open the terminal workspace to edit the objective.")?
+                }
                 _ => console.write("Current objective unavailable. Check /goal and reconnect.")?,
             }
             continue;
@@ -642,7 +642,7 @@ fn conversation(
         }
         match views::View::parse(line) {
             Ok(Some(view)) => {
-                actions.submit(Action::Inspect(view, decisions.clone()))?;
+                actions.submit(Action::Inspect(view, study.decisions.clone()))?;
                 continue;
             }
             Err(error) => {
@@ -659,7 +659,7 @@ fn conversation(
                     format!(
                         "{}  {}",
                         field(&request.body, "command_id"),
-                        request.preview(&decisions)
+                        request.preview(&study.decisions)
                     )
                 })
                 .collect::<Vec<_>>();
@@ -702,9 +702,9 @@ fn conversation(
                 .find(|request| id.is_empty() || field(&request.body, "command_id") == id)
             {
                 Some(request)
-                    if request
-                        .answer_id()
-                        .is_some_and(|id| super::decision_by_id(&decisions, id).is_none()) =>
+                    if request.answer_id().is_some_and(|id| {
+                        super::decision_by_id(&study.decisions, id).is_none()
+                    }) =>
                 {
                     console.write(
                         "No matching question in this session. The retained answer was not resent.",
@@ -724,13 +724,16 @@ fn conversation(
                 &args.session,
                 line,
                 recipient.as_deref(),
-                &decisions,
-                execution.as_ref(),
+                &study.decisions,
+                study.execution.as_ref(),
             ) {
                 Ok(mut request) => {
                     if full {
-                        let revision = execution.as_ref().and_then(|s| s["revision"].as_u64());
-                        request.bind_continuation(continuation, revision);
+                        let revision = study
+                            .execution
+                            .as_ref()
+                            .and_then(|s| s["revision"].as_u64());
+                        request.bind_continuation(study.continuation, revision);
                     }
                     request
                 }
@@ -825,6 +828,24 @@ fn command(
 
 #[cfg(test)]
 mod answer_tests {
+    #[test]
+    fn late_polls_and_late_receipts_cannot_undo_newer_edits_or_controls() {
+        let mut paused = serde_json::json!({"last_event_seq":9, "goal_revision":3,
+            "goal":"revised", "execution_control":{"state":"paused","revision":7}});
+        let study = super::Study::take(&mut paused).unwrap();
+        assert_eq!(study.goal.0, Some(3));
+        assert_eq!(study.continuation, Some(7));
+        assert!(!study
+            .accepts(&serde_json::json!({"last_event_seq":8}))
+            .unwrap());
+        assert!(study
+            .accepts(&serde_json::json!({"last_event_seq":9}))
+            .unwrap());
+        assert!(study
+            .accepts(&serde_json::json!({"last_event_seq":10}))
+            .unwrap());
+    }
+
     use super::*;
 
     #[test]

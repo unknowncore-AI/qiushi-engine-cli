@@ -46,7 +46,8 @@ pub(super) enum View {
     Status,
     Goal,
     Progress,
-    Branches,
+    Branches(Option<String>),
+    Branch(NonZeroUsize),
     Budget,
     Steps(usize),
     Outputs(Option<u64>, Option<NonZeroUsize>),
@@ -65,7 +66,7 @@ impl View {
             Self::Status
                 | Self::Goal
                 | Self::Progress
-                | Self::Branches
+                | Self::Branches(_)
                 | Self::Budget
                 | Self::Steps(_)
                 | Self::Decisions
@@ -79,7 +80,16 @@ impl View {
             "/status" | "/study" if arg.is_empty() => Self::Status,
             "/goal" if arg.is_empty() => Self::Goal,
             "/progress" if arg.is_empty() => Self::Progress,
-            "/branches" | "/parallel" if arg.is_empty() => Self::Branches,
+            "/branches" | "/parallel" => {
+                if arg.contains(char::is_whitespace) {
+                    return Err("Use /branches or paste the next page command.".into());
+                }
+                Self::Branches((!arg.is_empty()).then(|| arg.to_owned()))
+            }
+            "/branch" => Self::Branch(
+                arg.parse()
+                    .map_err(|_| "Use /branch <number> from /branches.")?,
+            ),
             "/budget" if arg.is_empty() => Self::Budget,
             "/decisions" if arg.is_empty() => Self::Decisions,
             "/outputs" => {
@@ -137,7 +147,13 @@ impl View {
         }))
     }
 
-    pub fn read(self, api: &ResearchApi, id: &str, known_decisions: &Value) -> Result<String> {
+    pub fn read(
+        self,
+        api: &ResearchApi,
+        id: &str,
+        known_decisions: &Value,
+        branches: &mut super::overview::Branches,
+    ) -> Result<String> {
         if let Self::History(before) = self {
             // A submitted answer can be on this page before the next workspace refresh.
             let mut query = vec![
@@ -170,22 +186,10 @@ impl View {
         match self {
             Self::Progress => {
                 let data = api.request(&["sessions", id, "progress"], &[], None)?;
-                return Ok(progress_view(&data));
+                return Ok(super::overview::progress_view(&data));
             }
-            Self::Branches => {
-                let origin = api
-                    .request(&["sessions", id, "origin"], &[], None)
-                    .unwrap_or(Value::Null);
-                let session = api.workspace(id)?;
-                let results = api
-                    .request(
-                        &["sessions", id, "support-results"],
-                        &[("view", "summary".into()), ("limit", "20".into())],
-                        None,
-                    )
-                    .unwrap_or(Value::Null);
-                return Ok(branches_view(&origin, &session, &results));
-            }
+            Self::Branch(index) => return branches.open(api, id, index),
+            Self::Branches(after) => return branches.list(api, id, after),
             Self::Jobs => {
                 let work = api.request(&["sessions", id, "work"], &[], None)?;
                 let cli = api.shared.is_none().then(|| api.command_prefix());
@@ -287,7 +291,8 @@ impl View {
             | Self::Tool(_)
             | Self::Jobs
             | Self::Progress
-            | Self::Branches => unreachable!(),
+            | Self::Branch(_)
+            | Self::Branches(_) => unreachable!(),
         })
     }
 }
@@ -298,10 +303,15 @@ fn output_step(session: &Value, number: Option<u64>) -> Result<&Value> {
     }
     let steps = session["steps"].as_array().ok_or("Missing steps.")?;
     match number {
-        None => steps.iter().rev().find(|s| s["status"] == "committed")
+        None => steps
+            .iter()
+            .rev()
+            .find(|s| s["status"] == "committed")
             .ok_or_else(|| "No completed steps yet. Use /history for attachments.".into()),
         Some(n) => {
-            let step = steps.iter().find(|s| s["ordinal"] == n)
+            let step = steps
+                .iter()
+                .find(|s| s["ordinal"] == n)
                 .ok_or("Step not found. Use /steps to see recent steps.")?;
             if step["status"] != "committed" {
                 return Err(format!("Step {n} has no committed result.").into());
@@ -317,7 +327,9 @@ fn step_files(record: &Value) -> Result<String> {
     let declared = &record["outputs"]["files"];
     let incomplete = !declared.is_null() && declared.as_array().map(Vec::len) != Some(files.len());
     if files.is_empty() && !incomplete {
-        return Ok(format!("Step {number} lists no files. Use /history for message attachments."));
+        return Ok(format!(
+            "Step {number} lists no files. Use /history for message attachments."
+        ));
     }
     let mut lines = vec![format!("Step {number} · Published files")];
     let mut previous = None;
@@ -346,8 +358,13 @@ fn jobs(work: &Value, command: Option<&str>) -> Result<String> {
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
     for key in ["active_executions", "jobs"] {
-        for job in work[key].as_array().ok_or("Execution state is unavailable.")? {
-            let id = job["execution_id"].as_str().ok_or("Missing execution ID.")?;
+        for job in work[key]
+            .as_array()
+            .ok_or("Execution state is unavailable.")?
+        {
+            let id = job["execution_id"]
+                .as_str()
+                .ok_or("Missing execution ID.")?;
             if !seen.insert(id) {
                 continue;
             }
@@ -514,139 +531,6 @@ pub(super) enum FileRoot {
     Results,
 }
 
-fn progress_view(data: &Value) -> String {
-    let mut lines = Vec::new();
-    if let Some(landscape) = data["record"]["landscape"].as_object() {
-        let rev = data["record"]["revision"]
-            .as_u64()
-            .map_or_else(String::new, |r| format!(" · rev {r}"));
-        lines.push(format!("Research progress{rev}"));
-        if let Some(summary) = landscape.get("summary").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-            lines.push(summary.trim().to_owned());
-        }
-        if let Some(focus) = landscape.get("focus").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-            lines.push(format!("Focus · {}", focus.trim()));
-        }
-        if let Some(phases) = landscape.get("phases").and_then(Value::as_array) {
-            for phase in phases {
-                let mark = match field(phase, "status") {
-                    "completed" => "✓",
-                    "active" => "›",
-                    "revisited" => "↺",
-                    _ => "·",
-                };
-                let title = field(phase, "title");
-                let status = field(phase, "status");
-                lines.push(format!("\n{mark} {title} · {status}"));
-                let psum = field(phase, "summary").trim();
-                if !psum.is_empty() {
-                    lines.push(format!("  {psum}"));
-                }
-                if let Some(items) = phase["items"].as_array() {
-                    for item in items {
-                        let imark = match field(item, "status") {
-                            "done" => "✓",
-                            "active" => "›",
-                            "blocked" => "!",
-                            _ => "·",
-                        };
-                        let text = field(item, "text").trim();
-                        if !text.is_empty() {
-                            lines.push(format!("  {imark} {text}"));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(next) = landscape.get("next").and_then(Value::as_array).filter(|n| !n.is_empty()) {
-            lines.push("\nNext".into());
-            for entry in next {
-                if let Some(step) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    lines.push(format!("  · {step}"));
-                }
-            }
-        }
-    } else {
-        lines.push("No published progress overview yet. Start or continue research to build one.".into());
-    }
-    let state = field(&data["update"], "state");
-    if matches!(state, "running" | "waiting" | "pending_create" | "failed") {
-        lines.push(format!("Progress observer · {state}"));
-    }
-    display::plain(&lines.join("\n"))
-}
-
-fn branches_view(origin: &Value, session: &Value, results: &Value) -> String {
-    let mut sections = Vec::new();
-    let parent = field(&origin["origin"], "session_id");
-    if !parent.is_empty() {
-        let mut head = format!("Forked from {parent}");
-        if let Some(ordinal) = origin["steps"]
-            .as_array()
-            .and_then(|steps| steps.last())
-            .and_then(|step| step["ordinal"].as_u64())
-        {
-            head.push_str(&format!(" · Step {ordinal}"));
-        } else {
-            let step_id = field(&origin["origin"], "step_id");
-            if !step_id.is_empty() {
-                head.push_str(&format!(" · {step_id}"));
-            }
-        }
-        let dir = field(&origin["origin"], "working_directory");
-        if !dir.is_empty() {
-            head.push_str(&format!("\n  Workspace · {dir}"));
-        }
-        sections.push(head);
-    }
-    let main_id = &session["main_run"]["id"];
-    let parallel: Vec<_> = display::active_runs(session)
-        .filter(|run| main_id.is_null() || &run["id"] != main_id)
-        .collect();
-    if !parallel.is_empty() {
-        let mut rows = vec![format!("Active parallel runs · {}", parallel.len())];
-        for run in parallel {
-            let mut row = format!(
-                "  {} · {}",
-                display::actor(field(run, "actor")),
-                display::run_activity(run)
-            );
-            let title = field(run, "title").trim();
-            if !title.is_empty() {
-                row.push_str(&format!(" · {title}"));
-            }
-            rows.push(row);
-        }
-        sections.push(rows.join("\n"));
-    }
-    if let Some(items) = results["items"].as_array().filter(|items| !items.is_empty()) {
-        let mut rows = vec![format!("Delegated & branch results · {}", items.len())];
-        for item in items.iter().rev().take(12) {
-            let kind = match field(item, "kind") {
-                "ttcs" => "TTCS branch",
-                "knowledge" => "Knowledge",
-                other if !other.is_empty() => other,
-                _ => "Support",
-            };
-            let task = field(item, "task_id");
-            let state = if !item["observed_at"].is_null() {
-                "observed by Main"
-            } else if !item["delivered_at"].is_null() {
-                "delivered"
-            } else {
-                "awaiting Main"
-            };
-            rows.push(format!("  {kind} · {task} · {state}"));
-        }
-        sections.push(rows.join("\n"));
-    }
-    if sections.is_empty() {
-        "No fork origin or parallel research branches recorded in this study.".into()
-    } else {
-        display::plain(&sections.join("\n\n"))
-    }
-}
-
 #[derive(Clone)]
 pub(super) struct SessionFiles {
     api: ResearchApi,
@@ -685,7 +569,11 @@ impl SessionFiles {
             None if session["session_directory"].is_string() => Some("deliverables"),
             _ => None,
         };
-        Ok(Self { api, root, results_at })
+        Ok(Self {
+            api,
+            root,
+            results_at,
+        })
     }
 
     pub fn empty_folder(&self, relative: &str) -> &'static str {
@@ -707,7 +595,11 @@ impl SessionFiles {
     fn service_path(&self, path: &str) -> String {
         // The shared project service already scopes paths to the selected session area.
         if self.api.shared.is_some() {
-            if path.is_empty() { ".".to_owned() } else { path.to_owned() }
+            if path.is_empty() {
+                ".".to_owned()
+            } else {
+                path.to_owned()
+            }
         } else {
             self.path(path)
         }
@@ -724,11 +616,7 @@ impl SessionFiles {
         } else {
             crate::endpoint(&self.api.base, parts)?
         };
-        Ok(self
-            .api
-            .client
-            .get(url)
-            .timeout(Duration::from_secs(30)))
+        Ok(self.api.client.get(url).timeout(Duration::from_secs(30)))
     }
 
     pub fn list(&self, path: &str, limit: usize) -> Result<DirectoryListing> {
@@ -741,14 +629,19 @@ impl SessionFiles {
     }
 
     pub fn read(&self, path: &str) -> Result<FileChunk> {
-        read_chunk(self.file_request(true)?.query(&[("path", self.service_path(path))]))
+        read_chunk(
+            self.file_request(true)?
+                .query(&[("path", self.service_path(path))]),
+        )
     }
 
     fn preview_output(&self, record: &Value, index: NonZeroUsize) -> Result<String> {
         let number = record["ordinal"].as_u64().ok_or("Missing step number.")?;
         let (path, snapshot) = display::file_references(record)
             .nth(index.get() - 1)
-            .ok_or_else(|| format!("File not found. Use /outputs {number} to list the step files."))?;
+            .ok_or_else(|| {
+                format!("File not found. Use /outputs {number} to list the step files.")
+            })?;
         // Published paths are already relative to their capture or the owning
         // workspace. Only a shared live read needs a session-relative path.
         let relative = if self.api.shared.is_some() && snapshot.is_none() {
@@ -771,7 +664,11 @@ impl SessionFiles {
             None => format!("Binary file · {} bytes", chunk.total_bytes),
             Some("") => "Empty file".into(),
             Some(text) if chunk.truncated => {
-                format!("{text}\n… (first {} of {} bytes)", text.len(), chunk.total_bytes)
+                format!(
+                    "{text}\n… (first {} of {} bytes)",
+                    text.len(),
+                    chunk.total_bytes
+                )
             }
             Some(text) => text.to_owned(),
         };
@@ -802,7 +699,12 @@ fn files(api: &ResearchApi, session: &Value, root: FileRoot, subdir: &str) -> Re
     let listing = files.list(subdir, 100)?;
     let mut lines = vec![files.path(subdir)];
     if listing.entries.is_empty() {
-        lines.extend(files.empty_folder(subdir).lines().map(|line| format!("  {line}")));
+        lines.extend(
+            files
+                .empty_folder(subdir)
+                .lines()
+                .map(|line| format!("  {line}")),
+        );
     }
     for entry in listing.entries {
         let name = entry.path.rsplit('/').next().unwrap_or_default();
@@ -815,7 +717,9 @@ fn files(api: &ResearchApi, session: &Value, root: FileRoot, subdir: &str) -> Re
     if listing.truncated {
         let path = super::super::routing::shell_arg(&files.service_path(subdir));
         let command = files.api.command_prefix();
-        lines.push(format!("Longer listing: {command} files list --max-entries 10000 -- {path}"));
+        lines.push(format!(
+            "Longer listing: {command} files list --max-entries 10000 -- {path}"
+        ));
     }
     Ok(lines.join("\n"))
 }
@@ -833,12 +737,21 @@ mod tests {
             {"ordinal": 6, "status": "prepared"}
         ]});
         let select = |line| {
-            let Some(View::Outputs(number, _)) = View::parse(line)? else { panic!() };
+            let Some(View::Outputs(number, _)) = View::parse(line)? else {
+                panic!()
+            };
             output_step(&session, number)
         };
         assert_eq!(select("/outputs").unwrap()["ordinal"], 5);
         assert_eq!(select("/outputs 2").unwrap()["ordinal"], 2);
-        for line in ["/outputs 0", "/outputs 1", "/outputs 6", "/outputs bad", "/outputs 2 0", "/outputs 2 2 3"] {
+        for line in [
+            "/outputs 0",
+            "/outputs 1",
+            "/outputs 6",
+            "/outputs bad",
+            "/outputs 2 0",
+            "/outputs 2 2 3",
+        ] {
             assert!(select(line).is_err());
         }
         assert!(output_step(&serde_json::json!({"steps":[]}), None).is_err());
@@ -886,7 +799,11 @@ mod tests {
         );
         server.spawn(async move { axum::serve(listener, app).await.unwrap() });
         let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
-        let files = SessionFiles::new(api, &json!({"session_directory": "Sessions/S"}), FileRoot::Session)?;
+        let files = SessionFiles::new(
+            api,
+            &json!({"session_directory": "Sessions/S"}),
+            FileRoot::Session,
+        )?;
         let record = json!({"ordinal": 2, "outputs": {"files": [
             {"mode": "current", "path": "Sessions/S/current.csv"},
             {"mode": "snapshot", "path": "Sessions/S/current.csv",
@@ -895,17 +812,28 @@ mod tests {
         let Some(View::Outputs(Some(2), Some(index))) = View::parse("/outputs 2 2")? else {
             panic!("Expected a preview");
         };
-        assert_eq!(files.preview_output(&record, index)?, "Step 2 · snapshot · work/光 %20.csv\nold");
-        assert!(files.preview_output(&record, NonZeroUsize::MIN)?.ends_with("\nnew"));
-        assert!(files.preview_output(&record, NonZeroUsize::new(3).unwrap()).is_err());
+        assert_eq!(
+            files.preview_output(&record, index)?,
+            "Step 2 · snapshot · work/光 %20.csv\nold"
+        );
+        assert!(files
+            .preview_output(&record, NonZeroUsize::MIN)?
+            .ends_with("\nnew"));
+        assert!(files
+            .preview_output(&record, NonZeroUsize::new(3).unwrap())
+            .is_err());
         Ok(())
     }
 
     #[test]
     fn text_preview_only_drops_an_incomplete_last_character() {
         let mut chunk = FileChunk {
-            path: "data/光.csv".into(), data: "12光".as_bytes()[..4].to_vec(),
-            offset: 0, next_offset: 4, total_bytes: 5, truncated: true,
+            path: "data/光.csv".into(),
+            data: "12光".as_bytes()[..4].to_vec(),
+            offset: 0,
+            next_offset: 4,
+            total_bytes: 5,
+            truncated: true,
         };
         assert_eq!(chunk_text(&chunk), Some("12"));
         chunk.truncated = false;
@@ -936,7 +864,10 @@ mod tests {
         let (files, path) = open(&api, &session, "/files raw data");
         assert_eq!(files.service_path(&path), "Studies/a/inputs/raw data");
         let (personal, _) = open(&api, &session, "/results");
-        assert_eq!(personal.service_path("Run A"), "Studies/a/deliverables/Run A");
+        assert_eq!(
+            personal.service_path("Run A"),
+            "Studies/a/deliverables/Run A"
+        );
 
         api.shared = Some(SharedProjectRoute {
             owner: "alice".into(),
@@ -953,56 +884,13 @@ mod tests {
         assert_eq!(shared.service_path(""), ".");
         assert!(shared.empty_folder("").contains("/history"));
         assert_eq!(shared.service_path("Run A"), "Run A");
-        assert!(shared.api.command_prefix().contains("--shared-session=S101 --shared-area=deliverables"));
+        assert!(shared
+            .api
+            .command_prefix()
+            .contains("--shared-session=S101 --shared-area=deliverables"));
         api.shared = None;
         session["session_directory"] = Value::Null;
         let (files, path) = open(&api, &session, "/files");
         assert_eq!(files.service_path(&path), "Studies/a/inputs");
-    }
-
-    #[test]
-    fn progress_and_branches_views_format_landscape_fork_and_delegations() {
-        let progress = serde_json::json!({
-            "record": {
-                "revision": 3,
-                "landscape": {
-                    "summary": "Established zero-reflection condition at 1550 nm.",
-                    "focus": "Check sensitivity to fabrication tolerance.",
-                    "phases": [{
-                        "title": "Exploration & Problem Solving",
-                        "status": "active",
-                        "summary": "Comparing coupled-mode and FDTD solvers.",
-                        "items": [
-                            {"text": "Derived analytical dispersion relation", "status": "done"},
-                            {"text": "Sweep +/-5 nm grating depth", "status": "active"}
-                        ]
-                    }],
-                    "next": ["Verify loss bound under roughness"]
-                }
-            },
-            "update": {"state": "running"}
-        });
-        let formatted = progress_view(&progress);
-        assert!(formatted.contains("Research progress · rev 3"));
-        assert!(formatted.contains("Focus · Check sensitivity"));
-        assert!(formatted.contains("✓ Derived analytical dispersion relation"));
-        assert!(formatted.contains("› Sweep +/-5 nm grating depth"));
-        assert!(formatted.contains("Progress observer · running"));
-
-        let origin = serde_json::json!({
-            "origin": {"session_id": "S100", "step_id": "step_4", "working_directory": "Research/fork-a"},
-            "steps": [{"ordinal": 1}, {"ordinal": 4}]
-        });
-        let session = serde_json::json!({"main_run": null, "runs": []});
-        let results = serde_json::json!({
-            "items": [
-                {"kind": "ttcs", "task_id": "scale-1", "delivered_at": "2026-12-30T00:00:00Z", "observed_at": "2026-12-30T00:01:00Z"},
-                {"kind": "knowledge", "task_id": "lit-2", "delivered_at": null, "observed_at": null}
-            ]
-        });
-        let btext = branches_view(&origin, &session, &results);
-        assert!(btext.contains("Forked from S100 · Step 4"));
-        assert!(btext.contains("TTCS branch · scale-1 · observed by Main"));
-        assert!(btext.contains("Knowledge · lit-2 · awaiting Main"));
     }
 }

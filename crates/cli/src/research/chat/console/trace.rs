@@ -110,10 +110,8 @@ impl Trace {
             self.load(api, id);
             return true;
         }
-        if self.pending.is_some() && !(key == Left && self.detail.is_none() && !self.cursors.is_empty()) {
-            return true;
-        }
-        if self.error.is_some() {
+        let can_go_back = key == Left && self.detail.is_none() && !self.cursors.is_empty();
+        if !can_go_back && (self.pending.is_some() || self.error.is_some()) {
             return true;
         }
         let stride = self.height.saturating_sub(1).max(1);
@@ -128,7 +126,6 @@ impl Trace {
             PageDown => *pos = (*pos + stride).min(last),
             Home => *pos = 0,
             End => *pos = last,
-            Char('r') => self.load(api, id),
             Enter if self.detail.is_none() && !self.page.items.is_empty() => {
                 self.detail = Some(Detail::default());
                 self.load(api, id);

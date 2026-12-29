@@ -27,8 +27,12 @@ const RECIPIENTS: &[Entry] = &[
 const CHAT: &[Entry] = &[
     ("/status", "See progress and active tasks"),
     ("/study", "Open the live research overview"),
-    ("/progress", "Read the synthesized research progress overview"),
-    ("/branches", "See fork origin and parallel research branches"),
+    ("/progress", "Read the saved progress and next steps"),
+    (
+        "/branches",
+        "See fork origin and parallel research branches",
+    ),
+    ("/branch", "Open a result by number from /branches"),
     ("/goal", "Read the full research objective"),
     ("/revise", "Edit the current research objective"),
     ("/steps", "Review recent steps"),
