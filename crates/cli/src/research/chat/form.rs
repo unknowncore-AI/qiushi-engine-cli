@@ -1,10 +1,10 @@
 use super::super::{decision_by_id, decision_id, QuestionAnswer};
 use super::{display, field, json, Pending, Result, Value};
 
-/// One unsent answer group. Opening the form fixes the order used for numeric choices.
 pub(super) struct Form {
     id: String,
     reference: String,
+    question: Value,
     questions: Vec<Value>,
     answers: Vec<Value>,
 }
@@ -43,7 +43,7 @@ fn parse(question: &Value, line: &str) -> Result<QuestionAnswer> {
                 selected.push(value);
             }
         }
-        note.trim_start()
+        note.strip_prefix(' ').unwrap_or(note)
     };
     if selected.is_empty() && text.trim().is_empty() {
         return Err("Enter a selection or an answer.".into());
@@ -55,26 +55,57 @@ fn parse(question: &Value, line: &str) -> Result<QuestionAnswer> {
     })
 }
 
-pub(super) fn summary(answers: &[Value]) -> String {
-    let lines: Vec<_> = answers
+pub(super) fn summary(answers: &[Value], questions: &[Value]) -> String {
+    let text = answers
         .iter()
-        .map(|answer| {
-            let mut line = format!("{} —", field(answer, "question_id"));
-            if answer["selected_options"].is_array() {
-                line.push_str(&format!(" selected {}", answer["selected_options"]));
+        .enumerate()
+        .map(|(i, answer)| {
+            let id = field(answer, "question_id");
+            let question = questions.get(i).filter(|q| q["id"] == id);
+            let title = question.map_or(id, |q| field(q, "question"));
+            let selected = answer["selected_options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|value| {
+                    question
+                        .and_then(|q| {
+                            options(q)
+                                .iter()
+                                .find(|item| display::choice_value(item) == value)
+                        })
+                        .map_or_else(
+                            || value.to_owned(),
+                            |item| display::option_title(item, true),
+                        )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut text = format!("{}. {title}", i + 1);
+            if !selected.is_empty() {
+                text.push_str(&format!("\n   Selected: {selected}"));
             }
-            let note = field(answer, "text");
-            if !note.is_empty() {
-                line.push_str(&format!(" text: {note}"));
+            if let Some(note) = answer["text"].as_str() {
+                let kind = if selected.is_empty() {
+                    "Answer"
+                } else {
+                    "Note"
+                };
+                text.push_str(&format!("\n   {kind}: {note}"));
             }
-            line
+            text
         })
-        .collect();
-    display::plain(&lines.join("\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    display::plain(&text)
 }
 
 impl Form {
     pub(super) fn open(decisions: &Value, reference: &str) -> Result<Self> {
+        if reference.is_empty() {
+            return Err("Use /choose NUMBER or /choose ID. See /decisions.".into());
+        }
         let id = decision_id(decisions, reference)?;
         let item = decision_by_id(decisions, id).ok_or("Unknown question.")?;
         if !matches!(field(item, "status"), "pending" | "open") {
@@ -87,6 +118,7 @@ impl Form {
         Ok(Self {
             id: id.into(),
             reference: display::question_ref(item),
+            question: item["question"].clone(),
             questions: questions.clone(),
             answers: Vec::new(),
         })
@@ -107,7 +139,7 @@ impl Form {
             return format!(
                 "Review #{}\n{}\n/send to submit · /back to edit · /cancel to discard",
                 self.reference,
-                summary(&self.answers)
+                summary(&self.answers, &self.questions)
             );
         };
         let mut lines = vec![format!(
@@ -136,6 +168,14 @@ impl Form {
         display::plain(&lines.join("\n"))
     }
 
+    pub(super) fn current(&self, decisions: &Value) -> bool {
+        decision_by_id(decisions, &self.id).is_some_and(|item| {
+            matches!(field(item, "status"), "open" | "pending")
+                && item["question"] == self.question
+                && item["questions"].as_array() == Some(&self.questions)
+        })
+    }
+
     pub(super) fn input(&mut self, decisions: &Value, line: &str) -> Result<Option<Pending>> {
         if line == "/back" {
             self.answers.pop().ok_or("Already at the first part.")?;
@@ -143,15 +183,8 @@ impl Form {
             if self.answers.len() != self.questions.len() {
                 return Err("Answer every part before sending.".into());
             }
-            let item =
-                decision_by_id(decisions, &self.id).ok_or("Question no longer available.")?;
-            if !matches!(field(item, "status"), "open" | "pending")
-                || item["questions"].as_array() != Some(&self.questions)
-            {
-                return Err(
-                    "This question changed or closed. Discard the draft and check /decisions."
-                        .into(),
-                );
+            if !self.current(decisions) {
+                return Err("Question changed or closed. No answer sent. See /decisions.".into());
             }
             return Ok(Some(Pending::new(
                 &["decisions", &self.id, "resolve"],
@@ -199,12 +232,18 @@ mod tests {
         assert!(form.input(&decisions, "2,2").is_err());
         assert!(form.input(&decisions, "2,1").unwrap().is_none());
         assert!(form.prompt().contains("/send"));
+        assert!(form
+            .prompt()
+            .contains("1. Select a channel\n   Selected: Band [b]\n   Note: raw counts"));
+        assert!(form.prompt().contains("Selected: csv, txt"));
         let request = form.input(&decisions, "/send").unwrap().unwrap();
         let answers = json!([{"question_id":"spectrum","selected_options":["b"],"text":"raw counts"},
                            {"question_id":"storage","selected_options":["csv","txt"]}]);
         assert_eq!(request.answer_id(), Some("pair"));
         assert_eq!(request.body["answers"], answers);
-        assert!(request.preview(&decisions).contains("raw counts"));
+        assert!(request
+            .preview(&decisions)
+            .contains("Selected: Band [b]\n   Note: raw counts"));
         let file: Vec<QuestionAnswer> = serde_json::from_value(answers).unwrap();
         assert_eq!(json!(file), request.body["answers"]);
     }
@@ -219,6 +258,9 @@ mod tests {
             form.answers[0],
             json!({"question_id":"spectrum","text":"a"})
         );
+        decisions[0]["question"] = json!("A different experiment");
+        assert!(form.input(&decisions, "/send").is_err());
+        decisions[0]["question"] = Value::Null;
         decisions[0]["id"] = json!("different");
         assert!(form.input(&decisions, "/send").is_err());
         assert!(serde_json::from_value::<QuestionAnswer>(

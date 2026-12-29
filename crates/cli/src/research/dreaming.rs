@@ -151,7 +151,7 @@ pub(super) fn run(api: &ResearchApi, args: DreamingArgs) -> Result<()> {
             let mut body = json!({"scope":scope,"enabled":enabled,"expected_revision":revision});
             if connection.is_some() || (enabled && current["config"]["model"].is_null()) {
                 body["model"] = serde_json::to_value(
-                    select_model(&api.client, &api.base, connection.as_deref())?.model,
+                    select_model(api, connection.as_deref())?.model,
                 )?;
             }
             if let Some(group) = budget_group {
@@ -236,7 +236,7 @@ pub(super) fn run(api: &ResearchApi, args: DreamingArgs) -> Result<()> {
             if let Some(tokens) = max_total_tokens {
                 budget["max_total_tokens"] = tokens.into();
             }
-            let mut body = json!({"job_id":job_id,"scope":scope,"topic":input_text(topic)?,"question":input_text(question)?,"source_cuts":cuts,"model":select_model(&api.client,&api.base,connection.as_deref())?.model,"tools":selected_tools,"budget":budget,"workspace_root":capabilities.workspace_root,"working_directory":directory});
+            let mut body = json!({"job_id":job_id,"scope":scope,"topic":input_text(topic)?,"question":input_text(question)?,"source_cuts":cuts,"model":select_model(api, connection.as_deref())?.model,"tools":selected_tools,"budget":budget,"workspace_root":capabilities.workspace_root,"working_directory":directory});
             if let Some(group) = budget_group {
                 body["budget_group_id"] = group.into();
             }

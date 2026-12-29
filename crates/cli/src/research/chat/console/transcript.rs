@@ -160,8 +160,6 @@ impl Transcript {
         log
     }
 
-    // Only the originating run can supersede streamed text (see Streams).
-    // Equal words from two different authors are still two publications.
     pub(super) fn push(&mut self, text: &str) {
         let text = text.trim_matches('\n');
         if !text.is_empty() {

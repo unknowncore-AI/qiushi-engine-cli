@@ -22,6 +22,8 @@ use models::ModelsCommand;
 mod terminals;
 mod universe;
 
+const USER_ENV: &str = "ORIGO_USER_ID";
+const WORKSPACE_ENV: &str = "ORIGO_WORKSPACE_ID";
 const PRODUCT: &str = "Qiushi Engine CLI";
 
 // Keep copyable commands usable for installations that still have only the original launcher.
@@ -536,7 +538,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             client.post(run_path(&run_id, "context-policy")?).json(&request).send()
                 .map_err(|error| format!("{error}\nCommand identity: {command_id}; retain it when retrying the same policy."))?
         }
-        Command::Models { command } => return models::run(&client, &base, command),
+        Command::Models { command } => return models::run(&research_api(), command),
         Command::Capabilities => client.get(endpoint("v1/capabilities")?).send()?,
         Command::Submit { spec, command_id } => {
             let spec: RunSpec = serde_json::from_reader(File::open(spec)?)?;

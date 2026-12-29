@@ -1,4 +1,3 @@
-//! Ordered command delivery, independent of terminal editing and observation.
 use super::super::{field, reply};
 use super::{Outbox, Pending, ResearchApi, Value};
 use std::{
@@ -91,7 +90,12 @@ fn send(api: &ResearchApi, outbox: &Outbox, request: Pending) -> Completion {
             format!("Could not retain the unsent command: {error}"),
         );
     }
-    match request.send(api) {
+    let delivery = request.send(api);
+    let accepted = delivery.is_ok();
+    match delivery.and_then(|receipt| {
+        request.continue_after_message(api)?;
+        Ok(receipt)
+    }) {
         Ok(value) => match outbox.acknowledge(&request) {
             Ok(()) => Completion::Sent(request, value),
             Err(error) => Completion::Failed(request, format!("The server accepted this command; its local copy could not be cleared: {error}")),
@@ -110,11 +114,17 @@ fn send(api: &ResearchApi, outbox: &Outbox, request: Pending) -> Completion {
                 reqwest::StatusCode::CONFLICT if request.reply.is_some() => {
                     format!("{failure}\nThe reply state changed. /retry reads the current state again.")
                 }
+                _ if accepted && super::super::resume_conflict(failure) => {
+                    "Message accepted. Session state changed. Check /status before resuming.".into()
+                }
+                _ if request.body["action"] == "resume" && super::super::resume_conflict(failure) => {
+                    format!("{failure}\nResume rejected. Check /status before using /resume again.")
+                }
                 reqwest::StatusCode::CONFLICT
-                    if failure.code.as_deref() == Some("execution_control_conflict") =>
+                    if request.path.last().is_some_and(|area| area == "loops")
+                        && failure.code.as_deref() == Some("execution_control_conflict") =>
                 {
-                    let accepted = if request.resume_revision.is_some() { "Message accepted. " } else { "" };
-                    format!("{accepted}Session state changed. Check /status before resuming.")
+                    format!("{failure}\nStart rejected. Check /status before using /start again.")
                 }
                 _ => return Completion::Failed(request, error.to_string()),
             };

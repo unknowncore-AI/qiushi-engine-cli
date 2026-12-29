@@ -1,4 +1,3 @@
-//! Unconfirmed client commands retain their original identities across CLI exits.
 use super::{Pending, ResearchApi, Result, Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,7 +11,7 @@ use std::{
 #[derive(Clone)]
 pub(super) struct Outbox {
     root: PathBuf,
-    legacy: Option<PathBuf>,
+    legacy: Vec<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,8 +40,6 @@ impl Entry {
 
 impl Outbox {
     pub fn open(api: &ResearchApi, session: &Value, state: &Path) -> Result<Self> {
-        // Hosted collaborators have separate local delivery records, even when
-        // they read the same owner's Session. A bare personal Host has no auth API.
         let response = api
             .client
             .get(crate::endpoint(&api.base, &["auth", "session"])?)
@@ -79,15 +76,21 @@ impl Outbox {
                 .join("pending")
                 .join(format!("{:x}", Sha256::digest(key))))
         };
-        // Managed ports can change; state already belongs to the selected library.
-        // Untagged records from older clients are only attributable at the same URL.
-        let root = directory(if api.managed.is_some() {
-            Value::from("local")
+        let mut legacy = Vec::new();
+        let mut prior = |host| -> Result<()> {
+            let path = directory(host)?;
+            if path.try_exists()? {
+                legacy.push(path);
+            }
+            Ok(())
+        };
+        prior(Value::from(address.as_str()))?;
+        let root = if api.managed.is_some() {
+            directory(Value::from("local"))?
         } else {
-            serde_json::json!(["url", address.as_str()])
-        })?;
-        let old = directory(Value::from(address.as_str()))?;
-        let legacy = old.try_exists()?.then_some(old);
+            prior(Value::from(format!("url:{address}")))?;
+            directory(serde_json::json!(["url", address.as_str()]))?
+        };
         fs::create_dir_all(&root)?;
         #[cfg(unix)]
         {
@@ -210,6 +213,39 @@ mod tests {
         assert!(open(&api, &original, "member")?.pending()?.is_empty());
         reopened.acknowledge(&sent)?;
         assert!(first.pending()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn hosted_commands_with_a_tagged_address_never_attach_to_a_managed_port() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let session = json!({"id":"S101","scope":{"user_id":"owner","workspace_id":"lab"}});
+        let key = br#"["url:http://127.0.0.1:41001/","member","owner","lab","S101",null]"#;
+        let old = state
+            .path()
+            .join("pending")
+            .join(format!("{:x}", Sha256::digest(key)));
+        fs::create_dir_all(&old)?;
+        let sent = Pending::new(&["sessions", "S101", "messages"], json!({"text":"one"}));
+        let file = old.join(Outbox::file_name(&sent)?);
+        fs::write(
+            &file,
+            serde_json::to_vec(&json!({"created_ms":1, "request":sent}))?,
+        )?;
+        let mut api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://127.0.0.1:41001/".parse()?,
+        );
+        let open =
+            |api: &ResearchApi| Outbox::for_user(api, &session, state.path(), json!("member"));
+        api.managed = Some(state.path().to_owned());
+        assert!(open(&api)?.pending()?.is_empty());
+        api.managed = None;
+        let hosted = open(&api)?;
+        hosted.retain(&sent)?;
+        assert!(hosted.pending()? == [sent.clone()]);
+        hosted.acknowledge(&sent)?;
+        assert!(!file.exists());
         Ok(())
     }
 

@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn shared_download_resolves_options_on_both_sides_of_the_command() {
         let args = crate::Args::try_parse_from([
-            "qiushi",
+            crate::command_name(),
             "--project-owner=member",
             "--shared-project=group",
             "--shared-session=study",
@@ -223,7 +223,7 @@ mod tests {
             &["--project-owner=member", "--shared-project=group", "--shared-session="],
             &["--project-owner=member", "--shared-project=group", "--shared-area=deliverables"],
         ] {
-            let args = ["qiushi", "files", "list"]
+            let args = [crate::command_name(), "files", "list"]
                 .into_iter()
                 .chain(flags.iter().copied());
             let parsed = crate::Args::try_parse_from(args).unwrap();
@@ -239,7 +239,7 @@ mod tests {
         );
         api.managed = Some("/lab/Run A".into());
         let q = if cfg!(windows) { '"' } else { '\'' };
-        let prefix = format!("qiushi --host local --data-dir={q}/lab/Run A{q}");
+        let prefix = format!("{} --host local --data-dir={q}/lab/Run A{q}", crate::command_name());
         assert_eq!(api.command_prefix(), prefix);
         api.base.set_port(Some(37321)).unwrap();
         assert_eq!(
@@ -257,12 +257,12 @@ mod tests {
             session: Some("trial 3".into()),
             area: Some("deliverables".into()),
         };
-        assert_eq!(command_prefix(&base, None), "qiushi --host https://example.test:8800/team");
+        assert_eq!(command_prefix(&base, None), format!("{} --host https://example.test:8800/team", crate::command_name()));
         let q = if cfg!(windows) { '"' } else { '\'' };
         assert_eq!(
             command_prefix(&base, Some(&route)),
-            format!("qiushi --project-owner=alice --shared-project={q}group one{q} --shared-session={q}trial 3{q} \
-             --shared-area=deliverables --host https://example.test:8800/team")
+            format!("{} --project-owner=alice --shared-project={q}group one{q} --shared-session={q}trial 3{q} \
+             --shared-area=deliverables --host https://example.test:8800/team", crate::command_name())
         );
     }
 }

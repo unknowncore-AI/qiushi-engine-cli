@@ -239,6 +239,32 @@ pub(super) fn status(session: &Value) -> String {
     text
 }
 
+const MODEL_QUEUED: &str = "Model request queued";
+
+pub(super) fn model_queue(run: &Value) -> String {
+    let queue = &run["model_queue"];
+    let mut text = MODEL_QUEUED.to_owned();
+    let source = match field(queue, "source") {
+        "pool" => "model pool full",
+        "account" => "account limit",
+        "session_ttcs" => "session TTCS limit",
+        "scheduler" => "scheduling order",
+        "settlement" => "budget settlement",
+        _ => "",
+    };
+    if !source.is_empty() {
+        text.push_str(&format!(" · {source} at entry"));
+    }
+    let since = field(queue, "since");
+    if !since.is_empty() {
+        text.push_str(&format!(" · since {}", plain(since)));
+    }
+    if let Some(ms) = queue["completed_ms"].as_u64().filter(|&ms| ms > 0) {
+        text.push_str(&format!(" · earlier waits {ms} ms"));
+    }
+    text
+}
+
 // main_run is a status projection. The matching trace row also has the
 // preparation marker, work title and activity counters.
 fn main_trace(session: &Value) -> &Value {
@@ -284,7 +310,7 @@ pub(super) fn active_runs(session: &Value) -> impl Iterator<Item = &Value> {
 pub(super) fn run_activity(run: &Value) -> String {
     let status = field(run, "status");
     let mut text = match (status, field(run, "waiting_reason")) {
-        ("running" | "waiting", "model_queue") => "model queued".into(),
+        ("running" | "waiting", "model_queue") => model_queue(run),
         ("running" | "waiting", "human") => "waiting for you".into(),
         ("running" | "waiting", "external_tools" | "tools" | "tool") => "waiting for tools".into(),
         ("running" | "waiting", reason) if !reason.is_empty() => {
@@ -314,7 +340,11 @@ pub(super) fn run_activity(run: &Value) -> String {
 pub(super) fn progress(session: &Value) -> String {
     let label = status_label(session);
     let main = &session["main_run"];
-    let mut line = label.to_owned();
+    let mut line = if label == MODEL_QUEUED {
+        model_queue(main)
+    } else {
+        label.to_owned()
+    };
     if session["loop_stage"] == "delivery" && session["loop_status"] == "active" {
         line.push_str(" · Delivery");
     }
@@ -480,7 +510,7 @@ fn status_label(session: &Value) -> &str {
             && matches!(reason, "external_tools" | "tool" | "tools" | "model_queue")
         {
             return if reason == "model_queue" {
-                "Model request queued"
+                MODEL_QUEUED
             } else {
                 "Waiting for tool result"
             };
@@ -566,14 +596,20 @@ pub(super) fn choice_value(option: &Value) -> &str {
     option["value"].as_str().unwrap_or_else(|| choice_text(option).0)
 }
 
-pub(super) fn append_choice(text: &mut String, option: &Value, show_value: bool, selected: &[Value]) {
-    let (label, description) = choice_text(option);
-    text.push_str(label);
+pub(super) fn option_title(option: &Value, show_value: bool) -> String {
+    let label = choice_text(option).0;
     let value = choice_value(option);
     if show_value && value != label {
-        text.push_str(&format!(" [{value}]"));
+        format!("{label} [{value}]")
+    } else {
+        label.to_owned()
     }
-    if selected.iter().any(|v| v == value) {
+}
+
+pub(super) fn append_choice(text: &mut String, option: &Value, show_value: bool, selected: &[Value]) {
+    let (_, description) = choice_text(option);
+    text.push_str(&option_title(option, show_value));
+    if selected.iter().any(|v| v == choice_value(option)) {
         text.push_str(" (selected)");
     }
     if option["recommended"] == true {
@@ -796,7 +832,7 @@ pub(super) fn usage(session: &Value) -> String {
         .filter(|_| !session["main_run"]["step_number"].is_number())
     {
         let limit = budget["max_steps"].as_u64();
-        if super::wait::outcome(session) == Some("completed") {
+        if session["loop_status"] == "completed" || super::wait::outcome(session) == Some("completed") {
             let cap = limit.map(|n| format!(" (limit {n})")).unwrap_or_default();
             parts.push(format!("Steps used {count}{cap}"));
         } else {
@@ -1300,5 +1336,30 @@ mod status_tests {
             status_label(&json!({"status":"unrecognized"})),
             "Unknown status"
         );
+    }
+
+    #[test]
+    fn queue_details_follow_the_current_wait_and_keep_old_hosts_readable() {
+        let mut session = json!({"status":"running","main_run":{
+            "status":"waiting","waiting_reason":"model_queue"}});
+        assert_eq!(progress(&session), "Model request queued");
+        session["main_run"]["model_queue"] =
+            json!({"source":"account","since":"2026-12-24T18:10:00Z","completed_ms":760});
+        let text = progress(&session);
+        assert!(text.contains("account limit at entry"));
+        assert!(text.contains("since 2026-12-24T18:10:00Z"));
+        assert!(text.contains("earlier waits 760 ms"));
+        session["execution_control"] = json!({"state":"paused"});
+        assert_eq!(progress(&session), "Research is paused");
+    }
+
+    #[test]
+    fn step_usage_is_independent_of_reply_activity() {
+        let mut session = json!({"status":"running","loop_status":"completed",
+            "main_run":{"kind":"reply"},"budget":{"steps_used":4,"max_steps":8}});
+        assert_eq!(usage(&session), "Steps used 4 (limit 8)");
+        session["main_run"] = json!({"kind":"core","step_number":5});
+        assert!(!usage(&session).contains("Steps"));
+        assert!(progress(&session).contains("Step 5"));
     }
 }

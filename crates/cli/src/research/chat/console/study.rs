@@ -2,7 +2,6 @@ use super::super::{display, field, Value};
 use super::{clip, paint, Tone, View};
 use std::cell::{Ref, RefCell};
 
-/// Keep only the parts of a workspace snapshot visible in the study panel.
 #[derive(Default)]
 pub(super) struct Study {
     pub(super) answer_id: Option<String>,
@@ -126,11 +125,8 @@ impl Study {
             "waiting" if field(run, "waiting_reason") == "human" => Tone::Star,
             _ => Tone::Accent,
         };
-        self.lines.push((
-            tone,
-            format!("{actor} · {}", display::run_activity(run)),
-            3,
-        ));
+        self.lines
+            .push((tone, format!("{actor} · {}", display::run_activity(run)), 3));
         self.excerpt(field(run, "title"), 2);
     }
 
@@ -190,6 +186,9 @@ impl Study {
             let mut label = format!("{mark} Step {}  {actor}", step["ordinal"]);
             if let Some(phase) = step["phase"].as_str().filter(|s| !s.is_empty()) {
                 label.push_str(&format!(" · {phase}"));
+            }
+            if let Some(ms) = step["model_queue_ms"].as_u64().filter(|&ms| ms > 0) {
+                label.push_str(&format!(" · model queue {ms} ms"));
             }
             self.lines.push((tone, label, 1));
             if let Some(text) = step_text(step, messages) {
@@ -263,7 +262,6 @@ fn step_text<'a>(step: &'a Value, messages: &'a [Value]) -> Option<&'a str> {
     if let Some(title) = step["title"].as_str().filter(|s| !s.is_empty()) {
         return Some(title);
     }
-    // Spirit can publish another message for the same step. Prefer the author's own text.
     messages
         .iter()
         .rev()
@@ -317,7 +315,7 @@ fn study_keeps_the_current_run_distinct_from_parallel_work_and_shows_file_only_o
     for part in [
         "Orchestrator · waiting for tools · 12 turns · 1 tool call",
         "Parallel work · 2",
-        "Orchestrator · branch · model queued",
+        "Orchestrator · branch · Model request queued",
         "Independent calculation",
         "Step 0  Spirit",
         "Measure the gap.",
@@ -327,6 +325,19 @@ fn study_keeps_the_current_run_distinct_from_parallel_work_and_shows_file_only_o
         assert!(rows.contains(part), "{rows}");
     }
     assert_eq!(rows.matches("waiting for tools").count(), 1);
+}
+
+#[test]
+fn study_shows_queue_source_for_the_waiting_branch_and_time_for_the_completed_step() {
+    let snapshot = serde_json::json!({"runs":[
+        {"id":"branch","actor":"Verifier","status":"waiting","waiting_reason":"model_queue",
+         "model_queue":{"source":"session_ttcs","completed_ms":0}}],
+        "steps":[{"ordinal":1,"status":"committed","role":"Agent1","model_queue_ms":214}]});
+    let study = Study::new(&snapshot);
+    let text = study.rows(80, study.height(80), 0).join("\n");
+    assert!(text.contains("session TTCS limit at entry"), "{text}");
+    assert!(text.contains("model queue 214 ms"), "{text}");
+    assert!(!text.contains("earlier waits"));
 }
 
 #[test]

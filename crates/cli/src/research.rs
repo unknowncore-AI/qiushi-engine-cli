@@ -11,6 +11,7 @@ mod groups;
 mod history;
 mod home;
 mod knowledge;
+mod legacy;
 mod lifecycle;
 mod memory;
 mod picker;
@@ -32,7 +33,6 @@ pub use knowledge::KnowledgeArgs;
 pub use lifecycle::LifecycleCommand;
 pub use memory::MemoryArgs;
 pub use projects::ProjectArgs;
-pub(crate) use routing::command_prefix;
 pub use routing::{RouteArgs, SharedProjectRoute};
 
 use crate::{checked, endpoint, id};
@@ -79,10 +79,10 @@ pub struct Goal {
     #[arg(long, conflicts_with_all = ["connection", "model"])]
     model_file: Option<PathBuf>,
     /// User who owns the session.
-    #[arg(long = "user", id = "goal_user", env = "ORIGO_USER_ID")]
+    #[arg(long = "user", id = "goal_user", env = crate::USER_ENV)]
     user: Option<String>,
     /// Workspace ID for the session.
-    #[arg(long = "workspace", id = "goal_workspace", env = "ORIGO_WORKSPACE_ID")]
+    #[arg(long = "workspace", id = "goal_workspace", env = crate::WORKSPACE_ENV)]
     workspace: Option<String>,
     /// Link the session to this project.
     #[arg(long = "project", id = "goal_project")]
@@ -172,6 +172,14 @@ pub struct ListArgs {
 
 #[derive(Subcommand)]
 pub enum SessionCommand {
+    /// Continue a retired v08 export in a paused session, retaining its steps and usage.
+    ContinueV08 {
+        /// JSON handoff with the retired source, scope, model, command ID and cumulative allowance.
+        #[arg(long)]
+        request_file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Create a session from a goal or --goal-file, optionally starting with --start.
     Create {
         #[command(flatten)]
@@ -255,6 +263,8 @@ pub enum SessionCommand {
         session_id: String,
         #[arg(value_parser = ["pause", "resume", "cancel", "retry"])]
         action: String,
+        #[arg(long, help = "For an interrupted study with --command-id, supply execution_control.revision from session show --json and keep it on retry.")]
+        revision: Option<u64>,
         #[arg(long)]
         command_id: Option<String>,
         #[arg(long)]
@@ -292,6 +302,32 @@ pub enum SessionCommand {
     },
     /// Read or search the full conversation.
     History(history::HistoryArgs),
+    /// Read this session's model choices as JSON, or update one choice.
+    Models {
+        session_id: String,
+        /// ConfigureSessionModelsInput JSON. Set apply_to_waiting=false to leave existing Runs alone.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Read saved session guidance, or revise it for future contexts.
+    Instructions {
+        session_id: String,
+        /// Core AGENTS.md or the separate human note for Spirit.
+        #[arg(long, value_parser = ["core", "spirit"], default_value = "core")]
+        target: String,
+        /// Read this revision, or require it as the base for --file.
+        #[arg(long)]
+        revision: Option<u64>,
+        /// Replace the full text from a UTF-8 file or '-' for stdin. Empty input clears it.
+        #[arg(long, requires_all = ["revision", "reason"])]
+        file: Option<PathBuf>,
+        #[arg(long, requires = "file")]
+        reason: Option<String>,
+        #[arg(long, requires = "file")]
+        command_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Continue from an earlier step in a new session.
     Fork {
         session_id: String,
@@ -431,6 +467,65 @@ pub(crate) fn model_defaults_scope(
 }
 
 impl ResearchApi {
+    fn progress(&self, session: &str) -> Result<Value> {
+        self.request(&["sessions", session], &[("view", "progress".into())], None)
+    }
+
+    fn control_request(
+        &self,
+        session: &str,
+        action: &str,
+        revision: Option<u64>,
+        command_id: &str,
+    ) -> Result<Value> {
+        let mut body = if action == "resume" {
+            resume_body(revision)
+        } else {
+            if revision.is_some() {
+                return Err("--revision is only valid for resume.".into());
+            }
+            json!({"action": action})
+        };
+        body["command_id"] = json!(command_id);
+        self.request(&["sessions", session, "control"], &[], Some(&body))
+    }
+
+    fn control(
+        &self,
+        session: &str,
+        action: &str,
+        revision: Option<u64>,
+        command_id: Option<String>,
+    ) -> Result<Value> {
+        let revision = if action == "resume" && revision.is_none() && command_id.is_none() {
+            let snapshot = self.progress(session).or_else(|error| {
+                match error.downcast_ref::<crate::ApiFailure>() {
+                    Some(failure) if failure.status == reqwest::StatusCode::BAD_REQUEST => {
+                        self.workspace(session)
+                    }
+                    _ => Err(error),
+                }
+            })?;
+            interruption_revision(snapshot.get("execution_control"))?
+        } else {
+            revision
+        };
+        let command_id = id(command_id);
+        let result = self.control_request(session, action, revision, &command_id);
+        if let ("resume", Err(error)) = (action, &result) {
+            if error.downcast_ref::<crate::ApiFailure>().is_some_and(resume_conflict) {
+                return Err(format!(
+                    "{error}\nResume rejected. Check session show {} --json. To resume the current interruption, use --revision with execution_control.revision and a new command ID.",
+                    display::plain(session)
+                ).into());
+            }
+        }
+        Self::command_result(result, &command_id).map_err(|error| match revision {
+            Some(value) => format!("{error} Include --revision {value}.").into(),
+            None => error,
+        })
+    }
+
     fn new(client: &Client, base: &reqwest::Url) -> Self {
         Self {
             client: client.clone(),
@@ -764,6 +859,27 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("")
 }
 
+fn interruption_revision(execution: Option<&Value>) -> Result<Option<u64>> {
+    match execution {
+        Some(Value::Null) => Err("Execution status unavailable. Check the study before resuming.".into()),
+        Some(state) if !state["interruption"].is_null() => number(state, "revision").map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn resume_body(revision: Option<u64>) -> Value {
+    let mut body = json!({"action":"resume"});
+    if let Some(revision) = revision {
+        body["expected_domain_revision"] = revision.into();
+    }
+    body
+}
+
+fn resume_conflict(failure: &crate::ApiFailure) -> bool {
+    failure.status == reqwest::StatusCode::CONFLICT
+        && matches!(failure.code.as_deref(), Some("execution_control_conflict" | "conflict"))
+}
+
 fn decision_by_id<'a>(decisions: &'a Value, id: &str) -> Option<&'a Value> {
     decisions.as_array()?.iter().find(|item| item["id"] == id)
 }
@@ -838,28 +954,26 @@ fn print(value: &Value, json: bool, human: impl FnOnce(&Value) -> String) -> Res
 }
 
 fn select_model(
-    client: &Client,
-    base: &reqwest::Url,
+    api: &ResearchApi,
     selected: Option<&str>,
 ) -> Result<ModelConnection> {
-    choose_connection(client, base, selected, io::stdin().is_terminal())
+    choose_connection(api, selected, io::stdin().is_terminal())
 }
 
 fn choose_connection(
-    client: &Client,
-    base: &reqwest::Url,
+    api: &ResearchApi,
     selected: Option<&str>,
     interactive: bool,
 ) -> Result<ModelConnection> {
     let connections: Vec<ModelConnection> =
-        checked(client.get(endpoint(base, &["v1", "models"])?).send()?)?.json()?;
+        checked(api.client.get(endpoint(&api.base, &["v1", "models"])?).send()?)?.json()?;
     if let Some(id) = selected {
         let connection = connections
             .into_iter()
             .find(|connection| connection.connection_id == id)
             .ok_or_else(|| format!(
                 "Unknown model connection {id:?}. Run `{} models list`.",
-                command_prefix(base, None)
+                api.command_prefix()
             ))?;
         if !connection.configured {
             return Err(
@@ -875,7 +989,7 @@ fn choose_connection(
     match available.len() {
         0 => Err(format!(
             "Connect a model with `{} models connect PROVIDER`.",
-            command_prefix(base, None)
+            api.command_prefix()
         ).into()),
         1 => Ok(available.remove(0)),
         _ if interactive => {
@@ -933,7 +1047,7 @@ fn create_session(api: &ResearchApi, task: Goal, interactive: bool) -> Result<(V
     } = task;
     let (goal, materials, sources) = input.read()?;
     if api.shared.is_none() && interactive && connection.is_none() && model_file.is_none() {
-        crate::models::setup(client, base)?;
+        crate::models::setup(api)?;
     }
     let scope = scope::ScopeArgs {
         user,
@@ -978,7 +1092,7 @@ fn create_session(api: &ResearchApi, task: Goal, interactive: bool) -> Result<(V
             Some(crate::models::select_account_model(
                 client,
                 base,
-                choose_connection(client, base, connection.as_deref(), interactive)?,
+                choose_connection(api, connection.as_deref(), interactive)?,
                 selected_model.as_deref(),
             )?)
         }
@@ -1134,7 +1248,63 @@ pub fn status(
 
 pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
     match command {
+        SessionCommand::ContinueV08 { request_file, json } => {
+            legacy::continue_v08(&api, &request_file, json)
+        }
         SessionCommand::History(args) => history::run(&api, args),
+        SessionCommand::Instructions {
+            session_id,
+            target,
+            revision,
+            file,
+            reason,
+            command_id,
+            json,
+        } => {
+            let path = &["sessions", &session_id, "instructions"];
+            let record = if let Some(file) = file {
+                let content = if file == std::path::Path::new("-") {
+                    io::read_to_string(io::stdin())?
+                } else {
+                    std::fs::read_to_string(file)?
+                };
+                api.command(path, json!({
+                    "target": target, "expected_revision": revision, "content": content, "reason": reason
+                }), command_id)?
+            } else {
+                let mut query = vec![("target", target)];
+                if let Some(revision) = revision {
+                    query.push(("revision", revision.to_string()));
+                }
+                api.request(path, &query, None)?
+            };
+            print(&record, json, |item| {
+                if revision.is_none()
+                    && item["target"] == "spirit"
+                    && item["revision"] == 0
+                    && item["source"]["kind"] == "legacy_shared"
+                {
+                    return "spirit · revision 0\nNo separate Spirit note. Use --revision 0 to read the original shared guidance.".into();
+                }
+                format!(
+                    "{} · revision {}\n{}",
+                    field(item, "target"),
+                    item["revision"],
+                    field(item, "content")
+                )
+            })
+        }
+        SessionCommand::Models { session_id, file } => {
+            let path = &["sessions", &session_id, "models"];
+            let value = if let Some(path_to_input) = file {
+                let input: aros_protocol::ConfigureSessionModelsInput =
+                    input_json(&path_to_input)?;
+                api.command(path, serde_json::to_value(&input)?, input.command_id)?
+            } else {
+                api.request(path, &[], None)?
+            };
+            crate::models::print_json(&value)
+        }
         SessionCommand::ContextPolicy { command, json } => context_policy::run(&api, command, json),
         SessionCommand::Extensions { command, json } => extensions::run(&api, command, json),
         SessionCommand::Explanations { command, json } => explanations::run(&api, command, json),
@@ -1340,14 +1510,11 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
         SessionCommand::Control {
             session_id,
             action,
+            revision,
             command_id,
             json,
         } => print(
-            &api.command(
-                &["sessions", &session_id, "control"],
-                json!({"action":action}),
-                command_id,
-            )?,
+            &api.control(&session_id, &action, revision, command_id)?,
             json,
             display::status,
         ),
@@ -1540,7 +1707,7 @@ mod startup_tests {
     fn budget_removes_only_explicit_limits() {
         let parse = |args: &[&str]| {
             crate::Args::try_parse_from(
-                ["qiushi", "session", "budget", "study"]
+                [crate::command_name(), "session", "budget", "study"]
                     .into_iter()
                     .chain(args.iter().copied()),
             )
@@ -1566,7 +1733,7 @@ mod startup_tests {
         assert!(parse(&["--max-steps", "0"]).is_err());
         assert!(parse(&["--max-total-tokens", "null"]).is_err());
         assert!(crate::Args::try_parse_from([
-            "qiushi",
+            crate::command_name(),
             "session",
             "create",
             "Test",

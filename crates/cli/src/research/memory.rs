@@ -195,7 +195,7 @@ fn configure(api: &ResearchApi, args: Configuration, enabled: bool) -> Result<se
                 models.insert(
                     module,
                     serde_json::to_value(
-                        select_model(&api.client, &api.base, Some(&connection))?.model,
+                        select_model(api, Some(&connection))?.model,
                     )?,
                 );
             }

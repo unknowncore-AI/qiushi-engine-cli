@@ -762,6 +762,9 @@ impl Console {
     }
 
     fn history(&mut self, older: bool) {
+        if self.form.is_some() {
+            return;
+        }
         let index = self.recall.as_ref().map_or(self.history.len(), |r| r.index);
         if older && index == 0 || !older && self.recall.is_none() {
             return;
@@ -817,12 +820,44 @@ impl Console {
 
     pub(super) fn open_form(&mut self, form: super::form::Form) -> Result<()> {
         self.save_draft(Vec::new());
-        self.write(&form.prompt())?;
+        self.inspect(&form.prompt())?;
         self.form = Some(form);
         Ok(())
     }
 
-    pub(super) fn close_form(&mut self) {
+    pub(super) fn form_input(
+        &mut self,
+        decisions: &Value,
+        line: &str,
+    ) -> Result<Option<super::Pending>> {
+        let Some(active) = &mut self.form else {
+            return Ok(None);
+        };
+        if line == "/cancel" {
+            self.close_form();
+            self.write("Answer discarded.")?;
+        } else {
+            match active.input(decisions, line) {
+                Ok(Some(request)) => {
+                    self.close_form();
+                    return Ok(Some(request));
+                }
+                Ok(None) => {
+                    let text = active.prompt();
+                    self.inspect(&text)?;
+                }
+                Err(error) => {
+                    if !active.current(decisions) {
+                        self.close_form();
+                    }
+                    self.write(&error.to_string())?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn close_form(&mut self) {
         self.form = None;
         self.restore_draft();
     }
@@ -848,6 +883,29 @@ impl Console {
         self.recall = draft.recall;
         self.menu = draft.menu;
         self.dirty = true;
+    }
+
+    fn take_line(&mut self) -> Option<String> {
+        if self.form.is_some() {
+            self.cursor = 0;
+            return Some(std::mem::take(&mut self.text).into_iter().collect());
+        }
+        let line: String = self.text.iter().collect();
+        if self.saved.is_some() && (!line.starts_with('/') || line.starts_with("//")) {
+            self.restore_draft();
+            return None;
+        }
+        if !line.trim().is_empty() {
+            self.history.push(std::mem::take(&mut self.text));
+        }
+        self.restore_draft();
+        if self.history.len() > 100 {
+            self.history.remove(0);
+            if let Some(recall) = &mut self.recall {
+                recall.index = recall.index.saturating_sub(1);
+            }
+        }
+        Some(line)
     }
 
     pub(super) fn read(&mut self, prompt: &str) -> Result<Input> {
@@ -986,29 +1044,9 @@ impl Console {
                         self.cursor += 1;
                     }
                     KeyCode::Enter => {
-                        let line: String = self.text.iter().collect();
-                        if self.form.is_some() {
-                            self.text.clear();
-                            self.cursor = 0;
-                            self.recall = None;
-                            return Ok(Input::Line(line));
-                        }
-                        if self.saved.is_some()
-                            && (!line.starts_with('/') || line.starts_with("//"))
-                        {
-                            self.restore_draft();
+                        let Some(line) = self.take_line() else {
                             return Ok(Input::Waiting);
-                        }
-                        if !line.trim().is_empty() {
-                            self.history.push(std::mem::take(&mut self.text));
-                        }
-                        self.restore_draft();
-                        if self.history.len() > 100 {
-                            self.history.remove(0);
-                            if let Some(recall) = &mut self.recall {
-                                recall.index = recall.index.saturating_sub(1);
-                            }
-                        }
+                        };
                         if self.home.is_some() || self.workspace.is_some() {
                             return Ok(Input::Line(line));
                         }
@@ -1123,6 +1161,39 @@ mod tests {
             assert_eq!(console.text.iter().collect::<String>(), "原稿 draft");
             assert_eq!(console.cursor, 2);
         }
+    }
+
+    #[test]
+    fn a_replaced_question_does_not_consume_the_message_draft_or_enter_history() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let mut console = Console::default();
+        console.workspace = Some(Workspace::new(&api, &Value::Null, String::new()));
+        console.text = "研究 draft".chars().collect();
+        console.cursor = 2;
+        console.open_commands();
+        console.text.extend("choose 3".chars());
+        assert_eq!(console.take_line().as_deref(), Some("/choose 3"));
+        let mut decisions = serde_json::json!([{
+            "id":"original", "status":"pending", "active_number":3,
+            "questions":[{"id":"title", "question":"Title?"}]
+        }]);
+        console
+            .open_form(super::super::form::Form::open(&decisions, "3").unwrap())
+            .unwrap();
+        console.history(true);
+        assert!(console.text.is_empty());
+        console.text.extend("My answer".chars());
+        let answer = console.take_line().unwrap();
+        assert!(console.form_input(&decisions, &answer).unwrap().is_none());
+        decisions[0]["id"] = "replacement".into();
+        assert!(console.form_input(&decisions, "/send").unwrap().is_none());
+        assert!(console.form.is_none());
+        assert_eq!(console.text.iter().collect::<String>(), "研究 draft");
+        assert_eq!(console.cursor, 2);
+        assert_eq!(console.history.len(), 1);
     }
 
     #[test]

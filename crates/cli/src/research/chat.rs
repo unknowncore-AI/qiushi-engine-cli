@@ -40,13 +40,19 @@ pub(super) use console::Home;
 fn select_recipient(line: &str, recipient: &mut Option<String>) -> String {
     let target = line.trim();
     let selected = |recipient: &Option<String>| {
-        recipient.as_deref().map(display::actor).unwrap_or("automatic").to_owned()
+        recipient
+            .as_deref()
+            .map(display::actor)
+            .unwrap_or("automatic")
+            .to_owned()
     };
     if target.eq_ignore_ascii_case("all") {
         *recipient = None;
     } else if let Some(actor) = ["SessionSpirit", "Agent1", "Agent2", "Agent3", "Agent4"]
         .into_iter()
-        .find(|actor| actor.eq_ignore_ascii_case(target) || display::actor(actor).eq_ignore_ascii_case(target))
+        .find(|actor| {
+            actor.eq_ignore_ascii_case(target) || display::actor(actor).eq_ignore_ascii_case(target)
+        })
     {
         *recipient = Some(actor.into());
     } else {
@@ -117,8 +123,6 @@ struct Pending {
     resume_revision: Option<u64>,
 }
 
-// Bind continuation to the pause the user actually saw. Reconnecting, opening
-// a session, or retrying an older message must never clear a later pause.
 fn resume_revision(session: &Value) -> Option<u64> {
     let domain = &session["execution_control"];
     if matches!(field(session, "status"), "cancelled" | "cancelling")
@@ -147,11 +151,15 @@ impl Pending {
             };
         }
         if let Some(id) = self.answer_id() {
-            let number = super::decision_by_id(decisions, id)
+            let decision = super::decision_by_id(decisions, id);
+            let number = decision
                 .map(display::question_ref)
                 .unwrap_or_else(|| id.to_owned());
             if let Some(answers) = self.body["answers"].as_array() {
-                return format!("/choose {number}\n{}", form::summary(answers));
+                let questions = decision
+                    .and_then(|d| d["questions"].as_array())
+                    .map_or(&[][..], Vec::as_slice);
+                return format!("/choose {number}\n{}", form::summary(answers, questions));
             }
             return format!("/answer {number} {}", field(&self.body, "answer"));
         }
@@ -166,7 +174,11 @@ impl Pending {
             },
             Some("messages") => {
                 let text = field(&self.body, "text");
-                let action = if self.resume_revision.is_some() { " (and resume)" } else { "" };
+                let action = if self.resume_revision.is_some() {
+                    " (and resume)"
+                } else {
+                    ""
+                };
                 match self.body["recipient"].as_str() {
                     Some(to) => format!("You → {}{action}: {text}", display::actor(to)),
                     None => format!("You{action}: {text}"),
@@ -189,8 +201,9 @@ impl Pending {
         let target = self.path.last().map(String::as_str);
         if target == Some("messages") {
             self.resume_revision = after_message;
-        } else if target == Some("loops") || (target == Some("control") && self.body["action"] == "resume") {
-            // A delayed control must not restart a study paused or cancelled after submission.
+        } else if target == Some("loops")
+            || (target == Some("control") && self.body["action"] == "resume")
+        {
             if let Some(revision) = revision {
                 self.body["expected_domain_revision"] = revision.into();
             }
@@ -206,38 +219,50 @@ impl Pending {
         if let Some(run) = &self.reply {
             return api.reply_request(run, &["resume"], Some(&self.body));
         }
-        let receipt = api.request(
+        if let [_, session, endpoint] = self.path.as_slice() {
+            if endpoint == "control" && self.body["action"] == "resume" {
+                return api.control_request(
+                    session,
+                    "resume",
+                    self.body["expected_domain_revision"].as_u64(),
+                    field(&self.body, "command_id"),
+                );
+            }
+        }
+        api.request(
             &self.path.iter().map(String::as_str).collect::<Vec<_>>(),
             &[],
             Some(&self.body),
-        )?;
+        )
+    }
+    fn continue_after_message(&self, api: &ResearchApi) -> Result<()> {
         if let ([_, session, _], Some(revision)) = (self.path.as_slice(), self.resume_revision) {
-            let resume = json!({
-                "action": "resume",
-                "command_id": format!("{}:resume", field(&self.body, "command_id")),
-                "expected_domain_revision": revision,
-            });
-            if let Err(error) = api.request(&["sessions", session, "control"], &[], Some(&resume)) {
-                if error.downcast_ref::<crate::ApiFailure>().is_some_and(|e| {
-                    e.status == reqwest::StatusCode::CONFLICT
-                        && e.code.as_deref() == Some("execution_control_conflict")
-                }) {
-                    // Another client may already have resumed this exact pause.
+            let id = format!("{}:resume", field(&self.body, "command_id"));
+            if let Err(error) = api.control_request(session, "resume", Some(revision), &id) {
+                if error
+                    .downcast_ref::<crate::ApiFailure>()
+                    .is_some_and(super::resume_conflict)
+                {
                     if api.workspace(session).is_ok_and(|now| {
                         now["execution_control"]["revision"].as_u64() > Some(revision)
                             && now["execution_control"]["state"] == "running"
                             && now["execution_control"]["interruption"].is_null()
-                            && !matches!(field(&now, "status"), "paused" | "cancelled" | "cancelling")
+                            && !matches!(
+                                field(&now, "status"),
+                                "paused" | "cancelled" | "cancelling"
+                            )
                             && now["control"]["status"] != "pending"
                     }) {
-                        return Ok(receipt);
+                        return Ok(());
                     }
                     return Err(error);
                 }
-                return Err(format!("Message accepted. Could not confirm continuation. {error}").into());
+                return Err(
+                    format!("Message accepted. Could not confirm continuation. {error}").into(),
+                );
             }
         }
-        Ok(receipt)
+        Ok(())
     }
 }
 
@@ -247,13 +272,15 @@ enum Navigation {
     Exit,
 }
 
-pub(super) fn run(api: ResearchApi, mut args: ChatArgs, data_dir: Option<&std::path::Path>) -> Result<()> {
+pub(super) fn run(
+    api: ResearchApi,
+    mut args: ChatArgs,
+    data_dir: Option<&std::path::Path>,
+) -> Result<()> {
     let data_dir = data_dir.map(std::path::absolute).transpose()?;
     let data_dir = data_dir.as_deref();
-    let state = crate::service::client_state_dir(data_dir)?;
+    let state = crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?;
     loop {
-        // Close the previous terminal and finish its deliveries before opening
-        // another session. Each conversation gets its own outbox and event cursor.
         let selected = match conversation(&api, &mut args, data_dir, &state)? {
             Navigation::Exit => return Ok(()),
             Navigation::Switch => super::picker::select(&api)?,
@@ -292,7 +319,6 @@ fn conversation(
     let mut snapshot = api.workspace(&args.session)?;
     let scope = snapshot["scope"].clone();
     let mut continuation = resume_revision(&snapshot);
-    let mut domain_revision = snapshot["execution_control"]["revision"].as_u64();
     let outbox = Outbox::open(api, &snapshot, state)?;
     let status = api.conversation_status(&snapshot);
     let mut cursor = Cursor {
@@ -315,7 +341,8 @@ fn conversation(
     if cfg!(windows) && super::routing::needs_powershell(&resume) {
         resume.insert_str(0, "PowerShell: ");
     }
-    let full = !args.inline && console.workspace(api, &snapshot, &resume, args.result.as_deref())?;
+    let full =
+        !args.inline && console.workspace(api, &snapshot, &resume, args.result.as_deref())?;
     if args.result.is_some() && !full {
         return Err("Opening a result in the side panel requires an interactive terminal.".into());
     }
@@ -338,6 +365,8 @@ fn conversation(
         }
     }
     let mut decisions = Arc::new(snapshot["decisions"].take());
+    let mut revision = snapshot["execution_control"]["revision"].as_u64();
+    let mut execution = snapshot.get_mut("execution_control").map(Value::take);
     let initial = snapshot;
     let poller = Poller {
         stop,
@@ -371,15 +400,21 @@ fn conversation(
                             refresh |= last_status != status;
                             last_status = status;
                         }
-                        if full
-                            || cursor.decisions != next.decisions
-                            || update.messages.iter().any(|item| item["kind"] == "decision_request")
-                        {
-                            if let Some(snapshot) = update.snapshot {
+                        if let Some(snapshot) = update.snapshot {
+                            let current = snapshot["execution_control"]["revision"].as_u64();
+                            if full
+                                || current != revision
+                                || cursor.decisions != next.decisions
+                                || update
+                                    .messages
+                                    .iter()
+                                    .any(|item| item["kind"] == "decision_request")
+                            {
                                 if updates.send(Observation::Workspace(snapshot)).is_err() {
                                     break;
                                 }
                             }
+                            revision = current;
                         }
                         if refresh
                             && updates
@@ -434,8 +469,8 @@ fn conversation(
             match update {
                 Observation::Workspace(mut snapshot) => {
                     continuation = resume_revision(&snapshot);
-                    domain_revision = snapshot["execution_control"]["revision"].as_u64();
                     console.update(&snapshot);
+                    execution = snapshot.get_mut("execution_control").map(Value::take);
                     decisions = Arc::new(snapshot["decisions"].take());
                 }
                 Observation::Status(text) => console.status(text),
@@ -445,7 +480,12 @@ fn conversation(
                     }
                 }
                 Observation::Error(error) => console.write(&error)?,
-                Observation::Tool { run, call, text, state } => {
+                Observation::Tool {
+                    run,
+                    call,
+                    text,
+                    state,
+                } => {
                     console.tool(&run, &call, &text, state)?;
                 }
                 Observation::Delta { id, actor, text } => console.stream(&id, &actor, &text)?,
@@ -460,7 +500,10 @@ fn conversation(
                     if request.reply.is_some() {
                         console.write("Continuing the current reply.")?;
                     } else if request.answer_id().is_some() {
-                        console.write(&format!("Answer recorded for {}.", display::question_ref(&value)))?;
+                        console.write(&format!(
+                            "Answer recorded for {}.",
+                            display::question_ref(&value)
+                        ))?;
                     } else if request.path.last().is_some_and(|part| part != "messages") {
                         console.write(&display::status(&value))?;
                     }
@@ -519,29 +562,20 @@ fn conversation(
             }
             continue;
         }
-        if let Some(active) = &mut console.form {
-            if line == "/cancel" {
-                console.close_form();
-                console.write("Answer discarded.")?;
-                continue;
-            }
-            match active.input(&decisions, line) {
-                Ok(Some(request)) => {
-                    console.close_form();
-                    actions.submit(Action::Send(request))?;
-                }
-                Ok(None) => {
-                    let text = active.prompt();
-                    console.write(&text)?;
-                }
-                Err(error) => console.write(&error.to_string())?,
+        if console.form.is_some() {
+            if let Some(request) = console.form_input(&decisions, line)? {
+                actions.submit(Action::Send(request))?;
             }
             continue;
         }
         if matches!(line, "/new" | "/switch") {
             if !full {
                 console.write("Open the full terminal workspace to change studies.")?;
-            } else if api.shared.as_ref().is_some_and(|route| route.session.is_some()) {
+            } else if api
+                .shared
+                .as_ref()
+                .is_some_and(|route| route.session.is_some())
+            {
                 console.write("Omit --shared-session to change studies.")?;
             } else if line == "/switch" {
                 closing = Some(Navigation::Switch);
@@ -586,7 +620,8 @@ fn conversation(
             Ok(None) => (),
         }
         if line == "/pending" {
-            let records = outbox.pending()?
+            let records = outbox
+                .pending()?
                 .iter()
                 .map(|request| {
                     format!(
@@ -604,7 +639,8 @@ fn conversation(
             continue;
         }
         if let Some(id) = line.strip_prefix("/discard-send ") {
-            if let Some(request) = outbox.pending()?
+            if let Some(request) = outbox
+                .pending()?
                 .iter()
                 .find(|request| field(&request.body, "command_id") == id.trim())
             {
@@ -617,7 +653,8 @@ fn conversation(
         }
         if matches!(line, "/retry" | "/retry-reply") {
             actions.submit(Action::Retry(
-                outbox.pending()?
+                outbox
+                    .pending()?
                     .into_iter()
                     .rev()
                     .find(|request| request.reply.is_some()),
@@ -626,15 +663,20 @@ fn conversation(
         }
         let request = if line == "/retry-send" || line.starts_with("/retry-send ") {
             let id = line.strip_prefix("/retry-send").unwrap_or_default().trim();
-            match outbox.pending()?
+            match outbox
+                .pending()?
                 .into_iter()
                 .rev()
                 .find(|request| id.is_empty() || field(&request.body, "command_id") == id)
             {
-                Some(request) if request.answer_id().is_some_and(|id| {
-                    super::decision_by_id(&decisions, id).is_none()
-                }) => {
-                    console.write("No matching question in this session. The retained answer was not resent.")?;
+                Some(request)
+                    if request
+                        .answer_id()
+                        .is_some_and(|id| super::decision_by_id(&decisions, id).is_none()) =>
+                {
+                    console.write(
+                        "No matching question in this session. The retained answer was not resent.",
+                    )?;
                     continue;
                 }
                 Some(request) => request,
@@ -646,10 +688,17 @@ fn conversation(
                 }
             }
         } else {
-            match command(&args.session, line, recipient.as_deref(), &decisions) {
+            match command(
+                &args.session,
+                line,
+                recipient.as_deref(),
+                &decisions,
+                execution.as_ref(),
+            ) {
                 Ok(mut request) => {
                     if full {
-                        request.bind_continuation(continuation, domain_revision);
+                        let revision = execution.as_ref().and_then(|s| s["revision"].as_u64());
+                        request.bind_continuation(continuation, revision);
                     }
                     request
                 }
@@ -676,7 +725,13 @@ fn conversation(
     Ok(navigation)
 }
 
-fn command(session: &str, line: &str, recipient: Option<&str>, decisions: &Value) -> Result<Pending> {
+fn command(
+    session: &str,
+    line: &str,
+    recipient: Option<&str>,
+    decisions: &Value,
+    execution: Option<&Value>,
+) -> Result<Pending> {
     let (command, argument) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     match command {
         "/pause" | "/resume" | "/cancel" | "/retry-step" if argument.trim().is_empty() => {
@@ -685,10 +740,12 @@ fn command(session: &str, line: &str, recipient: Option<&str>, decisions: &Value
             } else {
                 &command[1..]
             };
-            Ok(Pending::new(
-                &["sessions", session, "control"],
-                json!({"action":action}),
-            ))
+            let body = if action == "resume" {
+                super::resume_body(super::interruption_revision(execution)?)
+            } else {
+                json!({"action":action})
+            };
+            Ok(Pending::new(&["sessions", session, "control"], body))
         }
         "/start" => {
             let mut body = json!({});
@@ -744,13 +801,21 @@ mod answer_tests {
         let mut recipient = None;
         assert!(select_recipient("", &mut recipient).contains("/to Spirit"));
         select_recipient("spirit", &mut recipient);
-        let mut message = command("here", "correction", recipient.as_deref(), &Value::Null).unwrap();
+        let mut message = command(
+            "here",
+            "correction",
+            recipient.as_deref(),
+            &Value::Null,
+            None,
+        )
+        .unwrap();
         message.bind_continuation(resume_revision(&session), Some(8));
-        let saved: Pending = serde_json::from_value(serde_json::to_value(&message).unwrap()).unwrap();
+        let saved: Pending =
+            serde_json::from_value(serde_json::to_value(&message).unwrap()).unwrap();
         assert_eq!(saved.body["recipient"], "SessionSpirit");
         assert_eq!(saved.resume_revision, Some(8));
         assert!(saved.body.get("expected_domain_revision").is_none());
-        let mut pause = command("here", "/pause", None, &Value::Null).unwrap();
+        let mut pause = command("here", "/pause", None, &Value::Null, None).unwrap();
         pause.bind_continuation(resume_revision(&session), Some(8));
         assert!(pause.resume_revision.is_none());
         session["control"] = json!({"status":"pending","action":"cancel"});
@@ -759,13 +824,30 @@ mod answer_tests {
         session["execution_control"] = json!({"state":"running","revision":9});
         assert_eq!(resume_revision(&session), None);
         for line in ["/start", "/resume"] {
-            let mut request = command("here", line, None, &Value::Null).unwrap();
+            let mut request = command(
+                "here",
+                line,
+                None,
+                &Value::Null,
+                session.get("execution_control"),
+            )
+            .unwrap();
             request.bind_continuation(resume_revision(&session), Some(9));
             assert_eq!(request.body["expected_domain_revision"], 9);
         }
         session["execution_control"]["interruption"] = json!({"code":"process_restart"});
         assert_eq!(resume_revision(&session), Some(9));
         assert_eq!(saved.resume_revision, Some(8));
+    }
+
+    #[test]
+    fn inline_resume_keeps_the_interruption_it_was_bound_to() {
+        let state = json!({"revision":7,"interruption":{"reason":"disconnected"}});
+        let request = command("here", "/resume", None, &Value::Null, Some(&state)).unwrap();
+        let saved: Pending = serde_json::from_value(json!(&request)).unwrap();
+        assert_eq!(saved.body["expected_domain_revision"], 7);
+        assert_eq!(saved.body["command_id"], request.body["command_id"]);
+        assert!(command("here", "/resume", None, &Value::Null, Some(&Value::Null)).is_err());
     }
 
     #[test]
@@ -783,12 +865,16 @@ mod answer_tests {
             ("sample", Some("Spirit"), "You → Spirit: sample"),
             ("/answer 8 ir-2", None, "/answer 8 ir-2"),
         ] {
-            let saved = command("here", input, to, &decisions).unwrap();
+            let sent = command("here", input, to, &decisions, None).unwrap();
+            let saved: Pending = serde_json::from_value(json!(sent)).unwrap();
             assert_eq!(saved.preview(&decisions), preview);
         }
         let mut reply = Pending::new(&[], json!({"expected_revision":4}));
         reply.reply = Some("run-2".into());
-        assert_eq!(reply.preview(&decisions), "/retry (reply run-2, revision 4)");
+        assert_eq!(
+            reply.preview(&decisions),
+            "/retry (reply run-2, revision 4)"
+        );
     }
 
     #[test]
@@ -797,16 +883,33 @@ mod answer_tests {
             {"id":"earlier", "active_number":2},
             {"id":"saved-request", "active_number":8}
         ]);
-        let answer = command("here", "/answer 8 use cm", None, &decisions).unwrap();
+        let answer = command("here", "/answer 8 use cm", None, &decisions, None).unwrap();
         assert_eq!(answer.path, ["decisions", "saved-request", "resolve"]);
         assert_eq!(answer.body["answer"], "use cm");
-        assert!(command("here", "/answer 1 yes", None, &decisions).is_err());
-        let legacy = command("here", "/answer saved-request use cm", None, &decisions).unwrap();
+        let plain = command(
+            "here",
+            r#"/answer 8 [{"question_id":"cm"}]"#,
+            None,
+            &decisions,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plain.body["answer"], r#"[{"question_id":"cm"}]"#);
+        assert!(plain.body.get("answers").is_none());
+        assert!(command("here", "/answer 1 yes", None, &decisions, None).is_err());
+        let legacy = command(
+            "here",
+            "/answer saved-request use cm",
+            None,
+            &decisions,
+            None,
+        )
+        .unwrap();
         assert_eq!(answer.path, legacy.path);
         let other = json!([{"id":"another-request", "active_number":8}]);
-        assert!(command("elsewhere", "/answer saved-request yes", None, &other).is_err());
+        assert!(command("elsewhere", "/answer saved-request yes", None, &other, None).is_err());
         assert_eq!(answer.preview(&other), "/answer saved-request use cm");
-        let elsewhere = command("elsewhere", "/answer 8 yes", None, &other).unwrap();
+        let elsewhere = command("elsewhere", "/answer 8 yes", None, &other, None).unwrap();
         assert_eq!(elsewhere.path[1], "another-request");
     }
 }

@@ -3,9 +3,9 @@ use clap::Args;
 
 #[derive(Args, Default)]
 pub(super) struct ScopeArgs {
-    #[arg(long, env = "ORIGO_USER_ID", global = true)]
+    #[arg(long, env = crate::USER_ENV, global = true)]
     pub user: Option<String>,
-    #[arg(long, env = "ORIGO_WORKSPACE_ID", global = true)]
+    #[arg(long, env = crate::WORKSPACE_ENV, global = true)]
     pub workspace: Option<String>,
     #[arg(long, global = true)]
     pub project: Option<String>,

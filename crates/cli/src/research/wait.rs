@@ -66,35 +66,119 @@ pub(super) fn outcome(session: &Value) -> Option<&'static str> {
     }
 }
 
-fn publication(message: &Value, step: &Value) -> bool {
-    message["kind"] == "communication"
-        && step["id"].is_string()
-        && message["step_id"] == step["id"]
-        && step["role"].is_string()
-        && message["actor"] == step["role"]
-        && message["actor"] != "human"
+fn prose(message: &Value) -> Option<String> {
+    let text = message["content"]
+        .as_array()?
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.trim().is_empty()).then_some(text)
 }
 
-// A side discussion can have the same actor and Step as the researcher.
-// Corrections, on the other hand, can reuse an earlier Core Run's answer.
-fn core_source(message: &Value, step: &Value) -> bool {
-    let Some(source) = message["source_run_id"].as_str() else {
-        return true; // Legacy publications predate source Run IDs.
+fn has_outputs(outputs: &Value) -> bool {
+    ["artifacts", "files"].iter().any(|key| {
+        outputs[*key]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    })
+}
+
+fn set_outputs(result: &mut Value, outputs: &Value) {
+    if has_outputs(outputs) {
+        result["outputs"] = outputs.clone();
+    } else if let Some(fields) = result.as_object_mut() {
+        fields.remove("outputs");
+    }
+}
+
+fn attached_publication(message: &Value, step: &Value) -> bool {
+    message["step_id"] == step["id"]
+        && message["kind"] == "communication"
+        && (message["actor"] == "SessionSpirit"
+            || (message["actor"].is_string()
+                && message["actor"] != "human"
+                && message["actor"] == step["role"]))
+        && has_outputs(&message["outputs"])
+}
+
+fn closing_message(messages: &Value, step: &Value, result: &mut Value) -> bool {
+    let (Some(items), Some(id)) = (messages.as_array(), step["id"].as_str()) else {
+        return false;
     };
-    let Some(mut id) = step["run_id"].as_str() else {
+    for message in items.iter().rev() {
+        if attached_publication(message, step) {
+            if message["actor"] != "SessionSpirit"
+                && !message["source_run_id"].is_null()
+                && !core_source(message, step)
+            {
+                continue;
+            }
+            // Only a recorded handoff can turn an earlier notification into a delivery.
+            let Some(owner) = message["outputs"]["source_run_id"].as_str() else {
+                continue;
+            };
+            if !step["trace"]["runs"].as_array().is_some_and(|runs| {
+                runs.iter().any(|run| {
+                    run["kind"] == "spirit" && run["step_id"] == id && run["id"] == owner
+                })
+            }) {
+                continue;
+            }
+        } else if message["kind"] != "response"
+            || message["step_id"] != id
+            || message["actor"] == "human"
+            || (message["actor"] != "SessionSpirit"
+                && ((!step["role"].is_null() && message["actor"] != step["role"])
+                    || (!message["source_run_id"].is_null()
+                        && message["source_run_id"] != step["run_id"])))
+        {
+            continue;
+        }
+        let text = prose(message);
+        if text.is_none() && !has_outputs(&message["outputs"]) {
+            continue;
+        }
+        if message.get("outputs").is_some() || message["source_run_id"] != step["run_id"] {
+            set_outputs(result, &message["outputs"]);
+        }
+        result["answer"] = json!(text);
+        return true;
+    }
+    false
+}
+
+fn is_publication(item: &Value, record: &Value, reference: &str) -> bool {
+    item["session_id"] == record["session_id"]
+        && item["step_id"] == record["id"]
+        && item["kind"] == "communication"
+        && item["actor"] == record["role"]
+        && item["actor"].as_str().is_some_and(|actor| actor != "human")
+        && (item["id"] == reference
+            || item["active_number"]
+                .as_u64()
+                .is_some_and(|n| n.to_string() == reference))
+}
+
+// Corrections can cite a Core ancestor. Parallel discussions can share its Step and actor.
+fn core_source(item: &Value, record: &Value) -> bool {
+    let (Some(source), Some(mut id)) = (item["source_run_id"].as_str(), record["run_id"].as_str())
+    else {
         return false;
     };
     if id == source {
         return true;
     }
-    let Some(runs) = step["trace"]["runs"].as_array() else {
+    let Some(runs) = record["trace"]["runs"].as_array() else {
         return false;
     };
     for _ in 0..runs.len() {
         let Some(run) = runs.iter().find(|r| r["id"] == id) else {
             break;
         };
-        if run["kind"] != "core" || run["actor"] != step["role"] || run["step_id"] != step["id"] {
+        if run["kind"] != "core" || run["actor"] != record["role"] || run["step_id"] != record["id"]
+        {
             break;
         }
         if id == source {
@@ -108,206 +192,133 @@ fn core_source(message: &Value, step: &Value) -> bool {
     false
 }
 
-fn referenced(message: &Value, step: &Value) -> bool {
-    if !publication(message, step) {
-        return false;
-    }
-    let reference = &step["meta_trace"]["published_message_id"];
-    let matches = (reference.is_string() && message["id"] == *reference)
-        || message["active_number"].as_u64().is_some_and(|number| {
-            reference.as_u64() == Some(number) || reference.as_str() == Some(&number.to_string())
-        });
-    matches && core_source(message, step)
-}
-
-#[derive(Debug, Default, PartialEq)]
-struct Answer {
-    text: Option<String>,
-    outputs: Value,
-    last_communication: Option<Value>,
-}
-
-fn has_outputs(message: &Value) -> bool {
-    ["artifacts", "files"].iter().any(|key| {
-        message["outputs"][*key]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
-    })
-}
-
-fn message_answer(message: &Value) -> Option<Answer> {
-    let text = message["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|b| b["type"] == "text")
-        .filter_map(|b| b["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let text = (!text.trim().is_empty()).then_some(text);
-    (text.is_some() || has_outputs(message)).then(|| Answer {
-        text,
-        outputs: message["outputs"].clone(),
-        last_communication: None,
-    })
-}
-
-fn attached_publication(message: &Value, step: &Value) -> bool {
-    message["step_id"] == step["id"]
-        && message["kind"] == "communication"
-        && (message["actor"] == "SessionSpirit" || publication(message, step))
-        && message["outputs"]["source_run_id"].is_string()
-        && has_outputs(message)
-}
-
-fn closing_message(messages: &Value, step: &Value) -> Option<Answer> {
-    let id = step["id"].as_str()?;
-    messages
+fn legacy_publication(messages: &Value, record: &Value, reference: &str) -> Option<String> {
+    let item = messages
         .as_array()?
         .iter()
-        .rev()
-        .filter(|m| {
-            if attached_publication(m, step) {
-                if m["actor"] != "SessionSpirit" && !core_source(m, step) {
-                    return false;
-                }
-                return step["trace"]["runs"].as_array().is_some_and(|runs| {
-                    runs.iter().any(|run| {
-                        run["kind"] == "spirit"
-                            && run["step_id"] == id
-                            && run["id"] == m["outputs"]["source_run_id"]
-                    })
-                });
-            }
-            m["step_id"] == id
-                && m["kind"] == "response"
-                && m["actor"] != "human"
-                && (m["actor"] == "SessionSpirit"
-                    || ((step["role"].is_null() || m["actor"] == step["role"])
-                        && (m["source_run_id"].is_null() || m["source_run_id"] == step["run_id"])))
-        })
-        .find_map(message_answer)
+        .find(|item| is_publication(item, record, reference) && core_source(item, record))?;
+    prose(item)
 }
 
-fn cited_message(messages: &Value, step: &Value) -> Option<Answer> {
-    messages
-        .as_array()?
-        .iter()
-        .rev()
-        .filter(|m| referenced(m, step))
-        .find_map(message_answer)
-}
-
-fn answer(api: &ResearchApi, session: &Value, step: &Value) -> Result<Answer> {
+fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Value) -> Result<()> {
     let Some(id) = step["id"].as_str() else {
-        return Ok(Answer::default());
+        return Ok(());
     };
-    let session_id = field(session, "id");
-    let route = &["sessions", session_id, "messages"];
-    let read_record = || -> Result<Value> {
+    let sid = field(session, "id");
+    let recent = &session["conversation"];
+    let needs_owner = recent
+        .as_array()
+        .is_some_and(|items| items.iter().any(|m| attached_publication(m, step)));
+    if !needs_owner && closing_message(recent, step, result) {
+        return Ok(());
+    }
+    let run = step["run_id"].as_str();
+    let record = if let Some(run) = run {
         let record = api.request(
-            &["sessions", session_id, "steps", id],
+            &["sessions", sid, "steps", id],
             &[("view", "record".into())],
             None,
         )?;
-        if record["id"] != id
-            || record["session_id"] != session_id
-            || record["run_id"] != step["run_id"]
-        {
+        if record["run_id"] != run || record["id"] != id || record["session_id"] != sid {
             return Err("The closing Step changed while reading its publication.".into());
         }
-        Ok(record)
+        set_outputs(result, &record["outputs"]);
+        Some(record)
+    } else {
+        None
     };
+    let record = record.as_ref().unwrap_or(step);
+    if needs_owner && closing_message(recent, record, result) {
+        return Ok(());
+    }
+    let reference = match &record["meta_trace"]["published_message_id"] {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Number(n) if n.is_u64() => Some(n.to_string()),
+        _ => None,
+    };
+    let from_legacy_page = |items: &Value| legacy_publication(items, record, reference.as_deref()?);
+    let mut legacy = from_legacy_page(recent);
     let mut before = session["conversation_before"].as_u64();
-    let mut more = session["conversation_has_more"]
-        .as_bool()
-        .unwrap_or(before.is_some());
-    let mut messages = &session["conversation"];
-    let mut page;
-    let mut record = None;
-    let mut cited = None;
-    loop {
-        if record.is_none()
-            && step["trace"].is_null()
-            && messages
-                .as_array()
-                .is_some_and(|items| items.iter().any(|m| attached_publication(m, step)))
-        {
-            record = Some(read_record()?);
-        }
-        if let Some(reply) = closing_message(messages, record.as_ref().unwrap_or(step)) {
-            return Ok(reply);
-        }
-        if record.is_none()
-            && step["meta_trace"].is_null()
-            && (!more
-                || messages
-                    .as_array()
-                    .is_some_and(|items| items.iter().any(|m| publication(m, step))))
-        {
-            record = Some(read_record()?);
-        }
-        if cited.is_none() {
-            cited = cited_message(messages, record.as_ref().unwrap_or(step));
-        }
-        if !more {
-            break;
-        }
-        let seq = before.ok_or("Missing or invalid conversation cursor")?;
-        page = api.request(
-            route,
+    let mut more = session["conversation_has_more"] != false;
+    while more && legacy.is_none() {
+        let Some(seq) = before else { break };
+        let page = api.request(
+            &["sessions", sid, "messages"],
             &[
-                ("before", seq.to_string()),
                 ("response_step_id", id.into()),
+                ("before", seq.to_string()),
                 ("limit", "80".into()),
             ],
             None,
         )?;
+        if closing_message(&page["items"], record, result) {
+            return Ok(());
+        }
+        legacy = from_legacy_page(&page["items"]);
+        more = page["has_more"] != false;
         before = page["next_before"].as_u64().filter(|n| *n < seq);
-        more = page["has_more"].as_bool().unwrap_or(before.is_some());
-        messages = &page["items"];
     }
-    if let Some(reply) = cited {
-        return Ok(reply);
+    if let (Some(reference), Some(run)) = (reference.as_deref(), run) {
+        let page = api.request(
+            &["sessions", sid, "messages"],
+            &[
+                ("publication_run_id", run.into()),
+                ("message_ids", reference.into()),
+            ],
+            None,
+        )?;
+        let item = &page["items"][0];
+        let text = if let Some(applied) = page.get("publication_run_id") {
+            if applied != run {
+                return Err("The publication lookup returned a different Run.".into());
+            }
+            if !is_publication(item, record, reference) {
+                result["unresolved_publication"] = json!(reference);
+                return Ok(());
+            }
+            prose(item)
+        } else {
+            let text = from_legacy_page(&page["items"]).or(legacy);
+            if text.is_none() {
+                result["unresolved_publication"] = json!(reference);
+            }
+            text
+        };
+        result["answer"] = json!(text);
+    } else if let Some(note) = record["trace"].get("last_communication") {
+        result["last_communication"] = note.clone();
     }
-    let step = record.as_ref().unwrap_or(step);
-    let reference = &step["meta_trace"]["published_message_id"];
-    if reference.is_null() {
-        return Ok(Answer {
-            text: None,
-            outputs: step["outputs"].clone(),
-            last_communication: step["trace"].get("last_communication").cloned(),
-        });
-    }
-    let Some(run) = step["run_id"].as_str() else {
-        return Ok(Answer::default());
-    };
-    let key = match reference {
-        Value::String(s) if !s.trim().is_empty() => s.clone(),
-        Value::Number(n) if n.is_u64() => n.to_string(),
-        _ => return Ok(Answer::default()),
-    };
-    let page = api.request(
-        route,
-        &[("message_ids", key), ("publication_run_id", run.into())],
-        None,
-    )?;
-    Ok(cited_message(&page["items"], step).unwrap_or_default())
+    Ok(())
 }
 
-fn budget_shortfall(session: &Value) -> Option<&Value> {
+pub(super) fn adjustment_error(session: &Value) -> Option<&Value> {
     let run = &session["main_run"];
+    if run["status"] != "waiting" || !run["delivery_error"].is_null() {
+        return None;
+    }
     let error = &run["error"];
-    let child = field(&error["details"], "run_id");
-    let delegated = run["waiting_reason"] == "external_tools"
-        && !child.is_empty()
-        && child != field(run, "id");
-    (session["status"] == "budget_exhausted"
-        && run["status"] == "waiting"
-        && run["delivery_error"].is_null()
-        && (delegated || matches!(field(run, "waiting_reason"), "budget" | "budget_group"))
-        && error["code"] == "budget_input_too_large")
-        .then_some(error)
+    match (
+        field(session, "status"),
+        field(run, "waiting_reason"),
+        field(error, "code"),
+    ) {
+        ("needs_attention", "external_tools", "budget_closing_conflict")
+            if !error["details"]["closing_reservation_run_id"].is_null() => closing_conflict(session),
+        ("budget_exhausted", "external_tools", "budget_input_too_large")
+            if error["details"]["run_id"] == run["id"] => None,
+        ("needs_attention", "context_limit" | "context_refresh", "needs_capacity")
+        | ("needs_attention", "external_tools", "budget_closing_conflict")
+        | (
+            "budget_exhausted",
+            "budget" | "budget_group" | "external_tools" | "context_limit" | "context_refresh",
+            "budget_input_too_large",
+        ) => Some(error),
+        _ => None,
+    }
+}
+
+fn run_shortfall(main: &Value, details: &Value) -> bool {
+    main["waiting_reason"] == "budget" || details["budget_scope"] == "run"
 }
 
 pub(super) fn closing_conflict(session: &Value) -> Option<&Value> {
@@ -371,15 +382,6 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
                 .find(|s| s["loop_id"] == session["current_loop"] && s["status"] == "committed")
         })
         .unwrap_or(&Value::Null);
-    let answer = if matches!(result, "completed" | "stopped") {
-        let mut publication = answer(api, session, step)?;
-        if result == "stopped" {
-            publication.text = None;
-        }
-        publication
-    } else {
-        Answer::default()
-    };
     let active = !main["step_number"].is_null();
     let mut data = json!({
         "id": session["id"], "outcome": result,
@@ -391,27 +393,70 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         "actor": main["actor"], "waiting_reason": main["waiting_reason"],
         "last_event_seq": session["last_event_seq"], "last_message_seq": super::last_message_seq(session),
         "results_directory": display::results_directory(session),
-        "pending_decisions": decisions, "open_inquiries": inquiries, "answer": answer.text, "outputs": answer.outputs
+        "pending_decisions": decisions, "open_inquiries": inquiries, "answer": null
     });
     if let Some(message) = session["stopped_by_message_id"].as_str() {
         data["stopped_by_message_id"] = json!(message);
     }
-    if let Some(note) = answer.last_communication {
-        data["last_communication"] = note;
+    if main["model_queue"].is_object() {
+        data["model_queue"] = main["model_queue"].clone();
+        data["run_id"] = main["id"].clone();
     }
-    if result == "budget_exhausted" {
-        if let Some(error) = budget_shortfall(session) {
-            data["error"] = json!({"code":error["code"],"message":error["message"]});
-            if main["waiting_reason"] == "external_tools" {
-                data["run_id"] = main["id"].clone();
-                data["error"]["waiting_on_run_id"] = error["details"]["run_id"].clone();
-                if error["details"]["budget_scope"] == "run" {
-                    data["error"]["budget_scope"] = json!("run");
+    if !active && step["model_queue_ms"].is_u64() {
+        data["step_model_queue_ms"] = step["model_queue_ms"].clone();
+    }
+    if matches!(result, "completed" | "stopped") {
+        read_result(api, session, step, &mut data)?;
+        if result == "stopped" {
+            data["answer"] = Value::Null;
+        }
+    } else if let Some(error) = closing_conflict(session) {
+        data["run_id"] = main["id"].clone();
+        data["error"] = json!({
+            "code": error["code"], "message": error["message"],
+            "details": {
+                "run_id": error["details"]["run_id"],
+                "closing_reservation_run_id": main["id"]
+            }
+        });
+        if let Some(retryable) = error["retryable"].as_bool() {
+            data["error"]["retryable"] = json!(retryable);
+        }
+    } else if let ("needs_attention" | "budget_exhausted", Some(error)) =
+        (result, adjustment_error(session))
+    {
+        data["run_id"] = main["id"].clone();
+        data["error"] = json!({"code":error["code"], "message":error["message"]});
+        let details = &error["details"];
+        if error["code"] == "needs_capacity" {
+            data["error"]["job_id"] = details["job_id"].clone();
+        } else {
+            if matches!(field(main, "waiting_reason"), "external_tools" | "context_limit" | "context_refresh")
+                && details["run_id"].is_string()
+            {
+                data["error"]["waiting_on_run_id"] = details["run_id"].clone();
+            }
+            let scope = if run_shortfall(main, details) {
+                data["error"]["budget_scope"] = json!("run");
+                "run"
+            } else {
+                "budget_group"
+            };
+            if let Some(budget) = details["token_budgets"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["scope"] == scope))
+            {
+                for key in [
+                    "requested_tokens",
+                    "remaining_tokens_upper_bound",
+                    "remaining_before_reservations",
+                ] {
+                    if let Some(count) = budget[key].as_u64() {
+                        data["error"][key] = json!(count);
+                    }
                 }
             }
         }
-    } else if let Some(error) = closing_conflict(session) {
-        data["error"] = error.clone();
     } else if let ("needs_attention", Some(run)) = (result, unresolved_tool(session)) {
         data["run_id"] = run["id"].clone();
         data["actor"] = run["actor"].clone();
@@ -534,7 +579,7 @@ pub(super) fn finish(
         if result == "completed" {
             let data = summary(api, &session).map_err(resume)?;
             let text = data["answer"].as_str().ok_or_else(|| {
-                if has_outputs(&data) {
+                if has_outputs(&data["outputs"]) {
                     format!(
                         "No closing text was recorded. Inspect the published outputs with {command} session wait {id} --json \
                          or read the conversation with {command} session history {id}."
@@ -549,32 +594,31 @@ pub(super) fn finish(
         report(api, &session, json, true).map_err(resume)?;
     }
     if result != "completed" {
-        let action = match result {
-            "budget_exhausted" if budget_shortfall(&session).is_some() => {
-                let run = &session["main_run"];
-                let message = display::plain(field(&run["error"], "message"));
-                let details = &run["error"]["details"];
-                if run["waiting_reason"] == "budget" || details["budget_scope"] == "run" {
-                    let blocked = if run["waiting_reason"] == "external_tools" {
-                        field(details, "run_id")
-                    } else {
-                        field(run, "id")
-                    };
-                    format!("{message}\nInspect Run {} with {command} session show {id}", display::plain(blocked))
-                } else {
-                    format!("{message}\nView limits with {command} session budget {id}")
-                }
+        let action = match (result, adjustment_error(&session)) {
+            ("budget_exhausted", Some(error))
+                if run_shortfall(&session["main_run"], &error["details"]) =>
+            {
+                let main = &session["main_run"];
+                let run = error["details"]["run_id"].as_str().unwrap_or_else(|| field(main, "id"));
+                format!("Run {}: {}", display::plain(run), display::plain(field(error, "message")))
             }
-            "needs_attention" if closing_conflict(&session).is_some() => {
-                format!("To raise the total limit, use {command} session budget {id} --max-total-tokens N")
+            ("budget_exhausted", Some(error)) | ("needs_attention", Some(error))
+                if error["code"] != "needs_capacity" =>
+            {
+                let reason = display::plain(field(error, "message"));
+                format!("{reason}\nView limits with {command} session budget {id}")
             }
-            "budget_exhausted" => match display::step_limit(&session) {
+            ("budget_exhausted", _) => match display::step_limit(&session) {
                 Some((_, options)) => format!("To raise the step limits, set new totals with {command} session budget {id} {options}"),
                 None => format!("View limits with {command} session budget {id}"),
             },
-            "paused" => format!("Resume with {command} session control {id} resume"),
-            "needs_input" => format!("Answer in {command} chat --session {id}"),
-            "needs_attention" if configuration_wait(&session) => {
+            ("paused", _) => format!("Resume with {command} session control {id} resume"),
+            ("needs_input", _) => format!("Answer in {command} chat --session {id}"),
+            ("needs_attention", Some(error)) => {
+                let reason = display::plain(field(error, "message"));
+                format!("{reason}\nInspect with {command} session show {id}\nCheck the affected role and its model with {command} session models {id}")
+            }
+            ("needs_attention", _) if configuration_wait(&session) => {
                 let run = &session["main_run"];
                 let reason = display::plain(field(&run["error"], "message"));
                 let run_id = display::plain(field(run, "id"));
@@ -614,7 +658,7 @@ fn follow(
     let mut compact = initial.is_some_and(|s| s.get("handoff_status").is_some());
     loop {
         let mut progress = if compact {
-            api.request(&["sessions", id], &[("view", "progress".into())], None)
+            api.progress(id)
         } else {
             api.workspace(id)
         }?;
@@ -692,89 +736,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn closing_message_skips_empty_handoffs_without_crossing_steps() {
-        let step = json!({"id": "final"});
-        let messages = json!([
-            {"step_id":"final", "actor":"Agent1", "kind":"response", "content":[
-                {"type":"text", "text":"result"}, {"type":"text", "text":"details"}
-            ]},
-            {"step_id":"final", "actor":"SessionSpirit", "kind":"response", "content":[]},
-            {"step_id":"final", "actor":"human", "kind":"response", "content":[{"type":"text", "text":"follow-up"}]},
-            {"step_id":"other", "actor":"Agent1", "kind":"response", "content":[{"type":"text", "text":"unrelated"}]}
-        ]);
-        assert_eq!(
-            closing_message(&messages, &step).unwrap().text.as_deref(),
-            Some("result\ndetails")
-        );
-        assert_eq!(closing_message(&messages, &json!({"id":"empty"})), None);
-    }
-
-    #[test]
-    fn cited_message_uses_only_the_explicit_publication_of_the_final_researcher() {
-        let mut step = json!({"id":"last","role":"Agent2","meta_trace":{}});
-        let messages = json!([
-            {"step_id":"last","actor":"Agent2","kind":"communication","id":"original",
-             "seq":8,"active_number":3,"content":[{"type":"text","text":"final result"}]},
-            {"step_id":"last","actor":"Agent2","kind":"communication","id":"later",
-             "seq":9,"active_number":4,"content":[{"type":"text","text":"progress"}]},
-            {"step_id":"last","actor":"SessionSpirit","kind":"response","content":[]}
-        ]);
-        assert_eq!(cited_message(&messages, &step), None);
-        for reference in [json!(3), json!("3"), json!("original")] {
-            step["meta_trace"]["published_message_id"] = reference;
-            assert_eq!(
-                cited_message(&messages, &step).unwrap().text.as_deref(),
-                Some("final result")
-            );
-        }
-        for key in ["step_id", "actor", "kind"] {
-            let mut other = messages.clone();
-            other[0][key] = json!("other");
-            assert_eq!(cited_message(&other, &step), None);
-        }
-        step["meta_trace"]["published_message_id"] = json!("8");
-        assert_eq!(cited_message(&messages, &step), None);
-    }
-
-    #[test]
-    fn shortfall_message_applies_only_to_the_current_budget_stop() {
-        let api = ResearchApi::new(
-            &reqwest::blocking::Client::new(),
-            &"http://127.0.0.1/".parse().unwrap(),
-        );
-        let mut session = json!({"status":"budget_exhausted","main_run":{
-            "status":"waiting","waiting_reason":"budget_group",
-            "error":{"code":"budget_input_too_large","message":"Request needs 201 tokens, 200 available."}
-        }});
-        assert_eq!(summary(&api, &session).unwrap()["error"], session["main_run"]["error"]);
-        session["status"] = json!("waiting_for_condition");
-        assert!(summary(&api, &session).unwrap().get("error").is_none());
-    }
-
-    #[test]
-    fn delegated_shortfall_identifies_the_child_and_its_limit() {
-        let api = ResearchApi::new(
-            &reqwest::blocking::Client::new(),
-            &"http://127.0.0.1/".parse().unwrap(),
-        );
-        let mut session = json!({"status":"budget_exhausted","main_run":{
-            "id":"parent","status":"waiting","waiting_reason":"external_tools",
-            "error":{"code":"budget_input_too_large","message":"Request needs 201 tokens.",
-                     "details":{"run_id":"child","budget_scope":"run","private":"hidden"}}
-        }});
-        let result = summary(&api, &session).unwrap();
-        assert_eq!(result["outcome"], "budget_exhausted");
-        assert_eq!(result["run_id"], "parent");
-        assert_eq!(result["error"], json!({
-            "code":"budget_input_too_large","message":"Request needs 201 tokens.",
-            "waiting_on_run_id":"child","budget_scope":"run"
-        }));
-        session["main_run"]["error"]["details"] = json!({"run_id":"child"});
-        let group = summary(&api, &session).unwrap();
-        assert_eq!(group["error"]["waiting_on_run_id"], "child");
-        assert!(group["error"].get("budget_scope").is_none());
-        session["main_run"]["id"] = json!("child");
-        assert!(summary(&api, &session).unwrap().get("error").is_none());
+    fn queue_times_remain_attached_to_their_run_or_reported_step() {
+        let base = "https://example.test/".parse().unwrap();
+        let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
+        let mut session = json!({"status":"running","current_loop":"l","steps":[
+            {"status":"committed","loop_id":"l","ordinal":1,"model_queue_ms":205}],
+            "main_run":{"id":"current","status":"waiting","step_number":2,"waiting_reason":"model_queue",
+                "model_queue":{"completed_ms":760,"since":"2026-12-24T18:10:00Z","source":"pool"}}});
+        let value = summary(&api, &session).unwrap();
+        assert_eq!(value["run_id"], "current");
+        assert_eq!(value["model_queue"], session["main_run"]["model_queue"]);
+        assert!(value.get("step_model_queue_ms").is_none());
+        session["main_run"] = Value::Null;
+        let value = summary(&api, &session).unwrap();
+        assert_eq!(value["step"], 1);
+        assert_eq!(value["step_model_queue_ms"], 205);
+        assert!(value.get("model_queue").is_none());
     }
 
     #[test]
@@ -895,6 +872,262 @@ mod tests {
     }
 
     #[test]
+    fn names_the_blocked_delegation_without_treating_a_reservation_as_spent() {
+        let base = "https://example.test/".parse().unwrap();
+        let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
+        let mut session = json!({"status":"needs_attention","main_run":{
+        "id":"parent","status":"waiting","waiting_reason":"external_tools",
+        "error":{"code":"budget_closing_conflict","message":"Raise the token limit",
+        "details":{"run_id":"child","private":"hidden","token_budgets":[
+            {"scope":"budget_group","requested_tokens":820,"remaining_tokens_upper_bound":500}
+        ]}}}});
+        let value = summary(&api, &session).unwrap();
+        assert_eq!(value["outcome"], "needs_attention");
+        assert_eq!(value["run_id"], "parent");
+        assert_eq!(value["waiting_reason"], "external_tools");
+        assert_eq!(
+            value["error"],
+            json!({"code":"budget_closing_conflict",
+            "message":"Raise the token limit","waiting_on_run_id":"child",
+            "requested_tokens":820,"remaining_tokens_upper_bound":500})
+        );
+        session["main_run"]["delivery_error"] = json!("unavailable");
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
+        session["main_run"]["delivery_error"] = Value::Null;
+        session["status"] = json!("waiting_for_condition");
+        assert_eq!(outcome(&session), None);
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
+    }
+
+    #[test]
+    fn distinguishes_an_oversized_first_input_from_used_up_tokens() {
+        let base = "https://example.test/".parse().unwrap();
+        let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
+        let mut session = json!({"status":"budget_exhausted","budget":{"known_tokens_used":20},
+            "main_run":{"id":"parent","status":"waiting","waiting_reason":"external_tools",
+            "error":{"code":"budget_input_too_large","message":"Not enough room",
+            "details":{"run_id":"child","token_budgets":[{"scope":"budget_group","known_total_tokens":10,
+                "requested_tokens":5000,"remaining_before_reservations":4000}]}}}});
+        let value = summary(&api, &session).unwrap();
+        assert_eq!(value["outcome"], "budget_exhausted");
+        assert_eq!(value["budget"]["known_tokens_used"], 20);
+        assert_eq!(value["error"]["waiting_on_run_id"], "child");
+        assert_eq!(value["error"]["requested_tokens"], 5000);
+        assert_eq!(value["error"]["remaining_before_reservations"], 4000);
+        session["main_run"]["waiting_reason"] = json!("budget_group");
+        let value = summary(&api, &session).unwrap();
+        assert!(value["error"].get("waiting_on_run_id").is_none());
+        session["main_run"]["waiting_reason"] = json!("budget");
+        session["main_run"]["error"]["details"]["token_budgets"] = json!([
+            {"scope":"budget_group","requested_tokens":5000,"remaining_before_reservations":6000},
+            {"scope":"run","requested_tokens":5000,"remaining_before_reservations":1200}
+        ]);
+        let value = summary(&api, &session).unwrap();
+        assert_eq!(value["error"]["remaining_before_reservations"], 1200);
+        assert_eq!(value["error"]["requested_tokens"], 5000);
+        session["main_run"]["error"]["details"]["budget_scope"] = json!("run");
+        for reason in ["external_tools", "context_limit", "context_refresh"] {
+            session["main_run"]["waiting_reason"] = json!(reason);
+            let value = summary(&api, &session).unwrap();
+            assert_eq!(value["error"]["waiting_on_run_id"], "child");
+            assert_eq!(value["error"]["budget_scope"], "run");
+            assert_eq!(value["error"]["remaining_before_reservations"], 1200);
+        }
+        session["main_run"]["waiting_reason"] = json!("budget_group");
+        session["main_run"]["error"]["code"] = json!("invalid_request");
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
+    }
+
+    #[test]
+    fn reports_the_current_context_shortfall_without_copying_private_run_details() {
+        let base = "https://example.test/".parse().unwrap();
+        let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
+        let mut session = json!({"status":"needs_attention","main_run":{
+            "id":"core","status":"waiting","waiting_reason":"context_limit",
+            "error":{"code":"needs_capacity","message":"Needs more input space",
+                     "details":{"job_id":"request","params":"private"}}}});
+        let value = summary(&api, &session).unwrap();
+        assert_eq!(value["outcome"], "needs_attention");
+        assert_eq!(value["run_id"], "core");
+        assert_eq!(
+            value["error"],
+            json!({"code":"needs_capacity","message":"Needs more input space","job_id":"request"})
+        );
+        session["status"] = json!("running");
+        assert_eq!(outcome(&session), None);
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
+        session["status"] = json!("needs_attention");
+        session["main_run"]["error"] = Value::Null;
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
+    }
+
+    #[test]
+    fn older_services_need_the_exact_publication_and_a_related_core_run() {
+        let record = json!({"session_id":"s","id":"last","role":"Agent4","run_id":"correction",
+        "trace":{"runs":[
+            {"id":"correction","kind":"core","actor":"Agent4","step_id":"last","parent_run_id":"first"},
+            {"id":"first","kind":"core","actor":"Agent4","step_id":"last","parent_run_id":"branch"},
+            {"id":"branch","kind":"branch","actor":"Agent4","step_id":"last"}
+        ]}});
+        let messages = json!([{"session_id":"s","step_id":"last","actor":"Agent4","kind":"communication",
+            "source_run_id":"first","id":"published","active_number":1,"content":[{"type":"text","text":"Final"}]}]);
+        for reference in ["1", "published"] {
+            assert_eq!(
+                legacy_publication(&messages, &record, reference).as_deref(),
+                Some("Final")
+            );
+            for field in ["session_id", "step_id", "actor", "kind", "source_run_id"] {
+                let mut other = messages.clone();
+                other[0][field] = json!("branch");
+                assert_eq!(legacy_publication(&other, &record, reference), None);
+            }
+        }
+        assert_eq!(legacy_publication(&messages, &record, "2"), None);
+        let mut direct = messages;
+        direct[0]["source_run_id"] = json!("correction");
+        assert!(legacy_publication(&direct, &record, "1").is_some());
+    }
+
+    #[test]
+    fn same_step_dialogue_cannot_replace_the_closing_response() {
+        let step = json!({"id":"s","role":"Agent1","run_id":"core"});
+        let messages = json!([
+            {"step_id":"s","actor":"Agent1","source_run_id":"core","kind":"response",
+             "content":[{"type":"text","text":"Final fit"}],"outputs":{"files":[{"path":"fit.csv"}]}},
+            {"step_id":"s","actor":"Agent1","source_run_id":"side","kind":"response",
+             "content":[{"type":"text","text":"Side case"}]},
+            {"step_id":"s","actor":"Agent2","kind":"response","content":[{"type":"text","text":"Note"}]}
+        ]);
+        for last in [1, 2] {
+            let pair = json!([messages[0], messages[last]]);
+            let mut result = json!({});
+            assert!(closing_message(&pair, &step, &mut result));
+            assert_eq!(result["answer"], "Final fit");
+            assert_eq!(result["outputs"], messages[0]["outputs"]);
+        }
+    }
+
+    #[test]
+    fn closing_message_skips_empty_handoffs_without_crossing_steps() {
+        let step = json!({"id": "final","run_id":"core"});
+        let mut result = json!({"outputs":{"files":[{"path":"prior.csv"}]}});
+        let messages = json!([
+            {"step_id":"final", "actor":"Agent1", "source_run_id":"core","kind":"response","outputs":{"files":[{"path":"fit.csv"}]}, "content":[
+                {"type":"text", "text":"result"}, {"type":"text", "text":"details"}
+            ]},
+            {"step_id":"final", "actor":"SessionSpirit", "kind":"response", "content":[]},
+            {"step_id":"final", "actor":"human", "kind":"response", "content":[{"type":"text", "text":"follow-up"}]},
+            {"step_id":"other", "actor":"Agent1", "kind":"response", "content":[{"type":"text", "text":"unrelated"}]}
+        ]);
+        assert!(closing_message(&messages, &step, &mut result));
+        assert_eq!(result["answer"], "result\ndetails");
+        assert_eq!(result["outputs"], messages[0]["outputs"]);
+        assert!(!closing_message(
+            &messages,
+            &json!({"id":"empty"}),
+            &mut result
+        ));
+    }
+
+    #[test]
+    fn ordinary_file_notices_and_other_runs_cannot_replace_the_final_delivery() {
+        let step = json!({"id":"s","run_id":"core","trace":{"runs":[
+            {"id":"prior","kind":"spirit","step_id":"earlier"},
+            {"id":"discussion","kind":"dialogue","step_id":"s"}
+        ]}});
+        let messages = json!([
+            {"step_id":"s","kind":"response","actor":"SessionSpirit","content":[],
+             "outputs":{"artifacts":[{"path":"final.csv"}]}},
+            {"step_id":"s","kind":"communication","actor":"SessionSpirit",
+             "outputs":{"source_run_id":"prior","artifacts":[{"path":"prior.csv"}]}},
+            {"step_id":"s","kind":"communication","actor":"SessionSpirit",
+             "outputs":{"source_run_id":"discussion","artifacts":[{"path":"draft.csv"}]}},
+            {"step_id":"s","kind":"communication","actor":"SessionSpirit",
+             "content":[{"type":"text","text":"See proposal.csv"}]}
+        ]);
+        let mut result = json!({"answer":"old"});
+        assert!(closing_message(&messages, &step, &mut result));
+        assert!(result["answer"].is_null());
+        assert_eq!(result["outputs"], messages[0]["outputs"]);
+    }
+
+    #[test]
+    fn only_a_legacy_response_from_the_same_run_inherits_step_files() {
+        let step = json!({"id":"final","run_id":"core"});
+        let mut message = json!({"step_id":"final","actor":"Agent1","kind":"response",
+            "source_run_id":"core","content":[{"type":"text","text":"Report"}]});
+        let files = json!({"files":[{"path":"core.csv"}]});
+        let mut result = json!({"outputs":files});
+        closing_message(&json!([message]), &step, &mut result);
+        assert_eq!(result["outputs"], files);
+        message["outputs"] = Value::Null;
+        closing_message(&json!([message]), &step, &mut result);
+        assert!(result.get("outputs").is_none());
+        result["outputs"] = files;
+        let handoff = json!([{"step_id":"final","actor":"SessionSpirit","kind":"response",
+            "source_run_id":"handoff","content":[{"type":"text","text":"Updated"}]}]);
+        closing_message(&handoff, &step, &mut result);
+        assert!(result.get("outputs").is_none());
+    }
+
+    #[test]
+    fn lost_start_preserves_the_route_command_and_unread_event_cursor() {
+        let base = "https://example.test/lab/".parse().unwrap();
+        let api = ResearchApi::scoped(
+            &reqwest::blocking::Client::new(),
+            &base,
+            Some(&super::super::SharedProjectRoute {
+                owner: "alice".into(),
+                project: "group one".into(),
+                session: None,
+                area: None,
+            }),
+        );
+        let q = if cfg!(windows) { '"' } else { '\'' };
+        let prefix = format!("{} --project-owner=alice --shared-project={q}group one{q} --host https://example.test/lab", crate::command_name());
+        let retry = start_recovery(&api, "case-42", "trial 1", "trial 1:start", true);
+        assert_eq!(
+            retry,
+            format!(
+                "Retry with {prefix} session start case-42 --command-id {q}trial 1:start{q}\n\
+                 Then follow with {prefix} session wait case-42 --jsonl --after 0\n\
+                 Or repeat session create --start with --command-id {q}trial 1{q} and the original input."
+            )
+        );
+        let plain = start_recovery(&api, "case-42", "-trial", "-trial:start", false);
+        assert!(plain.contains("session start case-42 --command-id=-trial:start"));
+        assert!(!plain.contains("session wait"));
+    }
+
+    #[test]
+    fn resume_targets_the_original_service_path_and_project() {
+        let base = "https://user:password@example.test:8800/team/?key=secret"
+            .parse()
+            .unwrap();
+        let api = ResearchApi::scoped(
+            &reqwest::blocking::Client::new(),
+            &base,
+            Some(&super::super::SharedProjectRoute {
+                owner: "alice".into(),
+                project: "lab".into(),
+                session: None,
+                area: None,
+            }),
+        );
+        let prefix = format!("{} --project-owner=alice --shared-project=lab --host https://example.test:8800/team", crate::command_name());
+        let q = if cfg!(windows) { '"' } else { '\'' };
+        assert_eq!(api.command_prefix(), prefix);
+        assert_eq!(
+            api.resume_command("case-42", None),
+            format!("{prefix} resume --session=case-42")
+        );
+        assert_eq!(
+            api.resume_command("run two", Some(std::path::Path::new("/lab/client files"))),
+            format!("{prefix} --data-dir={q}/lab/client files{q} resume --session={q}run two{q}")
+        );
+    }
+
+    #[test]
     fn closing_conflict_identifies_both_runs_only_for_the_current_wait() {
         let api = ResearchApi::new(
             &reqwest::blocking::Client::new(),
@@ -927,156 +1160,43 @@ mod tests {
     }
 
     #[test]
-    fn final_answer_and_files_come_from_one_publication() {
+    fn shortfall_message_applies_only_to_the_current_budget_stop() {
         let api = ResearchApi::new(
             &reqwest::blocking::Client::new(),
             &"http://127.0.0.1/".parse().unwrap(),
         );
-        let mut session = json!({
-            "id":"study", "status":"completed", "current_loop":"finished",
-            "steps":[{"id":"last","loop_id":"finished","status":"committed","role":"Agent1",
-                      "run_id":"core","meta_trace":{"published_message_id":"1"}}],
-            "conversation":[
-                {"kind":"communication","step_id":"last","actor":"Agent1","active_number":1,
-                 "source_run_id":"core","content":[{"type":"text","text":"Initial fit"}],
-                 "outputs":{"files":[{"path":"fit.csv"}]}},
-                {"kind":"response","step_id":"last","actor":"SessionSpirit",
-                 "content":[{"type":"text","text":"Final result"}],
-                 "outputs":{"files":[{"path":"final.csv"}]}},
-                {"kind":"response","step_id":"last","actor":"Agent1","source_run_id":"side",
-                 "content":[{"type":"text","text":"Unrelated study"}]}
-            ]
-        });
+        let mut session = json!({"status":"budget_exhausted","main_run":{
+            "status":"waiting","waiting_reason":"budget_group",
+            "error":{"code":"budget_input_too_large","message":"Request needs 201 tokens, 200 available."}
+        }});
+        assert_eq!(summary(&api, &session).unwrap()["error"], session["main_run"]["error"]);
+        session["status"] = json!("waiting_for_condition");
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
+    }
+
+    #[test]
+    fn delegated_shortfall_identifies_the_child_and_its_limit() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://127.0.0.1/".parse().unwrap(),
+        );
+        let mut session = json!({"status":"budget_exhausted","main_run":{
+            "id":"parent","status":"waiting","waiting_reason":"external_tools",
+            "error":{"code":"budget_input_too_large","message":"Request needs 201 tokens.",
+                     "details":{"run_id":"child","budget_scope":"run","private":"hidden"}}
+        }});
         let result = summary(&api, &session).unwrap();
-        assert_eq!(result["answer"], "Final result");
-        assert_eq!(result["outputs"], session["conversation"][1]["outputs"]);
-        let mut files_only = session.clone();
-        for content in [json!([]), Value::Null] {
-            files_only["conversation"][1]["content"] = content;
-            let result = summary(&api, &files_only).unwrap();
-            assert!(result["answer"].is_null());
-            assert_eq!(result["outputs"], files_only["conversation"][1]["outputs"]);
-        }
-        session["conversation"][1]["outputs"] = Value::Null;
-        assert!(summary(&api, &session).unwrap()["outputs"].is_null());
-        session["conversation"][1]["content"] = json!([]);
-        let earlier = summary(&api, &session).unwrap();
-        assert_eq!(earlier["answer"], "Initial fit");
-        assert_eq!(earlier["outputs"], session["conversation"][0]["outputs"]);
-    }
-
-    #[test]
-    fn a_handoff_can_publish_files_alone_or_attach_them_to_an_active_reply() {
-        let step = json!({"id":"end","run_id":"core","role":"Agent1","trace":{"runs":[
-            {"id":"review","kind":"spirit","step_id":"end"},
-            {"id":"side","kind":"branch","step_id":"end"}
-        ]}});
-        let mut items = json!([
-            {"kind":"response","step_id":"end","actor":"SessionSpirit","content":[],
-                "outputs":{"source_run_id":"review","artifacts":[{"path":"solver.py"}]}},
-            {"kind":"communication","step_id":"end","actor":"SessionSpirit",
-                "content":[{"type":"text","text":"Progress"}]}
-        ]);
-        let files = closing_message(&items, &step).unwrap();
-        assert_eq!(files.text, None);
-        assert_eq!(files.outputs, items[0]["outputs"]);
-        items[0]["kind"] = json!("communication");
-        items[0]["content"] = json!([{"type":"text","text":"Published comparison"}]);
-        let reused = closing_message(&items, &step).unwrap();
-        assert_eq!(reused.text.as_deref(), Some("Published comparison"));
-        assert_eq!(reused.outputs, files.outputs);
-        items[0]["actor"] = json!("Agent1");
-        items[0]["source_run_id"] = json!("core");
-        assert_eq!(closing_message(&items, &step), Some(reused));
-        items[0]["source_run_id"] = json!("side");
-        assert_eq!(closing_message(&items, &step), None);
-        items[0]["source_run_id"] = json!("core");
-        items[0]["outputs"]["source_run_id"] = json!("side");
-        assert_eq!(closing_message(&items, &step), None);
-    }
-
-    #[test]
-    fn only_core_ancestors_can_publish_on_behalf_of_the_final_run() {
-        let step = json!({"id":"last","role":"Agent4","run_id":"correction",
-            "meta_trace":{"published_message_id":"1"},"trace":{"runs":[
-            {"id":"correction","kind":"core","actor":"Agent4","step_id":"last","parent_run_id":"first"},
-            {"id":"first","kind":"core","actor":"Agent4","step_id":"last","parent_run_id":"branch"},
-            {"id":"branch","kind":"branch","actor":"Agent4","step_id":"last"}
-        ]}});
-        let mut message =
-            json!({"step_id":"last","actor":"Agent4","kind":"communication","active_number":1});
-        for source in ["first", "correction", "branch", "other"] {
-            message["source_run_id"] = json!(source);
-            assert_eq!(
-                referenced(&message, &step),
-                matches!(source, "first" | "correction")
-            );
-        }
-    }
-
-    #[test]
-    fn lost_start_preserves_the_route_command_and_unread_event_cursor() {
-        let base = "https://example.test/lab/".parse().unwrap();
-        let api = ResearchApi::scoped(
-            &reqwest::blocking::Client::new(),
-            &base,
-            Some(&super::super::SharedProjectRoute {
-                owner: "alice".into(),
-                project: "group one".into(),
-                session: None,
-                area: None,
-            }),
-        );
-        let q = if cfg!(windows) { '"' } else { '\'' };
-        let prefix = format!("qiushi --project-owner=alice --shared-project={q}group one{q} --host https://example.test/lab");
-        let retry = start_recovery(&api, "case-42", "trial 1", "trial 1:start", true);
-        assert_eq!(
-            retry,
-            format!(
-                "Retry with {prefix} session start case-42 --command-id {q}trial 1:start{q}\n\
-                 Then follow with {prefix} session wait case-42 --jsonl --after 0\n\
-                 Or repeat session create --start with --command-id {q}trial 1{q} and the original input."
-            )
-        );
-        let plain = start_recovery(&api, "case-42", "-trial", "-trial:start", false);
-        assert!(plain.contains("session start case-42 --command-id=-trial:start"));
-        assert!(!plain.contains("session wait"));
-    }
-
-    #[test]
-    fn resume_targets_the_original_service_path_and_project() {
-        let base = "https://user:password@example.test:8800/team/?key=secret"
-            .parse()
-            .unwrap();
-        let api = ResearchApi::scoped(
-            &reqwest::blocking::Client::new(),
-            &base,
-            Some(&super::super::SharedProjectRoute {
-                owner: "alice".into(),
-                project: "lab".into(),
-                session: None,
-                area: None,
-            }),
-        );
-        let prefix = "qiushi --project-owner=alice --shared-project=lab --host https://example.test:8800/team";
-        let q = if cfg!(windows) { '"' } else { '\'' };
-        assert_eq!(api.command_prefix(), prefix);
-        assert_eq!(
-            api.resume_command("run two", None),
-            format!("{prefix} resume --session={q}run two{q}")
-        );
-        assert_eq!(
-            api.resume_command("run two", Some(std::path::Path::new("/lab/member files"))),
-            format!("{prefix} --data-dir={q}/lab/member files{q} resume --session={q}run two{q}")
-        );
-        let session = json!({"id":"run two","decisions":[{
-            "id":"private-id","active_number":1,"actor":"Agent2","status":"pending","question":"Band?"
-        }]});
-        let answer = format!("{prefix} session answer 1 <text> --session={q}run two{q}");
-        let command = api.command_prefix();
-        assert!(display::session(&session, &command).contains(&answer));
-        assert!(display::opening(&session, "Paused", &command).contains(&answer));
-        let prompts = display::decision_updates(&session, &mut Default::default(), false, &command);
-        assert!(prompts[0].contains(&answer));
+        assert_eq!(result["outcome"], "budget_exhausted");
+        assert_eq!(result["run_id"], "parent");
+        assert_eq!(result["error"], json!({
+            "code":"budget_input_too_large","message":"Request needs 201 tokens.",
+            "waiting_on_run_id":"child","budget_scope":"run"
+        }));
+        session["main_run"]["error"]["details"] = json!({"run_id":"child"});
+        let group = summary(&api, &session).unwrap();
+        assert_eq!(group["error"]["waiting_on_run_id"], "child");
+        assert!(group["error"].get("budget_scope").is_none());
+        session["main_run"]["id"] = json!("child");
+        assert!(summary(&api, &session).unwrap().get("error").is_none());
     }
 }

@@ -1,6 +1,7 @@
 //! Model connections and provider discovery.
 mod catalog;
 mod input;
+use crate::research::ResearchApi;
 use crate::{checked, endpoint};
 use aros_protocol::{
     ConfigureResearchModelDefaultsInput, ModelConfig, ModelConnection, ModelConnectionWrite,
@@ -38,7 +39,7 @@ pub enum ModelsCommand {
     Remove { connection: String },
     /// Read user-wide research model defaults, or save a complete configuration file.
     Defaults {
-        #[arg(long, env = "ORIGO_USER_ID")]
+        #[arg(long, env = crate::USER_ENV)]
         user: Option<String>,
         /// ConfigureResearchModelDefaultsInput JSON with command_id and expected_revision.
         #[arg(long)]
@@ -93,7 +94,8 @@ fn parse_option(value: &str) -> std::result::Result<(String, Value), String> {
     ))
 }
 
-pub fn run(client: &Client, base: &reqwest::Url, command: ModelsCommand) -> Result<()> {
+pub fn run(api: &ResearchApi, command: ModelsCommand) -> Result<()> {
+    let (client, base) = (&api.client, &api.base);
     match command {
         ModelsCommand::List => {
             print_json(&checked(client.get(endpoint(base, &["v1", "models"])?).send()?)?.json()?)
@@ -152,7 +154,7 @@ pub fn run(client: &Client, base: &reqwest::Url, command: ModelsCommand) -> Resu
             println!("custom             Your gateway or compatible model server");
             Ok(())
         }
-        ModelsCommand::Connect(args) => connect(client, base, args, true),
+        ModelsCommand::Connect(args) => connect(api, args, true),
     }
 }
 
@@ -165,16 +167,18 @@ fn providers(client: &Client, base: &reqwest::Url) -> Result<ModelProviderCatalo
     .json()?)
 }
 
-pub(crate) fn setup(client: &Client, base: &reqwest::Url) -> Result<()> {
+pub(crate) fn setup(api: &ResearchApi) -> Result<()> {
+    let (client, base) = (&api.client, &api.base);
     let saved: Vec<ModelConnection> =
         checked(client.get(endpoint(base, &["v1", "models"])?).send()?)?.json()?;
     if !saved.iter().any(|item| item.configured) {
-        connect(client, base, ConnectArgs::default(), false)?;
+        connect(api, ConnectArgs::default(), false)?;
     }
     Ok(())
 }
 
-fn connect(client: &Client, base: &reqwest::Url, args: ConnectArgs, show_next: bool) -> Result<()> {
+fn connect(api: &ResearchApi, args: ConnectArgs, show_next: bool) -> Result<()> {
+    let (client, base) = (&api.client, &api.base);
     let profiles = providers(client, base)?;
     let interactive = io::stdin().is_terminal();
     let provider = match args.provider {
@@ -182,15 +186,17 @@ fn connect(client: &Client, base: &reqwest::Url, args: ConnectArgs, show_next: b
         None if interactive => input::provider(&profiles)?,
         None => {
             return Err(format!(
-                "Choose a provider ID from `{} models providers`.",
-                crate::research::command_prefix(base, None)
-            ).into())
+                "Specify a provider ID. Use `{} models providers` to list providers.",
+                api.command_prefix()
+            )
+            .into())
         }
     };
     let profile = profiles.profiles.iter().find(|p| p.id == provider);
     if profile.is_none() && provider != "custom" {
         return Err(format!(
-            "Unknown provider {provider:?}. Use `models providers`, or `custom --base-url URL`."
+            "Unknown provider {provider:?}. Use `{} models providers`, or `custom --base-url URL`.",
+            api.command_prefix()
         )
         .into());
     }
@@ -341,19 +347,21 @@ fn connect(client: &Client, base: &reqwest::Url, args: ConnectArgs, show_next: b
     if !show_next {
         return Ok(());
     }
+    let id = connection.connection_id;
+    let separator = if id.starts_with('-') { "=" } else { " " };
+    let model = if connection.model.model.is_empty() {
+        " --model MODEL_ID"
+    } else {
+        ""
+    };
     println!(
-        "{} --goal-file goal.md --connection {}",
-        crate::research::command_prefix(base, None),
-        if connection.model.model.is_empty() {
-            format!("{} --model MODEL_ID", connection.connection_id)
-        } else {
-            connection.connection_id
-        }
+        "{} --goal-file goal.md --connection{separator}{id}{model}",
+        api.command_prefix()
     );
     Ok(())
 }
 
-fn print_json(value: &Value) -> Result<()> {
+pub(crate) fn print_json(value: &Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }

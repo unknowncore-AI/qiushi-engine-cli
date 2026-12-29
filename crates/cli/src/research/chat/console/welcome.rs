@@ -194,7 +194,12 @@ impl Welcome {
             } else if width >= crate::PRODUCT.width() + 4 {
                 format!("{}  {name}", mark("Q↗"))
             } else {
-                format!("{}  {}", mark("Q↗"), paint(Tone::Title, "Qiushi"))
+                let short = crate::PRODUCT.split_whitespace().next().unwrap_or_default();
+                format!(
+                    "{}  {}",
+                    mark("Q↗"),
+                    paint(Tone::Title, clip(short, width - 4))
+                )
             });
             if banner >= 2 {
                 rows.push(format!("  {}", location(&self.directory, width - 2)));
