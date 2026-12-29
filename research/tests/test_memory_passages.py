@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock
 
+from aros_research.context import ContextCompiler
 from aros_research.context.history_view import retrieved
 from aros_research.long_memory import LongMemoryService
 from aros_research.long_memory_access import read_source
@@ -39,3 +40,35 @@ class MemoryPassages(TestCase):
         self.assertEqual(full[slice(*item["character_range"])], item["excerpt"])
         self.assertEqual(json.loads(full)["id"], self.step["id"])
         self.assertNotIn("6.2 V", full)
+
+    def test_a_retained_step_does_not_cover_its_archived_user_message(self):
+        condition = "Never extrapolate the impedance beyond 3 kHz."
+        text = 'Impedance "α"\n' + "Table. " * 1200 + condition + " Sample. " * 400
+        note = {"actor": "human", "session_id": "lab", "kind": "communication", "recipient": None,
+                "id": "message_85b2", "content": [{"type": "text", "text": text}]}
+        self.memory.record_steps("lab", [{**self.step, "human_inputs": [note]}])
+        later = {**note, "id": "message_f20c", "content": [{"type": "text", "text": "Continue."}]}
+        state = {"id": "lab", "mode": "discovery", "goal_revision": 1, "goal": "Measure",
+                 "original_goal": "Measure", "steps": [self.step], "budget": {}, "tools": [], "model": {"model": "local"},
+                 "conversation": [dict(note, seq=1), dict(later, seq=2)],
+                 "spirit_memory": {"session_id": "lab", "revision": 1, "run_id": "report",
+                                   "through_event": 8, "source_cut": {"through_message": 2}, "content": {}}}
+        reading = self.memory.select_memory("lab", task="impedance", history_state=state, max_tokens=850)
+        item, = retrieved(reading["retrieved_history"])["items"]
+        self.assertEqual(item["actor"], "human")
+        self.assertIn(condition, item["excerpt"])
+        first, last = item["byte_range"]
+        original = read_source(self.root, self.gateway, item["ref"], scope=self.scope, offset=first, limit=last-first)
+        self.assertEqual(original["text"], item["excerpt"])
+        for pending in ([], [note["id"]]):
+            session = {**state, **reading, "pending_human_message_ids": pending}
+            messages, _ = ContextCompiler().compile(session, actor="Agent1")
+            self.assertEqual(json.dumps(messages).count(condition), 1)
+            self.assertEqual(json.dumps(messages).count("Inspect the samples."), 1)
+        for change in ({"conversation": state["conversation"][:1]}, {"pending_human_message_ids": [note["id"]]},
+                       {"spirit_memory": None}):
+            kept = self.memory.select_memory("lab", task="impedance", history_state={**state, **change})
+            self.assertEqual(kept["retrieved_history"]["items"], [])
+        state["conversation"][0]["content"] = [{"type": "text", "text": "Impedance recalibrated."}]
+        changed = self.memory.select_memory("lab", task="impedance", history_state=state)
+        self.assertEqual(changed["retrieved_history"]["items"], [])

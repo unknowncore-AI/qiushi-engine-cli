@@ -57,7 +57,8 @@ def history(value, *, tools=None):
 def retrieved(value):
     items = []
     for item in value.get("items", []):
-        view = _pick(item, ("ordinal", "complete", "excerpt", "excerpt_kind", "character_range", "byte_range"))
+        view = _pick(item, ("ordinal", "actor", "human_user_id", "complete", "excerpt", "excerpt_kind",
+                            "character_range", "byte_range"))
         if isinstance(item.get("source"), dict) and item["source"].get("session_id"):
             view["source"] = {"session_id": item["source"]["session_id"]}
         if isinstance(item.get("record"), dict):

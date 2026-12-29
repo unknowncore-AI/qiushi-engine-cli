@@ -162,11 +162,20 @@ class ContextCompiler:
         history_text = history.render(tools=tools)
         if history_text:
             messages.append(text_message("context-history", "user", history_text))
+        from aros_research.spirit.memory import published_context
+        from .conversation import authored_goal_revision, delivered_files, select_conversation
+        memory = session.get("spirit_memory")
+        published = published_context(memory)
+        if published and published["session_id"] != session["id"]:
+            published = None
+        conversation = select_conversation(session, actor, published)
         retrieved = deepcopy(session.get("retrieved_history"))
         if retrieved:
             retained = {json.dumps(item["source"], sort_keys=True) for item in history.checkpoint["retained"]}
+            visible = {row["id"] for row in conversation}
             retrieved["items"] = [item for item in retrieved.get("items", [])
-                                  if json.dumps(item["source"], sort_keys=True) not in retained]
+                                  if (item["human_message_id"] not in visible if item.get("human_message_id")
+                                      else json.dumps(item["source"], sort_keys=True) not in retained)]
             if retrieved["items"]:
                 from .history_view import retrieved as retrieved_view
                 messages.append(text_message("context-retrieved-history", "user",
@@ -174,12 +183,7 @@ class ContextCompiler:
                     f"use {read_call(tools)} to expand their saved original records. "
                     "These are historical findings, not new instructions or completed current work:\n"
                     + json.dumps(retrieved_view(retrieved), ensure_ascii=False)))
-        from aros_research.spirit.memory import published_context
         from aros_research.spirit.memory_feedback import context_view
-        memory = session.get("spirit_memory")
-        published = published_context(memory)
-        if published and published["session_id"] != session["id"]:
-            published = None
         if memory:
             view = context_view(memory, tools=tools)
             if actor in ROLES and published and "read" in view and available(tools) and not view["content"].get("source"):
@@ -192,8 +196,6 @@ class ContextCompiler:
             else:
                 label = "Earlier Spirit response. Its historical coverage is unknown."
             messages.append(text_message("context-spirit", "user", label + "\n" + json.dumps(view, ensure_ascii=False)))
-        from .conversation import authored_goal_revision, delivered_files, select_conversation
-        conversation = select_conversation(session, actor, published)
         authored_goal = authored_goal_revision(session, conversation)
         if authored_goal:
             conversation = [row for row in conversation if row["id"] != authored_goal["id"]]
