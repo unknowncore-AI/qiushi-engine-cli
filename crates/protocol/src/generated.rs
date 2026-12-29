@@ -1206,6 +1206,8 @@ pub struct HostCapabilities {
     pub upload_directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub knowledge_workspaces: Option<KnowledgeWorkspaces>,
+    #[serde(default = "host_capabilities_extension_services_default")]
+    pub extension_services: bool,
     #[serde(default = "host_capabilities_model_dependencies_default")]
     pub model_dependencies: bool,
 }
@@ -1225,6 +1227,7 @@ impl Default for HostCapabilities {
             job_result_inbox: false,
             upload_directory: Default::default(),
             knowledge_workspaces: Default::default(),
+            extension_services: false,
             model_dependencies: false,
         }
     }
@@ -1243,6 +1246,10 @@ fn host_capabilities_environment_preparation_default() -> bool {
 }
 
 fn host_capabilities_job_result_inbox_default() -> bool {
+    false
+}
+
+fn host_capabilities_extension_services_default() -> bool {
     false
 }
 

@@ -73,8 +73,9 @@ class ResearchApplication:
         from .tools import TTCS_TOOL
         from .knowledge.request_tool import KNOWLEDGE_REQUEST_TOOL
         from .source_tools import READ_SOURCE_TOOL, session_reader
-        from .extension_actions import EXTENSIONS_TOOL
-        tools = self.gateway.capabilities()["tools"] + [TTCS_TOOL, EXTENSIONS_TOOL]
+        from .extension_actions import with_extensions
+        tools = with_extensions(self.gateway.capabilities())
+        tools.append(TTCS_TOOL)
         if self.universe_executable:
             tools.extend([KNOWLEDGE_REQUEST_TOOL, READ_SOURCE_TOOL])
         else:

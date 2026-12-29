@@ -878,8 +878,12 @@ pub const MCP_PENDING_CALL: Sql<'static> = Sql::new(
 
 pub const MCP_LIVE_CALLS: Sql<'static> = Sql::new(
     "mcp_live_calls",
-    r#"SELECT tool_call_id FROM tool_calls WHERE run_id=?1 AND status!='completed' AND (json_extract(call,'$.name')='mcp' OR json_extract(call,'$.name') LIKE 'mcp_%')"#,
-    r#"SELECT tool_call_id FROM tool_calls WHERE run_id=$1 AND status!='completed' AND (index_data::jsonb->>'name'='mcp' OR index_data::jsonb->>'name' LIKE 'mcp_%')"#,
+    r#"SELECT tool_call_id FROM tool_calls WHERE run_id=?1 AND status!='completed' AND (
+        json_extract(call,'$.name')='mcp' OR substr(json_extract(call,'$.name'),1,4)='mcp_'
+        OR (json_extract(call,'$.name')='extensions' AND json_extract(call,'$.arguments.action')='call'))"#,
+    r#"SELECT tool_call_id FROM tool_calls WHERE run_id=$1 AND status!='completed' AND (
+        index_data::jsonb->>'name'='mcp' OR left(index_data::jsonb->>'name',4)='mcp_'
+        OR (index_data::jsonb->>'name'='extensions' AND index_data::jsonb#>>'{arguments,action}'='call'))"#,
 );
 
 pub const ROUTE_ATTEMPTS: Sql<'static> = Sql::new(

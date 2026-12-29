@@ -36,6 +36,7 @@ impl Kind {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
+    #[serde(alias = "capabilities")]
     Discover {
         server: String,
         kind: Option<Kind>,

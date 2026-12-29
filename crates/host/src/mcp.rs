@@ -255,6 +255,7 @@ mod tests {
         .await;
         assert_eq!(discovery["registered_tools"].as_array().unwrap().len(), 6);
         let catalog = request(&app, "GET", "/v1/capabilities", Value::Null).await;
+        assert_eq!(catalog["extension_services"], true);
         let names: Vec<_> = catalog["tools"].as_array().unwrap().iter()
             .map(|tool| tool["name"].as_str().unwrap()).collect();
         for name in ["read", "write", "edit", "list", "image", "shell", "job", "mcp"] {

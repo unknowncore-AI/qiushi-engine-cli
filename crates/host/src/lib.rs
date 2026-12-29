@@ -525,6 +525,7 @@ async fn capabilities(State(host): State<Host>) -> Result<Response, ApiError> {
         Ok(HostCapabilities {
             job_result_inbox: true,
             model_dependencies: true,
+            extension_services: true,
             protocol: SCHEMA_VERSION,
             tools: host.harness.available_tools()?,
             workspace_root: host.executor.workspace().root().to_string_lossy().into(),

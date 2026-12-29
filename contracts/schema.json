@@ -1337,6 +1337,11 @@
           "$ref": "#/$defs/KnowledgeWorkspaces",
           "description": "Authoritative user-workspace-relative material staging and candidate-filtering locations."
         },
+        "extension_services": {
+          "type": "boolean",
+          "default": false,
+          "description": "Supports native service calls and receipts through the extensions tool."
+        },
         "model_dependencies": {
           "type": "boolean",
           "default": false,

@@ -247,7 +247,7 @@ fn claims(
                 }]
             })
             .unwrap_or_default(),
-        "mcp" => args["invocation_id"]
+        _ if crate::mcp_tools::is_mcp(&call) => args["invocation_id"]
             .as_str()
             .map(|id| {
                 vec![Claim {
@@ -261,7 +261,7 @@ fn claims(
 }
 fn long_wait(call: &ToolCall) -> bool {
     call.name == "shell"
-        || call.name.starts_with("mcp")
+        || crate::mcp_tools::is_mcp(call)
         || (call.name == "job" && call.arguments["action"] == "wait")
 }
 fn unresolved(state: &State) -> bool {
@@ -521,7 +521,7 @@ fn refresh_suspended(harness: &Harness, id: &str, calls: &[(usize, ToolCall)]) -
             refreshed.push((*index, State::Queued));
             continue;
         }
-        if call.name == "mcp" || call.name.starts_with("mcp_") {
+        if crate::mcp_tools::is_mcp(call) {
             if harness.mcp_call_can_continue(call)? {
                 refreshed.push((*index, State::Queued));
             }
@@ -550,7 +550,7 @@ fn settle(harness: &Harness, id: &str, entries: &[Entry]) -> Result<Option<bool>
             // Serialize the final projection with reconcile_mcp. If an input
             // was accepted between refresh and this transaction, reattach now;
             // if it arrives later, reconcile observes Waiting and wakes the Run.
-            if entry.call.name == "mcp" || entry.call.name.starts_with("mcp_") {
+            if crate::mcp_tools::is_mcp(&entry.call) {
                 if harness.mcp_call_can_continue(&entry.call)? {
                     return Ok(false);
                 }

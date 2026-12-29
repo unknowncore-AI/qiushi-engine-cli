@@ -294,6 +294,7 @@ class HostCapabilities(TypedDict):
     job_result_inbox: NotRequired[bool]
     upload_directory: NotRequired[str]
     knowledge_workspaces: NotRequired[KnowledgeWorkspaces]
+    extension_services: NotRequired[bool]
     model_dependencies: NotRequired[bool]
 
 class RecoveryPolicy(TypedDict):

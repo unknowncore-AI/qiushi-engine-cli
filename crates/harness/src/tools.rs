@@ -211,6 +211,22 @@ impl Harness {
             ));
         }
         let context = self.blocking_run(id, Self::tool_context).await?;
+        if crate::mcp_tools::service_action(call).is_some() {
+            // Older Runs delegate the entire extensions tool to Research.
+            if let Some(tool) = context.tools.iter().find(|tool| {
+                tool.name == call.name && tool.input_schema.pointer("/properties/server").is_some()
+            }) {
+                let action = &call.arguments["action"];
+                if !tool.input_schema["properties"]["action"]["enum"]
+                    .as_array().is_some_and(|actions| actions.contains(action))
+                {
+                    return Err(HarnessError::InvalidRequest(format!(
+                        "extensions action {action} is not available in this Run"
+                    )));
+                }
+                return self.mcp_tool(id, call, &context.tools).await;
+            }
+        }
         if context.external_tools.contains(&call.name) {
             let call = call.clone();
             self.blocking_run(id, move |harness, id| harness.defer_tool(id, &call, false)).await?;

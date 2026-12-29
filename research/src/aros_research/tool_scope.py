@@ -68,8 +68,8 @@ def catalog(spec, tools):
                     collection["enum"] = [action for action in collection["enum"] if action in {"list", "read"}]
                 tool = project_tool(tool, actions=allowed)
             elif tool["name"] == "extensions":
-                from .extension_actions import projected_tool
-                tool = projected_tool(tool, actions=allowed)
+                from .extension_actions import scoped_tool
+                tool = scoped_tool(tool, allowed)
             elif tool["name"] == "ttcs":
                 from .ttcs.results import reader_tool
                 tool = reader_tool(tool, allowed)

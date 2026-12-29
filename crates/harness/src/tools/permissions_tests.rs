@@ -89,6 +89,43 @@ fn text_of(result: &ToolResult) -> String {
 }
 
 #[tokio::test]
+async fn service_dispatch_obeys_the_saved_extension_catalog() {
+    let root = tempfile::tempdir().unwrap();
+    let executor = Arc::new(
+        LocalExecutor::open(root.path().join("workspace"), root.path().join("execution")).unwrap(),
+    );
+    let h = Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap();
+    for (id, services) in [("new", true), ("legacy", false)] {
+        let mut run = spec(&executor, id);
+        let mut tool = crate::mcp_tools::spec();
+        tool.name = "extensions".into();
+        let fields = &mut tool.input_schema["properties"];
+        fields["action"]["enum"] = json!(["discover", "servers"]);
+        if !services {
+            fields.as_object_mut().unwrap().remove("server");
+        }
+        run.tools = vec![tool];
+        run.external_tools = vec!["extensions".into()];
+        h.submit_run(run).unwrap();
+        commit_calls(&h, id, vec![
+            call(&format!("find-{id}"), "extensions", json!({"action":"servers"})),
+            call(&format!("denied-{id}"), "extensions", json!({"action":"call","server":"local"})),
+            call(&format!("package-{id}"), "extensions", json!({"action":"discover"})),
+        ]);
+        h.process_pending_tools(id).await.unwrap();
+        let finished = results(&h, id);
+        if services {
+            assert_eq!(finished.len(), 2);
+            assert!(!finished["find-new"].is_error);
+            assert!(text_of(&finished["denied-new"]).contains("not available"));
+        } else {
+            assert!(finished.is_empty());
+        }
+        assert_eq!(h.get_run(id).unwrap().waiting_reason.as_deref(), Some("external_tools"));
+    }
+}
+
+#[tokio::test]
 async fn mcp_request_distinguishes_a_missing_method_from_a_wrong_type() {
     let root = tempfile::tempdir().unwrap();
     let executor = Arc::new(

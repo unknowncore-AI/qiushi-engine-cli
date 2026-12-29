@@ -27,7 +27,7 @@ EXTENSIONS_TOOL: ToolSpec = {
         "The first Skill/plugin read selects a complete package version for this Run; later reads keep it. "
         "An explicit revision selects another version for that read. "
         "Continue at next_offset; pass token as expected_token when supplied. "
-        "Execute scripts with the execution tools, and connected services with mcp."
+        "Execute scripts with the execution tools."
     ),
     "input_schema": {
         "type": "object",

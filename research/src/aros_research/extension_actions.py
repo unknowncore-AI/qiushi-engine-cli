@@ -83,9 +83,60 @@ OPERATIONS = {action: {"fields": fields, **_OPERATION_DETAILS[action]}
               for action, fields in {**ACTION_ARGUMENTS, **_ACTIONS}.items()}
 
 
-def projected_tool(tool, actions=None):
+# The service registry owns invocations. Only package operations go through
+# the Research HTTP endpoint and its OPERATIONS table.
+_SERVICE_FIELDS = {
+    "servers": {"query", "limit", "cursor", "include_disabled"},
+    "capabilities": {"server", "kind", "query", "limit", "cursor", "refresh"},
+    "describe": {"server", "kind", "key", "refresh"},
+    "call": {"server", "method", "params", "include_receipt"},
+    "receipt": {"invocation_id"},
+    "poll": {"invocation_id"},
+    "cancel": {"invocation_id"},
+}
+_SERVICE_OPERATIONS = {action: {"fields": fields} for action, fields in _SERVICE_FIELDS.items()}
+_SERVICE_HELP = (
+    "Use server_id from servers as server. capabilities lists entries for describe(server, kind, key). "
+    "Use call(server, method, params) with {name, arguments} for tools/call or prompts/get, "
+    "or {uri} for resources/read. Ask for include_receipt to get an invocation_id for receipt, poll or cancel."
+)
+
+
+def with_extensions(capabilities):
+    """Keep the separate MCP tool for older Hosts that delegate all extensions to Research."""
+    native = capabilities["tools"]
+    service = next((tool for tool in native if tool["name"] == "mcp"), None)
+    if not service or not capabilities.get("extension_services"):
+        return [*native, EXTENSIONS_TOOL]
+    tool = deepcopy(EXTENSIONS_TOOL)
+    tool["description"] = (
+        "Search installed methods with catalog, read the guide with its read arguments. "
+        "Resume read with next_offset as offset and token as expected_token. "
+        "Find packages with bundled or source_search. Use discover for installed revisions "
+        "and kind, name and revision for activate, disable or unregister. " + _SERVICE_HELP
+    )
+    fields = tool["input_schema"]["properties"]
+    source = service["input_schema"]["properties"]
+    fields["action"]["enum"].extend(_SERVICE_FIELDS)
+    fields["kind"]["enum"].extend(source["kind"]["enum"])
+    fields["kind"]["description"] = "Packages use skill, plugin or mcp. Services use tool, resource, resource_template or prompt."
+    for key, definition in source.items():
+        if key not in fields:
+            fields[key] = {k: v for k, v in definition.items() if k != "description"}
+    fields["query"]["description"] = "Search catalog, source_search, servers or capabilities."
+    fields["cursor"]["description"] = "Continue with next_cursor and the same filters. Server pages allow up to 100 entries."
+    fields["refresh"]["description"] = "Refresh a package source or server catalog."
+    return [*(item for item in native if item is not service), tool]
+
+
+def scoped_tool(tool, package_actions):
     from .tool_projection import project
-    return project(tool, OPERATIONS, actions)
+    # For service calls the native registry also checks the descriptor's
+    # read-only declaration against this Run's write scope.
+    if "server" not in tool["input_schema"]["properties"]:
+        return project(tool, OPERATIONS, package_actions)
+    return project(tool, OPERATIONS | _SERVICE_OPERATIONS,
+                   package_actions | _SERVICE_FIELDS.keys(), description=_SERVICE_HELP)
 
 
 def _runtime_view(value):
@@ -126,11 +177,13 @@ def _installation_location(value, working_directory):
 def handle_extension_call(run, call, gateway):
     spec = run["spec"]
     directory = spec.get("working_directory", ".")
+    declared = next((tool["input_schema"]["properties"] for tool in spec.get("tools", [])
+                     if tool.get("name") == "extensions" and "input_schema" in tool), _schema["properties"])
     args = call.get("arguments")
     if (not isinstance(args, dict) or not isinstance(args.get("action"), str)
             or args.get("action") not in _ACTIONS):
         return extensions.handle_extension_call(spec["workspace_root"], call, run_id=spec["run_id"],
-            working_directory=directory, declared_fields=_schema["properties"])
+            working_directory=directory, declared_fields=declared)
     args = dict(args)
     action = args.pop("action")
     key = f"{spec['run_id']}:{call['tool_call_id']}"
@@ -138,7 +191,7 @@ def handle_extension_call(run, call, gateway):
     try:
         if call.get("name") != "extensions":
             raise PackageError("expected an extensions tool call")
-        args = action_arguments(action, args, _ACTIONS[action], _schema["properties"])
+        args = action_arguments(action, args, _ACTIONS[action], declared)
         required = _OPERATION_DETAILS.get(action, {}).get("required", set())
         missing = sorted(field for field in required if args.get(field) in (None, ""))
         if missing:
@@ -148,7 +201,7 @@ def handle_extension_call(run, call, gateway):
             raise PackageError(f"extensions {action} requires {', '.join(missing)}{hint}")
         workspace = Path(spec["workspace_root"]).resolve()
         if action in extensions.SOURCE_READ_ACTIONS or action in extensions.SOURCE_WRITE_ACTIONS:
-            value = extensions.invoke_action(extensions.source_action, workspace, call["arguments"], command_id=key,
+            value = extensions.invoke_action(extensions.source_action, workspace, {"action": action, **args}, command_id=key,
                                              gateway=gateway, run_id=spec["run_id"],
                                              tool_call_id=call["tool_call_id"])
             if value is None:

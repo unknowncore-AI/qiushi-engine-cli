@@ -25,6 +25,24 @@ pub(crate) fn error(error: aros_mcp::McpError) -> HarnessError {
         other => HarnessError::Execution(other.to_string()),
     }
 }
+// Translate only the service operations. In particular, extensions.discover
+// selects installed packages and must never contact a server.
+pub(crate) fn service_action(call: &ToolCall) -> Option<&str> {
+    if call.name != "extensions" {
+        return None;
+    }
+    match call.arguments["action"].as_str()? {
+        "capabilities" => Some("discover"),
+        "call" => Some("request"),
+        action @ ("servers" | "describe" | "receipt" | "poll" | "cancel") => Some(action),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_mcp(call: &ToolCall) -> bool {
+    call.name == "mcp" || call.name.starts_with("mcp_") || service_action(call).is_some()
+}
+
 pub(crate) fn spec() -> ToolSpec {
     ToolSpec {
         name: "mcp".into(),
@@ -168,7 +186,8 @@ impl Harness {
                 || receipt.status == "queued"
                 || (receipt.status == "task" && receipt.error.is_none())),
             Err(aros_mcp::McpError::NotFound(_))
-                if call.name == "mcp" && matches!(call.arguments["action"].as_str(), Some("discover" | "describe")) =>
+                if matches!(service_action(call), Some("discover" | "describe"))
+                    || (call.name == "mcp" && matches!(call.arguments["action"].as_str(), Some("discover" | "describe"))) =>
             {
                 let server = required_string(&call.arguments, "server")?;
                 Ok(self.mcp_oauth_status(server)?.state == "authorized")
@@ -276,7 +295,7 @@ impl Harness {
             let pending:Option<String>=transaction.query_row(crate::store::queries::MCP_PENDING_CALL,params![run_id,call_id],|row|row.get(0)).optional()?;
             if let Some(call)=pending {
                 let call:ToolCall=serde_json::from_str(&call)?;
-                if !(call.name=="mcp"||call.name.starts_with("mcp_")){return Err(HarnessError::Conflict("MCP receipt cannot complete another tool".into()));}
+                if !is_mcp(&call){return Err(HarnessError::Conflict("MCP receipt cannot complete another tool".into()));}
                 if aros_mcp::terminal(receipt){let result=aros_mcp::tool_result(receipt,call_id).map_err(error)?;crate::tools::commit_result(transaction,snapshot,&call,&result)?;}
                 else if matches!(receipt.status.as_str(), "task"|"input_required"|"queued"|"authorization_required") {
                     transaction.execute(crate::reconciliation::REATTACH, params![run_id,call_id])?;
@@ -313,16 +332,21 @@ impl Harness {
 
     async fn execute_mcp_tool(&self, id: &str, call: &ToolCall, tools: &[ToolSpec]) -> Result<ToolProgress> {
         let invocation_id = format!("mcp-{}", call.tool_call_id);
-        let include_receipt = call.name == "mcp" && call.arguments["action"] == "request"
+        let action = if call.name == "mcp" {
+            Some(required_string(&call.arguments, "action")?)
+        } else {
+            service_action(call)
+        };
+        let include_receipt = action == Some("request")
             && call.arguments.get("include_receipt").map(|value| value.as_bool().ok_or_else(||
                 HarnessError::InvalidRequest("include_receipt must be a boolean".into())))
                 .transpose()?.unwrap_or(false);
-        let (server, method, params) = if call.name == "mcp" {
-            match required_string(&call.arguments, "action")? {
+        let (server, method, params) = if let Some(action) = action {
+            match action {
                 "servers" => {
                     let selection = servers::Request::parse(call.arguments.clone())?;
                     let schema = tools.iter()
-                        .find(|tool| tool.name == "mcp")
+                        .find(|tool| tool.name == call.name)
                         .map(|tool| &tool.input_schema);
                     let cursor_declared = schema
                         .and_then(|schema| schema.pointer("/properties/cursor")).is_some();
@@ -339,7 +363,7 @@ impl Harness {
                 "discover" | "describe" => {
                     // A frozen older catalog cannot describe the compact
                     // entries. Keep its original complete discovery response.
-                    let compact = tools.iter().find(|tool| tool.name == "mcp")
+                    let compact = tools.iter().find(|tool| tool.name == call.name)
                         .and_then(|tool| tool.input_schema.pointer("/properties/action/enum"))
                         .and_then(serde_json::Value::as_array)
                         .is_some_and(|actions| actions.iter().any(|action| action == "describe"));
@@ -391,7 +415,7 @@ impl Harness {
                 }
                 "receipt" | "poll" | "cancel" => {
                     let receipt_id = required_string(&call.arguments, "invocation_id")?;
-                    let receipt = match call.arguments["action"].as_str().unwrap() {
+                    let receipt = match action {
                         "receipt" => self.mcp_receipt(receipt_id)?,
                         "poll" => self.poll_mcp(receipt_id).await?,
                         _ => self.cancel_mcp(receipt_id).await?,

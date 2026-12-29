@@ -11,6 +11,32 @@ from unittest.mock import patch
 
 
 class ExtensionControlIdentityTests(unittest.TestCase):
+    def test_package_and_service_discovery_follow_host_and_run_capabilities(self):
+        from aros_research.extension_actions import with_extensions
+        from aros_research.tool_scope import catalog
+
+        service = {"name": "mcp", "input_schema": {"properties": {
+            "server": {"type": "string"}, "kind": {"enum": ["tool", "prompt"]},
+            "method": {"enum": ["tools/call"]}, "params": {"type": "object"},
+        }}}
+        host = {"tools": [service]}
+        legacy = with_extensions(host)
+        self.assertEqual([tool["name"] for tool in legacy], ["mcp", "extensions"])
+        old = legacy[1]["input_schema"]["properties"]
+        host["extension_services"] = True
+        combined, = with_extensions(host)
+        scoped, = catalog({"write_scope": {"roots": ["contribution"]}}, [combined])
+        fields = scoped["input_schema"]["properties"]
+        actions = fields["action"]["enum"]
+        self.assertTrue({"discover", "capabilities", "call", "receipt"} <= set(actions))
+        self.assertNotIn("activate", actions)
+        self.assertNotIn("source_path", fields)
+        self.assertEqual(fields["method"]["enum"], ["tools/call"])
+        self.assertTrue({"tool", "plugin"} <= set(fields["kind"]["enum"]))
+        self.assertNotIn("call", old["action"]["enum"])
+        self.assertNotIn("tool", old["kind"]["enum"])
+        self.assertNotIn("server", old)
+
     def test_inspection_returns_one_environment_and_keeps_installation_handles(self):
         environment = {"resources": [
             {"title": "Experiment data", "path": "workspace:///Knowledge/optical%20data.csv"},
