@@ -106,13 +106,15 @@ impl LocalExecutor {
             rows.collect::<std::result::Result<Vec<_>, _>>().map_err(sql)?
         };
         let mut active = Vec::new();
+        let mut finished = Vec::new();
         for id in ids {
             if let Some(receipt) = self.listed_receipt(&id)? {
                 if receipt.status.is_terminal() {
-                    self.index.lock().unwrap().execute("UPDATE execution_order SET terminal=1 WHERE id=?1", [&id]).map_err(sql)?;
+                    finished.push(id);
                 } else if receipt.status != aros_protocol::ExecutionStatus::Unknown { active.push(id); }
             }
         }
+        self.record_terminal_ids(&finished)?;
         Ok(active)
     }
 
@@ -146,17 +148,14 @@ impl LocalExecutor {
         runs: &[String],
     ) -> Result<Vec<(String, String, Option<ExecutionReceipt>)>> {
         let mut result = Vec::new();
+        let mut finished = Vec::new();
         for (id, run) in self.owned_execution_ids(runs)? {
             let receipt = self.listed_receipt(&id)?;
             if receipt
                 .as_ref()
                 .is_some_and(|receipt| receipt.status.is_terminal())
             {
-                self.index
-                    .lock()
-                    .unwrap()
-                    .execute("UPDATE execution_order SET terminal=1 WHERE id=?1", [&id])
-                    .map_err(sql)?;
+                finished.push(id);
             } else if receipt.is_some() || self.execution_dir(&id)?.join("request.json").exists() {
                 // A row written before request registration was interrupted
                 // before native launch. Admitted Harness tool calls are still
@@ -164,7 +163,21 @@ impl LocalExecutor {
                 result.push((id, run, receipt));
             }
         }
+        self.record_terminal_ids(&finished)?;
         Ok(result)
+    }
+
+    // Read authoritative receipts outside the index lock. A drain can find
+    // thousands of completed jobs, so commit their hints in bounded batches.
+    fn record_terminal_ids(&self, ids: &[String]) -> Result<()> {
+        for batch in ids.chunks(512) {
+            let names = serde_json::to_string(batch)?;
+            self.index.lock().unwrap().execute(
+                "UPDATE execution_order SET terminal=1 WHERE terminal=0 AND id IN (SELECT value FROM json_each(?1))",
+                [names],
+            ).map_err(sql)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn index_request(&self, request: &ExecutionRequest) -> Result<()> {
