@@ -41,9 +41,12 @@ fn activity(session: &Value) -> String {
     rows.join("\n")
 }
 
+#[derive(Clone)]
 pub(super) enum View {
     Status,
     Goal,
+    Progress,
+    Branches,
     Budget,
     Steps(usize),
     Outputs(Option<u64>, Option<NonZeroUsize>),
@@ -56,12 +59,27 @@ pub(super) enum View {
 }
 
 impl View {
+    pub fn is_live_snapshot(&self) -> bool {
+        matches!(
+            self,
+            Self::Status
+                | Self::Goal
+                | Self::Progress
+                | Self::Branches
+                | Self::Budget
+                | Self::Steps(_)
+                | Self::Decisions
+        )
+    }
+
     pub fn parse(line: &str) -> Result<Option<Self>> {
         let (name, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let arg = arg.trim();
         Ok(Some(match name {
             "/status" | "/study" if arg.is_empty() => Self::Status,
             "/goal" if arg.is_empty() => Self::Goal,
+            "/progress" if arg.is_empty() => Self::Progress,
+            "/branches" | "/parallel" if arg.is_empty() => Self::Branches,
             "/budget" if arg.is_empty() => Self::Budget,
             "/decisions" if arg.is_empty() => Self::Decisions,
             "/outputs" => {
@@ -150,6 +168,24 @@ impl View {
         }
 
         match self {
+            Self::Progress => {
+                let data = api.request(&["sessions", id, "progress"], &[], None)?;
+                return Ok(progress_view(&data));
+            }
+            Self::Branches => {
+                let origin = api
+                    .request(&["sessions", id, "origin"], &[], None)
+                    .unwrap_or(Value::Null);
+                let session = api.workspace(id)?;
+                let results = api
+                    .request(
+                        &["sessions", id, "support-results"],
+                        &[("view", "summary".into()), ("limit", "20".into())],
+                        None,
+                    )
+                    .unwrap_or(Value::Null);
+                return Ok(branches_view(&origin, &session, &results));
+            }
             Self::Jobs => {
                 let work = api.request(&["sessions", id, "work"], &[], None)?;
                 let cli = api.shared.is_none().then(|| api.command_prefix());
@@ -246,7 +282,12 @@ impl View {
             .collect::<Vec<_>>()
             .join("\n"),
             Self::Files { root, path } => return files(api, &session, root, &path),
-            Self::History(_) | Self::Trace(_) | Self::Tool(_) | Self::Jobs => unreachable!(),
+            Self::History(_)
+            | Self::Trace(_)
+            | Self::Tool(_)
+            | Self::Jobs
+            | Self::Progress
+            | Self::Branches => unreachable!(),
         })
     }
 }
@@ -466,10 +507,144 @@ fn trace(
     Ok(rows.join("\n"))
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum FileRoot {
     Session,
     Workspace,
     Results,
+}
+
+fn progress_view(data: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(landscape) = data["record"]["landscape"].as_object() {
+        let rev = data["record"]["revision"]
+            .as_u64()
+            .map_or_else(String::new, |r| format!(" · rev {r}"));
+        lines.push(format!("Research progress{rev}"));
+        if let Some(summary) = landscape.get("summary").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            lines.push(summary.trim().to_owned());
+        }
+        if let Some(focus) = landscape.get("focus").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            lines.push(format!("Focus · {}", focus.trim()));
+        }
+        if let Some(phases) = landscape.get("phases").and_then(Value::as_array) {
+            for phase in phases {
+                let mark = match field(phase, "status") {
+                    "completed" => "✓",
+                    "active" => "›",
+                    "revisited" => "↺",
+                    _ => "·",
+                };
+                let title = field(phase, "title");
+                let status = field(phase, "status");
+                lines.push(format!("\n{mark} {title} · {status}"));
+                let psum = field(phase, "summary").trim();
+                if !psum.is_empty() {
+                    lines.push(format!("  {psum}"));
+                }
+                if let Some(items) = phase["items"].as_array() {
+                    for item in items {
+                        let imark = match field(item, "status") {
+                            "done" => "✓",
+                            "active" => "›",
+                            "blocked" => "!",
+                            _ => "·",
+                        };
+                        let text = field(item, "text").trim();
+                        if !text.is_empty() {
+                            lines.push(format!("  {imark} {text}"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(next) = landscape.get("next").and_then(Value::as_array).filter(|n| !n.is_empty()) {
+            lines.push("\nNext".into());
+            for entry in next {
+                if let Some(step) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    lines.push(format!("  · {step}"));
+                }
+            }
+        }
+    } else {
+        lines.push("No published progress overview yet. Start or continue research to build one.".into());
+    }
+    let state = field(&data["update"], "state");
+    if matches!(state, "running" | "waiting" | "pending_create" | "failed") {
+        lines.push(format!("Progress observer · {state}"));
+    }
+    display::plain(&lines.join("\n"))
+}
+
+fn branches_view(origin: &Value, session: &Value, results: &Value) -> String {
+    let mut sections = Vec::new();
+    let parent = field(&origin["origin"], "session_id");
+    if !parent.is_empty() {
+        let mut head = format!("Forked from {parent}");
+        if let Some(ordinal) = origin["steps"]
+            .as_array()
+            .and_then(|steps| steps.last())
+            .and_then(|step| step["ordinal"].as_u64())
+        {
+            head.push_str(&format!(" · Step {ordinal}"));
+        } else {
+            let step_id = field(&origin["origin"], "step_id");
+            if !step_id.is_empty() {
+                head.push_str(&format!(" · {step_id}"));
+            }
+        }
+        let dir = field(&origin["origin"], "working_directory");
+        if !dir.is_empty() {
+            head.push_str(&format!("\n  Workspace · {dir}"));
+        }
+        sections.push(head);
+    }
+    let main_id = &session["main_run"]["id"];
+    let parallel: Vec<_> = display::active_runs(session)
+        .filter(|run| main_id.is_null() || &run["id"] != main_id)
+        .collect();
+    if !parallel.is_empty() {
+        let mut rows = vec![format!("Active parallel runs · {}", parallel.len())];
+        for run in parallel {
+            let mut row = format!(
+                "  {} · {}",
+                display::actor(field(run, "actor")),
+                display::run_activity(run)
+            );
+            let title = field(run, "title").trim();
+            if !title.is_empty() {
+                row.push_str(&format!(" · {title}"));
+            }
+            rows.push(row);
+        }
+        sections.push(rows.join("\n"));
+    }
+    if let Some(items) = results["items"].as_array().filter(|items| !items.is_empty()) {
+        let mut rows = vec![format!("Delegated & branch results · {}", items.len())];
+        for item in items.iter().rev().take(12) {
+            let kind = match field(item, "kind") {
+                "ttcs" => "TTCS branch",
+                "knowledge" => "Knowledge",
+                other if !other.is_empty() => other,
+                _ => "Support",
+            };
+            let task = field(item, "task_id");
+            let state = if !item["observed_at"].is_null() {
+                "observed by Main"
+            } else if !item["delivered_at"].is_null() {
+                "delivered"
+            } else {
+                "awaiting Main"
+            };
+            rows.push(format!("  {kind} · {task} · {state}"));
+        }
+        sections.push(rows.join("\n"));
+    }
+    if sections.is_empty() {
+        "No fork origin or parallel research branches recorded in this study.".into()
+    } else {
+        display::plain(&sections.join("\n\n"))
+    }
 }
 
 #[derive(Clone)]
@@ -783,5 +958,51 @@ mod tests {
         session["session_directory"] = Value::Null;
         let (files, path) = open(&api, &session, "/files");
         assert_eq!(files.service_path(&path), "Studies/a/inputs");
+    }
+
+    #[test]
+    fn progress_and_branches_views_format_landscape_fork_and_delegations() {
+        let progress = serde_json::json!({
+            "record": {
+                "revision": 3,
+                "landscape": {
+                    "summary": "Established zero-reflection condition at 1550 nm.",
+                    "focus": "Check sensitivity to fabrication tolerance.",
+                    "phases": [{
+                        "title": "Exploration & Problem Solving",
+                        "status": "active",
+                        "summary": "Comparing coupled-mode and FDTD solvers.",
+                        "items": [
+                            {"text": "Derived analytical dispersion relation", "status": "done"},
+                            {"text": "Sweep +/-5 nm grating depth", "status": "active"}
+                        ]
+                    }],
+                    "next": ["Verify loss bound under roughness"]
+                }
+            },
+            "update": {"state": "running"}
+        });
+        let formatted = progress_view(&progress);
+        assert!(formatted.contains("Research progress · rev 3"));
+        assert!(formatted.contains("Focus · Check sensitivity"));
+        assert!(formatted.contains("✓ Derived analytical dispersion relation"));
+        assert!(formatted.contains("› Sweep +/-5 nm grating depth"));
+        assert!(formatted.contains("Progress observer · running"));
+
+        let origin = serde_json::json!({
+            "origin": {"session_id": "S100", "step_id": "step_4", "working_directory": "Research/fork-a"},
+            "steps": [{"ordinal": 1}, {"ordinal": 4}]
+        });
+        let session = serde_json::json!({"main_run": null, "runs": []});
+        let results = serde_json::json!({
+            "items": [
+                {"kind": "ttcs", "task_id": "scale-1", "delivered_at": "2026-12-30T00:00:00Z", "observed_at": "2026-12-30T00:01:00Z"},
+                {"kind": "knowledge", "task_id": "lit-2", "delivered_at": null, "observed_at": null}
+            ]
+        });
+        let btext = branches_view(&origin, &session, &results);
+        assert!(btext.contains("Forked from S100 · Step 4"));
+        assert!(btext.contains("TTCS branch · scale-1 · observed by Main"));
+        assert!(btext.contains("Knowledge · lit-2 · awaiting Main"));
     }
 }

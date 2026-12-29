@@ -47,7 +47,10 @@ impl Trace {
         let item = self
             .detail
             .as_ref()
-            .map(|_| self.page.items[self.selected].clone());
+            .and_then(|_| self.page.items.get(self.selected).cloned());
+        if self.detail.is_some() && item.is_none() {
+            self.detail = None;
+        }
         let (send, receive) = mpsc::channel();
         self.error = None;
         self.pending = Some(receive);
@@ -103,7 +106,14 @@ impl Trace {
             self.error = None;
             return self.detail.take().is_some();
         }
-        if self.pending.is_some() || self.error.is_some() && key != Char('r') {
+        if key == Char('r') {
+            self.load(api, id);
+            return true;
+        }
+        if self.pending.is_some() && !(key == Left && self.detail.is_none() && !self.cursors.is_empty()) {
+            return true;
+        }
+        if self.error.is_some() {
             return true;
         }
         let stride = self.height.saturating_sub(1).max(1);
@@ -263,5 +273,33 @@ mod tests {
         assert!(trace.poll());
         assert_eq!(trace.page.items[trace.selected]["sequence"], 17);
         assert!(!trace.poll());
+    }
+
+    #[test]
+    fn superseded_page_read_never_overwrites_newer_navigation() {
+        let (stale_send, stale_receive) = mpsc::channel();
+        let (fresh_send, fresh_receive) = mpsc::channel();
+        let mut trace = Trace {
+            cursors: vec![17],
+            pending: Some(stale_receive),
+            ..Trace::default()
+        };
+        // Navigating back drops the stale receiver and installs the fresh one.
+        trace.cursors.pop();
+        trace.pending = Some(fresh_receive);
+        assert!(stale_send
+            .send(Ok(Read::Page(Calls {
+                items: vec![json!({"sequence": 2})],
+                next: None,
+            })))
+            .is_err());
+        assert!(fresh_send
+            .send(Ok(Read::Page(Calls {
+                items: vec![json!({"sequence": 42})],
+                next: Some(17),
+            })))
+            .is_ok());
+        assert!(trace.poll());
+        assert_eq!(trace.page.items[0]["sequence"], 42);
     }
 }

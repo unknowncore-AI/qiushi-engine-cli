@@ -23,7 +23,7 @@ use std::{
 use uuid::Uuid;
 
 const HELP: &str = "Sessions   /new  /switch  /exit   (other studies keep running)
-Study      /study  /goal  /revise  /status  /budget  /steps [count]  /decisions
+Study      /study  /goal  /revise  /progress  /branches  /status  /budget  /steps [count]  /decisions
 Files      /files [directory]  /results [directory]  /outputs [step [file number]]
 Chat       /history [before]  /answer <number> <text>  /choose <number>  /to <recipient>
 Research   /start [steps]  /pause  /resume  /cancel  /retry-step
@@ -498,7 +498,20 @@ fn conversation(
         while let Some(completed) = actions.next_result()? {
             match completed {
                 Completion::Text(text) => console.inspect(&text)?,
-                Completion::Sent(request, value) => {
+                Completion::Sent(request, mut value) => {
+                    let mut summary = None;
+                    if value.get("goal_revision").is_some() {
+                        let status = api.conversation_status(&value);
+                        summary = Some(display::status(&value));
+                        continuation = resume_revision(&value);
+                        console.update(&value);
+                        console.status(views::status_line(&value, &status));
+                        goal = (value["goal_revision"].as_u64(), value["goal"].take());
+                        execution = value.get_mut("execution_control").map(Value::take);
+                        if value.get("decisions").is_some() {
+                            decisions = Arc::new(value["decisions"].take());
+                        }
+                    }
                     if request.reply.is_some() {
                         console.write("Continuing the current reply.")?;
                     } else if request.answer_id().is_some() {
@@ -507,7 +520,8 @@ fn conversation(
                             display::question_ref(&value)
                         ))?;
                     } else if request.path.last().is_some_and(|part| part != "messages") {
-                        console.write(&display::status(&value))?;
+                        let text = summary.unwrap_or_else(|| display::status(&value));
+                        console.write(&text)?;
                     }
                     poller.thread.thread().unpark();
                 }

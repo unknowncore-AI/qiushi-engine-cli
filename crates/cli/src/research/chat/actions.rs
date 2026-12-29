@@ -2,7 +2,10 @@ use super::super::{field, reply};
 use super::{views::View, Outbox, Pending, ResearchApi, Value};
 use std::{
     collections::VecDeque,
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    },
     thread,
 };
 
@@ -32,15 +35,19 @@ impl Actions {
     pub fn start(api: ResearchApi, session: String, outbox: Outbox) -> Self {
         let (sender, actions) = mpsc::channel();
         let (results, commands) = mpsc::channel();
-        let (inspect, requests) = mpsc::channel::<(View, Arc<Value>)>();
+        let (inspect, requests) = mpsc::channel::<(u64, View, Arc<Value>)>();
         let (texts, views) = mpsc::channel();
+        let write_epoch = Arc::new(AtomicU64::new(0));
+        let read_epoch = write_epoch.clone();
         let read_api = api.clone();
         let read_session = session.clone();
         thread::spawn(move || {
-            for (view, decisions) in requests {
-                let text = view
-                    .read(&read_api, &read_session, &decisions)
-                    .unwrap_or_else(|error| error.to_string());
+            for (dispatched, view, decisions) in requests {
+                let mut result = view.clone().read(&read_api, &read_session, &decisions);
+                if view.is_live_snapshot() && read_epoch.load(Ordering::Acquire) != dispatched {
+                    result = view.read(&read_api, &read_session, &decisions);
+                }
+                let text = result.unwrap_or_else(|error| error.to_string());
                 if texts.send(text).is_err() {
                     break;
                 }
@@ -53,12 +60,17 @@ impl Actions {
                     // A view must follow earlier writes (e.g. /answer then /history),
                     // but a slow view must never hold up the next message or pause.
                     Action::Inspect(view, decisions) => {
-                        if inspect.send((view, decisions)).is_err() {
+                        let at = write_epoch.load(Ordering::Acquire);
+                        if inspect.send((at, view, decisions)).is_err() {
                             break;
                         }
                         continue;
                     }
-                    Action::Send(request) => send(&api, &delivered, request),
+                    Action::Send(request) => {
+                        let out = send(&api, &delivered, request);
+                        write_epoch.fetch_add(1, Ordering::AcqRel);
+                        out
+                    }
                     Action::Retry(previous) => {
                         let request = if let Some(previous) = previous {
                             api.session(&session).and_then(|snapshot| {
@@ -74,7 +86,11 @@ impl Actions {
                             Pending::retry_reply(&api, &session)
                         };
                         match request {
-                            Ok(request) => send(&api, &delivered, request),
+                            Ok(request) => {
+                                let out = send(&api, &delivered, request);
+                                write_epoch.fetch_add(1, Ordering::AcqRel);
+                                out
+                            }
                             Err(error) => Completion::Text(error.to_string()),
                         }
                     }
@@ -288,5 +304,88 @@ fn blocked_history_allows_correction_then_pause() -> super::Result<()> {
     );
     assert_eq!(actions.activity(), None);
     assert!(actions.can_leave(false));
+    Ok(())
+}
+
+#[test]
+fn slow_goal_view_refreshes_after_concurrent_revise() -> super::Result<()> {
+    use axum::{routing::{get, post}, Json, Router};
+    use serde_json::json;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Notify;
+
+    let server = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let listener = server.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let base = format!("http://{}/", listener.local_addr()?).parse()?;
+    let (started, reading) = mpsc::channel();
+    let release = Arc::new(Notify::new());
+    let resume = release.clone();
+    let current = Arc::new(Mutex::new("v1 objective".to_owned()));
+    let goal_read = current.clone();
+    let goal_write = current.clone();
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let stall_first = first.clone();
+    let app = Router::new()
+        .route(
+            "/auth/session",
+            get(|| async { Json(json!({"user":{"id":"me"}})) }),
+        )
+        .route(
+            "/v1/research/sessions/s",
+            get(move || {
+                let goal_read = goal_read.clone();
+                let resume = resume.clone();
+                let started = started.clone();
+                let stall_first = stall_first.clone();
+                async move {
+                    let text = goal_read.lock().unwrap().clone();
+                    if stall_first.swap(false, Ordering::AcqRel) {
+                        let _ = started.send(());
+                        resume.notified().await;
+                    }
+                    Json(json!({"id":"s","goal":text,"original_goal":"v1 objective","goal_revision":2}))
+                }
+            }),
+        )
+        .route(
+            "/v1/research/sessions/s/goals",
+            post(move |Json(body): Json<Value>| {
+                let goal_write = goal_write.clone();
+                async move {
+                    let updated = body["goal"].as_str().unwrap_or_default().to_owned();
+                    *goal_write.lock().unwrap() = updated.clone();
+                    Json(json!({"id":"s","status":"running","goal":updated,"goal_revision":2}))
+                }
+            }),
+        );
+    server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
+    let root = tempfile::tempdir()?;
+    let outbox = Outbox::open(&api, &json!({"id":"s"}), root.path())?;
+    let mut actions = Actions::start(api, "s".into(), outbox);
+    actions.submit(Action::Inspect(View::Goal, Arc::new(Value::Null)))?;
+    reading.recv_timeout(Duration::from_secs(3))?;
+    actions.submit(Action::Send(Pending::new(
+        &["sessions", "s", "goals"],
+        json!({"goal":"v2 revised objective","expected_revision":1,"reason":"test"}),
+    )))?;
+    let next = |actions: &mut Actions| -> super::Result<Completion> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(result) = actions.next_result()? {
+                return Ok(result);
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for completion");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert!(matches!(next(&mut actions)?, Completion::Sent(_, value) if value["goal"] == "v2 revised objective"));
+    release.notify_one();
+    assert!(matches!(next(&mut actions)?, Completion::Text(text) if text.contains("v2 revised objective")));
     Ok(())
 }
