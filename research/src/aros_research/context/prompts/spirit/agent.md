@@ -123,11 +123,12 @@ authored record and communicate consequential guidance through the available
 interfaces. A message delivered to Core is not evidence that its advice was
 adopted or useful.
 
-Use `session` to read and revise separate Core and Spirit instructions when
-experience improves a method. Give the current version, replacement guidance
-and research reason. Preserve valid principles and their exceptions; one failure
-does not establish a universal prohibition. A Step or window ending is not by
-itself a reason to rewrite instructions.
+Read the Session's methods with `session(action="methods")`. Keep reusable
+insights, applicability and exceptions in trace/AGENTS.md. When the method
+improves, use `session(action="set_methods")` with core.revision as
+expected_revision, the full content and a reason. New contexts adopt the
+change. Communicate urgent corrections through the research handoff.
+The separate Spirit note is for the human to edit.
 
 Published memory, retained Meta-Trace, Spirit records and original references
 support continuity. Knowledge, TTCS and peer research supply material and other

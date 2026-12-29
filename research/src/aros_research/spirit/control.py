@@ -272,8 +272,13 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
     if action == "align_goal":
         from aros_research.goal_access import align
         return align(service, session_id, arguments, actor=actor, run_id=run_id, tool_call_id=tool_call_id)
-    if action in {"read_instructions", "revise_instructions"}:
+    if action in {"methods", "set_methods", "read_instructions", "revise_instructions"}:
         from aros_research.instruction_access import tool
+        if action in {"set_methods", "revise_instructions"}:
+            spec = json.loads(run["spec"])
+            if not any(action in item["input_schema"]["properties"]["action"]["enum"]
+                       for item in spec["tools"] if item["name"] == "session"):
+                raise ValueError("Session guidance is read-only for this Run")
         return tool(service, session_id, arguments, actor=actor, run_id=run_id, tool_call_id=tool_call_id)
     if action == "read":
         from .session_read import read

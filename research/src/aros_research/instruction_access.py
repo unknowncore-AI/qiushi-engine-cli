@@ -1,9 +1,7 @@
 """Instruction versions consumed by Main contexts, products and Spirit."""
 from copy import deepcopy
 
-from .context.compiler import text_message
 from .core import instructions
-from .core.store import encode
 from .spirit.communication import SESSION_TOOL, tool_result
 
 
@@ -37,13 +35,15 @@ SESSION_OPERATIONS = {
     "align_goal": {"fields": {"goal", "reason", "expected_revision"},
         "required": {"goal", "reason", "expected_revision"},
         "description": "Keep the current goal unless a small clarification, correction or removal of noise improves it. Supply the whole resulting goal, reason and expected_revision from read.goal_revision. Use revise_goal for a human change of scope."},
-    "read_instructions": {"fields": {"target"},
-        "description": "Read Session-specific research guidance for core or spirit; omit target to read both.",
-        "properties": {"target": {"enum": list(instructions.TARGETS), "description": "Guidance for core or spirit."}}},
+    "methods": {"fields": set(),
+        "description": "Read shared methods from trace/AGENTS.md and any separate human note for Spirit."},
+    "set_methods": {"fields": {"content", "expected_revision", "reason"},
+        "required": {"content", "expected_revision", "reason"},
+        "description": "Replace the shared methods for new contexts using methods.core.revision. Empty text clears them."},
+    "read_instructions": {"fields": {"target"}},
     "revise_instructions": {"fields": {"target", "content", "expected_revision", "reason"},
         "required": {"target", "content", "expected_revision", "reason"},
-        "description": "Replace the selected guidance with complete content after reading its current revision. Preserve useful methods and conditions. Updates reach matching Mains and trace/Session.md or trace/Spirit.md.",
-        "properties": {"target": {"enum": list(instructions.TARGETS), "description": "Guidance for core or spirit."}}},
+        "description": "Supply the shared guidance for target=core."},
 }
 
 
@@ -54,7 +54,7 @@ def main_tools(tools, actor, *, kind=None):
     session = deepcopy(SESSION_TOOL)
     properties = session["input_schema"]["properties"]
     if actor == "SessionSpirit":
-        properties["action"]["enum"] += ["align_goal", "read_instructions", "revise_instructions"]
+        properties["action"]["enum"] += ["align_goal", "methods", "set_methods"]
         properties["content"] = {"type": "string"}
     allowed = properties["action"]["enum"]
     if actor != "SessionSpirit" and kind in (None, "core"):
@@ -86,42 +86,46 @@ def revise(service, session_id, *, target, content, expected_revision, reason, s
         return saved
     if synchronize:
         from .instruction_files import refresh
-        refresh(service, session_id, target=target)
+        files = refresh(service, session_id, target=target)
+        if source_run_id and any(file["status"] == "conflict" for file in files):
+            raise ValueError("Resolve the conflicting file and saved guidance before editing.")
 
-    def deliver(record):
-        from .instruction_files import enqueue
-        enqueue(service, record)
-        for run in service.store.all("""SELECT id,actor FROM research_runs WHERE session_id=:session
-                AND kind IN ('core','spirit','dialogue','branch')
-                AND status NOT IN ('completed','failed','cancelled')""", {"session": session_id}):
-            selected = "spirit" if run["actor"] == "SessionSpirit" else "core"
-            if selected != target or run["id"] == source_run_id:
-                continue
-            identifier = f"instructions:{session_id}:{target}:{record['revision']}:{run['id']}"
-            message = text_message(identifier, "user",
-                "Updated Session-specific research instructions. This version supersedes the previous "
-                f"{target} guidance; it does not revise the research goal, budget, or completed work.\n"
-                + encode(record))
-            service.store.enqueue(session_id, run["id"], "input", message, identifier)
-
+    from .instruction_files import enqueue
     return instructions.revise(service, session_id, target=target, content=content,
         expected_revision=expected_revision, reason=reason, source=source,
-        command_id=command_id, on_update=deliver)
+        command_id=command_id, on_update=lambda record: enqueue(service, record))
 
 
 def tool(service, session_id, arguments, *, actor, run_id, tool_call_id):
     if actor != "SessionSpirit":
         raise ValueError("SessionSpirit maintains Session research instructions")
-    if arguments["action"] == "read_instructions":
+    action = arguments["action"]
+    extra = arguments.keys() - SESSION_OPERATIONS[action]["fields"] - {"action"}
+    if extra and action in {"methods", "set_methods"}:
+        raise ValueError(f"session {action} does not accept {', '.join(sorted(extra))}")
+    if action in ("methods", "read_instructions"):
         from .instruction_files import refresh
         files = refresh(service, session_id, target=arguments.get("target"))
         result = read(service, session_id, target=arguments.get("target"))
+        for entry in ([result] if arguments.get("target") else [result["core"], result["spirit"]]):
+            entry["source"] = instructions.provenance(entry["source"])
+            if entry["target"] == "spirit" and entry["revision"] == 0:
+                entry.update(content="", reason="No separate note for Spirit.")
         result = {**result, "files": files}
     else:
-        result = revise(service, session_id, target=arguments["target"], content=arguments["content"],
-            expected_revision=arguments["expected_revision"], reason=arguments["reason"],
-            source={"kind": "spirit", "run_id": run_id, "tool_call_id": tool_call_id},
-            command_id=f"instruction-tool:{run_id}:{tool_call_id}", source_run_id=run_id)
+        command = f"instruction-tool:{run_id}:{tool_call_id}"
+        change = {key: arguments[key] for key in ("expected_revision", "content", "reason")}
+        change["target"] = arguments.get("target", "core")
+        change["source"] = {"kind": "spirit", "run_id": run_id, "tool_call_id": tool_call_id}
+        if change["target"] != "core":
+            # A previous version could commit a separate note and lose its receipt.
+            result = service.store.replay(command, "revise_instructions", {"session_id": session_id, **change})
+            if result is None:
+                raise ValueError("The separate Spirit note is human-edited. Use target=core for trace/AGENTS.md.")
+        else:
+            result = revise(service, session_id, **change, command_id=command, source_run_id=run_id)
+            if action == "set_methods":
+                result = {"target": "core", "revision": result["revision"], "effective": "next fresh context"}
     return {"status": "completed", "result": tool_result(tool_call_id, result)}
 
 

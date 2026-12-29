@@ -97,6 +97,15 @@ def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=No
                 call = calls.get(message["tool_call_id"])
                 if call:
                     event["call"] = call
+                    request = call["request"]
+                    args = request.get("arguments")
+                    if (request.get("name") == "session" and not event.get("is_error")
+                            and isinstance(args, dict) and args.get("action") in
+                            {"methods", "set_methods", "read_instructions", "revise_instructions"}):
+                        # The next actor receives its own selected methods. Keep
+                        # old versions and Spirit-only notes in the original.
+                        args.pop("content", None)
+                        event = _reference(event)
                 else:
                     event["call_unavailable"] = True
             elif message["role"] == "assistant" and message.get("tool_calls"):

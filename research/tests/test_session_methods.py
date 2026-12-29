@@ -1,0 +1,89 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from aros_research import instruction_access, instruction_files
+from aros_research.context.step_events import _run_events
+from aros_research.core.service import ResearchService
+from aros_research.database import connect
+
+
+class SessionMethodTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        db = connect(Path(root.name) / "state.sqlite")
+        self.addCleanup(db.close)
+        self.service = ResearchService(db, None)
+        self.sid = self.service.create_session("Estimate the noise", workspace_root=root.name,
+            scope={"user_id": "u", "workspace_id": "w"}, model={"model": "local"},
+            instructions="Baseline guidance", sync_instruction_files=False)["id"]
+        self.run = self.service.spirit(self.sid, command_id="start")["id"]
+
+    def invoke(self, key, action, **fields):
+        result = self.service.handle_session(self.sid, dict(fields, action=action), actor="SessionSpirit",
+                                             run_id=self.run, tool_call_id=key)
+        return json.loads(result["result"]["content"][0]["text"])
+
+    def test_only_fresh_contexts_adopt_the_revision_for_their_role(self):
+        self.assertTrue(instruction_files.path(self.service, self.sid, "core").endswith("/trace/AGENTS.md"))
+        self.assertEqual(self.invoke("initial", "methods")["spirit"]["content"], "")
+        change = dict(content="Compare two filters", expected_revision=0, reason="Different noise floors")
+        with self.assertRaises(ValueError):
+            self.invoke("invalid", "set_methods", target="spirit", **change)
+        saved = self.invoke("update", "set_methods", **change)
+        self.assertEqual(saved, self.invoke("update", "set_methods", **change))
+        self.assertEqual(saved["revision"], 1)
+        instruction_access.revise(self.service, self.sid, target="spirit", command_id="note",
+            reason="For coordination", source={"kind": "human"}, content="Discuss the cutoff", expected_revision=0)
+        state = self.service.context_state(self.sid)
+        spirit, checkpoint = self.service.compile_context(state, actor="SessionSpirit")
+        core, core_checkpoint = self.service.compile_context(state, actor="Agent2")
+        self.assertEqual(checkpoint["session_instructions"]["core"]["source"]["run_id"], self.run)
+        self.assertNotIn("Baseline guidance", json.dumps([core, spirit]))
+        self.assertNotIn(change["content"], json.dumps(spirit[0]))
+        self.assertIn("Discuss the cutoff", json.dumps(spirit))
+        self.assertIn(change["content"], json.dumps(core[0]))
+        self.assertNotIn("Discuss the cutoff", json.dumps(core))
+        def actions(context):
+            session = next(tool for tool in context["tools"] if tool["name"] == "session")
+            return session["input_schema"]["properties"]["action"]["enum"]
+        self.assertIn("set_methods", actions(checkpoint))
+        self.assertNotIn("set_methods", actions(core_checkpoint))
+        self.assertFalse(self.service.store.all("SELECT 1 FROM research_outbox WHERE operation='input'"))
+
+    def test_replayed_note_cannot_become_a_new_spirit_write(self):
+        fields = dict(target="spirit", content="Keep the raw data", expected_revision=0, reason="Old note")
+        source = {"kind": "spirit", "run_id": self.run, "tool_call_id": "old"}
+        saved = instruction_access.revise(self.service, self.sid, **fields, source=source,
+                                           command_id=f"instruction-tool:{self.run}:old")
+        def legacy(call):
+            return instruction_access.tool(self.service, self.sid, dict(fields, action="revise_instructions"),
+                                           actor="SessionSpirit", run_id=self.run, tool_call_id=call)
+        self.assertEqual(json.loads(legacy("old")["result"]["content"][0]["text"]), saved)
+        with self.assertRaises(ValueError):
+            legacy("new")
+
+    def test_historical_methods_keep_the_source_and_errors_without_replaying_notes(self):
+        run = {"kind": "spirit", "id": self.run, "spec": {"messages": []}}
+        calls = [{"name": "session", "tool_call_id": "read", "arguments": {"action": "methods"}},
+                 {"name": "session", "tool_call_id": "write", "arguments": {"action": "set_methods",
+                                                                          "content": "Outdated method"}}]
+        batch = {"revision": 4, "messages": [
+            {"message_id": "a", "role": "assistant", "tool_calls": calls},
+            {"message_id": "b", "role": "tool", "tool_call_id": "read",
+             "content": [{"type": "text", "text": "Separate note"}]},
+            {"message_id": "c", "role": "tool", "tool_call_id": "write", "is_error": True,
+             "content": [{"type": "text", "text": "Edit conflict"}]}]}
+        request, lookup, failure = _run_events(run, [({}, batch)], [], set())
+        self.assertEqual(lookup["selection"], "reference_only")
+        self.assertEqual(lookup["source"]["read_ref"]["message_id"], "b")
+        self.assertNotIn("Separate note", json.dumps(lookup))
+        self.assertIn("Separate note", json.dumps(batch))
+        self.assertIn("Edit conflict", json.dumps(failure))
+        self.assertEqual(request["tool_calls"], calls)
+        batch["messages"][2].update(is_error=False, content=[{"type": "text", "text": "Recorded"}])
+        request, _, saved = _run_events(run, [({}, batch)], [], set())
+        self.assertNotIn("Outdated method", json.dumps([request, saved]))
+        self.assertIn("Outdated method", json.dumps(batch))

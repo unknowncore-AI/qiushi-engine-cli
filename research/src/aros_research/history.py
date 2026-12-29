@@ -244,17 +244,22 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
         instructions=config["instructions"], max_steps=max_steps, max_total_tokens=max_total_tokens,
         session_id=destination, command_id="fork-session:" + command_id, sync_instruction_files=False,
         **({"session_directory": create_root} if create_root else {}), **creation_policy)
-    from .core.instructions import read, revise
+    from .core.instructions import provenance, read, revise
+    from .instruction_files import restore_paths, sync
+    note_changed = restore_paths(service, destination, checkpoint, reference["relative_path"], target)
     for instruction_target, record in checkpoint.get("session_instructions", {}).items():
+        text = record["content"]
+        if instruction_target == "spirit" and record["revision"] == 0:
+            if not note_changed:
+                continue
+            text = ""  # Keep the new file separate from the previously empty note.
         if read(service, destination, target=instruction_target)["revision"] == 0:
-            revise(service, destination, target=instruction_target, content=record["content"], expected_revision=0,
+            revise(service, destination, target=instruction_target, content=text, expected_revision=0,
                 reason="Continue the selected historical Step's guidance",
-                source={"kind": "historical_step", "session_id": source_session, "step_id": step_id,
-                        "instruction": record}, command_id=f"fork-instructions:{command_id}:{instruction_target}")
+                source=provenance({"kind": "historical_step", "session_id": source_session, "step_id": step_id,
+                                   "instruction": record}), command_id=f"fork-instructions:{command_id}:{instruction_target}")
     # The checkpoint selects the historical guidance. A differing restored
     # instruction file remains a concurrent edit, not an implicit replacement.
-    from .instruction_files import restore_paths, sync
-    restore_paths(service, destination, checkpoint, reference["relative_path"], target)
     sync(service, destination)
     with service.store.transaction(destination, command_id=command_id):
         job = service.store.one("SELECT state FROM research_forks WHERE command_id=:command", {"command": command_id})

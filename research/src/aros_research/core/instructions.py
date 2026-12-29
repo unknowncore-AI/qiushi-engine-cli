@@ -67,6 +67,16 @@ def read(service, session_id, *, target, revision=None):
             "command_id": None, "created_at": session["created_at"]}
 
 
+def provenance(source):
+    """Retain the original author and version of each fork, without ancestor bodies."""
+    parent = source.get("instruction")
+    if source.get("kind") != "historical_step" or not parent:
+        return source
+    reference = {key: parent[key] for key in ("session_id", "revision", "target") if key in parent}
+    reference["source"] = provenance(parent.get("source", {}))
+    return dict(source, instruction=reference)
+
+
 def _insert(db, record):
     db.execute("""INSERT INTO research_instruction_versions
         (session_id,target,revision,content,reason,source,command_id,created_at)

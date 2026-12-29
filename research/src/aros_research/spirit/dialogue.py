@@ -186,9 +186,6 @@ def _dialogue_run(service, session_id, task, *, actor, kind, command_id, input_i
         return association(service, run_id)
     native = _terminal_prefix(service, session_id, source_run_id, actor) if source_run_id else None
     shared = service.read_shared_context(session_id, task=task) if native is None else None
-    if native is not None:
-        from aros_research.instruction_files import refresh
-        instruction_files = refresh(service, session_id)
     from aros_research.job_results import pending
     core = service.store.one("""SELECT id FROM research_runs WHERE session_id=:session AND kind='core'
         AND status NOT IN ('completed','failed','cancelled') LIMIT 1""", {"session": session_id})
@@ -211,14 +208,12 @@ def _dialogue_run(service, session_id, task, *, actor, kind, command_id, input_i
             if kind == "dialogue" and source_step_id:
                 step = service.store.require("research_steps", source_step_id)
             session = {**session, "tools": deepcopy(snapshot["spec"].get("tools", []))}
-            from aros_research.core.instructions import read
-            instructions = read(service, session_id,
-                target="spirit" if actor == "SessionSpirit" else "core")
+            previous = _source_context(service, source_run_id)
             checkpoint = {"schema": "research-context.v1", "session_id": session_id,
                           "actor": actor, "purpose": purpose, "source_run_snapshot": reference,
                           "goal": session["goal"], "goal_revision": session["goal_revision"],
-                          "instructions": instructions, "instruction_files": instruction_files}
-            previous = _source_context(service, source_run_id)
+                          **{key: previous[key] for key in ("instructions", "instruction_files", "session_instructions")
+                             if key in previous}}
             retained_ids = {message["message_id"] for message in messages}
             if previous:
                 checkpoint["derived_message_ids"] = [identifier for identifier in previous.get("derived_message_ids", [])
@@ -226,22 +221,14 @@ def _dialogue_run(service, session_id, task, *, actor, kind, command_id, input_i
             from .continuity import append_human_inputs
             append_human_inputs(service, session, source_run_id, messages, actor=actor)
             updates = _goal_update(service, session, previous, messages)
-            previous_instructions = previous.get("instructions") or {}
-            if any(previous_instructions.get(key) != instructions[key] for key in ("target", "revision", "content")):
-                updates["instructions"] = instructions["content"]
             messages.append(text_message(identity("dialogue-source"), "user",
                 "Continue the human conversation from the saved Main context above. "
                 "Its operations are historical evidence, not requests to execute again. "
                 "The source Run ended; that does not establish a committed research Step. "
                 "Any messages after the closed tool boundary remain in the exact source snapshot "
-                "and are not replayed in this dialogue. Saved guidance remains active unless updated below; "
-                "differing instruction files are retained for reconciliation.\n" + encode({
+                "and are not replayed in this dialogue. Keep the methods from this context.\n" + encode({
                     **updates,
                     **({"error": snapshot["error"]} if snapshot.get("error") else {}),
-                    **({"instruction_conflicts": [{key: item[key] for key in
-                        ("target", "path", "file_content", "version_content") if key in item}
-                        for item in instruction_files if item["status"] == "conflict"]}
-                       if any(item["status"] == "conflict" for item in instruction_files) else {}),
                     "read": {"action": "read", "ref": {
                         "kind": "native_observation", "run_id": reference["run_id"],
                         "snapshot_id": reference["id"], "revision": reference["revision"]}}})))

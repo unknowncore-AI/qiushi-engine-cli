@@ -12,7 +12,7 @@ from .core import instructions
 from .core.store import identity
 from .storage.locks import operation_lock
 
-FILENAMES = {"core": "Session.md", "spirit": "Spirit.md"}
+FILENAMES = {"core": "AGENTS.md", "spirit": "Spirit.md"}
 
 
 def path(service, session_id, target):
@@ -57,7 +57,9 @@ def _relocate(service, session_id, target, saved, filename, check):
     if saved is None or saved["path"] == filename:
         return
     session = service.store.require("research_sessions", session_id)
-    source = saved["path"] or session["working_directory"].rstrip("/") + "/briefing/" + FILENAMES[target]
+    # Before paths were recorded, registered guidance lived beside the briefing.
+    old_name = "Session.md" if target == "core" else "Spirit.md"
+    source = saved["path"] or session["working_directory"].rstrip("/") + "/briefing/" + old_name
     source_text = _read(service, source)
     if source_text is not None:
         service.gateway.ensure_directory(filename.rsplit("/", 1)[0])
@@ -82,22 +84,11 @@ def _relocate(service, session_id, target, saved, filename, check):
         service.store.event(session_id, "instruction_file_relocated", {"target": target, "from": source, "path": filename})
         from .guidance_trace import enqueue_current
         enqueue_current(service, session_id)
-        from .context.compiler import text_message
-        for run in service.store.all("""SELECT id,actor FROM research_runs WHERE session_id=:session
-                AND kind IN ('core','spirit','dialogue','branch')
-                AND status NOT IN ('completed','failed','cancelled')""", {"session": session_id}):
-            if ("spirit" if run["actor"] == "SessionSpirit" else "core") != target:
-                continue
-            command = identity("instruction-location")
-            message = text_message(command, "user",
-                f"The editable {target} guidance file now uses {filename} instead of {source}. "
-                "Use the new path for instruction edits. The briefing directory holds human-provided materials; "
-                "this location change does not revise the research goal or guidance.")
-            service.store.enqueue(session_id, run["id"], "input", message, command)
 
 
 def restore_paths(service, session_id, checkpoint, source_root, target_root):
-    """Only checkpoint-owned files are adopted from a restored historical tree."""
+    """Only register checkpoint-owned paths. Detect a new note after Step admission."""
+    note = None
     with service.store.transaction(session_id):
         for record in checkpoint.get("instruction_files", []):
             if record["target"] not in FILENAMES:
@@ -106,11 +97,17 @@ def restore_paths(service, session_id, checkpoint, source_root, target_root):
             if not original.is_relative_to(source_root):
                 continue
             restored = str(PurePosixPath(target_root) / original.relative_to(source_root))
+            if record["target"] == "spirit":
+                note = restored
             # Fork instructions have their own revision sequence. Rev0 keeps a
             # differing restored edit distinct from the selected checkpoint.
             service.db.execute("""INSERT INTO research_instruction_files(session_id,target,revision,path)
                 VALUES(:session,:target,0,:path) ON CONFLICT(session_id,target) DO NOTHING""",
                 {"session": session_id, "target": record["target"], "path": restored})
+    selected = checkpoint.get("session_instructions", {}).get("spirit")
+    if note and selected and selected["revision"] == 0 and callable(getattr(service.gateway, "read_text", None)):
+        return _read(service, note) not in (None, "", selected["content"])
+    return False
 
 
 def sync(service, session_id, *, target=None, resolution=None, expected_revision=None,
@@ -169,7 +166,9 @@ def _sync(service, session_id, target, resolution, expected_revision, expected_f
     if resolution is not None and text != expected_file_content:
         return {**result, "status": "conflict", "file_content": text,
                 "version_content": current["content"], "base_revision": base["revision"] if base else None}
-    if text == current["content"] or text is None and not current["content"]:
+    # The legacy shared default is not a second, Spirit-only instruction.
+    implicit_note = target == "spirit" and current["revision"] == 0
+    if text == current["content"] or text is None and (implicit_note or not current["content"]):
         if publish and text == "" and current["revision"] == 0:
             from .trace_native import remove_legacy
             remove_legacy(service.gateway, {"path": filename, "sha256": sha256(b"").hexdigest()},

@@ -147,8 +147,8 @@ class ResearchService:
         session = {**session, "model": model, "groups": self.organization.for_session(session["id"]),
                    "context_policy": configuration(self, session["id"], model=model)["context_policy"]}
         shared = shared_snapshot if shared_snapshot is not None else self.read_shared_context(session["id"])
-        session["instruction_record"] = read(self, session["id"],
-            target="spirit" if kwargs["actor"] == "SessionSpirit" else "core")
+        records = {target: read(self, session["id"], target=target) for target in ("core", "spirit")}
+        session["session_instructions"] = records
         session["tools"] = main_tools(session["tools"], kwargs["actor"], kind=kwargs.pop("kind", None))
         from .loops import context as loop_context
         session["loop_context"] = loop_context(self, session)
@@ -163,8 +163,7 @@ class ResearchService:
         messages, checkpoint = self.compiler.compile(session, shared_context=shared["entries"],
             step_event_source=lambda **selection: read_steps(self, session,
                 excluded_run_ids=step_event_excluded_runs, **selection), **kwargs)
-        checkpoint["session_instructions"] = {target: read(self, session["id"], target=target)
-                                               for target in ("core", "spirit")}
+        checkpoint["session_instructions"] = records
         checkpoint["shared_context_read_at"] = shared["read_at"]
         from .modes import read as read_mode
         checkpoint["mode_selection"] = read_mode(self, session["id"])

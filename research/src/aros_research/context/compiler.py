@@ -35,6 +35,30 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
+def _session_methods(session, actor, records):
+    shared = records.get("core") or session.get("instruction_record") or {}
+    origin = shared.get("source", {})
+    while origin.get("kind") == "historical_step" and origin.get("instruction"):
+        origin = origin["instruction"].get("source", {})
+    author = origin.get("kind", "session")
+    text = shared.get("content", session.get("instructions", "")).strip()
+    spirit = actor == "SessionSpirit"
+    goals = {session["goal"].strip(), session.get("original_goal", "").strip()}
+    if text in goals or (spirit and author == "qiushi-v08"):
+        text = ""
+    # File changes may come from workspace tools. Only authored methods belong
+    # to a Core system message. Spirit evaluates methods alongside the goal.
+    if actor in ROLES and author in {"human", "spirit", "legacy_shared"}:
+        return text, []
+    notes = [{"source": author, "content": text}] if text else []
+    note = records.get("spirit")
+    if spirit and note and note["revision"]:
+        extra = note["content"].strip()
+        if extra and extra != text and extra not in goals:
+            notes.append({"audience": "Spirit", "source": note["source"].get("kind", "session"), "content": extra})
+    return "", notes
+
+
 class ContextCompiler:
     source_version = SOURCE_VERSION
 
@@ -48,11 +72,10 @@ class ContextCompiler:
         tools = session["tools"]
         files = self.loader.files(session["mode"], actor, phase, purpose=purpose)
         parts = [self.prompts[name] for name in files]
-        instruction_record = session.get("instruction_record")
-        instructions = "# Session research instructions\n" + (
-            instruction_record["content"] if instruction_record else session.get("instructions", ""))
-        # Keep shared instructions before the changing role/phase suffix, as in v08.
-        parts.insert(len(parts) - 2 if actor in ROLES else 3, instructions)
+        records = session.get("session_instructions", {})
+        audience = "spirit" if actor == "SessionSpirit" else "core"
+        instruction_record = records.get(audience, session.get("instruction_record"))
+        methods, notes = _session_methods(session, actor, records)
         identity = {"actor": actor, "mode": session["mode"], "session_id": session["id"]}
         if actor in ROLES:
             identity["phase"] = phase
@@ -78,6 +101,9 @@ class ContextCompiler:
                          "Use the same paths with file tools, Shell and Python, including '../' for shared areas. "
                          "Retain the file operation's original resource references for artifacts. "
                          "Remote and container executions use their configured backend roots, not a local absolute path.")
+        if methods:
+            parts.append("# Session methods (AGENTS.md)\n"
+                         "Apply where relevant. The user's goal and corrections take precedence.\n" + methods)
         messages = [text_message("context-system", "system", "\n\n".join(parts))]
         guidance = session.get("writing_guidance")
         if guidance:
@@ -87,13 +113,18 @@ class ContextCompiler:
                 "if present. The person's requested form and instructions determine the work.\n"
                 + json.dumps(guidance, ensure_ascii=False)))
         loop = session.get("loop_context")
-        goal = {"goal": session["goal"]}
+        goal = {}
+        if actor == "SessionSpirit" and session["original_goal"] != session["goal"]:
+            goal["original_goal"] = session["original_goal"]
+        goal["goal"] = session["goal"]
         goal_source = session.get("goal_source") or {}
         if goal_source.get("actor") == "SessionSpirit":
             goal["source"] = {key: goal_source[key] for key in ("actor", "reason")}
-        if actor == "SessionSpirit" and session["original_goal"] != session["goal"]:
-            goal["original_goal"] = session["original_goal"]
         messages.append(text_message("context-goal", "user", json.dumps(goal, ensure_ascii=False)))
+        if notes:
+            messages.append(text_message("context-instructions", "user",
+                "Session methods, subject to the user's goal and corrections.\n"
+                + json.dumps(notes[0] if len(notes) == 1 else notes, ensure_ascii=False)))
         planning_budget = {key: session["budget"][key] for key in ("max_steps", "steps_used", "steps_remaining", "max_total_tokens", "known_tokens_used")
                            if key in session.get("budget", {})}
         if loop and loop.get("budget"):
@@ -118,7 +149,8 @@ class ContextCompiler:
             entry = message(knowledge_map, tools=tools)
             if entry:
                 messages.append(entry)
-        file_conflicts = [item for item in session.get("instruction_files", []) if item["status"] == "conflict"]
+        file_conflicts = [item for item in session.get("instruction_files", []) if item["status"] == "conflict"
+                          and (actor == "SessionSpirit" or item["target"] == "core")]
         if file_conflicts:
             from .history_view import instruction_conflicts
             messages.append(text_message("context-instruction-files", "user",
