@@ -646,13 +646,14 @@ class AcquisitionService:
         elif "path" in source:
             path = Path(source["path"])
             if self.gateway is not None and self.workspace_root is not None:
-                from .source_capture import workspace_path
+                from .source_capture import workspace_path, workspace_read
                 selected = workspace_path(self, path)
-                before = self.gateway.observe_files([selected])["items"][0]
-                with self.gateway.open_file(selected) as file:
-                    length = file.headers.get("Content-Length")
-                    fetched = copy_stream(file, stage, self.limits, expected=int(length) if length else None)
-                after = self.gateway.observe_files([selected])["items"][0]
+                with workspace_read():
+                    before = self.gateway.observe_files([selected])["items"][0]
+                    with self.gateway.open_file(selected) as file:
+                        length = file.headers.get("Content-Length")
+                        fetched = copy_stream(file, stage, self.limits, expected=int(length) if length else None)
+                    after = self.gateway.observe_files([selected])["items"][0]
                 if before.get("state") != "present" or before != after:
                     raise DownloadError("source_changed", "Source changed during capture")
             else:
@@ -822,8 +823,9 @@ class AcquisitionService:
 
     def _source_is_directory(self, source):
         if self.gateway is not None and self.workspace_root is not None:
-            from .source_capture import workspace_path
-            return self.gateway.file_stat(workspace_path(self, source["path"]))["kind"] == "directory"
+            from .source_capture import workspace_path, workspace_read
+            with workspace_read():
+                return self.gateway.file_stat(workspace_path(self, source["path"]))["kind"] == "directory"
         return Path(source["path"]).is_dir()
 
     def _process(self, key, index, source, scope, source_key, progress, stage, cached, check_lock, *, member_limit=None):

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 
+from ..client import HarnessError
 from .archive_source import Archive
 from .download import DownloadError, copy_stream
 
@@ -16,6 +17,16 @@ def workspace_path(acquirer, path):
 
 
 @contextmanager
+def workspace_read():
+    try:
+        yield
+    except HarnessError as error:
+        if error.error.get("retryable") is not False:
+            raise
+        raise DownloadError(error.error["code"], str(error)) from error
+
+
+@contextmanager
 def directory_source(acquirer, source, staging, check_lock):
     if acquirer.gateway is None or acquirer.workspace_root is None:
         yield LocalDirectory(Path(source["path"]))
@@ -23,7 +34,7 @@ def directory_source(acquirer, source, staging, check_lock):
     retained = staging / "directory-source.tar"
     if not retained.exists():
         check_lock()
-        with acquirer.gateway.capture_directory(workspace_path(acquirer, source["path"]),
+        with workspace_read(), acquirer.gateway.capture_directory(workspace_path(acquirer, source["path"]),
                 max_bytes=acquirer.limits.max_bytes, timeout=acquirer.limits.timeout) as response:
             copy_stream(response, retained, replace(acquirer.limits, max_bytes=None))
         check_lock()
