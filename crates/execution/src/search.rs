@@ -1,6 +1,7 @@
 //! Workspace name discovery and line-oriented content search.
 mod find;
 mod walk;
+pub use find::WorkspaceGlobRequest;
 use walk::Walk;
 use crate::{
     Result, Workspace, WorkspaceSearchIssue, WorkspaceSearchMatch, WorkspaceSearchRequest,
@@ -12,7 +13,7 @@ use ignore::overrides::{Override, OverrideBuilder};
 use std::{
     fs::File,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const MAX_RESULTS: usize = 1000;
@@ -20,19 +21,50 @@ const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ISSUES: usize = 64;
 
-fn path_filter(selected: &Path, pattern: Option<&str>) -> Result<Override> {
-    let base = if selected.is_file() { selected.parent().unwrap_or(selected) } else { selected };
-    let mut builder = OverrideBuilder::new(base);
-    if let Some(pattern) = pattern {
-        if pattern.is_empty() {
-            return Err(invalid("search glob must not be empty"));
-        }
-        builder.add(pattern).map_err(|e| invalid(&format!("invalid search glob: {e}")))?;
-    }
-    builder.build().map_err(|e| invalid(&format!("invalid search glob: {e}")))
+enum GlobRoot {
+    Workspace,
+    Selected,
 }
 
 impl Workspace {
+    fn search_path(
+        &self,
+        path: &str,
+        pattern: Option<&str>,
+        root: GlobRoot,
+    ) -> Result<(PathBuf, Override)> {
+        let selected = self.resolve_existing(path)?;
+        let directory = if selected.is_dir() {
+            selected.as_path()
+        } else if selected.is_file() {
+            selected.parent().unwrap_or(self.root())
+        } else {
+            return Err(invalid("search path must be a regular file or directory"));
+        };
+        let mut builder = OverrideBuilder::new(match root {
+            GlobRoot::Workspace => self.root(),
+            GlobRoot::Selected => directory,
+        });
+        let invalid_glob = |error| invalid(&format!("invalid search glob: {error}"));
+        if let Some(pattern) = pattern {
+            let literal;
+            let pattern = match root {
+                GlobRoot::Selected if pattern.starts_with("./") => &pattern[1..],
+                GlobRoot::Selected if pattern.starts_with(['#', '!']) => {
+                    literal = format!(r"\{pattern}");
+                    &literal
+                }
+                _ => pattern,
+            };
+            if pattern.is_empty() || (matches!(root, GlobRoot::Selected) && pattern.trim().is_empty()) {
+                return Err(invalid("search glob must not be empty"));
+            }
+            builder.add(pattern).map_err(invalid_glob)?;
+        }
+        let glob = builder.build().map_err(invalid_glob)?;
+        Ok((selected, glob))
+    }
+
     /// Search regular files with literal or Rust-regex line matching. Paths in
     /// results are relative to this workspace; line numbers start at one and
     /// byte offsets refer to the original file, with no encoding conversion.
@@ -59,24 +91,22 @@ impl Workspace {
         request: &WorkspaceSearchRequest,
         is_cancelled: F,
     ) -> Result<WorkspaceSearchResult> {
-        self.search_lines(request, false, is_cancelled)
+        self.search_lines(request, GlobRoot::Workspace, is_cancelled)
     }
 
-    /// Keep the original search API workspace-relative. Grep and glob instead
-    /// share a base at the selected subtree, including when the Run has a cwd.
-    pub fn grep_with_cancel(
+    pub fn grep_with_cancel<F: Fn() -> bool>(
         &self,
         request: &WorkspaceSearchRequest,
-        is_cancelled: impl Fn() -> bool,
+        is_cancelled: F,
     ) -> Result<WorkspaceSearchResult> {
-        self.search_lines(request, true, is_cancelled)
+        self.search_lines(request, GlobRoot::Selected, is_cancelled)
     }
 
-    fn search_lines(
+    fn search_lines<F: Fn() -> bool>(
         &self,
         request: &WorkspaceSearchRequest,
-        relative_glob: bool,
-        is_cancelled: impl Fn() -> bool,
+        root: GlobRoot,
+        is_cancelled: F,
     ) -> Result<WorkspaceSearchResult> {
         if request.pattern.is_empty() {
             return Err(invalid("search pattern must not be empty"));
@@ -101,11 +131,7 @@ impl Workspace {
             .dfa_size_limit(4 * 1024 * 1024)
             .build(&request.pattern)
             .map_err(|error| invalid(&format!("invalid search pattern: {error}")))?;
-        let selected = self.resolve_existing(&request.path)?;
-        if !selected.is_dir() && !selected.is_file() {
-            return Err(invalid("search path must be a regular file or directory"));
-        }
-        let glob = path_filter(if relative_glob { &selected } else { self.root() }, request.glob.as_deref())?;
+        let (selected, glob) = self.search_path(&request.path, request.glob.as_deref(), root)?;
         let walker = Walk::new(
             self,
             selected,

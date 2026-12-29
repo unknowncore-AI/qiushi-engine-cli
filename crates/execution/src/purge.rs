@@ -72,6 +72,9 @@ impl LocalExecutor {
         {
             return Err(ExecutionError::ExecutionConflict(id.into()));
         }
+        if !self.resource_owner_matches(&directory)? {
+            return Ok(false);
+        }
         if !directory.exists() {
             let tomb = self
                 .state_root

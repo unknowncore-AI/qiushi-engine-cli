@@ -3,8 +3,8 @@
 use crate::{storage, BackendConfig, Result};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::{fs, path::PathBuf};
+use std::path::Path;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Witness {
@@ -85,14 +85,14 @@ impl LocalExecutionReaper {
 }
 
 pub(crate) struct LocalLaunch<'a> {
-    path: Option<PathBuf>,
+    witness: Option<storage::FileTarget>,
     owner: Option<&'a crate::process_owner::ProcessOwner>,
     finished: bool,
 }
 impl<'a> LocalLaunch<'a> {
-    pub(crate) fn begin(directory: &Path, enabled: bool, owner: Option<&'a crate::process_owner::ProcessOwner>) -> Result<Self> {
+    pub(crate) fn begin(control: &storage::FileTarget, enabled: bool, owner: Option<&'a crate::process_owner::ProcessOwner>) -> Result<Self> {
         let launch = Self {
-            path: enabled.then(|| directory.join("resource-launch.json")),
+            witness: enabled.then(|| control.sibling("resource-launch.json")),
             owner,
             finished: false,
         };
@@ -103,9 +103,8 @@ impl<'a> LocalLaunch<'a> {
         self.write("running", pid)
     }
     fn write(&self, phase: &str, pid: Option<u32>) -> Result<()> {
-        if let Some(path) = &self.path {
-            storage::write_json(
-                path,
+        if let Some(witness) = &self.witness {
+            witness.write_json(
                 &Witness {
                     phase: phase.into(),
                     pid,

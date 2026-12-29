@@ -37,12 +37,12 @@ def terminal(r):
 
 def observe(job):
     r = load(job + '/receipt.json')
-    if not terminal(r):
+    if not terminal(r) and r['status'] != 'unknown':
         # Shared probes cannot mistake another observer for the exclusive owner.
         owner = locked(job + '/owner.lock', False, shared=True)
         if owner:
             r = load(job + '/receipt.json')
-            if not terminal(r):
+            if not terminal(r) and r['status'] != 'unknown':
                 r.update(status='unknown', error='remote supervisor is absent; process state requires reconciliation')
                 save(job + '/receipt.json', r)
             owner.close()
@@ -58,54 +58,179 @@ def pause_admission(job, receipt):
         receipt['status'] = 'queued'; save(job+'/receipt.json', receipt)
 
 
+def guard_slot(owner, launch):
+    """On Linux the inherited slot outlives the controller if it dies with work in flight."""
+    if sys.platform != 'linux':
+        return
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    def adopt():
+        if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+    adopt()
+    if os.fork() == 0:
+        # The controller normally reaps its own tree. This flag is not inherited.
+        adopt()
+        return
+    try:
+        launch.close()
+        owner.close()
+        while True:
+            os.waitpid(-1, WALL)
+    except ChildProcessError:
+        pass
+    finally:
+        # Only the controller can publish a receipt or return to the launch path.
+        os._exit(0)
+
+
+WALL = 0x40000000  # Linux __WALL includes clone children with a non-SIGCHLD exit signal.
+
+
+def remaining_children(slot):
+    if slot is None or sys.platform != 'linux':
+        return False
+    try:
+        while True:
+            pid, _ = os.waitpid(-1, os.WNOHANG | WALL)
+            if not pid:
+                return True
+    except ChildProcessError:
+        return False
+
+
+def stop_child(pid, flags=0):
+    # During vfork the parent cannot stop until its child execs or exits.
+    # Stop the owned leader before signalling the rest of its group.
+    os.kill(pid, signal.SIGSTOP)
+    return os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOHANG | os.WNOWAIT | flags) is not None
+
+
+def signal_adopted(sig):
+    # Only this thread waits on these children. Keep each identified child
+    # unreaped through the signal so the kernel cannot recycle its PID.
+    try:
+        with open('/proc/thread-self/children') as children:
+            pids = list(map(int, children.read().split()))
+    except FileNotFoundError:
+        # Linux can omit the children file. waitid below still establishes
+        # direct parenthood before any PID or process group is signalled.
+        pids = (int(name) for name in os.listdir('/proc') if name.isdigit())
+    found = False
+    stopped = True
+    for pid in pids:
+        try:
+            flags = os.WNOWAIT | os.WNOHANG | WALL
+            if os.waitid(os.P_PID, pid, os.WEXITED | flags) is not None:
+                continue
+            found = True
+            if sig == signal.SIGSTOP and not stop_child(pid, WALL):
+                stopped = False
+                continue
+            # Only the leader of a new session has a private process group.
+            if os.getsid(pid) == pid:
+                os.killpg(pid, sig)
+            elif sig != signal.SIGSTOP:
+                os.kill(pid, sig)
+        except (ChildProcessError, ProcessLookupError):
+            continue
+    return found and stopped
+
+
 def acquire_slot(cfg, job, receipt):
     slots = cfg['state_root'] + '/capacity'
     os.makedirs(slots, mode=0o700, exist_ok=True)
-    while True:
-        pause_admission(job, receipt)
-        if os.path.exists(job+'/cancel'):
-            receipt.update(status='cancelled', completed_at=stamp())
-            save(job+'/receipt.json', receipt)
-            return None
-        for index in range(cfg['max_concurrent']):
-            slot = locked(slots+'/'+str(index)+'.lock', False)
-            if slot:
-                return slot
-        time.sleep(.05)
+    waiting = False
+    try:
+        while True:
+            pause_admission(job, receipt)
+            if os.path.exists(job + '/cancel'):
+                receipt.update(status='cancelled', completed_at=stamp())
+                save(job + '/receipt.json', receipt)
+                return None
+            for index in range(cfg['max_concurrent']):
+                slot = locked(slots + '/' + str(index) + '.lock', False)
+                if slot:
+                    return slot
+            if not waiting:
+                open(job + '/capacity-wait', 'a').close()
+                waiting = True
+            time.sleep(.05)
+    finally:
+        if waiting:
+            os.unlink(job + '/capacity-wait')
 
 
-class Suspension:
+def observed_receipt(job):
+    receipt = observe(job)
+    if receipt['status'] == 'queued' and os.path.exists(job + '/capacity-wait'):
+        receipt['capacity_wait'] = True
+    return receipt
+
+
+class JobControl:
     def __init__(self):
+        self.pause_sent = False
         self.since = None
-        self.stop_pending = False
         self.elapsed = 0
+        self.stopping = None
+        self.sent_at = None
+        self.killed = False
 
-    def update(self, job, receipt, pid, stopping, send):
-        pause = not stopping and os.path.exists(job+'/pause')
-        if pause == (self.since is not None) and not self.stop_pending: return
-        # A resume after SIGSTOP still needs SIGCONT before waitid confirms.
-        if pause:
-            if not self.stop_pending:
-                # A child created by vfork must reach exec before its parent
-                # can stop. Keep the group runnable until the leader stops.
-                os.kill(pid, signal.SIGSTOP)
-                self.stop_pending = True
-            if os.waitid(os.P_PID, pid, os.WSTOPPED|os.WNOHANG|os.WNOWAIT) is None: return
-            send(signal.SIGSTOP)
-            self.stop_pending = False
+    def suspend(self, job, receipt, pid, stopping, send):
+        if not stopping and os.path.exists(job+'/pause'):
+            if self.since is not None: return
+            self.pause_sent = True
+            if pid is not None and not stop_child(pid): return
+            stopped = send(signal.SIGSTOP)
+            if pid is None and not stopped: return
             self.since = time.monotonic(); receipt['status'] = 'paused'
         else:
+            # Resume can arrive after SIGSTOP but before waitid observes the stop.
+            if not self.pause_sent: return
             send(signal.SIGCONT)
-            self.stop_pending = False
+            self.pause_sent = False
             if self.since is None: return
             self.elapsed += time.monotonic()-self.since; self.since = None; receipt['status'] = 'running'
         save(job+'/receipt.json', receipt)
 
-    def running_elapsed(self, started):
-        return (self.since or time.monotonic())-started-self.elapsed
+    def update(self, job, receipt, pid, started, timeout_ms, send, close_input):
+        if self.killed:
+            return
+        cancel = os.path.exists(job+'/cancel')
+        force = cancel and os.path.exists(job+'/force-cancel')
+        if not force:
+            self.suspend(job, receipt, pid, self.stopping or cancel, send)
+        if self.stopping is None:
+            if cancel:
+                self.stopping = 'cancelled'
+            elif timeout_ms is not None and ((self.since or time.monotonic())-started-self.elapsed)*1000 >= timeout_ms:
+                self.stopping = 'timed_out'
+            else:
+                return
+            close_input()
+            if not force:
+                send(signal.SIGTERM)
+                self.sent_at = time.monotonic()
+                return
+        if force or time.monotonic()-self.sent_at >= .2:
+            send(signal.SIGKILL)
+            self.killed = True
+
+    def finishing(self, slot, job, receipt, started, timeout_ms):
+        if not remaining_children(slot):
+            return False
+        if receipt.pop('pid', None) is not None:
+            save(job+'/receipt.json', receipt)
+        if self.killed:
+            signal_adopted(signal.SIGKILL)
+        else:
+            self.update(job, receipt, None, started, timeout_ms, signal_adopted, lambda: None)
+        return True
 
 
-def prepare_launch(cfg, request, job, receipt, terminal=False):
+def prepare_launch(cfg, request, job, receipt, owner, terminal=False):
     # Interactive shells without resource limits do not consume a batch slot.
     admitted = not terminal or request.get('resources') is not None or any(
         value is not None for value in request.get('limits', {}).values())
@@ -139,6 +264,8 @@ def prepare_launch(cfg, request, job, receipt, terminal=False):
         # A pause during preparation must not keep a free slot from a peer.
         launch = locked(job+'/launch.lock')
         if not os.path.exists(job+'/cancel') and not os.path.exists(job+'/pause'):
+            if slot:
+                guard_slot(owner, launch)
             return launch, slot, cwd, env, command
         launch.close()
         if slot:
@@ -161,7 +288,7 @@ def work(cfg, request, job, receipt, owner):
             for key, code in [('address_space_bytes', resource.RLIMIT_AS), ('cpu_time_seconds', resource.RLIMIT_CPU)]:
                 if key in limits:
                     value = int(limits[key]); resource.setrlimit(code, (value, value))
-        prepared = prepare_launch(cfg, request, job, receipt)
+        prepared = prepare_launch(cfg, request, job, receipt, owner)
         if prepared is None:
             return
         launch, slot, cwd, env, command = prepared
@@ -189,7 +316,8 @@ def work(cfg, request, job, receipt, owner):
                 try: selector.unregister(process.stdin)
                 except KeyError: pass
                 process.stdin.close()
-        started=time.monotonic();stopping=None;sent_at=None;suspension=Suspension()
+        started = time.monotonic()
+        control = JobControl()
         cap=request.get('max_output_bytes')
         while True:
             for key,_ in selector.select(.02):
@@ -206,13 +334,15 @@ def work(cfg, request, job, receipt, owner):
                     selector.unregister(key.fileobj);continue
                 totals[name]+=len(data);part=data if cap is None else data[:max(0,cap-counts[name])]
                 outputs[name].write(part);outputs[name].flush();digests[name].update(part);counts[name]+=len(part)
-            exited=os.waitid(os.P_PID,process.pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
-            if exited is not None:
-                # Keep the unreaped leader identity until all descendants end.
+            if process.returncode is None and os.waitid(os.P_PID, process.pid, os.WEXITED|os.WNOHANG|os.WNOWAIT):
+                # Keep the unreaped leader identity through process-group cleanup.
                 try: os.killpg(process.pid,signal.SIGKILL)
                 except ProcessLookupError: pass
                 code=process.wait()
                 close_input()
+            if process.returncode is not None:
+                if control.finishing(slot, job, receipt, started, request.get('timeout_ms')):
+                    continue
                 # Pipe tails were written before waitid; drain them without an
                 # unbounded read or depending on descendants keeping fds open.
                 for key in list(selector.get_map().values()):
@@ -223,20 +353,13 @@ def work(cfg, request, job, receipt, owner):
                         name=key.data;totals[name]+=len(data);part=data if cap is None else data[:max(0,cap-counts[name])]
                         outputs[name].write(part);digests[name].update(part);counts[name]+=len(part)
                 break
-            suspension.update(job, receipt, process.pid, stopping or os.path.exists(job+'/cancel'), lambda sig: os.killpg(process.pid, sig))
-            if stopping is None:
-                if os.path.exists(job+'/cancel'): stopping='cancelled'
-                elif request.get('timeout_ms') is not None and suspension.running_elapsed(started)*1000>=request['timeout_ms']: stopping='timed_out'
-                if stopping:
-                    close_input()
-                    os.killpg(process.pid,signal.SIGTERM);sent_at=time.monotonic()
-            elif time.monotonic()-sent_at>=.2:
-                os.killpg(process.pid,signal.SIGKILL)
+            control.update(job, receipt, process.pid, started, request.get('timeout_ms'),
+                           lambda sig: os.killpg(process.pid, sig), close_input)
         for name,f in outputs.items():
             f.flush();os.fsync(f.fileno());f.close()
             receipt[name+'_truncated']=totals[name]>counts[name]
             receipt[name]={'asset_id':'execution:'+request['execution_id']+':'+name,'uri':'execution://'+request['execution_id']+'/'+name,'media_type':'application/octet-stream','sha256':digests[name].hexdigest(),'size_bytes':counts[name]}
-        receipt.update(status=stopping or ('completed' if code==0 else 'failed'),exit_code=code,completed_at=stamp())
+        receipt.update(status=control.stopping or ('completed' if code==0 else 'failed'),pid=process.pid,exit_code=code,completed_at=stamp())
         if code != 0: receipt['error']='remote process exited with code '+str(code)
         save(job+'/receipt.json',receipt)
     except BaseException as error:
@@ -244,7 +367,11 @@ def work(cfg, request, job, receipt, owner):
             try: os.killpg(process.pid,signal.SIGKILL)
             except ProcessLookupError: pass
             process.wait()
-        receipt.update(status='failed',error=str(error),completed_at=stamp());save(job+'/receipt.json',receipt)
+        if remaining_children(slot):
+            receipt.update(status='unknown',error=str(error))
+        else:
+            receipt.update(status='failed',error=str(error),completed_at=stamp())
+        save(job+'/receipt.json',receipt)
     finally:
         if slot: slot.close()
         owner.close()
@@ -328,6 +455,7 @@ def main(payload):
         if os.path.exists(path):
             if load(path)!=request: raise ValueError('remote execution identity has a different request')
             existing_mode = load(job+'/io.json') if os.path.exists(job+'/io.json') else {'mode':'pipes'}
+            existing_mode.pop('force_cancel_supported', None)
             if existing_mode != mode: raise ValueError('remote execution identity has a different terminal request')
             dispatch.close();return observe(job)
         owner=locked(job+'/owner.lock')
@@ -335,7 +463,7 @@ def main(payload):
             if not payload.get('environment'): raise ValueError('selected environment definition is absent')
             save(job+'/environment.json',payload['environment'])
         save(path,request)
-        save(job+'/io.json', mode)
+        save(job+'/io.json', {**mode, 'force_cancel_supported': True})
         if op=='terminal_start':
             for name in ('terminal-output','terminal-commands','terminal-queue'):
                 os.makedirs(job+'/'+name, mode=0o700, exist_ok=True)
@@ -356,11 +484,17 @@ def main(payload):
         if load(job+'/io.json')['mode'] != 'terminal': raise ValueError('execution does not own an interactive terminal')
         if op=='terminal_attach': return tty_attach(job, payload)
         if op in ('terminal_input','terminal_resize'): return tty_command(job, payload)
-    if op=='receipt': return observe(job)
-    if op=='cancel':
+    if op=='receipt': return observed_receipt(job)
+    if op in ('cancel', 'force_cancel'):
         with locked(job+'/launch.lock'):
             r=observe(job)
             if not terminal(r) and r['status']!='unknown':
+                if op=='force_cancel':
+                    if not load(job+'/io.json').get('force_cancel_supported'):
+                        raise ValueError('remote execution supervisor does not support immediate termination')
+                    if (r['backend_execution_id'], r['execution_id'], r.get('run_id')) != (ident, payload['execution_id'], payload.get('run_id')):
+                        raise ValueError('remote execution owner differs')
+                    save(job+'/force-cancel', True)
                 with open(job+'/cancel','ab') as f: f.flush();os.fsync(f.fileno())
             return observe(job)
     if op in ('pause', 'resume', 'admission'):
@@ -368,7 +502,7 @@ def main(payload):
             r = observe(job)
             if not terminal(r) and r['status'] != 'unknown':
                 apply_holds(job, r, payload)
-        return observe(job)
+        return observed_receipt(job)
     if op=='output':
         stream=payload['stream']
         if stream not in ('stdout','stderr'): raise ValueError('invalid stream')

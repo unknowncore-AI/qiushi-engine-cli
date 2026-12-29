@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 mod target;
-pub(crate) use target::{directory_identity, native_identity, FileTarget};
+pub(crate) use target::{directory_identity, FileTarget};
 
 type PendingDirectory = Arc<Mutex<Weak<Dir>>>;
 const TEMP_PREFIX: &str = ".aros-tmp-";
@@ -44,9 +44,23 @@ fn is_pending_file(directory: &Dir, name: &OsStr) -> Result<bool> {
 }
 
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    let mut pending = PendingFile::new(path)?;
+    atomic_write_at(FileTarget::ambient(path)?, data)
+}
+
+fn atomic_write_at(target: FileTarget, data: &[u8]) -> Result<()> {
+    let mut pending = PendingFile::at(target)?;
     pending.write_all(data)?;
     pending.publish()
+}
+
+impl FileTarget {
+    pub(crate) fn read_json<T: DeserializeOwned>(&self) -> Result<T> {
+        Ok(serde_json::from_reader(std::io::BufReader::new(self.open()?))?)
+    }
+
+    pub(crate) fn write_json(&self, value: &impl Serialize) -> Result<()> {
+        atomic_write_at(self.clone(), &serde_json::to_vec(value)?)
+    }
 }
 
 /// A same-directory replacement. Dropping an unfinished write removes only
@@ -59,10 +73,6 @@ pub(crate) struct PendingFile {
 }
 
 impl PendingFile {
-    pub(crate) fn new(path: &Path) -> Result<Self> {
-        Self::at(FileTarget::ambient(path)?)
-    }
-
     pub(crate) fn at(target: FileTarget) -> Result<Self> {
         let mut options = cap_std::fs::OpenOptions::new();
         options.write(true).create_new(true);

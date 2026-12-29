@@ -40,19 +40,21 @@ pub(crate) fn run(
     cwd: &Path,
     dir: &Path,
     receipt: &mut ExecutionReceipt,
-    slot: Option<usize>,
+    admission: Option<super::Admission>,
 ) -> Result<()> {
     // Receipt observers also take owner.lock; they are not input owners. This
     // dedicated exclusive lease is held only by the original terminal worker.
     let control_owner = crate::process::open_lock(&dir.join("terminal-owner.lock"))?;
     fs2::FileExt::lock_exclusive(&control_owner)?;
-    queue::initialize(dir, &request.size)?;
-    let log = OutputLog::create(dir, request.execution.max_output_bytes)?;
+    let mut suspension = crate::job_control::Suspension::open(dir, dir)?;
+    let meta = suspension.file("terminal-meta.json");
+    queue::initialize(&meta, &request.size)?;
+    let log = OutputLog::create(suspension.file("stdout"), request.execution.max_output_bytes)?;
     crate::job_control::await_admission(dir, receipt)?;
-    if dir.join("cancel").exists() {
+    if suspension.cancel.exists()? {
         receipt.status = ExecutionStatus::Cancelled;
         receipt.completed_at = Some(now());
-        return storage::write_json(&dir.join("receipt.json"), receipt);
+        return container::publish(executor, dir, receipt, admission);
     }
     let mut execution = request.execution.clone();
     execution
@@ -66,12 +68,12 @@ pub(crate) fn run(
         cwd,
         dir,
         receipt,
-        slot,
+        admission.as_ref().map(|a| a.slot),
         Some(&request.size),
     )?;
-    if dir.join("cancel").exists() {
-        *receipt = container::cancel(backend, dir, receipt)?;
-        return Ok(());
+    if suspension.cancel.exists()? {
+        *receipt = container::cancel(backend, receipt, false)?;
+        return container::publish(executor, dir, receipt, admission);
     }
     // Pipes leave control bytes and UTF-8 untouched. There is only one user
     // PTY: the daemon's TTY inside the exact pinned image.
@@ -143,7 +145,7 @@ pub(crate) fn run(
         Ok(data)
     });
     let input_stop = stop.clone();
-    let input_dir = dir.to_owned();
+    let input_dir = meta.clone();
     let input_backend = backend.clone();
     let input_native = native.clone();
     let commands = thread::spawn(move || -> Result<()> {
@@ -172,8 +174,8 @@ pub(crate) fn run(
             .map_err(|_| super::invalid("container terminal attach handshake not confirmed"))?
             .map_err(super::invalid)?;
         crate::job_control::await_admission(dir, receipt)?;
-        if dir.join("cancel").exists() {
-            *receipt = container::cancel(backend, dir, receipt)?;
+        if suspension.cancel.exists()? {
+            *receipt = container::cancel(backend, receipt, false)?;
             return Ok(());
         }
         container::api_post(
@@ -184,12 +186,15 @@ pub(crate) fn run(
         let startup = Instant::now();
         let mut active_since = None;
         let mut stopping = None;
-        let mut suspension = crate::job_control::Suspension::default();
         let mut last_observe = Instant::now() - Duration::from_secs(1);
         loop {
             let current = receipt.clone();
-            suspension.update(dir, receipt, |pause| container::suspend(backend, &current, pause), stopping.is_some() || dir.join("cancel").exists())?;
-            if dir.join("cancel").exists() && stopping.is_none() {
+            let cancelled = suspension.cancel.exists()?;
+            suspension.update(receipt, |pause| container::suspend(backend, &current, pause), stopping.is_some() || cancelled)?;
+            if suspension.force_cancel && stopping.is_none() {
+                stopping = Some(ExecutionStatus::Cancelled);
+                container::kill(backend, receipt)?;
+            } else if cancelled && stopping.is_none() {
                 stopping = Some(ExecutionStatus::Cancelled);
                 container::stop(backend, receipt)?;
             } else if stopping.is_none()
@@ -206,8 +211,8 @@ pub(crate) fn run(
                 let current = container::receipt_from_inspect(backend, receipt)?;
                 if current.status == ExecutionStatus::Running && active_since.is_none() {
                     *receipt = current;
-                    storage::write_json(&dir.join("receipt.json"), receipt)?;
-                    queue::accepting(dir, true)?;
+                    suspension.publish(receipt)?;
+                    queue::accepting(&meta, true)?;
                     active_since = Some(Instant::now());
                 }
                 last_observe = Instant::now();
@@ -241,7 +246,7 @@ pub(crate) fn run(
     let _ = child.terminate(true);
     let _ = child.wait();
     stop.store(true, Ordering::Release);
-    let _ = queue::accepting(dir, false);
+    let _ = queue::accepting(&meta, false);
     let command_result = commands
         .join()
         .map_err(|_| super::invalid("terminal input worker panicked"))?;
@@ -254,14 +259,14 @@ pub(crate) fn run(
     result?;
     command_result?;
     let captured = output_result?;
-    let (size, truncated) = log.snapshot(&dir.join("stdout"))?;
+    let (size, truncated) = log.snapshot()?;
     receipt.stdout = Some(AssetRef {
         asset_id: format!("execution:{}:stdout", execution.execution_id),
         uri: format!("execution://{}/stdout", execution.execution_id),
         media_type: "application/octet-stream".into(),
         sha256: Some(match captured.sha256 {
             Some(digest) => digest,
-            None => storage::file_sha256(&dir.join("stdout"))?,
+            None => log.digest()?,
         }),
         size_bytes: Some(size),
     });
@@ -275,7 +280,7 @@ pub(crate) fn run(
         &dir.join("terminal-drained.json"),
         &serde_json::json!({"completed_at":now()}),
     )?;
-    storage::write_json(&dir.join("receipt.json"), receipt)
+    container::publish(executor, dir, receipt, admission)
 }
 
 fn attach_header(reader: &mut impl Read, stop: &AtomicBool) -> Result<()> {

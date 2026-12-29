@@ -71,13 +71,17 @@ def tty_log_read(job, requested, limit):
                     gap=requested < index['oldest'], eof=False)
 
 
+def tty_writable(job, receipt):
+    return receipt['status'] == 'running' and receipt.get('pid') is not None and not os.path.exists(job+'/cancel')
+
+
 def tty_attach(job, payload):
     r = observe(job)
     meta = load(job + '/terminal-meta.json')
     output = tty_log_read(job, payload['cursor'], payload['max_bytes'])
     output['eof'] = terminal(r) and output['next_cursor'] == output['end_cursor']
     return dict(receipt=r, size=meta['size'], input_cursor=meta['input_cursor'],
-                output=output, writable=r['status'] == 'running' and not os.path.exists(job+'/cancel'))
+                output=output, writable=tty_writable(job, r))
 
 
 def tty_command(job, payload):
@@ -104,7 +108,7 @@ def tty_command(job, payload):
         else:
             record = dict(kind=kind, id=ident, sha256=digest, state='queued', result=None)
         if record['state'] == 'queued':
-            if observe(job)['status'] != 'running' or os.path.exists(job+'/cancel'):
+            if not tty_writable(job, observe(job)):
                 raise ValueError('terminal input is closed or its owner is absent')
             meta = load(job + '/terminal-meta.json')
             sequence = record.get('sequence')
@@ -195,7 +199,6 @@ def tty_signal(master, pid, sig):
 
 def tty_work(cfg, request, job, receipt, owner):
     os.setsid()
-    save(job+'/terminal-owner.json', {'pid':os.getpid(), 'started_at':stamp()})
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2): os.dup2(null, fd)
     if null > 2: os.close(null)
@@ -203,11 +206,12 @@ def tty_work(cfg, request, job, receipt, owner):
     input_stop = threading.Event()
     input_errors = []
     try:
-        prepared = prepare_launch(cfg, request, job, receipt, terminal=True)
+        prepared = prepare_launch(cfg, request, job, receipt, owner, terminal=True)
         if prepared is None:
             return
         launch, slot, cwd, env, command = prepared
         with launch:
+            save(job+'/terminal-owner.json', {'pid':os.getpid(), 'started_at':stamp()})
             master, slave = os.openpty(); tty_size(slave, load(job+'/terminal-meta.json')['size'])
             def prepare_child():
                 import resource
@@ -230,7 +234,7 @@ def tty_work(cfg, request, job, receipt, owner):
             except BaseException as error: input_errors.append(error)
         commands = threading.Thread(target=consume_commands, name='terminal-input')
         commands.start()
-        started = time.monotonic(); stopping = sent_at = None; eof = False; suspension = Suspension()
+        started = time.monotonic(); eof = False; control = JobControl()
         cap = request.get('max_output_bytes')
         def drain():
             nonlocal eof
@@ -249,18 +253,17 @@ def tty_work(cfg, request, job, receipt, owner):
         while True:
             if input_errors: raise input_errors[0]
             progress = drain()
-            exited = os.waitid(os.P_PID, process.pid, os.WEXITED|os.WNOHANG|os.WNOWAIT)
-            if exited is not None:
-                tty_signal(master, process.pid, signal.SIGKILL); code = process.wait(); drain(); break
-            suspension.update(job, receipt, process.pid, stopping or os.path.exists(job+'/cancel'), lambda sig: tty_signal(master, process.pid, sig))
-            if stopping is None:
-                if os.path.exists(job+'/cancel'): stopping = 'cancelled'
-                elif request.get('timeout_ms') is not None and suspension.running_elapsed(started)*1000 >= request['timeout_ms']:
-                    stopping = 'timed_out'
-                if stopping:
-                    input_stop.set()
-                    tty_signal(master, process.pid, signal.SIGTERM); sent_at = time.monotonic()
-            elif time.monotonic()-sent_at >= .2: tty_signal(master, process.pid, signal.SIGKILL)
+            if process.returncode is None and os.waitid(os.P_PID, process.pid, os.WEXITED|os.WNOHANG|os.WNOWAIT):
+                input_stop.set()
+                tty_signal(master, process.pid, signal.SIGKILL)
+                code = process.wait()
+            if process.returncode is not None:
+                if not control.finishing(slot, job, receipt, started, request.get('timeout_ms')):
+                    drain()
+                    break
+            else:
+                control.update(job, receipt, process.pid, started, request.get('timeout_ms'),
+                               lambda sig: tty_signal(master, process.pid, sig), input_stop.set)
             if not progress: time.sleep(.01)
         input_stop.set(); commands.join()
         if input_errors: raise input_errors[0]
@@ -283,8 +286,8 @@ def tty_work(cfg, request, job, receipt, owner):
             uri='execution://'+request['execution_id']+'/stdout', media_type='application/octet-stream',
             sha256=digest.hexdigest(), size_bytes=size)
         receipt.update(stderr=None, stdout_truncated=truncated, stderr_truncated=False,
-                       status=stopping or ('completed' if code == 0 else 'failed'),
-                       exit_code=code, completed_at=stamp())
+                       status=control.stopping or ('completed' if code == 0 else 'failed'),
+                       pid=process.pid, exit_code=code, completed_at=stamp())
         if code != 0: receipt['error'] = 'remote PTY exited with code '+str(code)
         save(job+'/receipt.json', receipt)
     except BaseException as error:
@@ -292,7 +295,11 @@ def tty_work(cfg, request, job, receipt, owner):
             try: tty_signal(master, process.pid, signal.SIGKILL)
             except OSError: pass
             process.wait()
-        receipt.update(status='failed', error=str(error), completed_at=stamp()); save(job+'/receipt.json', receipt)
+        if remaining_children(slot):
+            receipt.update(status='unknown', error=str(error))
+        else:
+            receipt.update(status='failed', error=str(error), completed_at=stamp())
+        save(job+'/receipt.json', receipt)
     finally:
         input_stop.set()
         if commands is not None: commands.join()

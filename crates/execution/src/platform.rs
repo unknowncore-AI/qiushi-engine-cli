@@ -8,7 +8,7 @@ mod windows;
 #[cfg(unix)]
 pub(crate) use unix::exited as process_exited;
 #[cfg(unix)]
-pub(crate) use unix::{atomic_replace, lock_directory, signal_group, suspend_group, ChildProcess};
+pub(crate) use unix::{atomic_replace, lock_directory, signal_group, stop_leader, ChildProcess};
 #[cfg(windows)]
 pub(crate) use windows::{atomic_replace, lock_directory, ChildProcess, DirectoryLock};
 #[cfg(windows)]

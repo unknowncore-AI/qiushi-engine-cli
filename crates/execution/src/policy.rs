@@ -216,7 +216,7 @@ impl ExecutionPolicy {
         request
     }
 
-    pub(crate) fn native_boundary(&self) -> bool {
+    pub fn native_boundary(&self) -> bool {
         self.filesystem != FilesystemPolicy::Unrestricted || self.network != ProcessNetwork::Inherit
     }
 }

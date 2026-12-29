@@ -19,7 +19,21 @@ pub(crate) struct FileTarget {
 }
 
 impl FileTarget {
-    pub(crate) fn sibling(&self, name: &std::ffi::OsStr) -> Self {
+    pub(crate) fn in_subdir(&self, subdir: &str, name: impl AsRef<std::ffi::OsStr>) -> Result<Self> {
+        Self::new(
+            self.directory.open_dir(subdir)?,
+            self.path.with_file_name(subdir).join(name.as_ref()),
+        )
+    }
+
+    pub(crate) fn open_lock(&self) -> Result<File> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        Ok(self.directory.open_with(&self.name, &options)?.into_std())
+    }
+
+    pub(crate) fn sibling(&self, name: impl AsRef<std::ffi::OsStr>) -> Self {
+        let name = name.as_ref();
         Self {
             directory: self.directory.clone(),
             name: name.to_owned(),
@@ -183,7 +197,7 @@ pub(crate) fn directory_identity(directory: &Dir) -> Result<String> {
     native_identity(&directory.try_clone()?.into_std_file())
 }
 
-pub(crate) fn native_identity(file: &File) -> Result<String> {
+fn native_identity(file: &File) -> Result<String> {
     let version = file_version(file)?;
     #[cfg(unix)]
     return Ok(format!("{}:{}", version.identity[0], version.identity[1]));

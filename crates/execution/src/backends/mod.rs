@@ -26,7 +26,38 @@ pub(crate) struct Admission {
     _capacity: fs::File,
     pub slot: usize,
     pub activation_lock: Option<fs::File>,
-    _resources: Option<crate::resources::ResourceLease>,
+    resources: Option<crate::resources::ResourceLease>,
+}
+
+pub(crate) enum LaunchTarget {
+    Local(fs::File),
+    Container(BackendConfig),
+}
+
+pub(crate) struct PreparedLaunch {
+    pub target: LaunchTarget,
+    pub request: ExecutionRequest,
+    pub capacity: Option<Admission>,
+}
+
+fn set_capacity_wait(dir: &Path, waiting: bool) -> Result<()> {
+    let marker = dir.join("capacity-wait");
+    if waiting != marker.try_exists()? {
+        if waiting {
+            fs::File::create(marker)?;
+        } else {
+            fs::remove_file(marker)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn waiting_for_capacity(dir: &Path) -> Result<bool> {
+    if !dir.join("capacity-wait").try_exists()? {
+        return Ok(false);
+    }
+    let receipt: ExecutionReceipt = storage::read_json(&dir.join("receipt.json"))?;
+    Ok(receipt.status == ExecutionStatus::Queued)
 }
 
 fn try_exclusive(file: &fs::File) -> Result<bool> {
@@ -160,6 +191,14 @@ pub(super) fn invalid(message: impl Into<String>) -> ExecutionError {
     io::Error::new(io::ErrorKind::InvalidInput, message.into()).into()
 }
 impl BackendConfig {
+    fn supports_write_scope(&self, refresh: bool) -> std::result::Result<bool, String> {
+        match self {
+            Self::Local { .. } => crate::write_scope::local_support(refresh).map(|()| true),
+            Self::Container { .. } => Ok(true),
+            Self::Ssh { .. } => Ok(false),
+        }
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Self::Local { .. } => "local",
@@ -473,16 +512,7 @@ impl LocalExecutor {
         if request.environment_ref.is_some() && !dir.join("cancel").exists() {
             crate::job_control::await_admission(dir, receipt)?;
             if let Some(slot) = self.prepare_python(b, request, dir, receipt)? {
-                if !crate::job_control::pause_requested(dir)? {
-                    return Ok(Some(slot));
-                }
-                // The probe finished during a pause. Keep its validation, but
-                // let another job use the slot until this request can launch.
-                drop(slot);
-                receipt.resources = None;
-                receipt.status = ExecutionStatus::Paused;
-                storage::write_json(&dir.join("receipt.json"), receipt)?;
-                crate::job_control::await_admission(dir, receipt)?;
+                return Ok(Some(slot));
             }
             if receipt.status == ExecutionStatus::Cancelled {
                 return Ok(None);
@@ -502,7 +532,8 @@ impl LocalExecutor {
         let resources = self.resource_ticket(b, request, dir)?;
         let slots = self.state_root.join("capacity").join(b.id());
         fs::create_dir_all(&slots)?;
-        let acquire_slot = || -> Result<Option<Admission>> {
+        let mut waiting = false;
+        let mut acquire_slot = || -> Result<Option<Admission>> {
             for index in 0..b.max_concurrent() {
                 let slot = open_lock(&slots.join(format!("{index}.lock")))?;
                 if !try_exclusive(&slot)? {
@@ -512,6 +543,10 @@ impl LocalExecutor {
                     && container::slot_active(b, &self.state_root, index)?
                 {
                     continue;
+                }
+                if waiting {
+                    set_capacity_wait(dir, false)?;
+                    waiting = false;
                 }
                 let activation_lock = if let Some(path) = activation_path {
                     let lock = open_lock(path)?;
@@ -530,8 +565,12 @@ impl LocalExecutor {
                     _capacity: slot,
                     slot: index,
                     activation_lock,
-                    _resources: None,
+                    resources: None,
                 }));
+            }
+            if !waiting {
+                set_capacity_wait(dir, true)?;
+                waiting = true;
             }
             Ok(None)
         };
@@ -557,9 +596,12 @@ impl LocalExecutor {
             }
         };
         if let Some(mut admission) = capacity {
-            admission._resources = resources;
+            admission.resources = resources;
             Ok(Some(admission))
         } else {
+            if waiting {
+                set_capacity_wait(dir, false)?;
+            }
             crate::job_control::cancel_before_start(dir, receipt)?;
             Ok(None)
         }
@@ -575,6 +617,7 @@ impl LocalExecutor {
     ) -> Result<()> {
         let request = self.options.policy.apply(r, b);
         let r = &request;
+        crate::job_control::enable_force_cancel(dir)?;
         if matches!(b, BackendConfig::Ssh { .. }) {
             if dir.join("cancel").exists() {
                 receipt.status = ExecutionStatus::Cancelled;
@@ -584,22 +627,73 @@ impl LocalExecutor {
             }
             return ssh::start(b, r, dir, receipt);
         }
-        let Some(admission) = self.admit(b, r, dir, receipt)? else {
+        let Some(launch) = self.prepare_launch(b, r, cwd, dir, receipt, true)? else {
             return Ok(());
         };
-        crate::job_control::await_admission(dir, receipt)?;
-        let (b, mut r) = self.activate_environment(b, r, cwd, dir, receipt)?;
-        self.apply_resource_environment(&b, &mut r, receipt);
-        match &b {
-            BackendConfig::Local { .. } => {
-                crate::process::supervise(&r, &self.workspace, cwd, dir, receipt, crate::process::ProcessMode::Local, self.process_owner.as_deref())
-            }
-            BackendConfig::Container { .. } => {
-                container::run(self, &b, &r, cwd, dir, receipt, admission.slot)
-            }
-            _ => unreachable!(),
+        match launch.target {
+            LaunchTarget::Local(lock) => crate::process::supervise(
+                &launch.request, &self.workspace, cwd, dir, receipt,
+                crate::process::ProcessMode::Local(lock), self.process_owner.as_deref(),
+            ),
+            LaunchTarget::Container(backend) => container::run(
+                self, &backend, &launch.request, cwd, dir, receipt,
+                launch.capacity.expect("non-terminal jobs always reserve capacity"),
+            ),
         }
     }
+
+    pub(crate) fn prepare_launch(
+        &self,
+        backend: &BackendConfig,
+        request: &ExecutionRequest,
+        cwd: &Path,
+        dir: &Path,
+        receipt: &mut ExecutionReceipt,
+        needs_capacity: bool,
+    ) -> Result<Option<PreparedLaunch>> {
+        loop {
+            let capacity = if needs_capacity {
+                let Some(slot) = self.admit(backend, request, dir, receipt)? else {
+                    return Ok(None);
+                };
+                Some(slot)
+            } else {
+                None
+            };
+            // A cold environment probe can finish after the queue was paused.
+            if !crate::job_control::pause_requested(dir)? {
+                let (selected, mut request) =
+                    self.activate_environment(backend, request, cwd, dir, receipt)?;
+                self.apply_resource_environment(&selected, &mut request, receipt);
+                let target = match selected {
+                    BackendConfig::Local { .. } => {
+                        // Order the final check and first Running receipt against
+                        // apply_control without locking during environment activation.
+                        let lock = open_lock(&dir.join("control.lock"))?;
+                        FileExt::lock_exclusive(&lock)?;
+                        LaunchTarget::Local(lock)
+                    }
+                    BackendConfig::Container { .. } => LaunchTarget::Container(selected),
+                    _ => unreachable!(),
+                };
+                if !crate::job_control::pause_requested(dir)? && !dir.join("cancel").exists() {
+                    return Ok(Some(PreparedLaunch { target, request, capacity }));
+                }
+            }
+            // No native job exists yet. Release the slot and pool allocation
+            // before waiting, then bind the original request to its new devices.
+            drop(capacity);
+            if receipt.resources.take().is_some() {
+                storage::write_json(&dir.join("receipt.json"), receipt)?;
+            }
+            if dir.join("cancel").exists() {
+                crate::job_control::cancel_before_start(dir, receipt)?;
+                return Ok(None);
+            }
+            crate::job_control::await_admission(dir, receipt)?;
+        }
+    }
+
     pub(crate) fn external_receipt(
         &self,
         b: &BackendConfig,
@@ -608,7 +702,7 @@ impl LocalExecutor {
     ) -> Result<ExecutionReceipt> {
         match b {
             BackendConfig::Ssh { .. } => ssh::receipt(b, dir, receipt),
-            BackendConfig::Container { .. } => container::receipt(b, dir, receipt),
+            BackendConfig::Container { .. } => container::observe(self, b, dir, receipt, None),
             _ => Ok(receipt.clone()),
         }
     }
@@ -620,7 +714,7 @@ impl LocalExecutor {
     ) -> Result<ExecutionReceipt> {
         match b {
             BackendConfig::Ssh { .. } => ssh::cancel(b, dir, receipt),
-            BackendConfig::Container { .. } => container::cancel(b, dir, receipt),
+            BackendConfig::Container { .. } => container::observe(self, b, dir, receipt, Some(crate::job_control::cancellation(dir)?)),
             _ => Ok(receipt.clone()),
         }
     }
@@ -646,6 +740,25 @@ impl LocalExecutor {
             _ => Ok(None),
         }
     }
+    fn check_command_backend(&self, backend: &BackendConfig) -> Result<()> {
+        self.check_backend_policy(backend)?;
+        if self.policy().limits != ExecutionLimits::default() {
+            let request = self.policy().apply(&ExecutionRequest::default(), backend);
+            backend.validate_request(&request, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn scoped_execution_backends(&self) -> impl Iterator<Item = &str> {
+        let local = BackendConfig::Local { max_concurrent: self.options.max_concurrent };
+        let supported = |b: &BackendConfig| {
+            self.policy().allows_backend(b.id()) && self.check_command_backend(b).is_ok()
+                && matches!(b.supports_write_scope(false), Ok(true))
+        };
+        supported(&local).then_some("local").into_iter()
+            .chain(self.options.backends.iter().filter(move |b| supported(b)).map(BackendConfig::id))
+    }
+
     pub fn backend_capabilities(&self) -> Result<Vec<ExecutionBackendCapabilities>> {
         let mut items = vec![BackendConfig::Local {
             max_concurrent: self.options.max_concurrent,
@@ -654,12 +767,12 @@ impl LocalExecutor {
         items.retain(|backend| self.options.policy.allows_backend(backend.id()));
         let mut capabilities: Vec<_> = items.iter().map(|b| {
             let mut cap=ExecutionBackendCapabilities{backend_id:b.id().into(),kind:match b{BackendConfig::Local{..}=>"local",BackendConfig::Ssh{..}=>"ssh",BackendConfig::Container{..}=>"container"}.into(),workspace_root:b.workspace_root(self.workspace.root()),max_concurrent:b.max_concurrent() as u64,pty:true,snapshots:matches!(b,BackendConfig::Local{..}),..Default::default()};
-            let probe=self.check_backend_policy(b).and_then(|()| match b {BackendConfig::Local{..}=>Ok(serde_json::json!({"logical_cpus":std::thread::available_parallelism().ok().map(|v|v.get()),"memory_bytes":local_memory()})),BackendConfig::Ssh{..}=>ssh::probe(b),BackendConfig::Container{..}=>container::probe(b)});
+            let probe=self.check_command_backend(b).and_then(|()| match b {BackendConfig::Local{..}=>Ok(serde_json::json!({"logical_cpus":std::thread::available_parallelism().ok().map(|v|v.get()),"memory_bytes":local_memory()})),BackendConfig::Ssh{..}=>ssh::probe(b),BackendConfig::Container{..}=>container::probe(b)});
             match probe {Ok(v)=>{cap.available=true;cap.logical_cpus=v.get("logical_cpus").and_then(|v|v.as_u64());cap.cpu_cores=v.get("cpu_cores").and_then(|v|v.as_f64());cap.memory_bytes=v.get("memory_bytes").and_then(|v|v.as_u64());if let Some(limits)=v.get("supported_limits").and_then(serde_json::Value::as_array){cap.supported_limits=limits.iter().filter_map(|v|v.as_str().map(str::to_owned)).collect();}},Err(e)=>{cap.available=false;cap.detail=Some(e.to_string());}}
-            cap.write_scope = cap.available && match b {BackendConfig::Local{..}=>crate::write_scope::local_supported(),BackendConfig::Container{..}=>true,BackendConfig::Ssh{..}=>false};
-            if matches!(b, BackendConfig::Local{..}) {
-                if let Err(error) = crate::write_scope::local_support() {
-                    cap.detail = Some(format!("Filesystem write_scope unavailable: {error}"));
+            if cap.available {
+                match b.supports_write_scope(true) {
+                    Ok(supported) => cap.write_scope = supported,
+                    Err(error) => cap.detail = Some(format!("Filesystem write_scope unavailable: {error}")),
                 }
             }
             if !matches!(b,BackendConfig::Container{..}) {cap.supported_limits=if cfg!(unix)||matches!(b,BackendConfig::Ssh{..}){vec!["address_space_bytes","cpu_time_seconds"]}else{vec![]}.into_iter().map(str::to_owned).collect();}cap

@@ -6,7 +6,7 @@ use crate::{
 use aros_protocol::{ExecutionRequest, ExternalAccess};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env,
     fs::File,
     path::{Path, PathBuf},
@@ -36,17 +36,9 @@ impl ProductPythonBinding {
 
     fn bind(&self, config: ProductPythonConfig) -> Result<()> {
         if self.value.get().is_none() {
-            let mut roots = BTreeSet::new();
-            for path in std::iter::once(&config.python).chain(&config.python_paths) {
-                if let Some(root) = std::path::absolute(path)?
-                    .ancestors()
-                    .find(|root| root.join("bin/origo").is_file())
-                {
-                    roots.insert(std::fs::canonicalize(root)?);
-                }
-            }
-            let leases = roots.iter().map(|root| crate::lease_runtime(root))
-                .collect::<std::io::Result<Vec<_>>>()?;
+            let leases = crate::lease_installed_runtimes(
+                std::iter::once(&config.python).chain(&config.python_paths),
+            )?;
             let _ = self.value.set((config.clone(), leases));
         }
         if self.get() != Some(&config) {

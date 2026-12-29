@@ -1,10 +1,10 @@
 //! Product-owned detached execution supervisor. No shell, IPC domain state,
 //! credential output, or implicit replay is introduced here.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Workloads inherit this mode, including through the scoped launcher.
+    // A missing dependency must return a loader status without waiting for a click.
     #[cfg(windows)]
     unsafe {
-        // A detached child cannot acknowledge a Windows loader dialog.
-        // Keep other inherited error modes intact across supervisor launches.
         use windows_sys::Win32::System::Diagnostics::Debug::{
             GetErrorMode, SetErrorMode, SEM_FAILCRITICALERRORS,
         };

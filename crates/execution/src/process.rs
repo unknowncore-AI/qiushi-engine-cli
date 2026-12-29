@@ -68,14 +68,31 @@ pub(crate) struct ReservedExecution {
     pub receipt: ExecutionReceipt,
 }
 
+impl crate::ExecutorOptions {
+    pub fn from_state(state_root: &Path) -> Result<Self> {
+        Self::from_state_with_concurrency(state_root, Self::default().max_concurrent)
+    }
+
+    /// An explicit backend limit takes precedence over the local resource pool.
+    pub fn from_state_with_concurrency(state_root: &Path, max_concurrent: usize) -> Result<Self> {
+        let path = state_root.join("executor-options.json");
+        let mut settings: serde_json::Value = match fs::symlink_metadata(&path) {
+            Ok(_) => storage::read_json(&path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self { max_concurrent, ..Self::default() });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(fields) = settings.as_object_mut() {
+            fields.entry("max_concurrent").or_insert_with(|| max_concurrent.into());
+        }
+        Ok(serde_json::from_value(settings)?)
+    }
+}
+
 impl LocalExecutor {
     pub fn open(workspace_root: impl AsRef<Path>, state_root: impl AsRef<Path>) -> Result<Self> {
-        let config_path = state_root.as_ref().join("executor-options.json");
-        let options = if config_path.exists() {
-            storage::read_json(&config_path)?
-        } else {
-            crate::ExecutorOptions::default()
-        };
+        let options = crate::ExecutorOptions::from_state(state_root.as_ref())?;
         Self::open_with_options(workspace_root, state_root, options)
     }
 
@@ -256,7 +273,7 @@ impl LocalExecutor {
         request: &ExecutionRequest,
         io: ExecutionIo,
     ) -> Result<Reservation> {
-        let directory = self.attached_execution_dir(&request.execution_id)?;
+        let directory = self.execution_dir(&request.execution_id)?;
         if request
             .command
             .first()
@@ -268,6 +285,7 @@ impl LocalExecutor {
         if self.state_root.join("purged-executions").join(&request.execution_id).exists() {
             return Err(ExecutionError::ExecutionConflict(request.execution_id.clone()));
         }
+        self.require_resource_owner(&directory, &request.execution_id)?;
         fs::create_dir_all(&directory)?;
         let request_path = directory.join("request.json");
         if request_path.exists() {
@@ -296,7 +314,16 @@ impl LocalExecutor {
             self.validate_resources(&backend, &effective)?;
         }
         let remote = matches!(backend, crate::BackendConfig::Ssh { .. });
-        let cwd = self.execution_directory_path(&backend, &request.cwd)?;
+        let cwd = self
+            .execution_directory_path(&backend, &request.cwd)
+            .map_err(|error| match error {
+                ExecutionError::Io(source) => std::io::Error::new(
+                    source.kind(),
+                    format!("cannot resolve execution cwd {:?}: {source}", request.cwd),
+                )
+                .into(),
+                other => other,
+            })?;
         if !remote && !cwd.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotADirectory,
@@ -342,7 +369,8 @@ impl LocalExecutor {
     /// Original accepted request, independent of current Run settings or
     /// backend discovery. Reading it does not contact the execution target.
     pub fn execution_request(&self, id: &str) -> Result<ExecutionRequest> {
-        let directory = self.attached_execution_dir(id)?;
+        let directory = self.execution_dir(id)?;
+        self.require_resource_owner(&directory, id)?;
         storage::read_json(&directory.join("request.json")).map_err(|error| match error {
             ExecutionError::Io(error) if error.kind() == std::io::ErrorKind::NotFound =>
                 ExecutionError::NotFound(id.into()),
@@ -367,25 +395,23 @@ impl LocalExecutor {
     /// active remote work. Polling many jobs never waits for any one transport;
     /// callers wanting a synchronous native observation can still use receipt().
     pub fn receipt_observed(&self, execution_id: &str) -> Result<Option<ExecutionReceipt>> {
-        let receipt = self.receipt_snapshot(execution_id)?;
+        // One disconnected execution must not hide its peers or trigger a
+        // remote refresh using the backend in a replacement directory.
+        let receipt = match self.receipt_snapshot(execution_id) {
+            Err(error @ ExecutionError::Disconnected(_)) => {
+                return Ok(Some(ExecutionReceipt {
+                    execution_id: execution_id.to_owned(),
+                    status: ExecutionStatus::Unknown,
+                    error: Some(error.to_string()),
+                    ..Default::default()
+                }));
+            }
+            other => other?,
+        };
         if receipt.as_ref().is_some_and(|r| !r.status.is_terminal()) {
             crate::observations::refresh(self, execution_id)?;
         }
         Ok(receipt)
-    }
-
-    /// Keep a temporarily unavailable job visible without issuing a saved
-    /// outcome or treating it as a local supervisor failure.
-    pub fn listed_receipt(&self, id: &str) -> Result<Option<ExecutionReceipt>> {
-        match self.receipt_observed(id) {
-            Err(error @ ExecutionError::ExecutionDirectoryUnavailable) => Ok(Some(ExecutionReceipt {
-                execution_id: id.into(),
-                status: ExecutionStatus::Unknown,
-                error: Some(error.to_string()),
-                ..Default::default()
-            })),
-            other => other,
-        }
     }
 
     pub(crate) fn deliver_control(&self, execution_id: &str, sequence: u64) -> Result<()> {
@@ -394,7 +420,8 @@ impl LocalExecutor {
     }
 
     fn observe_receipt(&self, execution_id: &str, read: ReceiptRead) -> Result<Option<ExecutionReceipt>> {
-        let directory = self.attached_execution_dir(execution_id)?;
+        let directory = self.execution_dir(execution_id)?;
+        self.require_resource_owner(&directory, execution_id)?;
         if !directory.join("request.json").exists() {
             return Ok(None);
         }
@@ -464,16 +491,14 @@ impl LocalExecutor {
                     {
                         crate::backends::ssh::control(&backend, &directory, &receipt, intent, admission)
                     } else if let Some(intent) = intent {
-                        crate::backends::container::control(&backend, &directory, &receipt, intent.action)
+                        crate::backends::container::observe(self, &backend, &directory, &receipt, Some(intent.action()))
                     } else {
                         self.external_receipt(&backend, &directory, &receipt)
                     };
                     match observation {
                         Ok(observed) => return Ok(Some(observed)),
                         Err(error) => {
-                            receipt.status = ExecutionStatus::Unknown;
-                            receipt.error = Some(format!("backend control unavailable: {error}"));
-                            storage::write_json(&receipt_path, &receipt)?;
+                            record_unknown(&directory, &mut receipt, format!("backend control unavailable: {error}"))?;
                             return Ok(Some(receipt));
                         }
                     }
@@ -559,9 +584,7 @@ impl LocalExecutor {
                 Ok(receipt) => Ok(receipt),
                 Err(error) => {
                     let mut receipt = current;
-                    receipt.status = ExecutionStatus::Unknown;
-                    receipt.error = Some(format!("backend cancellation unavailable: {error}"));
-                    storage::write_json(&directory.join("receipt.json"), &receipt)?;
+                    record_unknown(&directory, &mut receipt, format!("backend cancellation unavailable: {error}"))?;
                     Err(error)
                 }
             };
@@ -738,6 +761,15 @@ pub(crate) fn open_lock(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
+fn record_unknown(directory: &Path, receipt: &mut ExecutionReceipt, message: String) -> Result<()> {
+    if receipt.status != ExecutionStatus::Unknown || receipt.error.as_ref() != Some(&message) {
+        receipt.status = ExecutionStatus::Unknown;
+        receipt.error = Some(message);
+        storage::write_json(&directory.join("receipt.json"), receipt)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn new_receipt(request: &ExecutionRequest) -> ExecutionReceipt {
     ExecutionReceipt {
         execution_id: request.execution_id.clone(),
@@ -754,7 +786,7 @@ pub(crate) fn now() -> String {
 }
 
 pub(crate) enum ProcessMode<'a> {
-    Local,
+    Local(File),
     Container(&'a crate::BackendConfig),
     Preparation { scratch: &'a Path, pooled: bool },
 }
@@ -768,17 +800,19 @@ pub(crate) fn supervise(
     mode: ProcessMode<'_>,
     owner: Option<&crate::process_owner::ProcessOwner>,
 ) -> Result<()> {
-    let cancel = directory.join("cancel");
     let launch_directory = directory;
-    let (container, directory, pooled) = match mode {
-        ProcessMode::Local => (None, directory, receipt.resources.is_some()),
-        ProcessMode::Container(backend) => (Some(backend), directory, false),
-        ProcessMode::Preparation { scratch, pooled } => (None, scratch, pooled),
+    let (container, directory, pooled, launch_lock) = match mode {
+        ProcessMode::Local(lock) => (None, directory, receipt.resources.is_some(), Some(lock)),
+        ProcessMode::Container(backend) => (Some(backend), directory, false, None),
+        ProcessMode::Preparation { scratch, pooled } => (None, scratch, pooled, None),
     };
-    // Container create/environment preparation can finish after Pause arrived.
-    // Its attach/start command must still wait before launching native work.
-    crate::job_control::await_admission(directory, receipt)?;
-    if cancel.exists() {
+    // Local dispatch already checked admission under the job control lock.
+    // A created container still has to wait before its attach/start command.
+    if launch_lock.is_none() {
+        crate::job_control::await_admission(directory, receipt)?;
+    }
+    let mut suspension = crate::job_control::Suspension::open(directory, launch_directory)?;
+    if suspension.cancel.exists()? {
         return crate::job_control::cancel_before_start(directory, receipt);
     }
     let root = workspace.root();
@@ -799,7 +833,7 @@ pub(crate) fn supervise(
     command.envs(base_environment(root)).envs(&request.env);
     crate::backends::apply_limits(&mut command, &request.limits)?;
     let mut resource_launch =
-        crate::resources::native::LocalLaunch::begin(launch_directory, pooled, owner)?;
+        crate::resources::native::LocalLaunch::begin(&suspension.cancel, pooled, owner)?;
     let input = request.stdin.as_ref().filter(|_| !streaming);
     let mut process = if input.is_some() {
         platform::ChildProcess::spawn_with_input(&mut command)?
@@ -814,19 +848,19 @@ pub(crate) fn supervise(
     receipt.pid = container.is_none().then(|| process.id());
     receipt.started_at = Some(now());
     receipt.status = ExecutionStatus::Running;
-    storage::write_json(&directory.join("receipt.json"), receipt)?;
+    suspension.publish(receipt)?;
+    drop(launch_lock);
     let mut capture = if streaming {
         None
     } else {
         Some((
-            Capture::new(process.take_stdout()?, directory.join("stdout"), request.max_output_bytes)?,
-            Capture::new(process.take_stderr()?, directory.join("stderr"), request.max_output_bytes)?,
+            Capture::new(process.take_stdout()?, suspension.file("stdout"), request.max_output_bytes)?,
+            Capture::new(process.take_stderr()?, suspension.file("stderr"), request.max_output_bytes)?,
         ))
     };
     let started = Instant::now();
     let mut timeout = request.timeout_ms.map(Duration::from_millis);
     let mut stopping: Option<(ExecutionStatus, Instant)> = None;
-    let mut suspension = crate::job_control::Suspension::default();
     let mut killed = false;
     loop {
         let output_progress = match &mut capture {
@@ -836,19 +870,28 @@ pub(crate) fn supervise(
         if process.exited()? {
             break;
         }
+        let cancelled = suspension.cancel.exists()?;
         if container.is_none() {
-            suspension.update(directory, receipt, |pause| {
+            suspension.update(receipt, |pause| {
                 match owner {
                     Some(owner) => owner.suspend(pause, |paused| process.suspend(paused)),
                     None => process.suspend(pause),
                 }
-            }, stopping.is_some() || cancel.exists())?;
+            }, stopping.is_some() || cancelled)?;
         } else if let Some(backend) = container {
             let current = receipt.clone();
-            suspension.update(directory, receipt, |pause| crate::backends::container::suspend(backend, &current, pause), stopping.is_some() || cancel.exists())?;
+            suspension.update(receipt, |pause| crate::backends::container::suspend(backend, &current, pause), stopping.is_some() || cancelled)?;
+        }
+        if suspension.force_cancel && !killed {
+            if let Some(backend) = container {
+                crate::backends::container::kill(backend, receipt)?;
+            }
+            process.terminate(true)?;
+            killed = true;
+            stopping.get_or_insert((ExecutionStatus::Cancelled, Instant::now()));
         }
         if stopping.is_none() {
-            let cause = if cancel.exists() {
+            let cause = if cancelled {
                 Some(ExecutionStatus::Cancelled)
             } else if crate::runtime_limit::expired(directory, suspension.running_elapsed(started.elapsed()), &mut timeout)? {
                 Some(ExecutionStatus::TimedOut)
@@ -916,7 +959,7 @@ pub(crate) fn supervise(
     }
     receipt.completed_at = Some(now());
     if container.is_none() {
-        storage::write_json(&directory.join("receipt.json"), receipt)
+        suspension.publish(receipt)
     } else {
         Ok(())
     }
@@ -1027,10 +1070,10 @@ struct Capture<R> {
 }
 
 impl<R: Read> Capture<R> {
-    fn new(source: R, path: PathBuf, limit: Option<u64>) -> Result<Self> {
+    fn new(source: R, target: storage::FileTarget, limit: Option<u64>) -> Result<Self> {
         Ok(Self {
             source,
-            output: File::create(path)?,
+            output: target.directory.create(target.name)?.into_std(),
             digest: Sha256::new(),
             limit,
             retained: 0,

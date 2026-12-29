@@ -10,7 +10,7 @@ pub use network_connections::{ConnectionTransport, NetworkAdapterConfig, UserCon
 mod background;
 mod runtime_limit;
 mod runtime_lease;
-pub use runtime_lease::lease_runtime;
+pub use runtime_lease::{lease_installed_runtimes, lease_runtime};
 pub use background::{run_background_supervisor, take_over_queued_execution};
 mod admission;
 pub use admission::PreparedExecution;
@@ -85,6 +85,7 @@ pub use resources::{
     LocalResourceSnapshot, LocalResourceUsage,
 };
 mod search;
+pub use search::WorkspaceGlobRequest;
 mod snapshot;
 pub use snapshot::SnapshotView;
 mod storage;
@@ -151,8 +152,6 @@ pub enum ExecutionError {
     ParserBusy(String),
     #[error("execution not found: {0}")]
     NotFound(String),
-    #[error("Original execution directory unavailable. Restore it to observe the pending job.")]
-    ExecutionDirectoryUnavailable,
     #[error("file revision changed: {path}; expected {expected}, found {actual:?}")]
     VersionConflict {
         path: String,
@@ -165,6 +164,8 @@ pub enum ExecutionError {
     SnapshotSourceChanged { path: String },
     #[error("execution {0} has no live supervisor; its process state requires reconciliation")]
     Unsupervised(String),
+    #[error("Execution {0} is disconnected. Restore the original execution directory and check the original request.")]
+    Disconnected(String),
     #[error("operation not implemented by this platform adapter: {0}")]
     Unsupported(&'static str),
 }

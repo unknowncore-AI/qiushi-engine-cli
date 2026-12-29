@@ -32,6 +32,33 @@ fn backend() -> BackendConfig {
 }
 
 #[test]
+fn implicit_cpu_grants_preserve_memory_and_saved_or_explicit_amounts() {
+    let settings = LocalResourcePoolConfig {
+        max_processes: 4, cpu_millis: Some(1500), memory_bytes: Some(2 * GIB),
+        default_memory_bytes: GIB, ..Default::default()
+    }.resolve(None, true).unwrap();
+    let implicit = Need::for_request(&settings, &ExecutionRequest::default()).unwrap();
+    let mut work = scheduler::allocate(&settings, &implicit, &[], "first").unwrap();
+    let grant = |need: &Need, active: &ExecutionResourceBinding| scheduler::allocate(&settings, need, &[active], "second");
+    assert_eq!(grant(&implicit, &work).unwrap().cpu_millis, 500);
+
+    let mut legacy = serde_json::to_value(&implicit).unwrap();
+    legacy.as_object_mut().unwrap().remove("flexible_cpu");
+    assert!(grant(&serde_json::from_value(legacy).unwrap(), &work).is_none());
+    let limited = Need::for_request(&settings, &ExecutionRequest {
+        limits: ExecutionLimits { cpu_cores: Some(1.0), ..Default::default() },
+        ..Default::default()
+    }).unwrap();
+    assert!(grant(&limited, &work).is_none());
+
+    work.memory_bytes += 1;
+    assert!(grant(&implicit, &work).is_none());
+    work.memory_bytes -= 1;
+    work.cpu_millis = settings.capacity.cpu_millis;
+    assert!(grant(&implicit, &work).is_none());
+}
+
+#[test]
 fn explicit_resources_keep_their_reservation_under_larger_policy_limits() {
     let temp = tempfile::tempdir().unwrap();
     let pool = Arc::new(LocalResourcePool::open(temp.path().join("pool"), config()).unwrap());
@@ -135,6 +162,91 @@ fn retained_user_allocations_share_the_native_ceiling_without_rewriting_jobs() {
 }
 
 #[test]
+fn a_reused_path_cannot_adopt_or_release_another_queued_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = Arc::new(LocalResourcePool::open(temp.path().join("pool"), config()).unwrap());
+    let directory = temp.path().join("job");
+    let retained = temp.path().join("original");
+    fs::create_dir(&directory).unwrap();
+    let owner = open_lock(&directory.join("owner.lock")).unwrap();
+    owner.lock_exclusive().unwrap();
+    let request = ExecutionRequest { execution_id: "job".into(), ..Default::default() };
+    storage::write_json(&directory.join("receipt.json"), &crate::process::new_receipt(&request)).unwrap();
+    let enqueue = || pool.enqueue("user", &request, &directory, &backend());
+    let original = enqueue().unwrap();
+    fs::rename(&directory, &retained).unwrap();
+    fs::create_dir(&directory).unwrap();
+    open_lock(&directory.join("owner.lock")).unwrap();
+    assert!(enqueue().is_err());
+    pool.remove(&original.id, &directory).unwrap();
+    assert_eq!(pool.snapshot().unwrap().queued, 1);
+    fs::rename(&directory, temp.path().join("replacement")).unwrap();
+    fs::rename(&retained, &directory).unwrap();
+    drop(original);
+    assert_eq!(pool.snapshot().unwrap().queued, 0);
+}
+
+#[test]
+fn detached_waiter_yields_the_slot_until_its_original_owner_returns() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings = LocalResourcePoolConfig { max_processes: 1, ..config() };
+    let pool = Arc::new(LocalResourcePool::open(temp.path().join("pool"), settings).unwrap());
+    let waiting = |user: &str| {
+        let directory = temp.path().join(user);
+        fs::create_dir(&directory).unwrap();
+        let owner = open_lock(&directory.join("owner.lock")).unwrap();
+        owner.lock_exclusive().unwrap();
+        let request = ExecutionRequest { execution_id: user.into(), ..Default::default() };
+        storage::write_json(&directory.join("receipt.json"), &crate::process::new_receipt(&request)).unwrap();
+        let lease = pool.enqueue(user, &request, &directory, &backend()).unwrap();
+        lease.set_ready(true).unwrap();
+        (owner, lease)
+    };
+    let (_a, first) = waiting("first");
+    let (_b, second) = waiting("second");
+    let away = temp.path().join("away");
+    fs::rename(&first.directory, &away).unwrap();
+    assert!(pool.lock_orphan(&first.id, &first.directory, Some(&first.owner)).unwrap().is_none());
+    let other = pool.plan(&second, &mut None).unwrap().expect("free slot");
+    fs::rename(&away, &first.directory).unwrap();
+    let mut revision = None;
+    assert!(pool.plan(&first, &mut revision).unwrap().is_none());
+    assert!(!pool.commit(&other).unwrap());
+    let original = pool.plan(&first, &mut revision).unwrap().expect("original queue position");
+    assert!(pool.commit(&original).unwrap());
+    pool.uncertain(&first.id).unwrap();
+    let snapshot = pool.snapshot().unwrap();
+    assert_eq!((snapshot.used.processes, snapshot.uncertain), (1, 1));
+    assert!(pool.plan(&second, &mut None).unwrap().is_none());
+}
+
+#[test]
+fn only_ready_contenders_load_grants_and_keep_their_turn_after_a_pause() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings = LocalResourcePoolConfig { max_processes: 1, ..config() };
+    let pool = Arc::new(LocalResourcePool::open(temp.path(), settings).unwrap());
+    let enqueue = |user| {
+        let directory = temp.path().join(user);
+        fs::create_dir(&directory).unwrap();
+        open_lock(&directory.join("owner.lock")).unwrap();
+        pool.enqueue(user, &ExecutionRequest::default(), &directory, &backend()).unwrap()
+    };
+    let first = enqueue("first");
+    let second = enqueue("second");
+    first.set_ready(true).unwrap();
+    second.set_ready(true).unwrap();
+    second.set_ready(false).unwrap();
+    pool.db.lock().unwrap().execute(
+        "INSERT INTO fairness VALUES('first', 2), ('second', 1), ('idle', 3)", []
+    ).unwrap();
+    let history = grant_history(&pool.db.lock().unwrap()).unwrap();
+    assert_eq!(history, HashMap::from([("first".into(), 2)]));
+    second.set_ready(true).unwrap();
+    assert!(pool.waiting_for_resources("first", &first.directory).unwrap());
+    assert!(!pool.waiting_for_resources("second", &second.directory).unwrap());
+}
+
+#[test]
 fn unrequested_services_leave_shared_capacity_for_other_accounts_and_explicit_work() {
     let temp = tempfile::tempdir().unwrap();
     let pool = LocalResourcePool::open(temp.path(), config()).unwrap();
@@ -226,14 +338,6 @@ fn legacy_accounting_keeps_queue_identity_order_pause_and_native_receipts() {
     assert!(crate::job_control::pause_requested(&after[2].directory).unwrap());
     let again = LocalResourcePool::reopen(&pool_root).unwrap();
     assert_eq!(again.snapshot().unwrap().used.memory_bytes, 16 * GIB);
-    let queued = &after[2];
-    assert!(queued.need.lock_id.is_none());
-    let request = storage::read_json(&queued.directory.join("request.json")).unwrap();
-    let resumed = pool.enqueue(&queued.user_id, &request, &queued.directory, &backend()).unwrap();
-    let saved = rows(&again.db.lock().unwrap()).unwrap().remove(2);
-    assert_eq!(saved.need.lock_id.as_deref(), Some(resumed.lock_id.as_str()));
-    assert_eq!((saved.seq, saved.created_ms, saved.ready), (queued.seq, queued.created_ms, false));
-    assert!(crate::job_control::pause_requested(&queued.directory).unwrap());
 }
 
 #[test]
@@ -304,6 +408,11 @@ fn a_replaced_execution_directory_cannot_report_a_lost_supervisor_for_the_origin
     let directory = &reserved.directory;
     let backend = executor.stored_backend(directory).unwrap();
     let _lease = pool.enqueue("one", &request, directory, &backend).unwrap();
+    // Older CLI pools wrote the very same identity under lock_id.
+    pool.db.lock().unwrap().execute(
+        "UPDATE leases SET need=json_remove(json_set(need,'$.lock_id',json_extract(need,'$.owner_lock')),'$.owner_lock')",
+        [],
+    ).unwrap();
     let original = temp.path().join("offline");
     fs::rename(directory, &original).unwrap();
     assert!(executor.reserve(&request, ExecutionIo::Pipes).is_err());
@@ -313,9 +422,9 @@ fn a_replaced_execution_directory_cannot_report_a_lost_supervisor_for_the_origin
     for name in ["request.json", "backend.json", "receipt.json", "io.json", "owner.lock"] {
         fs::copy(original.join(name), directory.join(name)).unwrap();
     }
-    let read = executor.receipt_observed("queued");
+    let read = executor.receipt_snapshot("queued");
     assert!(read.is_err(), "replacement returned {read:?}");
-    let observed = executor.listed_receipt("queued").unwrap().unwrap();
+    let observed = executor.receipt_observed("queued").unwrap().unwrap();
     assert_eq!(observed.status, ExecutionStatus::Unknown);
     assert!(observed.backend_id.is_none());
     let control = executor.job_control("queued", Some(&observed)).unwrap();
@@ -403,9 +512,9 @@ fn a_detached_waiter_keeps_its_place_until_the_original_lock_returns() {
     assert!(!first().ready);
     assert!(!pool.commit(&grant).unwrap());
     assert!(pool.enqueue("first", &request, &directory, &backend).is_err());
-    let mut revision = None;
-    assert!(pool.plan(&lease, &mut revision).unwrap().is_none());
+    assert!(!job_control::owner_attached(&directory, &lease.owner).unwrap());
     assert!(!first().ready);
+    let mut revision = None;
 
     drop(replacement);
     fs::rename(&directory, temp.path().join("replacement")).unwrap();

@@ -3,47 +3,31 @@ use super::{Need, Record};
 use aros_protocol::{ExecutionGpuAllocation, ExecutionResourceBinding};
 use std::collections::HashMap;
 
-/// A slow native slot probe must not monopolize the scheduler's first choice.
-/// Plan later candidates against the resources of all earlier choices. These
-/// allocations are temporary calculations, never additional durable owners.
-/// Commit still compares the original pool revision before allocating anything.
-pub(super) fn for_request(
-    settings: &Settings,
-    mut rows: Vec<Record>,
-    mut fairness: HashMap<String, i64>,
-    now_ms: i64,
-    id: &str,
-) -> Option<ExecutionResourceBinding> {
-    let mut sequence = fairness.values().copied().max().unwrap_or(0);
-    loop {
-        let (chosen, binding) = choose(settings, &rows, &fairness, now_ms)?;
-        if chosen == id {
-            return Some(binding);
-        }
-        sequence += 1;
-        fairness.insert(binding.user_id.clone(), sequence);
-        rows.iter_mut().find(|r| r.id == chosen)?.allocation = Some(binding);
-    }
+struct Pending<'a> {
+    record: &'a Record,
+    aged: bool,
+    share: f64,
+    last_grant: i64,
 }
 
-/// Select one feasible request. Current dominant resource share and last grant
-/// sequence order users; each user's earliest feasible request is preferred.
-/// Backend slots and compute resources are considered together. An aged head
-/// reserves what it needs while unrelated spare capacity remains usable.
-pub(super) fn choose(
+pub(super) fn plan(
     settings: &Settings,
     rows: &[Record],
     fairness: &HashMap<String, i64>,
     now_ms: i64,
-) -> Option<(String, ExecutionResourceBinding)> {
+    target: Option<&str>,
+) -> Option<ExecutionResourceBinding> {
     let active: Vec<_> = rows.iter().filter_map(|r| r.allocation.as_ref()).collect();
+    if active.len() >= settings.capacity.max_processes as usize {
+        return None;
+    }
     let mut users: HashMap<&str, Vec<&ExecutionResourceBinding>> = HashMap::new();
     for binding in &active {
         users.entry(&binding.user_id).or_default().push(binding);
     }
     let shares: HashMap<_, _> = users
-        .iter()
-        .map(|(user, bindings)| (*user, share(settings, bindings)))
+        .into_iter()
+        .map(|(user, bindings)| (user, share(settings, &bindings)))
         .collect();
     let mut backend_usage = HashMap::new();
     for record in rows.iter().filter(|r| r.allocation.is_some()) {
@@ -51,57 +35,91 @@ pub(super) fn choose(
     }
     let mut pending: Vec<_> = rows
         .iter()
-        .filter(|r| {
-            r.ready
-                && r.allocation.is_none()
-                && backend_usage.get(&backend_key(r)).copied().unwrap_or(0)
-                    < r.backend.max_concurrent()
+        .filter(|r| r.ready && r.allocation.is_none())
+        .map(|record| Pending {
+            record,
+            aged: now_ms.saturating_sub(record.created_ms).max(0) as u64
+                >= settings.starvation_guard_ms,
+            share: shares.get(record.user_id.as_str()).copied().unwrap_or_default(),
+            last_grant: fairness.get(&record.user_id).copied().unwrap_or_default(),
         })
         .collect();
-    pending.sort_by(|a, b| {
-        let aged_a = now_ms.saturating_sub(a.created_ms) as u64 >= settings.starvation_guard_ms;
-        let aged_b = now_ms.saturating_sub(b.created_ms) as u64 >= settings.starvation_guard_ms;
-        aged_b.cmp(&aged_a).then_with(|| {
-            if aged_a {
-                return a.seq.cmp(&b.seq);
-            }
-            if a.user_id == b.user_id {
-                return a.seq.cmp(&b.seq);
-            }
-            shares
-                .get(a.user_id.as_str())
-                .unwrap_or(&0.0)
-                .total_cmp(shares.get(b.user_id.as_str()).unwrap_or(&0.0))
-            .then_with(|| {
-                fairness
-                    .get(&a.user_id)
-                    .unwrap_or(&0)
-                    .cmp(fairness.get(&b.user_id).unwrap_or(&0))
+    let mut sequence = fairness.values().copied().max().unwrap_or(0);
+    let mut planned = Vec::new();
+    while active.len() + planned.len() < settings.capacity.max_processes as usize {
+        pending.sort_by(|a, b| {
+            b.aged.cmp(&a.aged).then_with(|| {
+                if a.aged {
+                    return a.record.seq.cmp(&b.record.seq);
+                }
+                a.share.total_cmp(&b.share)
+                    .then_with(|| a.last_grant.cmp(&b.last_grant))
+                    .then_with(|| a.record.seq.cmp(&b.record.seq))
             })
-            .then_with(|| a.seq.cmp(&b.seq))
-        })
-    });
-    let head = *pending.first()?;
-    let aged = now_ms.saturating_sub(head.created_ms) as u64 >= settings.starvation_guard_ms;
-    for record in &pending {
-        let protect = aged && record.id != head.id;
-        let reserve = (protect && record.need.gpu_count != 0 && head.need.gpu_count != 0)
-            .then_some(&head.need);
-        if reserve.is_some() && backend_key(head) == backend_key(record) {
-            let occupied = backend_usage.get(&backend_key(head)).copied().unwrap_or(0);
-            if occupied + 1 >= head.backend.max_concurrent() {
-                continue;
+        });
+        let projected: Vec<_> = active.iter().copied().chain(&planned).collect();
+        let (index, binding) = next_grant(settings, &projected, &pending, &backend_usage)?;
+        if target.is_none_or(|id| id == binding.lease_id) {
+            return Some(binding);
+        }
+        let record = pending.remove(index).record;
+        *backend_usage.entry(backend_key(record)).or_default() += 1;
+        let user_id = &record.user_id;
+        let own: Vec<_> = projected
+            .into_iter()
+            .filter(|b| b.user_id == *user_id)
+            .chain([&binding])
+            .collect();
+        let current = share(settings, &own);
+        sequence += 1;
+        for other in &mut pending {
+            if other.record.user_id == *user_id {
+                other.share = current;
+                other.last_grant = sequence;
             }
         }
-        if let Some(mut binding) =
-            place(settings, &record.need, &active, &record.user_id, reserve)
+        planned.push(binding);
+    }
+    None
+}
+
+fn next_grant(
+    settings: &Settings,
+    active: &[&ExecutionResourceBinding],
+    pending: &[Pending<'_>],
+    backend_usage: &HashMap<(&std::path::Path, &str), usize>,
+) -> Option<(usize, ExecutionResourceBinding)> {
+    let mut available = pending
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            backend_usage.get(&backend_key(p.record)).copied().unwrap_or(0)
+                < p.record.backend.max_concurrent()
+        })
+        .peekable();
+    let first = available.peek()?.1;
+    let head = first.record;
+    for (index, candidate) in available {
+        let record = candidate.record;
+        let reserve = first.aged && record.id != head.id;
+        if reserve
+            && head.need.gpu_count > 0
+            && record.need.gpu_count > 0
+            && backend_key(record) == backend_key(head)
+            && backend_usage.get(&backend_key(head)).copied().unwrap_or(0) + 1
+                >= head.backend.max_concurrent()
         {
-            if protect && !preserves_head(settings, &head.need, &head.user_id, &active, &binding) {
+            continue;
+        }
+        let waiting = reserve.then_some(&head.need);
+        if let Some(mut binding) =
+            allocate_around(settings, &record.need, active, &record.user_id, waiting)
+        {
+            if reserve && !preserves_head(settings, &head.need, &head.user_id, active, &binding) {
                 continue;
             }
             binding.lease_id = record.id.clone();
-            binding.user_id = record.user_id.clone();
-            return Some((record.id.clone(), binding));
+            return Some((index, binding));
         }
     }
     None
@@ -128,9 +146,10 @@ fn preserves_head(
     {
         return true;
     }
-    // A different account can consume common capacity but cannot delay
-    // the release of the head account's own allowance.
-    fits_capacity(settings, need, &after, (candidate.user_id == user_id).then_some(user_id))
+    // Another user's work cannot consume the head user's personal allowance.
+    // The shared pool must still have room when that allowance becomes available.
+    (candidate.user_id != user_id || within_user_limit(settings, need, &after, user_id))
+        && pool_cpu_grant(settings, need, &after, None).is_some()
 }
 
 fn share(settings: &Settings, bindings: &[&ExecutionResourceBinding]) -> f64 {
@@ -173,52 +192,75 @@ pub(super) fn cpu_memory_usage(settings: &Settings, active: &[&ExecutionResource
     (cpu, memory)
 }
 
-fn fits_capacity(
-    settings: &Settings,
-    need: &Need,
-    active: &[&ExecutionResourceBinding],
-    user_id: Option<&str>,
-) -> bool {
-    let capacity = &settings.capacity;
-    let (used_cpu, used_memory) = cpu_memory_usage(settings, active);
-    if active.len() >= capacity.max_processes as usize
-        || need.cpu_millis > capacity.cpu_millis.saturating_sub(used_cpu)
-        || need.memory_bytes > capacity.memory_bytes.saturating_sub(used_memory)
-    {
-        return false;
-    }
-    if let (Some(user), Some(id)) = (&settings.user_environment, user_id) {
-        let own: Vec<_> = active.iter().copied().filter(|binding| binding.user_id == id).collect();
-        let (own_cpu, own_memory) = cpu_memory_usage(settings, &own);
-        return need.cpu_millis <= user.cpu_millis.saturating_sub(own_cpu)
-            && need.memory_bytes <= user.memory_bytes.saturating_sub(own_memory);
-    }
-    true
-}
-
 pub(super) fn allocate(
     settings: &Settings,
     need: &Need,
     active: &[&ExecutionResourceBinding],
     user_id: &str,
 ) -> Option<ExecutionResourceBinding> {
-    place(settings, need, active, user_id, None)
+    allocate_around(settings, need, active, user_id, None)
 }
 
-fn place(
+fn within_user_limit(
     settings: &Settings,
     need: &Need,
     active: &[&ExecutionResourceBinding],
     user_id: &str,
-    reserve: Option<&Need>,
-) -> Option<ExecutionResourceBinding> {
-    if !fits_capacity(settings, need, active, Some(user_id)) {
+) -> bool {
+    let Some(user) = &settings.user_environment else { return true };
+    let own: Vec<_> = active.iter().copied().filter(|binding| binding.user_id == user_id).collect();
+    let (cpu, memory) = cpu_memory_usage(settings, &own);
+    need.cpu_millis <= user.cpu_millis.saturating_sub(cpu)
+        && need.memory_bytes <= user.memory_bytes.saturating_sub(memory)
+}
+
+fn pool_cpu_grant(
+    settings: &Settings,
+    need: &Need,
+    active: &[&ExecutionResourceBinding],
+    waiting: Option<&Need>,
+) -> Option<u64> {
+    let capacity = &settings.capacity;
+    let (used_cpu, used_memory) = cpu_memory_usage(settings, active);
+    let remaining = capacity.cpu_millis.saturating_sub(used_cpu);
+    let cpu_millis = if need.flexible_cpu {
+        let reserved = waiting.map_or(0, |head| head.cpu_millis);
+        need.cpu_millis.min(remaining.saturating_sub(reserved))
+    } else {
+        need.cpu_millis
+    };
+    if active.len() >= capacity.max_processes as usize
+        || cpu_millis > remaining
+        || (need.cpu_millis > 0 && cpu_millis == 0)
+        || need.memory_bytes > capacity.memory_bytes.saturating_sub(used_memory)
+    {
         return None;
     }
+    Some(cpu_millis)
+}
+
+fn allocate_around(
+    settings: &Settings,
+    need: &Need,
+    active: &[&ExecutionResourceBinding],
+    user_id: &str,
+    waiting: Option<&Need>,
+) -> Option<ExecutionResourceBinding> {
+    if !within_user_limit(settings, need, active, user_id) {
+        return None;
+    }
+    let cpu_millis = pool_cpu_grant(settings, need, active, waiting)?;
     let capacity = &settings.capacity;
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Impact {
+        Unchanged,
+        Draining,
+        TakesReadyCard,
+    }
+
+    let head = waiting.filter(|h| h.gpu_count > 0);
+    let mut ready = 0usize;
     let mut devices = Vec::new();
-    let mut contested = Vec::new();
-    let mut available = 0usize;
     for gpu in &capacity.gpus {
         let allocations: Vec<_> = active
             .iter()
@@ -230,57 +272,59 @@ fn place(
             continue;
         }
         let free = gpu.memory_bytes.saturating_sub(used);
-        let demand = reserve
-            .map(|job| job.gpu_memory_bytes.unwrap_or(gpu.memory_bytes))
-            .filter(|&size| size <= gpu.memory_bytes);
-        let ready = demand.is_some_and(|size| size <= free);
-        if ready {
-            available += 1;
-        }
+        let required = head
+            .map(|h| h.gpu_memory_bytes.unwrap_or(gpu.memory_bytes))
+            .filter(|&bytes| bytes <= gpu.memory_bytes);
+        let fits_head = required.is_some_and(|bytes| free >= bytes);
+        ready += usize::from(fits_head);
         let amount = match need.gpu_memory_bytes {
             None if !allocations.is_empty() => continue,
             None => gpu.memory_bytes,
             Some(amount) => amount,
         };
-        if amount > free {
+        let Some(remaining) = free.checked_sub(amount) else {
             continue;
-        }
-        let left = free - amount;
-        let device = ExecutionGpuAllocation {
-            device_id: gpu.device_id.clone(),
-            memory_bytes: amount,
-            exclusive: need.gpu_memory_bytes.is_none(),
         };
-        if demand.is_some_and(|size| size > left) {
-            contested.push((ready, left, device));
-        } else {
-            devices.push((left, device));
-        }
+        let impact = match required {
+            Some(bytes) if free < bytes => Impact::Draining,
+            Some(bytes) if remaining < bytes => Impact::TakesReadyCard,
+            _ => Impact::Unchanged,
+        };
+        devices.push((
+            (impact, remaining),
+            ExecutionGpuAllocation {
+                device_id: gpu.device_id.clone(),
+                memory_bytes: amount,
+                exclusive: need.gpu_memory_bytes.is_none(),
+            },
+        ));
     }
-    // Prefer best fits that leave the queue head unaffected. Until it has
-    // enough devices, give every busy card it could use a chance to drain.
-    devices.sort_by(|a, b| (a.0, &a.1.device_id).cmp(&(b.0, &b.1.device_id)));
-    let reserved = reserve.map_or(0, |job| job.gpu_count as usize);
-    if available >= reserved && devices.len() < need.gpu_count as usize {
-        contested.sort_by(|a, b| (a.0, a.1, &a.2.device_id).cmp(&(b.0, b.1, &b.2.device_id)));
-        let busy = contested.partition_point(|(ready, _, _)| !ready);
-        contested.truncate(busy + (available - reserved));
-        devices.extend(contested.into_iter().map(|(_, left, gpu)| (left, gpu)));
+    // When short of cards, let eligible busy devices drain. Otherwise keep
+    // enough ready cards for the head, preferring space it cannot use.
+    let wanted = head.map_or(0, |h| h.gpu_count as usize);
+    if ready < wanted {
+        devices.retain(|((impact, _), _)| *impact == Impact::Unchanged);
     }
-    if devices.len() < need.gpu_count as usize {
+    devices.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.device_id.cmp(&b.1.device_id))
+    });
+    let count = need.gpu_count as usize;
+    devices.truncate(count);
+    let taken = devices
+        .iter()
+        .filter(|((impact, _), _)| *impact == Impact::TakesReadyCard)
+        .count();
+    if devices.len() < count || taken > ready.saturating_sub(wanted) {
         return None;
     }
     Some(ExecutionResourceBinding {
         pool_id: settings.pool_id.clone(),
         lease_id: String::new(),
         user_id: user_id.into(),
-        cpu_millis: need.cpu_millis,
+        cpu_millis,
         memory_bytes: need.memory_bytes,
-        gpus: devices
-            .into_iter()
-            .take(need.gpu_count as usize)
-            .map(|(_, b)| b)
-            .collect(),
+        gpus: devices.into_iter().map(|(_, b)| b).collect(),
         enforcement: if settings.user_environment.is_some() {
             "container_user_cgroup"
         } else {
@@ -326,8 +370,9 @@ mod tests {
                 max_concurrent: 8,
             },
             need: Need {
+                owner_lock: None,
                 accounting_version: 1,
-                lock_id: None,
+                flexible_cpu: false,
                 cpu_millis: 4000,
                 memory_bytes: 16 * 1024 * 1024 * 1024,
                 gpu_count: 0,
@@ -341,29 +386,57 @@ mod tests {
     }
 
     #[test]
-    fn an_account_at_its_limit_only_holds_the_needed_pool_capacity() {
-        let mut pool = settings();
-        let mut running = request("full", "alpha", 1);
-        running.allocation = allocate(&pool, &running.need, &[], "alpha");
-        let mut head = request("waiting", "alpha", 2);
-        head.need.cpu_millis = 1000;
-        head.need.memory_bytes = 1 << 30;
-        let mut other = request("free", "beta", 3);
-        other.need = head.need.clone();
-        let rows = [running, head, other];
-        let next = |pool: &Settings| {
-            choose(pool, &rows, &HashMap::new(), 100_000).map(|(id, _)| id)
-        };
-        assert_eq!(next(&pool).as_deref(), Some("free"));
-        pool.capacity.max_processes = 2;
-        assert!(next(&pool).is_none());
-        pool.capacity.max_processes = 3;
-        pool.capacity.cpu_millis = 5999;
-        assert!(next(&pool).is_none());
-        pool.capacity.cpu_millis = 6000;
-        pool.capacity.memory_bytes = (18 << 30) - 1;
-        assert!(next(&pool).is_none());
-        assert_eq!(choose(&pool, &rows[1..], &HashMap::new(), 100_000).unwrap().0, "waiting");
+    fn simulated_grants_update_user_share_without_reordering_aged_requests() {
+        let mut settings = settings();
+        settings.capacity.max_processes = 2;
+        let mut rows = [
+            request("a2", "a", 2),
+            request("b1", "b", 3),
+            request("a1", "a", 1),
+        ];
+        for row in &mut rows {
+            row.need.cpu_millis = 500;
+            row.need.memory_bytes = 1 << 20;
+        }
+        let fairness = HashMap::new();
+        let admitted = |id, now| plan(&settings, &rows, &fairness, now, Some(id)).is_some();
+        let aged = settings.starvation_guard_ms as i64 + 4;
+        // A clock adjustment must not grant priority to requests dated in the future.
+        assert!(!admitted("a2", 0));
+        assert!(admitted("b1", 0));
+        assert!(admitted("a1", 4));
+        assert!(!admitted("a2", 4));
+        assert!(admitted("b1", 4));
+        assert!(admitted("a1", aged));
+        assert!(admitted("a2", aged));
+        assert!(!admitted("b1", aged));
+    }
+
+    #[test]
+    fn an_aged_users_personal_limit_does_not_block_another_users_spare_capacity() {
+        let mut settings = settings();
+        let mut running = request("active", "a", 1);
+        running.allocation = allocate(&settings, &running.need, &[], "a");
+        let mut rows = vec![running, request("head", "a", 2), request("other", "b", 3)];
+        for row in &mut rows[1..] {
+            row.need.cpu_millis = 1000;
+            row.need.memory_bytes = 1 << 30;
+        }
+        let now = settings.starvation_guard_ms as i64 + 10;
+        let next = |s: &Settings, rows: &[Record]| plan(s, rows, &HashMap::new(), now, None);
+        let grant = next(&settings, &rows).expect("user b has independent capacity");
+        assert_eq!(grant.lease_id, "other");
+        settings.capacity.cpu_millis = 5000;
+        assert!(next(&settings, &rows).is_none());
+        settings.capacity.cpu_millis = 8000;
+        settings.capacity.memory_bytes = 17 << 30;
+        assert!(next(&settings, &rows).is_none());
+        settings.capacity.memory_bytes = 32 << 30;
+        settings.capacity.max_processes = 2;
+        assert!(next(&settings, &rows).is_none());
+        rows[2].allocation = Some(grant);
+        rows.remove(0);
+        assert_eq!(next(&settings, &rows).unwrap().lease_id, "head");
     }
 
     fn full_pool(settings: &Settings) -> Vec<Record> {
@@ -395,34 +468,34 @@ mod tests {
         let now = settings.starvation_guard_ms as i64 + 10;
         let fairness = HashMap::new();
         assert_eq!(
-            choose(&settings, &rows, &fairness, now).unwrap().0,
+            plan(&settings, &rows, &fairness, now, None).unwrap().lease_id,
             "existing-user-work"
         );
-        assert!(for_request(
+        assert!(plan(
             &settings,
-            full_pool(&settings),
-            HashMap::new(),
+            &rows,
+            &fairness,
             now,
-            "existing-user-work",
+            Some("existing-user-work"),
         )
         .is_some());
 
         rows[3].user_id = "fourth".into();
-        assert_eq!(choose(&settings, &rows, &fairness, now).unwrap().0, "existing-user-work");
+        assert_eq!(plan(&settings, &rows, &fairness, now, None).unwrap().lease_id, "existing-user-work");
         rows[3].user_id = "first".into();
         if let BackendConfig::Container { max_concurrent, .. } = &mut rows[3].backend {
             *max_concurrent = 1;
         }
-        assert!(choose(&settings, &rows, &fairness, now).is_none());
+        assert!(plan(&settings, &rows, &fairness, now, None).is_none());
         if let BackendConfig::Container { max_concurrent, .. } = &mut rows[3].backend {
             *max_concurrent = 8;
         }
         settings.capacity.max_processes = 3;
-        assert!(choose(&settings, &rows, &fairness, now).is_none());
+        assert!(plan(&settings, &rows, &fairness, now, None).is_none());
         settings.capacity.max_processes = 8;
         rows.remove(1);
         assert_eq!(
-            choose(&settings, &rows, &fairness, now).unwrap().0,
+            plan(&settings, &rows, &fairness, now, None).unwrap().lease_id,
             "aged-new-user"
         );
     }
@@ -438,12 +511,162 @@ mod tests {
         rows[2].need.gpu_count = 1;
         rows[3].need.gpu_count = 1;
         let now = settings.starvation_guard_ms as i64 + 10;
-        assert!(choose(&settings, &rows, &HashMap::new(), now).is_none());
+        assert!(plan(&settings, &rows, &HashMap::new(), now, None).is_none());
         rows[3].need.gpu_count = 0;
         assert_eq!(
-            choose(&settings, &rows, &HashMap::new(), now).unwrap().0,
+            plan(&settings, &rows, &HashMap::new(), now, None).unwrap().lease_id,
             "existing-user-work"
         );
+    }
+
+    fn gpu_queue(busy_gib: u64) -> (Settings, Vec<Record>) {
+        const GIB: u64 = 1 << 30;
+        let mut settings = settings();
+        for size in [80, 24] {
+            settings.capacity.gpus.push(LocalGpuCapacity {
+                device_id: format!("GPU-{size}"),
+                memory_bytes: size * GIB,
+            });
+        }
+        let gpu = |id, seq, gib| {
+            let mut job = request(id, id, seq);
+            job.need.cpu_millis = 1000;
+            job.need.memory_bytes = GIB;
+            job.need.gpu_count = 1;
+            job.need.gpu_memory_bytes = Some(gib * GIB);
+            job
+        };
+        let mut busy = gpu("busy", 1, busy_gib);
+        busy.allocation = Some(allocate(&settings, &busy.need, &[], &busy.user_id).unwrap());
+        (settings, vec![busy, gpu("large", 2, 60), gpu("small", 3, 8)])
+    }
+
+    #[test]
+    fn implicit_cpu_can_use_only_the_excess_above_an_aged_gpu_reservation() {
+        let (mut settings, mut rows) = gpu_queue(72);
+        settings.user_environment = None;
+        settings.capacity.cpu_millis = 2250;
+        let implicit = Need::for_request(&settings, &Default::default()).unwrap();
+        let now = settings.starvation_guard_ms as i64 + 10;
+        let fairness = HashMap::new();
+        let next = |rows: &[Record]| plan(&settings, rows, &fairness, now, None);
+        // A fixed request, including a lease saved before fractional grants,
+        // cannot consume the 1000m needed once the large card becomes free.
+        rows[2].need = Need { flexible_cpu: false, ..implicit.clone() };
+        assert!(next(&rows).is_none());
+        rows[2].need = implicit;
+        let small = next(&rows).expect("250m remains available while the large job waits");
+        assert_eq!(small.lease_id, "small");
+        assert_eq!(small.cpu_millis, 250);
+        rows[2].allocation = Some(small);
+        rows.remove(0);
+        let large = next(&rows).unwrap();
+        assert_eq!(large.lease_id, "large");
+        assert_eq!(large.cpu_millis, 1000);
+        assert_eq!(large.gpus[0].device_id, "GPU-80");
+    }
+
+    #[test]
+    fn aged_head_drains_only_cards_that_can_meet_its_memory_request() {
+        for used in [80, 72] {
+            let (settings, mut rows) = gpu_queue(used);
+            let now = settings.starvation_guard_ms as i64 + 10;
+            let fairness = HashMap::new();
+            let binding = plan(&settings, &rows, &fairness, now, None).unwrap();
+            assert_eq!(binding.lease_id, "small");
+            assert_eq!(binding.gpus[0].device_id, "GPU-24");
+            rows[2].allocation = Some(binding);
+            rows.remove(0);
+            let binding = plan(&settings, &rows, &fairness, now, None).unwrap();
+            assert_eq!(binding.lease_id, "large");
+            assert_eq!(binding.gpus[0].device_id, "GPU-80");
+        }
+    }
+
+    #[test]
+    fn waiting_for_two_cards_leaves_the_unused_memory_on_the_free_card_available() {
+        const GIB: u64 = 1 << 30;
+        let (mut settings, mut rows) = gpu_queue(72);
+        settings.capacity.gpus[1].device_id = "GPU-second".into();
+        settings.capacity.gpus[1].memory_bytes = 80 * GIB;
+        rows[1].need.gpu_count = 2;
+        let now = settings.starvation_guard_ms as i64 + 10;
+        let fairness = HashMap::new();
+        rows[2].need.gpu_memory_bytes = Some(20 * GIB + 1);
+        assert!(plan(&settings, &rows, &fairness, now, None).is_none());
+        rows[2].need.gpu_memory_bytes = Some(20 * GIB);
+        let binding = plan(&settings, &rows, &fairness, now, None).unwrap();
+        assert_eq!(binding.lease_id, "small");
+        assert_eq!(binding.gpus[0].device_id, "GPU-second");
+        rows[2].allocation = Some(binding);
+        rows.remove(0);
+        let binding = plan(&settings, &rows, &fairness, now, None).unwrap();
+        assert_eq!(binding.lease_id, "large");
+        assert_eq!(binding.gpus.len(), 2);
+    }
+
+    #[test]
+    fn best_fit_gap_on_the_only_eligible_card_is_left_to_drain() {
+        let (mut settings, rows) = gpu_queue(72);
+        settings.capacity.gpus.pop();
+        let now = settings.starvation_guard_ms as i64 + 10;
+        let fairness = HashMap::new();
+        let early = plan(&settings, &rows, &fairness, 4, None).unwrap();
+        assert_eq!(early.gpus[0].device_id, "GPU-80");
+        assert!(plan(&settings, &rows, &fairness, now, None).is_none());
+    }
+
+    #[test]
+    fn spare_gpu_cannot_take_the_aged_heads_last_backend_slot() {
+        let (settings, mut rows) = gpu_queue(72);
+        for job in &mut rows[1..] {
+            job.directory = std::path::PathBuf::from("shared").join(&job.id);
+            if let BackendConfig::Container { max_concurrent, .. } = &mut job.backend {
+                *max_concurrent = 1;
+            }
+        }
+        let now = settings.starvation_guard_ms as i64 + 10;
+        assert!(plan(&settings, &rows, &HashMap::new(), now, None).is_none());
+        rows[2].need.gpu_count = 0;
+        rows[2].need.gpu_memory_bytes = None;
+        assert_eq!(plan(&settings, &rows, &HashMap::new(), now, None).unwrap().lease_id, "small");
+    }
+
+    #[test]
+    fn a_cpu_limited_head_does_not_reserve_every_suitable_card() {
+        let mut pool = settings();
+        let mut jobs = [
+            request("active", "a", 1),
+            request("head", "a", 2),
+            request("other", "b", 3),
+        ];
+        jobs[0].allocation = allocate(&pool, &jobs[0].need, &[], "a");
+        for job in &mut jobs[1..] {
+            job.need.cpu_millis = 1000;
+            job.need.memory_bytes = 1 << 30;
+            job.need.gpu_count = 1;
+        }
+        let now = pool.starvation_guard_ms as i64 + 10;
+        let next = |pool: &Settings, jobs: &[Record]| plan(pool, jobs, &HashMap::new(), now, None);
+        for count in 1..=2 {
+            jobs[1].need.gpu_count = count;
+            pool.capacity.gpus = (0..count)
+                .map(|i| LocalGpuCapacity {
+                    device_id: format!("GPU-{i}"),
+                    memory_bytes: 80 << 30,
+                })
+                .collect();
+            assert!(next(&pool, &jobs).is_none());
+            pool.capacity.gpus.push(LocalGpuCapacity {
+                device_id: "GPU-extra".into(),
+                memory_bytes: 80 << 30,
+            });
+            let grant = next(&pool, &jobs).unwrap();
+            assert_eq!(grant.lease_id, "other");
+            jobs[2].allocation = Some(grant);
+            assert_eq!(next(&pool, &jobs[1..]).unwrap().gpus.len(), count as usize);
+            jobs[2].allocation = None;
+        }
     }
 
     #[test]
@@ -453,7 +676,7 @@ mod tests {
         tasks[2].need.gpu_count = 2;
         tasks[3].need.gpu_count = 1;
         let now = pool.starvation_guard_ms as i64 + 10;
-        let first = |pool: &Settings| choose(pool, &tasks, &HashMap::new(), now);
+        let first = |pool: &Settings| plan(pool, &tasks, &HashMap::new(), now, None);
         for (id, can_start) in [("a", false), ("b", false), ("c", true)] {
             pool.capacity.gpus.push(LocalGpuCapacity {
                 device_id: id.into(),
@@ -461,10 +684,10 @@ mod tests {
             });
             assert_eq!(first(&pool).is_some(), can_start);
         }
-        tasks[3].allocation = Some(first(&pool).unwrap().1);
+        tasks[3].allocation = Some(first(&pool).unwrap());
         tasks.remove(1);
-        let (name, grant) = choose(&pool, &tasks, &HashMap::new(), now).unwrap();
-        assert_eq!(name, "aged-new-user");
+        let grant = plan(&pool, &tasks, &HashMap::new(), now, None).unwrap();
+        assert_eq!(grant.lease_id, "aged-new-user");
         assert_eq!(grant.gpus.len(), 2);
     }
 
@@ -488,18 +711,18 @@ mod tests {
         }
         batch[0].allocation = allocate(&pool, &batch[0].need, &[], "x");
         let now = pool.starvation_guard_ms as i64 + 10;
-        assert!(choose(&pool, &batch, &HashMap::new(), now).is_none());
+        assert!(plan(&pool, &batch, &HashMap::new(), now, None).is_none());
         pool.capacity.gpus.push(LocalGpuCapacity {
             device_id: "small".into(),
             memory_bytes: 24 << 30,
         });
-        let (name, allocation) = choose(&pool, &batch, &HashMap::new(), now).unwrap();
-        assert_eq!(name, "last");
+        let allocation = plan(&pool, &batch, &HashMap::new(), now, None).unwrap();
+        assert_eq!(allocation.lease_id, "last");
         assert_eq!(allocation.gpus[0].device_id, "small");
         batch[2].directory = batch[1].directory.with_file_name("last");
         if let BackendConfig::Container { max_concurrent, .. } = &mut batch[1].backend {
             *max_concurrent = 1;
         }
-        assert!(choose(&pool, &batch, &HashMap::new(), now).is_none());
+        assert!(plan(&pool, &batch, &HashMap::new(), now, None).is_none());
     }
 }

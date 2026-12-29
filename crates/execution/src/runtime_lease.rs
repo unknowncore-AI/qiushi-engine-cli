@@ -1,10 +1,53 @@
 //! The installer takes the exclusive side of this same file lock. Service and
 //! independent execution owners retain shared leases for their installed code.
 use std::{
+    collections::BTreeSet,
     fs::{File, OpenOptions},
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+pub(crate) fn installed_root(path: &Path) -> io::Result<Option<PathBuf>> {
+    let path = std::path::absolute(path)?;
+    if let Some(root) = installation_in_ancestors(&path)? {
+        return Ok(Some(root));
+    }
+    for candidate in path.parent().into_iter().chain([path.as_path()]) {
+        let resolved = match candidate.canonicalize() {
+            Ok(resolved) if resolved != candidate => resolved,
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if let Some(root) = installation_in_ancestors(&resolved)? {
+            return Ok(Some(root));
+        }
+    }
+    Ok(None)
+}
+
+mod installation;
+
+fn installation_in_ancestors(path: &Path) -> io::Result<Option<PathBuf>> {
+    for root in path.ancestors() {
+        if installation::matches(&root.join(installation::MARKER))? {
+            return root.canonicalize().map(Some);
+        }
+    }
+    Ok(None)
+}
+
+pub fn lease_installed_runtimes<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> io::Result<Vec<File>> {
+    let mut roots = BTreeSet::new();
+    for path in paths {
+        if let Some(root) = installed_root(path)? {
+            roots.insert(root);
+        }
+    }
+    roots.iter().map(|root| lease_runtime(root)).collect()
+}
 
 pub fn lease_runtime(root: &Path) -> io::Result<File> {
     let path = root.join(".use.lock");
@@ -31,7 +74,7 @@ pub fn lease_runtime(root: &Path) -> io::Result<File> {
             error
         }
     })?;
-    if !root.join("bin/origo").is_file() {
+    if !root.join(installation::MARKER).is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "The selected Runtime is no longer installed",
@@ -47,8 +90,9 @@ mod tests {
     #[test]
     fn existing_readonly_lock_keeps_the_same_installer_exclusion() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("bin")).unwrap();
-        std::fs::write(root.path().join("bin/origo"), "").unwrap();
+        let receipt = root.path().join(installation::MARKER);
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::write(receipt, "{}").unwrap();
         // Writable installation owners can still create an absent lock.
         drop(lease_runtime(root.path()).unwrap());
         let path = root.path().join(".use.lock");

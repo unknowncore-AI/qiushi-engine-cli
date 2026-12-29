@@ -39,11 +39,12 @@ impl LocalExecutor {
     /// needs no usable backend, environment, resources or installed supervisor.
     /// If launch won the reservation, ordinary cancellation owns the outcome.
     pub fn cancel_pending(&self, request: ExecutionRequest) -> Result<ExecutionReceipt> {
-        let directory = self.attached_execution_dir(&request.execution_id)?;
+        let directory = self.execution_dir(&request.execution_id)?;
         if request.command.first().is_none_or(|program| program.is_empty()) {
             return Err(ExecutionError::EmptyCommand);
         }
         let dispatch = self.dispatch_lock()?;
+        self.require_resource_owner(&directory, &request.execution_id)?;
         let request_path = directory.join("request.json");
         if request_path.exists() {
             let stored: ExecutionRequest = storage::read_json(&request_path)?;
@@ -102,8 +103,9 @@ impl LocalExecutor {
     }
 
     pub fn prepare_background(&self, request: ExecutionRequest) -> Result<crate::PreparedExecution> {
-        let existing = self.attached_execution_dir(&request.execution_id)?;
-        if existing.join("request.json").exists() {
+        let existing = self.execution_dir(&request.execution_id)?;
+        if existing.join("request.json").try_exists()? {
+            self.require_resource_owner(&existing, &request.execution_id)?;
             let stored: ExecutionRequest = storage::read_json(&existing.join("request.json"))?;
             if !crate::process::same_request(&stored, &request)
                 || matches!(self.execution_io(&existing)?, ExecutionIo::Terminal { .. } | ExecutionIo::Stdio)
@@ -379,11 +381,7 @@ pub(crate) fn runtime_root(program: &Path) -> Result<Option<PathBuf>> {
     if let Some(root) = std::env::var_os("AROS_RUNTIME_ROOT") {
         return Ok(Some(std::fs::canonicalize(root)?));
     }
-    Ok(program
-        .ancestors()
-        .skip(1)
-        .find(|root| root.join("bin/origo").is_file())
-        .map(Path::to_owned))
+    Ok(crate::runtime_lease::installed_root(program)?)
 }
 
 #[cfg(unix)]

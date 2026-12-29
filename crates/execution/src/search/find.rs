@@ -1,7 +1,55 @@
-use super::{add_issue, invalid, relative, Walk, MAX_RESULTS};
+use super::{add_issue, invalid, relative, walk::Entry, GlobRoot, Walk, MAX_RESULTS};
 use crate::{DirectoryEntry, EntryKind, FileFindRequest, FileFindResult, Result, Workspace};
 
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceGlobRequest {
+    pub pattern: String,
+    pub path: String,
+    pub include_hidden: bool,
+    pub respect_ignore: bool,
+    pub max_results: u32,
+}
+
+impl Default for WorkspaceGlobRequest {
+    fn default() -> Self {
+        let defaults = super::WorkspaceSearchRequest::default();
+        Self {
+            pattern: defaults.pattern,
+            path: defaults.path,
+            include_hidden: defaults.include_hidden,
+            respect_ignore: defaults.respect_ignore,
+            max_results: defaults.max_results,
+        }
+    }
+}
+
 impl Workspace {
+    pub fn glob_with_cancel<F: Fn() -> bool>(
+        &self,
+        request: &WorkspaceGlobRequest,
+        is_cancelled: F,
+    ) -> Result<FileFindResult> {
+        if request.max_results == 0 {
+            return Err(invalid("file result limit must be positive"));
+        }
+        let (selected, glob) =
+            self.search_path(&request.path, Some(&request.pattern), GlobRoot::Selected)?;
+        let walker = Walk::new(
+            self,
+            selected,
+            request.include_hidden,
+            request.respect_ignore,
+        )?;
+        self.match_paths(
+            walker,
+            &request.path,
+            request.max_results,
+            is_cancelled,
+            |entry, _| entry.metadata.is_file() && !glob.matched(&entry.path, false).is_ignore(),
+        )
+    }
+
     /// Find workspace-relative names across every file format without opening
     /// file content. Directories and symlinks are returned, never followed.
     /// `files_examined` counts visited non-directory entries, matched or not.
@@ -16,25 +64,6 @@ impl Workspace {
         request: &FileFindRequest,
         is_cancelled: F,
     ) -> Result<FileFindResult> {
-        self.match_entries(request, false, is_cancelled)
-    }
-
-    /// Apply a file pattern without opening the matched files. Ignore rules
-    /// and cancellation follow the same walk used by content search.
-    pub fn glob_with_cancel(
-        &self,
-        request: &FileFindRequest,
-        is_cancelled: impl Fn() -> bool,
-    ) -> Result<FileFindResult> {
-        self.match_entries(request, true, is_cancelled)
-    }
-
-    fn match_entries(
-        &self,
-        request: &FileFindRequest,
-        glob: bool,
-        is_cancelled: impl Fn() -> bool,
-    ) -> Result<FileFindResult> {
         if request.query.is_empty() {
             return Err(invalid("file query must not be empty"));
         }
@@ -42,25 +71,47 @@ impl Workspace {
             return Err(invalid("file result limit must be positive"));
         }
         let selected = self.resolve_existing(&request.path)?;
-        let filter = glob.then(|| super::path_filter(&selected, Some(&request.query))).transpose()?;
-        let query = if request.case_sensitive || glob {
+        let query = if request.case_sensitive {
             request.query.clone()
         } else {
             request.query.to_lowercase()
         };
-        let limit = (request.max_results as usize).min(MAX_RESULTS);
-        let mut result = FileFindResult::default();
         let walker = Walk::new(
             self,
             selected,
             request.include_hidden,
             request.respect_ignore,
         )?;
+        self.match_paths(
+            walker,
+            &request.path,
+            request.max_results,
+            is_cancelled,
+            |_, path| {
+                if request.case_sensitive {
+                    path.contains(&query)
+                } else {
+                    path.to_lowercase().contains(&query)
+                }
+            },
+        )
+    }
+
+    fn match_paths(
+        &self,
+        walker: Walk<'_>,
+        path: &str,
+        max_results: u32,
+        is_cancelled: impl Fn() -> bool,
+        matches: impl Fn(&Entry, &str) -> bool,
+    ) -> Result<FileFindResult> {
+        let limit = (max_results as usize).min(MAX_RESULTS);
+        let mut result = FileFindResult::default();
         for entry in walker {
             if is_cancelled() {
                 issue(
                     &mut result,
-                    request.path.clone(),
+                    path.to_owned(),
                     "cancelled",
                     "File discovery was cancelled before the selected tree was fully visited"
                         .into(),
@@ -70,8 +121,8 @@ impl Workspace {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    let path = relative(self.root(), &error.path)
-                        .unwrap_or_else(|| request.path.clone());
+                    let path =
+                        relative(self.root(), &error.path).unwrap_or_else(|| path.to_owned());
                     issue(
                         &mut result,
                         path,
@@ -88,7 +139,7 @@ impl Workspace {
             let Some(path) = relative(self.root(), &entry.path) else {
                 issue(
                     &mut result,
-                    request.path.clone(),
+                    path.to_owned(),
                     "non_utf8_path",
                     "An entry has a path that the UTF-8 file API cannot represent".into(),
                 );
@@ -102,21 +153,9 @@ impl Workspace {
                     "Some ignore rules could not be read or parsed; valid rules still apply".into(),
                 );
             }
-            if path == "." {
+            if path == "." || !matches(&entry, &path) {
                 continue;
             }
-            let matched = if let Some(filter) = &filter {
-                kind.is_file() && !filter.matched(&entry.path, false).is_ignore()
-            } else if request.case_sensitive {
-                path.contains(&query)
-            } else {
-                path.to_lowercase().contains(&query)
-            };
-            if !matched {
-                continue;
-            }
-            // Inspect one additional match so an exact page-size result can
-            // still report complete discovery, unlike stopping at the limit.
             if result.entries.len() == limit {
                 result.truncated = true;
                 result.incomplete = true;

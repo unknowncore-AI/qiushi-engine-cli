@@ -5,9 +5,9 @@ fn system_read_paths() -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     let paths = [
         "/usr", "/bin", "/sbin", "/lib", "/lib64",
-        "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/alternatives",
-        "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/localtime",
-        "/etc/ssl", "/etc/ca-certificates",
+        "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d",
+        "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf",
+        "/etc/ssl", "/etc/ca-certificates", "/etc/alternatives", "/etc/localtime",
         "/etc/fonts", "/var/lib/texmf",
     ];
     #[cfg(target_os = "macos")]

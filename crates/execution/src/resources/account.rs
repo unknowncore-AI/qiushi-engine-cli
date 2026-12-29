@@ -23,6 +23,15 @@ impl CpuSample {
 }
 
 impl LocalExecutor {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn container_memory(&self, id: &str) -> Option<u64> {
+        let path = slice_path(Path::new("/sys/fs/cgroup"), &self.user_container_slice()?)?;
+        container_memory(&path, id)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn container_memory(&self, _: &str) -> Option<u64> { None }
+
     pub fn account_resources(&self) -> Result<AccountResources> {
         let mut result = AccountResources {
             as_of: now_ms() as u64,
@@ -87,14 +96,32 @@ impl LocalResourcePool {
 }
 
 #[cfg(target_os = "linux")]
-fn read_cgroup(root: &Path, slice: &str, compute: &mut AccountComputeResources) -> Option<CpuSample> {
-    use std::os::unix::fs::MetadataExt;
+fn slice_path(root: &Path, slice: &str) -> Option<std::path::PathBuf> {
     let name = slice.strip_suffix(".slice")?;
     let mut path = root.to_path_buf();
     for (index, _) in name.match_indices('-') {
         path.push(format!("{}.slice", &name[..index]));
     }
     path.push(slice);
+    Some(path)
+}
+
+#[cfg(target_os = "linux")]
+fn current_memory(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path.join("memory.current")).ok()?.trim().parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn container_memory(slice: &Path, id: &str) -> Option<u64> {
+    // Only the full engine ID names the container's own systemd scope.
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    current_memory(&slice.join(format!("docker-{id}.scope")))
+}
+
+#[cfg(target_os = "linux")]
+fn read_cgroup(root: &Path, slice: &str, compute: &mut AccountComputeResources) -> Option<CpuSample> {
+    use std::os::unix::fs::MetadataExt;
+    let path = slice_path(root, slice)?;
     let metadata = std::fs::metadata(&path).ok()?;
     for parent in path.ancestors().take_while(|parent| parent.starts_with(root)) {
         if let Some(limit) = std::fs::read_to_string(parent.join("memory.max")).ok()
@@ -105,8 +132,7 @@ fn read_cgroup(root: &Path, slice: &str, compute: &mut AccountComputeResources) 
             compute.cpu_limit_millis = Some(compute.cpu_limit_millis.map_or(limit, |configured| configured.min(limit)));
         }
     }
-    compute.memory_used_bytes = std::fs::read_to_string(path.join("memory.current")).ok()
-        .and_then(|value| value.trim().parse().ok());
+    compute.memory_used_bytes = current_memory(&path);
     let usage_usec = std::fs::read_to_string(path.join("cpu.stat")).ok().and_then(|value| {
         value.lines().find_map(|line| {
             let (key, value) = line.split_once(' ')?;
@@ -163,6 +189,31 @@ mod tests {
         assert!(read_cgroup(root.path(), "research-users-one.slice", &mut unreadable).is_none());
         assert!(unreadable.memory_used_bytes.is_none());
         assert!(unreadable.measured_at.is_none());
+    }
+
+    #[test]
+    fn container_usage_never_substitutes_a_sibling_or_the_parent_slice() {
+        let root = tempfile::tempdir().unwrap();
+        let slice = root.path().join("research.slice/research-users.slice/research-users-one.slice");
+        let own = "a".repeat(64);
+        let other = "b".repeat(64);
+        for (id, bytes) in [(&own, 1024), (&other, 2048)] {
+            let dir = slice.join(format!("docker-{id}.scope"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("memory.current"), format!("{bytes}\n")).unwrap();
+        }
+        fs::write(slice.join("memory.current"), "4096\n").unwrap();
+        let path = slice_path(root.path(), "research-users-one.slice").unwrap();
+        assert_eq!(container_memory(&path, &own), Some(1024));
+        assert_eq!(container_memory(&path, &other), Some(2048));
+        assert_eq!(container_memory(&path, &own[..12]), None);
+        let current = slice.join(format!("docker-{own}.scope/memory.current"));
+        fs::write(&current, "0\n").unwrap();
+        assert_eq!(container_memory(&path, &own), Some(0));
+        fs::write(&current, "unavailable").unwrap();
+        assert_eq!(container_memory(&path, &own), None);
+        fs::remove_file(&current).unwrap();
+        assert_eq!(container_memory(&path, &own), None);
     }
 
     #[test]

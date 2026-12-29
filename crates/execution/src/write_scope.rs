@@ -5,7 +5,6 @@ use aros_protocol::{ExecutionRequest, WorkspaceWriteScope};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::OnceLock,
 };
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
@@ -130,85 +129,94 @@ impl Workspace {
 /// whose entire set of names is inside the allowed roots remain valid.
 pub(crate) fn validate_write_tree(roots: &[PathBuf]) -> Result<()> {
     #[cfg(any(unix, windows))]
-    return scan_write_roots(roots, inspect_entry);
+    return scan_write_roots(roots, file_identity);
     #[cfg(not(any(unix, windows)))]
     Ok(())
 }
 
 #[cfg(any(unix, windows))]
-fn inspect_entry(child: &fs::DirEntry, pending: &mut Vec<PathBuf>) -> Result<Option<(u64, u64, u64)>> {
-    let path = child.path();
-    #[cfg(unix)]
-    let metadata = fs::symlink_metadata(&path)?;
-    #[cfg(windows)]
-    let metadata = child.metadata()?;
-    if metadata.is_dir() {
-        pending.push(path);
-    } else if metadata.is_file() {
-        return file_identity(&path, &metadata).map(Some);
-    }
-    Ok(None)
-}
-
-#[cfg(any(unix, windows))]
 fn scan_write_roots(
     roots: &[PathBuf],
-    mut inspect: impl FnMut(&fs::DirEntry, &mut Vec<PathBuf>) -> Result<Option<(u64, u64, u64)>>,
+    mut identify: impl FnMut(&Path, &fs::Metadata) -> Result<(u64, u64, u64)>,
 ) -> Result<()> {
     use std::collections::{BTreeSet, HashMap, HashSet};
-    let mut recount: Option<(PathBuf, HashSet<std::ffi::OsString>)> = None;
+    let mut retry: Option<(PathBuf, HashSet<std::ffi::OsString>)> = None;
     'scan: loop {
         let mut pending = roots.to_vec();
         let mut seen = BTreeSet::new();
-        let mut links = HashMap::new();
-        while let Some(directory) = pending.pop() {
-            if !seen.insert(directory.clone()) {
+        let mut inodes = HashMap::new();
+        while let Some(dir) = pending.pop() {
+            if !seen.insert(dir.clone()) {
                 continue;
             }
-            if !fs::symlink_metadata(&directory)?.is_dir() {
+            if !fs::symlink_metadata(&dir)?.is_dir() {
                 return Err(invalid("write_scope directory changed during inspection"));
             }
-            // Only queue subdirectories. A temporary file may be gone by the
-            // time the last entry of a large directory has been read.
-            let mut listing = fs::read_dir(&directory)?.fuse();
-            let mut scanned = Vec::new();
-            let mut later = Vec::new();
-            while let Some(child) = listing.next().transpose()?.or_else(|| later.pop()) {
-                // Windows buffers a batch of directory entries. On a recount,
-                // open new names before probing the rest of that batch.
-                if let Some((dir, known)) = &mut recount {
-                    if cfg!(windows) && directory == *dir && known.remove(&child.file_name()) {
-                        later.push(child);
+            // Inspect each file as it is listed. Queuing every name first leaves
+            // short-lived files stale while the rest of the directory is read.
+            let mut entries = fs::read_dir(&dir)?.fuse();
+            let mut visited = Vec::new();
+            let mut deferred = Vec::new();
+            while let Some(entry) = entries.next().transpose()?.or_else(|| deferred.pop()) {
+                if let Some((failed, prior)) = retry.as_mut().filter(|_| cfg!(windows)) {
+                    if *failed == dir && prior.remove(&entry.file_name()) {
+                        deferred.push(entry);
                         continue;
                     }
                 }
-                match inspect(&child, &mut pending) {
-                    Ok(Some((device, inode, count))) if count > 1 => {
-                        let (total, names) = links.entry((device, inode))
-                            .or_insert_with(|| (count, BTreeSet::new()));
-                        *total = (*total).max(count);
-                        names.insert(child.path());
+                let path = entry.path();
+                let identity = (|| {
+                    let metadata = if cfg!(windows) {
+                        entry.metadata()?
+                    } else {
+                        fs::symlink_metadata(&path)?
+                    };
+                    if metadata.is_dir() {
+                        pending.push(path.clone());
+                    } else if metadata.is_file() {
+                        return identify(&path, &metadata).map(Some);
                     }
-                    Ok(_) => {}
-                    // Recount a renamed entry at its new location, even if
-                    // the destination directory was already visited.
-                    Err(ExecutionError::Io(e)) if recount.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
-                        if cfg!(windows) {
-                            for rest in listing {
-                                scanned.push(rest?.file_name());
+                    Ok(None)
+                })();
+                match identity {
+                    Ok(Some((device, inode, links))) if links > 1 => {
+                        let (count, names) = inodes.entry((device, inode))
+                            .or_insert_with(|| (links, BTreeSet::new()));
+                        *count = (*count).max(links);
+                        names.insert(path);
+                    }
+                    // A rename can move a hard link to a previously visited
+                    // directory. Recount from the roots once, never skip it.
+                    Err(ExecutionError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if retry.is_none() {
+                            // On the recount inspect new names and the missing
+                            // name first. Stable names still need fresh handles
+                            // because a rename can replace an existing file.
+                            if cfg!(windows) {
+                                for other in entries {
+                                    visited.push(other?.file_name());
+                                }
                             }
+                            retry = Some((dir, visited.into_iter().collect()));
+                            continue 'scan;
                         }
-                        recount = Some((directory, scanned.into_iter().collect()));
-                        continue 'scan;
+                        if !cfg!(windows) {
+                            return Err(e.into());
+                        }
+                        let name = roots.iter().find_map(|r| path.strip_prefix(r).ok()).unwrap_or(&path);
+                        return Err(std::io::Error::new(e.kind(), format!(
+                            "write_scope entry changed before launch: {}: {e}", name.display()
+                        )).into());
                     }
                     Err(error) => return Err(error),
+                    _ => {}
                 }
-                if cfg!(windows) && recount.is_none() {
-                    scanned.push(child.file_name());
+                if cfg!(windows) && retry.is_none() {
+                    visited.push(entry.file_name());
                 }
             }
         }
-        if links.values().any(|(count, names)| *count > names.len() as u64) {
+        if inodes.values().any(|(links, names)| *links > names.len() as u64) {
             return Err(invalid("write_scope contains a file hard-linked outside its roots; copy the file into the writable tree before process execution"));
         }
         return Ok(());
@@ -230,11 +238,12 @@ fn a_renamed_entry_is_checked_at_its_new_location_before_launch() {
         } else {
             fs::write(&staging, b"one").unwrap();
         }
-        let result = scan_write_roots(std::slice::from_ref(&dir), |entry, pending| {
-            if entry.path() == staging {
-                fs::rename(&staging, dir.join(if shared { "linked" } else { "published" }))?;
+        let result = scan_write_roots(std::slice::from_ref(&dir), |path, metadata| {
+            if path == staging {
+                fs::rename(path, dir.join(if shared { "linked" } else { "published" }))?;
+                fs::symlink_metadata(path)?;
             }
-            inspect_entry(entry, pending)
+            file_identity(path, metadata)
         });
         if shared {
             assert!(result.unwrap_err().to_string().contains("hard-linked outside"));
@@ -246,30 +255,36 @@ fn a_renamed_entry_is_checked_at_its_new_location_before_launch() {
 
 #[cfg(all(test, any(unix, windows)))]
 #[test]
-fn recount_inspects_replacements_even_when_the_name_was_already_seen() {
-    let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("original");
-    let folder = temp.path().join("output");
-    fs::create_dir(&folder).unwrap();
-    fs::write(&source, b"original").unwrap();
-    for name in ["left", "right"] {
-        fs::write(folder.join(name), b"local").unwrap();
-    }
-    let mut checked = None;
-    let result = scan_write_roots(&[folder], |entry, pending| {
-        let current = entry.path();
-        match &checked {
-            None => checked = Some(current),
-            Some(previous) if previous != &current => {
-                fs::remove_file(&current)?;
-                fs::hard_link(&source, &current)?;
-                fs::rename(&current, previous)?;
-            }
-            _ => {}
+fn replacing_an_already_visited_name_must_recount_its_links() {
+    for separate in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("outside");
+        fs::write(&source, b"original").unwrap();
+        let mut roots = vec![root.path().join("branch")];
+        if separate {
+            roots.push(root.path().join("other"));
         }
-        inspect_entry(entry, pending)
-    });
-    assert!(result.unwrap_err().to_string().contains("hard-linked outside"));
+        for dir in &roots {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(roots[0].join("one"), b"one").unwrap();
+        fs::write(roots.last().unwrap().join("two"), b"two").unwrap();
+        let mut first: Option<PathBuf> = None;
+        let result = scan_write_roots(&roots, |path, metadata| {
+            if let Some(old) = &first {
+                if old != path {
+                    fs::remove_file(path)?;
+                    fs::hard_link(&source, path)?;
+                    fs::rename(path, old)?;
+                    fs::symlink_metadata(path)?;
+                }
+            } else {
+                first = Some(path.to_owned());
+            }
+            file_identity(path, metadata)
+        });
+        assert!(result.unwrap_err().to_string().contains("hard-linked outside"));
+    }
 }
 
 #[cfg(unix)]
@@ -279,7 +294,7 @@ fn file_identity(_path: &Path, metadata: &fs::Metadata) -> Result<(u64, u64, u64
 }
 
 #[cfg(windows)]
-fn file_identity(path: &Path, listed: &fs::Metadata) -> Result<(u64, u64, u64)> {
+fn file_identity(path: &Path, metadata: &fs::Metadata) -> Result<(u64, u64, u64)> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -294,14 +309,13 @@ fn file_identity(path: &Path, listed: &fs::Metadata) -> Result<(u64, u64, u64)> 
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    // Use the opened object to check for a type change. Some regular
-    // files also carry a reparse tag.
-    let attributes = info.dwFileAttributes;
-    if attributes & FILE_ATTRIBUTE_DIRECTORY != 0
-        || (attributes ^ listed.file_attributes()) & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || (attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && !file.metadata()?.is_file())
+    // Reparse attributes also occur on regular cloud files. A newly
+    // substituted link must not redirect a previously ordinary file.
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        || (info.dwFileAttributes ^ metadata.file_attributes()) & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && !file.metadata()?.is_file())
     {
-        return Err(invalid("write_scope entry changed type before launch"));
+        return Err(invalid("write_scope file changed type during inspection"));
     }
     Ok((
         info.dwVolumeSerialNumber as u64,
@@ -310,77 +324,114 @@ fn file_identity(path: &Path, listed: &fs::Metadata) -> Result<(u64, u64, u64)> 
     ))
 }
 
-/// Probe the actual launcher, not just the presence of its executable. The
-/// request still fails closed if namespace/sandbox setup later becomes invalid.
-pub(crate) fn local_supported() -> bool {
-    local_support().is_ok()
+#[cfg(target_os = "linux")]
+pub(crate) fn local_support(refresh: bool) -> std::result::Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    struct Probe {
+        files: Vec<(u64, u64, i64, i64)>,
+        result: Arc<OnceLock<std::result::Result<(), String>>>,
+    }
+
+    static LAST: Mutex<Option<Probe>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
+    let (binary, loader) = bubblewrap_paths().map_err(|error| {
+        *last = None;
+        match error {
+            ExecutionError::Unsupported(reason) => reason.to_owned(),
+            _ => error.to_string(),
+        }
+    })?;
+    let files = std::iter::once(binary)
+        .chain(loader)
+        .map(|path| {
+            let info = fs::metadata(path).map_err(|error| error.to_string())?;
+            Ok::<_, String>((info.dev(), info.ino(), info.ctime(), info.ctime_nsec()))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let result = match last.as_ref() {
+        Some(probe) if probe.files == files && (!refresh || probe.result.get().is_none()) => {
+            probe.result.clone()
+        }
+        _ => last.insert(Probe { files, result: Arc::default() }).result.clone(),
+    };
+    drop(last);
+    result.get_or_init(probe_local).clone()
 }
 
-pub(crate) fn local_support() -> &'static std::result::Result<(), String> {
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn local_support(_refresh: bool) -> std::result::Result<(), String> {
+    use std::sync::OnceLock;
     static SUPPORTED: OnceLock<std::result::Result<(), String>> = OnceLock::new();
-    SUPPORTED.get_or_init(|| {
-        #[cfg(windows)]
-        {
-            crate::ensure_filesystem_access(crate::ExternalAccess::Read)
-                .map_err(|error| error.to_string())
-        }
-        #[cfg(not(windows))]
-        {
-            let probe = vec!["/usr/bin/true".into()];
-            let argv = local_argv(Path::new("."), &[], &probe, false)
-                .map_err(|error| error.to_string())?;
-            let output = Command::new(&argv[0])
-                .args(&argv[1..])
-                .env_clear()
-                .envs(crate::process::base_environment(Path::new(".")))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .map_err(|error| format!("{}: {error}", argv[0]))?;
-            if output.status.success() {
-                Ok(())
-            } else {
-                let detail: String = String::from_utf8_lossy(&output.stderr)
-                    .chars().take(2000).collect();
-                Err(format!("{}: {} {}", argv[0], output.status, detail.trim()))
-            }
-        }
-    })
+    SUPPORTED.get_or_init(probe_local).clone()
+}
+
+#[cfg(windows)]
+fn probe_local() -> std::result::Result<(), String> {
+    crate::ensure_filesystem_access(crate::ExternalAccess::Read)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(not(windows))]
+fn probe_local() -> std::result::Result<(), String> {
+    let probe = vec!["/usr/bin/true".into()];
+    let argv = local_argv(Path::new("."), &[], &probe, false)
+        .map_err(|error| error.to_string())?;
+    let output = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env_clear()
+        .envs(crate::process::base_environment(Path::new(".")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| format!("{}: {error}", argv[0]))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let detail: String = String::from_utf8_lossy(&output.stderr)
+            .chars().take(2000).collect();
+        Err(format!("{}: {} {}", argv[0], output.status, detail.trim()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bubblewrap_paths() -> Result<(PathBuf, Option<PathBuf>)> {
+    let current = std::env::current_exe()?;
+    let directory = current.parent().and_then(Path::parent)
+        .ok_or_else(|| invalid("missing installation directory"))?
+        .join("libexec/bubblewrap");
+    if directory.is_dir() {
+        let loader = directory.join("ld.so");
+        let binary = directory.join("bwrap");
+        return (loader.is_file() && binary.is_file())
+            .then_some((binary, Some(loader)))
+            .ok_or(ExecutionError::Unsupported(
+                "packaged Bubblewrap requires both ld.so and bwrap",
+            ));
+    }
+    let binary = std::env::var_os("PATH")
+        .and_then(|paths| std::env::split_paths(&paths)
+            .map(|path| path.join("bwrap"))
+            .find(|path| path.is_file()))
+        .ok_or(ExecutionError::Unsupported("Bubblewrap not found on PATH"))?;
+    Ok((fs::canonicalize(binary)?, None))
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn bubblewrap() -> Result<Vec<String>> {
-    static LAUNCHER: OnceLock<Option<Vec<String>>> = OnceLock::new();
-    let launcher = LAUNCHER
-        .get_or_init(|| {
-            let current = std::env::current_exe().ok()?;
-            let directory = current.parent()?.parent()?.join("libexec/bubblewrap");
-            if directory.is_dir() {
-                let loader = directory.join("ld.so");
-                let binary = directory.join("bwrap");
-                return (loader.is_file() && binary.is_file()).then(|| {
-                    vec![
-                        loader.to_string_lossy().into_owned(),
-                        "--library-path".into(),
-                        directory.join("lib").to_string_lossy().into_owned(),
-                        binary.to_string_lossy().into_owned(),
-                    ]
-                });
-            }
-            std::env::var_os("PATH").and_then(|paths| {
-                std::env::split_paths(&paths)
-                    .map(|path| path.join("bwrap"))
-                    .find(|path| path.is_file())
-                    .and_then(|path| fs::canonicalize(path).ok())
-                    .map(|path| vec![path.to_string_lossy().into_owned()])
-            })
-        })
-        .as_ref()
-        .ok_or(ExecutionError::Unsupported(
-            "filesystem write_scope requires the packaged Bubblewrap component",
-        ))?;
-    Ok(launcher.clone())
+    let (binary, loader) = bubblewrap_paths()?;
+    let mut argv = Vec::new();
+    if let Some(loader) = loader {
+        argv.extend([
+            loader.to_string_lossy().into_owned(),
+            "--library-path".into(),
+            loader.with_file_name("lib").to_string_lossy().into_owned(),
+        ]);
+    }
+    argv.push(binary.to_string_lossy().into_owned());
+    Ok(argv)
 }
 
 #[cfg(target_os = "linux")]
@@ -501,12 +552,8 @@ pub(crate) fn validate_request(
         return Ok(());
     };
     match backend {
-        crate::BackendConfig::Local { .. } if !local_supported() => {
-            return Err(invalid(&format!(
-                "filesystem write_scope native sandbox unavailable: {}",
-                local_support().as_ref().unwrap_err(),
-            )))
-        }
+        crate::BackendConfig::Local { .. } => local_support(false)
+            .map_err(|error| invalid(format!("filesystem write_scope unavailable: {error}")))?,
         crate::BackendConfig::Ssh { .. } => {
             return Err(ExecutionError::Unsupported(
                 "SSH filesystem write_scope; select a backend advertising write_scope support",

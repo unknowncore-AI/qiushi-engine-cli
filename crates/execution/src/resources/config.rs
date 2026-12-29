@@ -119,10 +119,12 @@ impl LocalResourcePoolConfig {
         {
             return Err(invalid("resource capacity/default reservation must be positive; defaults must fit capacity"));
         }
-        let max_processes = if self.max_processes == 0 {
+        let max_processes = if self.max_processes != 0 {
+            self.max_processes
+        } else if self.user_environment.is_some() {
             (cpu_millis / self.default_cpu_millis).clamp(1, 65536) as u32
         } else {
-            self.max_processes
+            cpu_millis.div_ceil(self.default_cpu_millis).min(65536) as u32
         };
         if let Some(user) = &self.user_environment {
             if user.cpu_millis == 0 || user.cpu_millis > cpu_millis

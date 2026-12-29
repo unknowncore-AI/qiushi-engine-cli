@@ -173,9 +173,9 @@ pub(super) fn run(
     cwd: &Path,
     dir: &Path,
     receipt: &mut ExecutionReceipt,
-    slot: usize,
+    admission: super::Admission,
 ) -> Result<()> {
-    let id = create(e, b, r, cwd, dir, receipt, Some(slot), None)?;
+    let id = create(e, b, r, cwd, dir, receipt, Some(admission.slot), None)?;
     let BackendConfig::Container {
         engine, endpoint, ..
     } = b
@@ -206,11 +206,11 @@ pub(super) fn run(
         e.process_owner.as_deref(),
     );
     if let Err(error) = outcome {
-        let _ = stop(b, receipt);
+        if crate::job_control::cancellation(dir)? != aros_protocol::JobControlAction::ForceCancel {
+            let _ = stop(b, receipt);
+        }
         return Err(error);
     }
-    // The CLI exit code can differ on a lost attach connection; daemon state
-    // decides whether the actual container completed.
     let current = receipt_from_inspect(b, receipt)?;
     if !current.status.is_terminal()
         && !(receipt.status == ExecutionStatus::Cancelled
@@ -228,8 +228,27 @@ pub(super) fn run(
     ) {
         receipt.status = cause;
     }
+    publish(e, dir, receipt, Some(admission))
+}
+
+pub(super) fn publish(
+    executor: &LocalExecutor,
+    dir: &Path,
+    receipt: &ExecutionReceipt,
+    admission: Option<super::Admission>,
+) -> Result<()> {
+    if receipt.status.is_terminal() {
+        if let Some(resources) = admission.and_then(|a| a.resources) {
+            resources.release_after_exit();
+        } else if let (Some(binding), Some(allocation)) =
+            (executor.local_resources.get(), &receipt.resources)
+        {
+            let _ = binding.pool.remove(&allocation.lease_id, dir);
+        }
+    }
     storage::write_json(&dir.join("receipt.json"), receipt)
 }
+
 pub(crate) fn create(
     e: &LocalExecutor,
     b: &BackendConfig,
@@ -266,8 +285,6 @@ pub(crate) fn create(
     }
     let id = super::native_identity(dir, &r.execution_id)?;
     let owner = fs::read_to_string(e.state_root.join("executor-id"))?;
-    receipt.backend_execution_id = Some(id.clone());
-    storage::write_json(&dir.join("receipt.json"), receipt)?;
     let paths = ContainerPaths::new(e.workspace())?;
     if !cwd.starts_with(e.workspace().root()) {
         return Err(invalid("container cwd must remain in local workspace"));
@@ -375,9 +392,12 @@ pub(crate) fn create(
     if let Some(slot) = slot {
         labels["aros.capacity-slot"] = json!(slot.to_string());
     }
-    // API create never pulls an absent image. Preserve the same exact argv,
-    // mount, resource reservation and native labels for pipes and terminals.
-    api_post(
+    receipt.backend_execution_id = Some(id.clone());
+    if let Err(error) = storage::write_json(&dir.join("receipt.json"), receipt) {
+        receipt.backend_execution_id = None;
+        return Err(error);
+    }
+    let response = post(
         b,
         &format!("/containers/create?name={id}"),
         &json!({
@@ -391,6 +411,21 @@ pub(crate) fn create(
             "HostConfig":host
         }),
     )?;
+    if matches!(response.status, 400 | 404) {
+        receipt.backend_execution_id = None;
+    }
+    response.ensure_success()?;
+    #[cfg(target_os = "linux")]
+    if e.uses_user_environment() {
+        #[derive(serde::Deserialize)]
+        struct Created {
+            #[serde(rename = "Id")]
+            id: String,
+        }
+        if let Ok(created) = serde_json::from_str::<Created>(&response.detail) {
+            e.index_container(r, &created.id);
+        }
+    }
     Ok(id)
 }
 
@@ -463,12 +498,15 @@ pub(crate) fn receipt_from_inspect(
     }
     Ok(result)
 }
-pub(super) fn receipt(
+fn receipt(
     b: &BackendConfig,
     dir: &Path,
     r: &ExecutionReceipt,
 ) -> Result<ExecutionReceipt> {
     let mut result = receipt_from_inspect(b, r)?;
+    if result.status == ExecutionStatus::Queued && r.status == ExecutionStatus::Unknown {
+        result.status = ExecutionStatus::Unknown;
+    }
     if storage::published_file_exists(&dir.join("terminal-meta.json"))?
         && !dir.join("terminal-drained.json").exists()
     {
@@ -492,9 +530,23 @@ pub(super) fn receipt(
     if result.status != ExecutionStatus::Unknown {
         result.error = result.error.filter(|v| !v.starts_with("backend control"));
     }
-    storage::write_json(&dir.join("receipt.json"), &result)?;
     Ok(result)
 }
+pub(crate) fn kill(b: &BackendConfig, r: &ExecutionReceipt) -> Result<()> {
+    let id = r.backend_execution_id.as_deref()
+        .ok_or_else(|| invalid("container has no native identity"))?;
+    let value = inspect(b, id)?;
+    match value.pointer("/State/Status").and_then(Value::as_str) {
+        Some("exited" | "dead") => return Ok(()),
+        Some("running" | "paused" | "restarting") => (),
+        _ => return Err(invalid("container has no confirmed running process")),
+    }
+    let native = value["Id"].as_str().filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid("container has no immutable identity"))?;
+    checked(b, &["kill".into(), "--signal=KILL".into(), native.into()])?;
+    Ok(())
+}
+
 pub(crate) fn stop(b: &BackendConfig, r: &ExecutionReceipt) -> Result<()> {
     let id = r
         .backend_execution_id
@@ -524,36 +576,56 @@ pub(crate) fn suspend(b: &BackendConfig, r: &ExecutionReceipt, paused: bool) -> 
     Ok(if paused { actual.status == ExecutionStatus::Paused } else { actual.status == ExecutionStatus::Running })
 }
 
-pub(crate) fn control(b: &BackendConfig, dir: &Path, r: &ExecutionReceipt, action: aros_protocol::JobControlAction) -> Result<ExecutionReceipt> {
-    if action == aros_protocol::JobControlAction::Cancel { return cancel(b, dir, r); }
-    let paused = action == aros_protocol::JobControlAction::Pause;
-    if suspend(b, r, paused)? {
-        crate::job_control::record_suspension(dir, paused)?;
-    }
-    receipt(b, dir, r)
-}
-pub(super) fn cancel(
+pub(crate) fn observe(
+    executor: &LocalExecutor,
     b: &BackendConfig,
     dir: &Path,
     r: &ExecutionReceipt,
+    action: Option<aros_protocol::JobControlAction>,
+) -> Result<ExecutionReceipt> {
+    use aros_protocol::JobControlAction;
+    let result = match action {
+        Some(JobControlAction::Cancel) => cancel(b, r, false)?,
+        Some(JobControlAction::ForceCancel) => cancel(b, r, true)?,
+        action => {
+            if let Some(action) = action {
+                let paused = action == JobControlAction::Pause;
+                if suspend(b, r, paused)? {
+                    crate::job_control::record_suspension(dir, paused)?;
+                }
+            }
+            receipt(b, dir, r)?
+        }
+    };
+    if result != *r {
+        publish(executor, dir, &result, None)?;
+    }
+    Ok(result)
+}
+
+pub(super) fn cancel(
+    b: &BackendConfig,
+    r: &ExecutionReceipt,
+    force: bool,
 ) -> Result<ExecutionReceipt> {
     let mut result = receipt_from_inspect(b, r)?;
     if result.status.is_terminal() {
-        storage::write_json(&dir.join("receipt.json"), &result)?;
         return Ok(result);
     }
-    if result.status == ExecutionStatus::Queued {
+    if force {
+        kill(b, r)?;
+        result = receipt_from_inspect(b, r)?;
+    } else if result.status == ExecutionStatus::Queued {
         let id = r.backend_execution_id.as_deref().unwrap();
         checked(b, &["rm".into(), id.into()])?;
     } else {
         stop(b, r)?;
         result = receipt_from_inspect(b, r)?;
     }
-    if result.status.is_terminal() || result.status == ExecutionStatus::Queued {
+    if result.status.is_terminal() || (!force && result.status == ExecutionStatus::Queued) {
         result.status = ExecutionStatus::Cancelled;
         result.completed_at.get_or_insert_with(now);
     }
-    storage::write_json(&dir.join("receipt.json"), &result)?;
     Ok(result)
 }
 pub(super) fn sync_output(b: &BackendConfig, dir: &Path, id: &str, stream: OutputStream, offset: u64) -> Result<()> {
@@ -663,10 +735,26 @@ pub(super) fn slot_active(b: &BackendConfig, state: &Path, slot: usize) -> Resul
     Ok(!output.stdout.iter().all(|b| b.is_ascii_whitespace()))
 }
 
-/// Use Docker's own daemon dialer for Unix sockets and Windows named pipes.
-/// Only bounded control POSTs pass here; attach remains the native streaming CLI.
-/// No ambiguous request is retried or followed by another create/start.
 pub(crate) fn api_post(b: &BackendConfig, path: &str, body: &Value) -> Result<()> {
+    post(b, path, body)?.ensure_success()
+}
+
+struct PostResponse {
+    status: u16,
+    detail: String,
+}
+
+impl PostResponse {
+    fn ensure_success(&self) -> Result<()> {
+        if (200..300).contains(&self.status) {
+            Ok(())
+        } else {
+            Err(invalid(format!("container API HTTP {}: {}", self.status, self.detail)))
+        }
+    }
+}
+
+fn post(b: &BackendConfig, path: &str, body: &Value) -> Result<PostResponse> {
     let body = serde_json::to_vec(body)?;
     let mut request=format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).into_bytes();
     request.extend_from_slice(&body);
@@ -688,21 +776,20 @@ pub(crate) fn api_post(b: &BackendConfig, path: &str, body: &Value) -> Result<()
         .and_then(|line| line.strip_prefix("HTTP/1."))
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok());
-    if output.success
-        && !output.truncated
-        && header_end.is_some()
-        && status.is_some_and(|status| (200..300).contains(&status))
-    {
-        return Ok(());
+    let payload = header_end.map(|end| &output.stdout[end + 4..]).unwrap_or_default();
+    let detail = if payload.is_empty() { output.stderr.as_slice() } else { payload };
+    let detail = &detail[..detail.len().min(1024)];
+    if let Some(status) = status.filter(|_| output.success && !output.truncated && header_end.is_some()) {
+        let detail = if (200..300).contains(&status) {
+            String::from_utf8_lossy(payload).into_owned()
+        } else {
+            serde_json::from_slice::<Value>(detail).ok()
+                .and_then(|v| v["message"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| String::from_utf8_lossy(detail).trim().to_owned())
+        };
+        return Ok(PostResponse { status, detail });
     }
-    let detail = header_end
-        .map(|end| &output.stdout[end + 4..])
-        .filter(|bytes| !bytes.is_empty())
-        .unwrap_or(&output.stderr);
-    Err(invalid(format!(
-        "container API request not confirmed (HTTP {status:?}): {}",
-        String::from_utf8_lossy(&detail[..detail.len().min(1024)])
-    )))
+    Err(invalid(format!("container API request not confirmed: {}", String::from_utf8_lossy(detail))))
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 //! entry retains its original token and ACL behavior; it is not a fallback.
 use super::*;
 use windows_sys::Win32::{
-    Foundation::{DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS, GENERIC_ALL},
+    Foundation::{DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS, ERROR_INVALID_NAME, GENERIC_ALL},
     Security::{
         Authorization::{
             ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
@@ -39,6 +39,22 @@ fn context<T>(stage: &str, result: Result<T>) -> Result<T> {
 fn checked_at(stage: &str, value: i32) -> Result<()> {
     context(stage, checked(value))
 }
+
+fn program_error(command: &Command, error: io::Error) -> io::Error {
+    let bad_path = error.kind() == io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(ERROR_INVALID_NAME as i32);
+    if bad_path
+        && command.get_args().len() == 0
+        && command.get_program().to_string_lossy().split_whitespace().skip(1)
+            .any(|word| word.starts_with("<<") || (word.starts_with('-') && word.len() > 1))
+    {
+        return io::Error::new(error.kind(), format!(
+            "{error} Windows received one executable path. Pass arguments separately, e.g. [\"python3\",\"-c\",\"print(2+2)\"]."
+        ));
+    }
+    error
+}
+
 fn status(value: u32) -> Result<()> {
     if value == 0 {
         Ok(())
@@ -269,7 +285,7 @@ fn launch_inner(roots: &[PathBuf], argv: &[OsString], read_roots: Option<&[PathB
             command.env("LOCALAPPDATA", command_path(path));
         }
     }
-    let program = resolve_program(&command)?;
+    let program = resolve_program(&command).map_err(|error| program_error(&command, error))?;
     let application = wide_z(program.as_os_str())?;
     let mut command_line = command_line(&program, &command)?;
     let environment = environment_block(&command)?;
@@ -321,8 +337,8 @@ fn launch_inner(roots: &[PathBuf], argv: &[OsString], read_roots: Option<&[PathB
     let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
         | if psec.is_some() && !terminal { CREATE_NO_WINDOW } else { 0 };
     let mut process: PROCESS_INFORMATION = unsafe { zeroed() };
-    if let Some(token) = &token {
-        checked_at("CreateProcessAsUserW", unsafe { CreateProcessAsUserW(
+    let (stage, created) = if let Some(token) = &token {
+        ("CreateProcessAsUserW", unsafe { CreateProcessAsUserW(
             raw(token),
             application.as_ptr(),
             command_line.as_mut_ptr(),
@@ -334,9 +350,9 @@ fn launch_inner(roots: &[PathBuf], argv: &[OsString], read_roots: Option<&[PathB
             cwd.as_ptr(),
             &startup.StartupInfo,
             &mut process,
-        ) })?;
+        ) })
     } else {
-        checked_at("CreateProcessW(PSEC)", unsafe { CreateProcessW(
+        ("CreateProcessW(PSEC)", unsafe { CreateProcessW(
             application.as_ptr(),
             command_line.as_mut_ptr(),
             null(),
@@ -347,7 +363,11 @@ fn launch_inner(roots: &[PathBuf], argv: &[OsString], read_roots: Option<&[PathB
             cwd.as_ptr(),
             &startup.StartupInfo,
             &mut process,
-        ) })?;
+        ) })
+    };
+    if created == 0 {
+        let error = program_error(&command, io::Error::last_os_error());
+        return context(stage, Err(error.into()));
     }
     let process_handle = owned(process.hProcess)?;
     let initial_thread = owned(process.hThread)?;
@@ -377,4 +397,32 @@ fn launch_inner(roots: &[PathBuf], argv: &[OsString], read_roots: Option<&[PathB
     }
     drop(grants);
     Ok(exit as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_single_element_command_path_errors_get_an_argument_hint() {
+        let missing = || io::Error::from_raw_os_error(3);
+        for input in ["cat > /tmp/test.py <<'PY'", "python3 -c print(2+2)"] {
+            let command = Command::new(input);
+            let error = program_error(&command, missing());
+            assert!(error.to_string().starts_with(&missing().to_string()));
+            assert!(error.to_string().contains("Pass arguments separately"));
+            assert_eq!(program_error(&command, io::Error::from_raw_os_error(5)).raw_os_error(), Some(5));
+        }
+        let path = Command::new(r"C:\Program Files\Research App\solver.exe");
+        assert_eq!(program_error(&path, missing()).raw_os_error(), Some(3));
+        let invalid = || io::Error::from_raw_os_error(ERROR_INVALID_NAME as i32);
+        let script = Command::new("cat > /tmp/test.py <<'PY'\nprint(2+2)\nPY");
+        let hint = program_error(&script, invalid()).to_string();
+        assert!(hint.starts_with(&invalid().to_string()));
+        assert!(hint.contains("Pass arguments separately"));
+        assert_eq!(program_error(&path, invalid()).raw_os_error(), invalid().raw_os_error());
+        let mut args = Command::new("program -test");
+        args.arg("-c");
+        assert_eq!(program_error(&args, missing()).raw_os_error(), Some(3));
+    }
 }

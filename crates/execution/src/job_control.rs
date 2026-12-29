@@ -14,7 +14,24 @@ use std::{
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Intent {
     pub sequence: u64,
-    pub action: JobControlAction,
+    action: JobControlAction,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    force: bool,
+}
+
+impl Intent {
+    fn new(action: JobControlAction, sequence: u64) -> Self {
+        let force = action == JobControlAction::ForceCancel;
+        Self {
+            sequence,
+            action: if force { JobControlAction::Cancel } else { action },
+            force,
+        }
+    }
+
+    pub(crate) fn action(self) -> JobControlAction {
+        if self.force { JobControlAction::ForceCancel } else { self.action }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,7 +82,11 @@ fn failure(directory: &Path) -> Result<Option<ControlFailure>> {
 }
 
 fn control(directory: &Path) -> Result<Option<Control>> {
-    match storage::read_json(&directory.join("job-control.json")) {
+    read_control(storage::read_json(&directory.join("job-control.json")))
+}
+
+fn read_control(result: Result<Control>) -> Result<Option<Control>> {
+    match result {
         Ok(value) => Ok(Some(value)),
         Err(ExecutionError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -93,6 +114,24 @@ pub(crate) fn intent(directory: &Path) -> Result<Option<Intent>> {
     Ok(control(directory)?.and_then(|current| current.job()))
 }
 
+pub(crate) fn enable_force_cancel(directory: &Path) -> Result<()> {
+    std::fs::File::create(directory.join("force-cancel-supported"))?;
+    Ok(())
+}
+
+fn force_cancel_supported(directory: &Path, receipt: Option<&ExecutionReceipt>) -> bool {
+    receipt.is_some_and(|r| matches!(r.status, ExecutionStatus::Running | ExecutionStatus::Paused)
+        && r.started_at.is_some()) && directory.join("force-cancel-supported").is_file()
+}
+
+pub(crate) fn cancellation(directory: &Path) -> Result<JobControlAction> {
+    Ok(if intent(directory)?.is_some_and(|i| i.force) {
+        JobControlAction::ForceCancel
+    } else {
+        JobControlAction::Cancel
+    })
+}
+
 pub(crate) fn pause_requested(directory: &Path) -> Result<bool> {
     Ok(control(directory)?
         .is_some_and(|current| current.effective.action == JobControlAction::Pause))
@@ -104,7 +143,7 @@ impl LocalExecutor {
     /// A watch can exist before registration: retain its control here so launch
     /// observes it before starting the command, without inventing a receipt.
     pub fn control_job(&self, id: &str, action: JobControlAction, sequence: u64) -> Result<()> {
-        self.apply_control(id, Intent { action, sequence }, false)
+        self.apply_control(id, Intent::new(action, sequence), false)
     }
 
     pub fn control_admission(&self, id: &str, paused: bool, sequence: u64) -> Result<()> {
@@ -119,11 +158,13 @@ impl LocalExecutor {
         } else {
             JobControlAction::Resume
         };
-        self.apply_control(id, Intent { action, sequence }, true)
+        self.apply_control(id, Intent::new(action, sequence), true)
     }
 
     fn apply_control(&self, id: &str, command: Intent, admission_only: bool) -> Result<()> {
-        let directory = self.attached_execution_dir(id)?;
+        let directory = self.execution_dir(id)?;
+        // Only a watch awaiting its first dispatch can create the control directory.
+        self.require_resource_owner(&directory, id)?;
         std::fs::create_dir_all(&directory)?;
         let lock = open_lock(&directory.join("control.lock"))?;
         FileExt::lock_exclusive(&lock)?;
@@ -142,8 +183,11 @@ impl LocalExecutor {
         } else {
             &mut job
         };
-        if selected.is_some_and(|prior| prior.sequence > command.sequence) {
+        if selected.is_some_and(|prior| prior.sequence > command.sequence || (prior.force && !command.force)) {
             return Ok(());
+        }
+        if command.force && !force_cancel_supported(&directory, receipt.as_ref()) {
+            return Err(ExecutionError::Unsupported("immediate termination requires a running job with a supporting supervisor"));
         }
         *selected = Some(command);
         let admission = session
@@ -174,7 +218,7 @@ impl LocalExecutor {
             }
             return Ok(());
         }
-        let Intent { action, sequence } = command;
+        let Intent { action, sequence, .. } = command;
         if action == JobControlAction::Cancel {
             if directory.join("request.json").exists() {
                 match self.request_cancel(id) {
@@ -201,15 +245,16 @@ impl LocalExecutor {
         id: &str,
         receipt: Option<&ExecutionReceipt>,
     ) -> Result<ExecutionControl> {
-        // A listing can retain the job without access to its control files.
-        if let Some(unknown) = receipt.filter(|r| r.status == ExecutionStatus::Unknown && r.backend_id.is_none()) {
+        let directory = self.execution_dir(id)?;
+        if receipt.is_some_and(|r| r.status == ExecutionStatus::Unknown)
+            && !self.resource_owner_matches(&directory)?
+        {
             return Ok(ExecutionControl {
                 state: JobControlState::Unknown,
-                error: unknown.error.clone(),
+                error: Some(ExecutionError::Disconnected(id.to_owned()).to_string()),
                 ..Default::default()
             });
         }
-        let directory = self.execution_dir(id)?;
         let current = control(&directory)?.and_then(|control| {
             if receipt.is_none_or(awaiting_start) {
                 Some(control.effective)
@@ -217,7 +262,9 @@ impl LocalExecutor {
                 control.job()
             }
         });
-        let requested_action = if directory.join("cancel").exists() {
+        let requested_action = if current.is_some_and(|i| i.force) {
+            Some(JobControlAction::ForceCancel)
+        } else if directory.join("cancel").exists() {
             Some(JobControlAction::Cancel)
         } else {
             current.as_ref().map(|value| value.action)
@@ -237,7 +284,7 @@ impl LocalExecutor {
         let state = match (status, requested_action) {
             (Some(status), _) if status.is_terminal() => JobControlState::Terminal,
             (Some(ExecutionStatus::Unknown), _) => JobControlState::Unknown,
-            (_, Some(JobControlAction::Cancel)) => JobControlState::Cancelling,
+            (_, Some(JobControlAction::Cancel | JobControlAction::ForceCancel)) => JobControlState::Cancelling,
             _ if unsupported => JobControlState::Unsupported,
             _ if error.is_some() => JobControlState::Unknown,
             (_, Some(JobControlAction::Pause | JobControlAction::Resume)) if !pause_supported => {
@@ -254,6 +301,7 @@ impl LocalExecutor {
             requested_action,
             state,
             pause_supported,
+            force_cancel_supported: force_cancel_supported(&directory, receipt),
             error: if state == JobControlState::Terminal {
                 None
             } else {
@@ -269,14 +317,44 @@ pub(crate) fn cancel_before_start(directory: &Path, receipt: &mut ExecutionRecei
     storage::write_json(&directory.join("receipt.json"), receipt)
 }
 
+/// The supervisor holds this file open across the wait. A matching path
+/// alone cannot identify its controls after a disconnect or directory move.
+pub(crate) fn admission_owner(directory: &Path) -> Result<String> {
+    storage::FileTarget::ambient(&directory.join("owner.lock"))?.identity()
+}
+
+pub(crate) fn owner_attached(directory: &Path, owner: &str) -> Result<bool> {
+    match admission_owner(directory) {
+        Ok(current) => Ok(current == owner),
+        Err(ExecutionError::Io(error))
+            if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// A queued job can pause before crossing its backend's native launch boundary.
 pub(crate) fn await_admission(directory: &Path, receipt: &mut ExecutionReceipt) -> Result<()> {
-    while !directory.join("cancel").exists() && pause_requested(directory)? {
+    let paused = || -> Result<bool> {
+        Ok(!directory.join("cancel").exists() && pause_requested(directory)?)
+    };
+    if paused()? {
+        let owner = admission_owner(directory)?;
         if receipt.status != ExecutionStatus::Paused {
             receipt.status = ExecutionStatus::Paused;
             storage::write_json(&directory.join("receipt.json"), receipt)?;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        loop {
+            std::thread::sleep(Duration::from_millis(10));
+            if !paused()? {
+                if owner_attached(directory, &owner)? {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
     }
     if receipt.status == ExecutionStatus::Paused {
         receipt.status = ExecutionStatus::Queued;
@@ -287,8 +365,10 @@ pub(crate) fn await_admission(directory: &Path, receipt: &mut ExecutionReceipt) 
 
 /// Running time excludes confirmed suspension. Deadlines and resource leases
 /// keep their original owner, and cancellation resumes before normal shutdown.
-#[derive(Default)]
 pub(crate) struct Suspension {
+    command: storage::FileTarget,
+    pub cancel: storage::FileTarget,
+    pub force_cancel: bool,
     since: Option<Instant>,
     elapsed: Duration,
     pending_pause: bool,
@@ -296,14 +376,41 @@ pub(crate) struct Suspension {
 }
 
 impl Suspension {
+    // Retain the directory that owns the process. A later execution at the
+    // same path cannot supply its controls or receive its exit receipt.
+    pub fn open(directory: &Path, launch: &Path) -> Result<Self> {
+        let command = storage::FileTarget::ambient(&directory.join("job-control.json"))?;
+        let cancel = if launch == directory {
+            command.sibling("cancel")
+        } else {
+            // Python probes keep their own output but share the caller's cancellation.
+            storage::FileTarget::ambient(&launch.join("cancel"))?
+        };
+        Ok(Self {
+            command, cancel, force_cancel: false, since: None, elapsed: Duration::ZERO,
+            pending_pause: false, last_failure: None,
+        })
+    }
+
+    pub fn file(&self, name: &str) -> storage::FileTarget {
+        self.command.sibling(name)
+    }
+
+    pub fn publish(&self, receipt: &ExecutionReceipt) -> Result<()> {
+        self.file("receipt.json").write_json(receipt)
+    }
+
     pub fn update(
         &mut self,
-        directory: &Path,
         receipt: &mut ExecutionReceipt,
         mut suspend: impl FnMut(bool) -> Result<bool>,
         stopping: bool,
     ) -> Result<()> {
-        let current = intent(directory)?;
+        let current = read_control(self.command.read_json())?.and_then(|control| control.job());
+        if current.is_some_and(|i| i.force) {
+            self.force_cancel = true;
+            return Ok(());
+        }
         let pause = !stopping
             && current
                 .as_ref()
@@ -326,8 +433,7 @@ impl Suspension {
         match suspend(pause) {
             Ok(false) => return Ok(()),
             Err(error) => {
-                storage::write_json(
-                    &directory.join("control-error.json"),
+                self.file("control-error.json").write_json(
                     &ControlFailure {
                         intent: current,
                         error: error.to_string(),
@@ -340,7 +446,7 @@ impl Suspension {
             Ok(true) => (),
         }
         self.last_failure = None;
-        match std::fs::remove_file(directory.join("control-error.json")) {
+        match self.command.directory.remove_file("control-error.json") {
             Ok(()) => (),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
@@ -355,14 +461,13 @@ impl Suspension {
             self.pending_pause = false;
             receipt.status = ExecutionStatus::Running;
         }
-        storage::write_json(
-            &directory.join("suspension.json"),
+        self.file("suspension.json").write_json(
             &serde_json::json!({
                 "elapsed_ms": self.elapsed.as_millis().min(u64::MAX as u128) as u64,
                 "paused_at": self.since.map(|_| crate::process::now()),
             }),
         )?;
-        storage::write_json(&directory.join("receipt.json"), receipt)
+        self.publish(receipt)
     }
     pub fn running_elapsed(&self, elapsed: Duration) -> Duration {
         elapsed.saturating_sub(
@@ -414,6 +519,37 @@ pub(crate) fn record_suspension(directory: &Path, paused: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immediate_stop_requires_a_live_owner_that_advertised_it() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = LocalExecutor::open(root.path().join("workspace"), root.path().join("state")).unwrap();
+        let id = "previous";
+        let request = aros_protocol::ExecutionRequest {
+            execution_id: id.into(),
+            command: vec!["never-launched".into()],
+            ..Default::default()
+        };
+        let owner = executor.reserve(&request, crate::process::ExecutionIo::Pipes).unwrap();
+        let dir = executor.execution_dir(id).unwrap();
+        let mut receipt = crate::process::new_receipt(&request);
+        receipt.started_at = Some(crate::process::now());
+        receipt.status = ExecutionStatus::Running;
+        storage::write_json(&dir.join("receipt.json"), &receipt).unwrap();
+        let rejected = || {
+            let current = executor.receipt_snapshot(id).unwrap().unwrap();
+            assert!(!executor.job_control(id, Some(&current)).unwrap().force_cancel_supported);
+            assert!(matches!(executor.control_job(id, JobControlAction::ForceCancel, 1),
+                             Err(ExecutionError::Unsupported(_))));
+            assert!(!dir.join("cancel").exists());
+            assert!(intent(&dir).unwrap().is_none());
+        };
+        rejected();
+        enable_force_cancel(&dir).unwrap();
+        drop(owner);
+        rejected();
+        assert_eq!(executor.receipt_snapshot(id).unwrap().unwrap().status, ExecutionStatus::Unknown);
+    }
 
     #[test]
     fn queued_session_and_job_controls_recover_in_their_own_order() {
@@ -475,10 +611,9 @@ mod tests {
             status: ExecutionStatus::Running,
             ..Default::default()
         };
-        let mut suspension = Suspension::default();
+        let mut suspension = Suspension::open(&directory, &directory).unwrap();
         suspension
             .update(
-                &directory,
                 &mut receipt,
                 |pause| {
                     assert!(pause);
@@ -497,7 +632,6 @@ mod tests {
         let mut resumed = false;
         suspension
             .update(
-                &directory,
                 &mut receipt,
                 |pause| {
                     assert!(!pause);

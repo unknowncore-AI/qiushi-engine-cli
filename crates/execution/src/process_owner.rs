@@ -47,9 +47,17 @@ impl ProcessOwner {
                 let main = group(false);
                 return descendants.and(main);
             }
-            let result = group(true).and_then(|stopped| {
-                if stopped { tree.pause() } else { Ok(false) }
-            });
+            // A nested vfork has the same ordering requirement as the leader.
+            // Walk parents first, then confirm the group after spawns settle.
+            let result = match tree.pause() {
+                Ok(true) => group(true),
+                // Without pidfds, keep ordinary group control only if the
+                // original tree scan can then confirm every owned process.
+                Err(crate::ExecutionError::Unsupported(_)) => group(true).and_then(|stopped| {
+                    if stopped { tree.pause() } else { Ok(false) }
+                }),
+                result => result,
+            };
             if let Err(error) = result {
                 let descendants = tree.resume();
                 let main = group(false);

@@ -184,6 +184,7 @@ impl LocalExecutor {
         let mut selected_request = request.clone();
         selected_request.execution = self.options.policy.apply(&request.execution, backend);
         let request = &selected_request;
+        crate::job_control::enable_force_cancel(directory)?;
         if directory.join("cancel").exists() {
             receipt.status = ExecutionStatus::Cancelled;
             receipt.completed_at = Some(now());
@@ -192,33 +193,24 @@ impl LocalExecutor {
         if matches!(backend, crate::BackendConfig::Ssh { .. }) {
             return crate::backends::ssh::start_terminal(backend, request, directory, receipt);
         }
-        let capacity = if requires_admission(self, &request.execution) {
-            let Some(capacity) = self.admit(backend, &request.execution, directory, receipt)?
-            else {
-                return Ok(());
-            };
-            Some(capacity)
-        } else {
-            None
+        use crate::backends::LaunchTarget;
+        let Some(launch) = self.prepare_launch(
+            backend, &request.execution, cwd, directory, receipt,
+            requires_admission(self, &request.execution),
+        )? else {
+            return Ok(());
         };
-        let (backend, mut execution) =
-            self.activate_environment(backend, &request.execution, cwd, directory, receipt)?;
-        self.apply_resource_environment(&backend, &mut execution, receipt);
         let selected = TerminalRequest {
-            execution,
+            execution: launch.request,
             size: request.size.clone(),
         };
-        match backend {
-            crate::BackendConfig::Container { .. } => crate::backends::container_terminal::run(
-                self,
-                &backend,
-                &selected,
-                cwd,
-                directory,
-                receipt,
-                capacity.as_ref().map(|capacity| capacity.slot),
+        match launch.target {
+            LaunchTarget::Container(backend) => crate::backends::container_terminal::run(
+                self, &backend, &selected, cwd, directory, receipt, launch.capacity,
             ),
-            _ => supervise(&selected, &self.workspace, cwd, directory, receipt, self.process_owner.as_deref()),
+            LaunchTarget::Local(lock) => supervise(
+                &selected, &self.workspace, cwd, directory, receipt, self.process_owner.as_deref(), lock,
+            ),
         }
     }
 
@@ -327,6 +319,7 @@ impl LocalExecutor {
 
     fn terminal_directory(&self, id: &str) -> Result<(PathBuf, TerminalSize)> {
         let directory = self.execution_dir(id)?;
+        self.require_resource_owner(&directory, id)?;
         if !directory.join("request.json").is_file() {
             return Err(ExecutionError::NotFound(id.into()));
         }
@@ -365,18 +358,20 @@ fn supervise(
     directory: &Path,
     receipt: &mut ExecutionReceipt,
     owner: Option<&crate::process_owner::ProcessOwner>,
+    launch_lock: fs::File,
 ) -> Result<()> {
     let control_owner = crate::process::open_lock(&directory.join("terminal-owner.lock"))?;
     fs2::FileExt::lock_exclusive(&control_owner)?;
-    queue::initialize(directory, &request.size)?;
-    let log = OutputLog::create(directory, request.execution.max_output_bytes)?;
+    let mut suspension = crate::job_control::Suspension::open(directory, directory)?;
+    let meta = suspension.file("terminal-meta.json");
+    queue::initialize(&meta, &request.size)?;
+    let log = OutputLog::create(suspension.file("stdout"), request.execution.max_output_bytes)?;
     // Preserve the legacy input location for old completed receipt reads.
-    fs::create_dir_all(directory.join("terminal-input"))?;
-    crate::job_control::await_admission(directory, receipt)?;
-    if directory.join("cancel").exists() {
+    meta.directory.create_dir_all("terminal-input")?;
+    if suspension.cancel.exists()? {
         receipt.status = ExecutionStatus::Cancelled;
         receipt.completed_at = Some(now());
-        return storage::write_json(&directory.join("receipt.json"), receipt);
+        return suspension.publish(receipt);
     }
     let pair = portable_pty::native_pty_system()
         .openpty(pty_size(&request.size))
@@ -406,7 +401,7 @@ fn supervise(
         command.env(name, value);
     }
     let mut resource_launch =
-        crate::resources::native::LocalLaunch::begin(directory, receipt.resources.is_some(), owner)?;
+        crate::resources::native::LocalLaunch::begin(&suspension.cancel, receipt.resources.is_some(), owner)?;
     #[cfg(windows)]
     let native_job = crate::platform::windows_pause::TerminalJob::new()?;
     #[cfg(windows)]
@@ -454,25 +449,25 @@ fn supervise(
     receipt.pid = process.child.process_id();
     receipt.started_at = Some(now());
     receipt.status = ExecutionStatus::Running;
-    storage::write_json(&directory.join("receipt.json"), receipt)?;
+    suspension.publish(receipt)?;
+    drop(launch_lock);
     let input_control = control.clone();
-    let input_directory = directory.to_owned();
     let commands = thread::Builder::new()
         .name(format!("pty-input-{}", request.execution.execution_id))
-        .spawn(move || consume_commands(&input_directory, input_control))?;
+        .spawn(move || consume_commands(&meta, input_control))?;
     let mut commands = Some(commands);
     let started = Instant::now();
     let timeout = request.execution.timeout_ms.map(Duration::from_millis);
     let mut stopping: Option<(ExecutionStatus, Instant)> = None;
-    let mut suspension = crate::job_control::Suspension::default();
     let mut killed = false;
     while !process.exited()? {
-        suspension.update(directory, receipt, |pause| {
+        let cancelled = suspension.cancel.exists()?;
+        suspension.update(receipt, |pause| {
             match owner {
                 Some(owner) => owner.suspend(pause, |paused| process.suspend(paused)),
                 None => process.suspend(pause),
             }
-        }, stopping.is_some() || directory.join("cancel").exists())?;
+        }, stopping.is_some() || cancelled)?;
         if commands
             .as_ref()
             .is_some_and(|commands| commands.is_finished())
@@ -495,8 +490,15 @@ fn supervise(
                     .map_err(|_| io::Error::other("terminal output reader panicked"))??,
             );
         }
+        if suspension.force_cancel && !killed {
+            control.closing.store(true, Ordering::Release);
+            control.accepting.store(false, Ordering::Release);
+            process.terminate(true)?;
+            killed = true;
+            stopping.get_or_insert((ExecutionStatus::Cancelled, Instant::now()));
+        }
         if stopping.is_none() {
-            let cause = if directory.join("cancel").exists() {
+            let cause = if cancelled {
                 Some(ExecutionStatus::Cancelled)
             } else if timeout.is_some_and(|limit| suspension.running_elapsed(started.elapsed()) >= limit) {
                 Some(ExecutionStatus::TimedOut)
@@ -543,7 +545,7 @@ fn supervise(
     if let Some(error) = control.output_error.lock().unwrap().take() {
         return Err(io::Error::other(error).into());
     }
-    let (size, truncated) = log.snapshot(&directory.join("stdout"))?;
+    let (size, truncated) = log.snapshot()?;
     let captured = captured.expect("terminal output owner was joined");
     receipt.stdout = Some(AssetRef {
         asset_id: format!("execution:{}:stdout", request.execution.execution_id),
@@ -551,7 +553,7 @@ fn supervise(
         media_type: "application/octet-stream".into(),
         sha256: Some(match captured.sha256 {
             Some(digest) => digest,
-            None => storage::file_sha256(&directory.join("stdout"))?,
+            None => log.digest()?,
         }),
         size_bytes: Some(size),
     });
@@ -568,22 +570,22 @@ fn supervise(
         receipt.error = Some(crate::platform::exit_error(status, receipt.exit_code));
     }
     receipt.completed_at = Some(now());
-    storage::write_json(&directory.join("receipt.json"), receipt)
+    suspension.publish(receipt)
 }
 
 /// Input runs independently of output and lifecycle observation: a full native
 /// input pipe must not prevent cancellation or draining the terminal output.
-fn consume_commands(directory: &Path, control: Arc<TerminalControl>) -> Result<()> {
+fn consume_commands(meta: &storage::FileTarget, control: Arc<TerminalControl>) -> Result<()> {
     let mut accepting = false;
     let mut writer = TerminalWriter(control.clone());
     loop {
         let closed = control.closing.load(Ordering::Acquire);
         let current = control.writable();
         if accepting != current {
-            queue::accepting(directory, current)?;
+            queue::accepting(meta, current)?;
             accepting = current;
         }
-        let worked = queue::consume(directory, &mut writer, closed, |size| {
+        let worked = queue::consume(meta, &mut writer, closed, |size| {
             let master = control.master.lock().unwrap();
             if !control.writable() {
                 return Err(disconnected());
@@ -746,9 +748,16 @@ impl TerminalProcess {
         #[cfg(unix)]
         {
             let pid = self.child.process_id().ok_or_else(|| io::Error::other("terminal child has no PID"))? as libc::pid_t;
+            if _paused && !crate::platform::stop_leader(pid as u32)? {
+                return Ok(false);
+            }
+            let signal = if _paused { libc::SIGSTOP } else { libc::SIGCONT };
             let master = self.control.master.lock().unwrap();
-            let foreground = master.as_ref().and_then(|master| master.process_group_leader());
-            crate::platform::suspend_group(pid, foreground, _paused)
+            if let Some(group) = master.as_ref().and_then(|master| master.process_group_leader()) {
+                if group != pid && group > 0 && unsafe { libc::getsid(group) } == pid { signal_group(group, signal)?; }
+            }
+            signal_group(pid, signal)?;
+            Ok(true)
         }
         #[cfg(windows)]
         { self.native_job.suspend(_paused) }
@@ -851,7 +860,8 @@ mod tests {
         task.execution.command = vec!["/bin/sh".into(), "-c".into(),
             "mv terminal-output/index.json saved && exit 7".into()];
         let mut receipt = crate::process::new_receipt(&task.execution);
-        let error = supervise(&task, &workspace, root.path(), root.path(), &mut receipt, None).unwrap_err();
+        let launch_lock = crate::process::open_lock(&root.path().join("launch.lock")).unwrap();
+        let error = supervise(&task, &workspace, root.path(), root.path(), &mut receipt, None, launch_lock).unwrap_err();
         assert!(matches!(error, ExecutionError::Io(e) if e.kind() == io::ErrorKind::NotFound));
         assert_eq!(receipt.exit_code, Some(7));
     }

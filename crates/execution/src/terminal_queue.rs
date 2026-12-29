@@ -102,18 +102,15 @@ impl<T: DeserializeOwned + Clone> TerminalCommandWait<T> {
         }
     }
 }
-pub(crate) fn initialize(dir: &Path, size: &TerminalSize) -> Result<()> {
-    fs::create_dir_all(dir.join("terminal-commands"))?;
-    fs::create_dir_all(dir.join("terminal-queue"))?;
-    storage::write_json(
-        &dir.join("terminal-meta.json"),
-        &Meta {
-            size: size.clone(),
-            input_cursor: 0,
-            command_cursor: 0,
-            accepting: false,
-        },
-    )
+pub(crate) fn initialize(target: &storage::FileTarget, size: &TerminalSize) -> Result<()> {
+    target.directory.create_dir_all("terminal-commands")?;
+    target.directory.create_dir_all("terminal-queue")?;
+    target.write_json(&Meta {
+        size: size.clone(),
+        input_cursor: 0,
+        command_cursor: 0,
+        accepting: false,
+    })
 }
 pub(crate) fn alive(dir: &Path) -> Result<bool> {
     if !dir.join("supervisor-ready.json").exists() || !dir.join("terminal-owner.lock").exists() {
@@ -126,12 +123,12 @@ pub(crate) fn alive(dir: &Path) -> Result<bool> {
         Err(error) => Err(error.into()),
     }
 }
-pub(crate) fn accepting(dir: &Path, accepting: bool) -> Result<()> {
-    let lock = open_lock(&dir.join("terminal.lock"))?;
+pub(crate) fn accepting(target: &storage::FileTarget, accepting: bool) -> Result<()> {
+    let lock = target.sibling("terminal.lock").open_lock()?;
     FileExt::lock_exclusive(&lock)?;
-    let mut meta: Meta = storage::read_json(&dir.join("terminal-meta.json"))?;
+    let mut meta: Meta = target.read_json()?;
     meta.accepting = accepting;
-    storage::write_json(&dir.join("terminal-meta.json"), &meta)
+    target.write_json(&meta)
 }
 pub(crate) fn submit<T>(
     dir: &Path,
@@ -242,31 +239,32 @@ fn find_queued_sequence(dir: &Path, record: &str) -> Result<Option<u64>> {
 /// Run only in the original owner. Raw input is removed before writing, and no
 /// supervisor startup ever consumes a previous Pending command.
 pub(crate) fn consume(
-    dir: &Path,
+    target: &storage::FileTarget,
     writer: &mut impl Write,
     closed: bool,
     mut resize: impl FnMut(&TerminalSize) -> Result<()>,
 ) -> Result<bool> {
-    let mut paths = fs::read_dir(dir.join("terminal-queue"))?
-        .map(|entry| entry.map(|entry| entry.path()))
+    let mut paths = target.directory.read_dir("terminal-queue")?
+        .map(|entry| entry.map(|entry| PathBuf::from(entry.file_name())))
         .collect::<std::io::Result<Vec<_>>>()?;
     paths.retain(|path| path.extension().is_some_and(|s| s == "json"));
     paths.sort();
     let had_work = !paths.is_empty();
     for path in paths.into_iter().take(16) {
-        let lock = open_lock(&dir.join("terminal.lock"))?;
+        let lock = target.sibling("terminal.lock").open_lock()?;
         FileExt::lock_exclusive(&lock)?;
-        let command: Command = storage::read_json(&path)?;
-        let record_path = dir.join("terminal-commands").join(command.record);
-        let mut record: Record = storage::read_json(&record_path)?;
+        let queued = target.in_subdir("terminal-queue", path.as_os_str())?;
+        let command: Command = queued.read_json()?;
+        let record_path = target.in_subdir("terminal-commands", command.record)?;
+        let mut record: Record = record_path.read_json()?;
         if record.state != "queued" {
             return Err(invalid("uncertain terminal command is never replayed"));
         }
         record.state = "pending".into();
-        storage::write_json(&record_path, &record)?;
-        fs::remove_file(&path)?;
-        let meta: Meta = storage::read_json(&dir.join("terminal-meta.json"))?;
-        let mut error = (closed || !meta.accepting || dir.join("cancel").exists())
+        record_path.write_json(&record)?;
+        queued.directory.remove_file(&path)?;
+        let meta: Meta = target.read_json()?;
+        let mut error = (closed || !meta.accepting || target.directory.try_exists("cancel")?)
             .then(|| "terminal input is closed".to_string());
         // A full native input buffer or slow daemon RPC must not hold the
         // command ledger lock. Callers can still observe Pending, enqueue or
@@ -282,14 +280,14 @@ pub(crate) fn consume(
                     Err(e) => error = Some(e.to_string()),
                 }
             }
-            let lock = open_lock(&dir.join("terminal.lock"))?;
+            let lock = target.sibling("terminal.lock").open_lock()?;
             FileExt::lock_exclusive(&lock)?;
-            let mut meta: Meta = storage::read_json(&dir.join("terminal-meta.json"))?;
+            let mut meta: Meta = target.read_json()?;
             meta.input_cursor = meta
                 .input_cursor
                 .checked_add(accepted as u64)
                 .ok_or_else(|| invalid("terminal input cursor overflow"))?;
-            storage::write_json(&dir.join("terminal-meta.json"), &meta)?;
+            target.write_json(&meta)?;
             json!(TerminalInputReceipt {
                 input_id: input.input_id,
                 accepted_bytes: accepted as u64,
@@ -306,19 +304,19 @@ pub(crate) fn consume(
                     Err(e) => error = Some(e.to_string()),
                 }
             }
-            let lock = open_lock(&dir.join("terminal.lock"))?;
+            let lock = target.sibling("terminal.lock").open_lock()?;
             FileExt::lock_exclusive(&lock)?;
-            let mut meta: Meta = storage::read_json(&dir.join("terminal-meta.json"))?;
+            let mut meta: Meta = target.read_json()?;
             if error.is_none() {
                 meta.size = size;
             }
-            storage::write_json(&dir.join("terminal-meta.json"), &meta)?;
+            target.write_json(&meta)?;
             record.error = error;
             json!(meta.size)
         };
         record.state = "complete".into();
         record.result = Some(value);
-        storage::write_json(&record_path, &record)?;
+        record_path.write_json(&record)?;
     }
     Ok(had_work)
 }
@@ -343,7 +341,7 @@ pub(crate) fn attach(
         }
     };
     let mut output = if storage::published_file_exists(&dir.join("terminal-output/index.json"))? {
-        OutputLog::open(dir).read(cursor, max)?
+        OutputLog::open(storage::FileTarget::ambient(&dir.join("stdout"))?)?.read(cursor, max)?
     } else if cursor == 0 {
         TerminalOutputChunk::default()
     } else {

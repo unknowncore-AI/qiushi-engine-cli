@@ -4,12 +4,12 @@ pub(crate) mod binding;
 mod account;
 mod config;
 pub(crate) mod native;
+#[cfg(target_os = "linux")]
+mod peers;
 mod scheduler;
 #[cfg(test)]
 mod tests;
-#[cfg(target_os = "linux")]
-mod wakeup;
-use crate::{process::open_lock, storage, BackendConfig, ExecutionError, Result};
+use crate::{job_control, process::open_lock, storage, BackendConfig, ExecutionError, Result};
 use aros_protocol::{
     ExecutionReceipt, ExecutionRequest, ExecutionResourceBinding, ExecutionResources,
 };
@@ -27,18 +27,19 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const LOCK_NAME: &str = "configuration.lock";
-const RECHECK: Duration = Duration::from_millis(250);
-
 fn invalid(message: impl Into<String>) -> ExecutionError {
     io::Error::new(io::ErrorKind::InvalidInput, message.into()).into()
-}
-fn lease_key(user_id: &str, directory: &Path) -> String {
-    format!("{:x}", Sha256::digest(format!("{user_id}\0{}", directory.display()).as_bytes()))
 }
 fn sql(error: rusqlite::Error) -> ExecutionError {
     io::Error::other(format!("resource pool: {error}")).into()
 }
+fn lease_id(user_id: &str, directory: &Path) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(format!("{user_id}\0{}", directory.display()).as_bytes())
+    )
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -81,10 +82,15 @@ pub struct LocalResourceSnapshot {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Need {
+    // Retain the admitting owner's identity with the accepted queue entry.
+    // Earlier pools stored only the resource amounts.
+    #[serde(default, alias = "lock_id", skip_serializing_if = "Option::is_none")]
+    owner_lock: Option<String>,
     #[serde(default)]
     accounting_version: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    lock_id: Option<String>,
+    // Leases saved before fractional admission retain their original request.
+    #[serde(default)]
+    flexible_cpu: bool,
     cpu_millis: u64,
     memory_bytes: u64,
     gpu_count: u32,
@@ -100,8 +106,9 @@ impl Need {
         let shared = settings.user_environment.is_some() && request.resources.is_none();
         let cpu_limit = request.limits.cpu_cores.map(|v| (v * 1000.0).ceil() as u64);
         let need = Self {
+            owner_lock: None,
             accounting_version: 1,
-            lock_id: None,
+            flexible_cpu: settings.user_environment.is_none() && request.resources.is_none() && cpu_limit.is_none(),
             cpu_millis: if shared { 0 } else {
                 reservation(explicit.cpu_millis, cpu_limit, settings.default_cpu_millis)
             },
@@ -146,16 +153,26 @@ struct Record {
 }
 const COLUMNS: &str = "seq,id,user_id,directory,backend,need,created_ms,ready,allocation,uncertain";
 fn rows(db: &Connection) -> Result<Vec<Record>> {
-    selected_rows(db, false)
+    selected_rows(db, "", [])
 }
 
-fn selected_rows(db: &Connection, legacy: bool) -> Result<Vec<Record>> {
-    let filter = if legacy { "WHERE coalesce(json_extract(need,'$.accounting_version'),0)=0" } else { "" };
+fn grant_history(db: &Connection) -> Result<HashMap<String, i64>> {
+    let mut statement = db.prepare(
+        "SELECT user_id,last_grant FROM fairness
+         WHERE user_id IN (SELECT user_id FROM leases WHERE ready=1 AND allocation IS NULL)",
+    ).map_err(sql)?;
+    let grants = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(sql)?;
+    grants.collect::<std::result::Result<_, _>>().map_err(sql)
+}
+
+fn selected_rows(db: &Connection, filter: &str, args: impl rusqlite::Params) -> Result<Vec<Record>> {
     let mut query = db
         .prepare(&format!("SELECT {COLUMNS} FROM leases {filter} ORDER BY seq"))
         .map_err(sql)?;
     let raw = query
-        .query_map([], |r| {
+        .query_map(args, |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -203,6 +220,9 @@ fn selected_rows(db: &Connection, legacy: bool) -> Result<Vec<Record>> {
         .collect()
 }
 
+const CONFIGURATION_LOCK: &str = "configuration.lock";
+const POOL_WAIT: Duration = Duration::from_millis(250);
+
 impl LocalResourcePool {
     /// The pool resolves fractional CPU reservations and process capacity together.
     /// Counting logical CPUs again here would make some admitted slots unreachable.
@@ -222,7 +242,7 @@ impl LocalResourcePool {
             .as_deref()
             .unwrap_or(default_state_root.as_ref());
         let (root, mut db) = open_database(root)?;
-        let configuration = open_lock(&root.join(LOCK_NAME))?;
+        let configuration = open_lock(&root.join(CONFIGURATION_LOCK))?;
         let exclusive = match FileExt::try_lock_exclusive(&configuration) {
             Ok(()) => true,
             Err(error) if crate::platform::lock_is_contended(&error) => {
@@ -305,7 +325,7 @@ impl LocalResourcePool {
 
     fn reopen(root: &Path) -> Result<Self> {
         let (root, mut db) = open_database(root)?;
-        let configuration = open_lock(&root.join(LOCK_NAME))?;
+        let configuration = open_lock(&root.join(CONFIGURATION_LOCK))?;
         FileExt::lock_shared(&configuration)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         let settings: String = tx
@@ -395,27 +415,26 @@ impl LocalResourcePool {
         backend: &BackendConfig,
     ) -> Result<ResourceLease> {
         let mut need = self.normalize(request)?;
-        let lock_id = storage::native_identity(&fs::File::open(directory.join("owner.lock"))?)?;
-        need.lock_id = Some(lock_id.clone());
-        let id = lease_key(user_id, directory);
+        let owner = job_control::admission_owner(directory)?;
+        let id = lease_id(user_id, directory);
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
-        let existing: Option<(String, String, String, bool, Option<String>)> = tx.query_row(
-            "SELECT user_id,directory,backend,allocation IS NOT NULL,json_extract(need,'$.lock_id')
-             FROM leases WHERE id=?1", [&id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        let existing: Option<(String, String, String, bool)> = tx.query_row(
+            "SELECT user_id,directory,backend,allocation IS NOT NULL OR COALESCE(json_extract(need,'$.owner_lock'),json_extract(need,'$.lock_id'),?2)<>?2
+             FROM leases WHERE id=?1", params![id, owner],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).optional().map_err(sql)?;
-        if let Some((user, path, stored_backend, allocated, prior_lock)) = existing {
+        // A successor inherits the accepted reservation, including older
+        // fixed CPU defaults. Only a new queue entry uses the current defaults.
+        if let Some((user, path, stored_backend, conflict)) = existing {
             if user != user_id || Path::new(&path) != directory
                 || serde_json::from_str::<serde_json::Value>(&stored_backend)? != serde_json::to_value(backend)?
-                || allocated
-                || prior_lock.is_some_and(|old| old != lock_id)
+                || conflict
             {
                 return Err(invalid("resource request already has a different owner or allocation"));
             }
-            tx.execute("UPDATE leases SET need=?2,uncertain=0 WHERE id=?1", params![id, serde_json::to_string(&need)?]).map_err(sql)?;
-            tx.execute("UPDATE pool SET revision=revision+1 WHERE singleton=1", []).map_err(sql)?;
         } else {
+            need.owner_lock = Some(owner.clone());
             tx.execute(
                 "INSERT INTO leases(id,user_id,directory,backend,need,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
                 params![id,user_id,directory.to_string_lossy(),serde_json::to_string(backend)?,serde_json::to_string(&need)?,now_ms()],
@@ -427,9 +446,9 @@ impl LocalResourcePool {
         Ok(ResourceLease {
             pool: self.clone(),
             id,
-            lock_id,
+            owner,
             directory: directory.into(),
-            backend: backend.clone(),
+            check_on_drop: Some(backend.clone()),
         })
     }
 
@@ -460,41 +479,29 @@ impl LocalResourcePool {
             }));
         }
         if !own.ready {
-            // An observer may have found the directory offline between two
-            // polls. Only the original waiter, outside a pause, rejoins.
+            // Reconciliation may have withdrawn a detached waiter. Only its
+            // live supervisor can restore readiness, outside the pool lock.
             drop(tx);
             drop(db);
             *seen_revision = None;
-            if lease.connected()? {
-                lease.set_ready(true)?;
-            }
+            lease.wait_for_owner()?;
             return Ok(None);
         }
-        let fairness = {
-            let mut statement = tx
-                .prepare("SELECT user_id,last_grant FROM fairness")
-                .map_err(sql)?;
-            let values = statement
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-                .map_err(sql)?;
-            values
-                .collect::<std::result::Result<HashMap<_, _>, _>>()
-                .map_err(sql)?
-        };
+        let fairness = grant_history(&tx)?;
         tx.commit().map_err(sql)?;
         drop(db);
         // Candidate ranking only uses this snapshot. Queue insertion, release
         // and cancellation must not wait for it; commit checks its revision.
         Ok(
-            scheduler::for_request(&self.settings, records, fairness, now_ms(), id)
+            scheduler::plan(&self.settings, &records, &fairness, now_ms(), Some(id))
                 .map(|binding| GrantPlan { revision, binding }),
         )
     }
 
-    fn release_unstarted_allocation(&self, id: &str) -> Result<()> {
+    fn release_unstarted_allocation(&self, user_id: &str, directory: &Path) -> Result<()> {
         self.db.lock().unwrap().execute(
-            "UPDATE leases SET allocation=NULL,ready=0,uncertain=0 WHERE id=?1",
-            [id],
+            "UPDATE leases SET allocation=NULL,ready=0,uncertain=0 WHERE user_id=?1 AND directory=?2",
+            params![user_id, directory.to_string_lossy()],
         ).map_err(sql)?;
         self.notify();
         Ok(())
@@ -503,20 +510,25 @@ impl LocalResourcePool {
     fn waiting_for_resources(&self, user_id: &str, directory: &Path) -> Result<bool> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(sql)?;
-        let need: Option<String> = tx.query_row(
-            "SELECT need FROM leases WHERE user_id=?1 AND directory=?2 AND ready=1 AND allocation IS NULL",
+        let id: Option<String> = tx.query_row(
+            "SELECT id FROM leases WHERE user_id=?1 AND directory=?2 AND ready=1 AND allocation IS NULL",
             params![user_id, directory.to_string_lossy()],
             |row| row.get(0),
         ).optional().map_err(sql)?;
-        let Some(need) = need else { return Ok(false); };
-        let mut statement = tx.prepare("SELECT allocation FROM leases WHERE allocation IS NOT NULL")
-            .map_err(sql)?;
-        let active = statement.query_map([], |row| row.get::<_, String>(0)).map_err(sql)?
-            .collect::<std::result::Result<Vec<_>, _>>().map_err(sql)?;
-        let active = active.iter().map(|value| serde_json::from_str(value))
-            .collect::<std::result::Result<Vec<ExecutionResourceBinding>, _>>()?;
-        Ok(scheduler::allocate(&self.settings, &serde_json::from_str(&need)?,
-            &active.iter().collect::<Vec<_>>(), user_id).is_none())
+        let Some(id) = id else { return Ok(false); };
+        let mut records = selected_rows(&tx, "WHERE allocation IS NOT NULL OR id=?1", [&id])?;
+        if scheduler::plan(&self.settings, &records, &HashMap::new(), now_ms(), None).is_none() {
+            return Ok(true);
+        }
+        let queued = selected_rows(&tx, "WHERE allocation IS NULL AND ready=1 AND id<>?1", [&id])?;
+        if queued.is_empty() {
+            return Ok(false);
+        }
+        records.extend(queued);
+        let fairness = grant_history(&tx)?;
+        tx.commit().map_err(sql)?;
+        drop(db);
+        Ok(scheduler::plan(&self.settings, &records, &fairness, now_ms(), Some(&id)).is_none())
     }
 
     /// Native backend-slot acquisition happens outside SQLite. Publish the
@@ -552,43 +564,79 @@ impl LocalResourcePool {
         Ok(true)
     }
 
-    fn remove(&self, id: &str) -> Result<()> {
-        self.db
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM leases WHERE id=?1", [id])
-            .map_err(sql)?;
-        self.notify();
-        Ok(())
+    pub(crate) fn remove(&self, id: &str, directory: &Path) -> Result<()> {
+        self.remove_owned(id, directory, &job_control::admission_owner(directory)?)
     }
-    fn uncertain(&self, id: &str) -> Result<()> {
-        self.db
+
+    fn remove_owned(&self, id: &str, directory: &Path, owner: &str) -> Result<()> {
+        let removed = self.db
             .lock()
             .unwrap()
             .execute(
-                "UPDATE leases SET uncertain=1 WHERE id=?1 AND allocation IS NOT NULL AND uncertain=0",
+                "DELETE FROM leases WHERE id=?1 AND directory=?2
+                 AND COALESCE(json_extract(need,'$.owner_lock'),json_extract(need,'$.lock_id'),?3)=?3",
+                params![id, directory.to_string_lossy(), owner],
+            )
+            .map_err(sql)?;
+        if removed != 0 {
+            self.notify();
+        }
+        Ok(())
+    }
+    fn uncertain(&self, id: &str) -> Result<()> {
+        // A missing owner cannot accept a grant. Keep its queue identity for
+        // reattachment, and keep charging any allocation that already exists.
+        let changed = self.db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE leases SET ready=CASE WHEN allocation IS NULL THEN 0 ELSE ready END,
+                 uncertain=allocation IS NOT NULL
+                 WHERE id=?1 AND ((allocation IS NULL AND ready=1) OR (allocation IS NOT NULL AND uncertain=0))",
                 [id],
             )
             .map_err(sql)?;
+        if changed != 0 {
+            self.notify();
+        }
         Ok(())
     }
 
-    fn lock_for_recovery(
-        &self, id: &str, directory: &Path, lock_id: Option<&str>,
-    ) -> Result<Option<fs::File>> {
-        let Some(owner) = existing_owner(directory, lock_id)? else {
-            // An absent waiter must not reserve capacity. A missing live
-            // allocation stays charged until its native outcome is known.
-            self.db.lock().unwrap().execute(
-                "UPDATE leases SET ready=0,uncertain=(allocation IS NOT NULL)
-                 WHERE id=?1 AND (ready=1 OR (allocation IS NOT NULL AND uncertain=0))",
-                [id],
-            ).map_err(sql)?;
-            return Ok(None);
-        };
-        match FileExt::try_lock_exclusive(&owner) {
-            Ok(()) => Ok(Some(owner)),
+    fn lock_orphan(&self, id: &str, directory: &Path, expected: Option<&str>) -> Result<Option<fs::File>> {
+        // Dispatch publishes both files before admission. Never create a new lock
+        // in place of an inaccessible owner's lock and infer that its job exited.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(directory.join("owner.lock"))
+            .and_then(|owner| {
+                FileExt::try_lock_exclusive(&owner)?;
+                fs::metadata(directory.join("receipt.json"))?;
+                Ok(owner)
+            });
+        match lock {
+            Ok(owner) => {
+                if let Some(expected) = expected {
+                    if !job_control::owner_attached(directory, expected)? {
+                        self.uncertain(id)?;
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(owner))
+            }
             Err(error) if crate::platform::lock_is_contended(&error) => Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                self.uncertain(id)?;
+                Ok(None)
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -605,9 +653,7 @@ impl LocalResourcePool {
         *last = Some(Instant::now());
         let records = rows(&self.db.lock().unwrap())?;
         for record in records {
-            let Some(owner) = self.lock_for_recovery(
-                &record.id, &record.directory, record.need.lock_id.as_deref(),
-            )? else {
+            let Some(owner) = self.lock_orphan(&record.id, &record.directory, record.need.owner_lock.as_deref())? else {
                 continue;
             };
             if record.allocation.is_some()
@@ -619,7 +665,7 @@ impl LocalResourcePool {
             } else if record.allocation.is_none()
                 || native::finished(&record.directory, &record.backend).unwrap_or(false)
             {
-                self.remove(&record.id)?;
+                self.remove(&record.id, &record.directory)?;
             } else {
                 self.uncertain(&record.id)?;
             }
@@ -634,24 +680,23 @@ impl LocalResourcePool {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT directory,backend,json_extract(need,'$.lock_id') FROM leases WHERE id=?1 AND allocation IS NOT NULL",
+                "SELECT directory,backend,COALESCE(json_extract(need,'$.owner_lock'),json_extract(need,'$.lock_id')) FROM leases WHERE id=?1 AND allocation IS NOT NULL",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(sql)?;
-        let Some((directory, backend, lock_id)) = stored else {
+        let Some((directory, backend, owner)) = stored else {
             return Ok(());
         };
         let directory = PathBuf::from(directory);
         let backend: BackendConfig = serde_json::from_str(&backend)?;
-        let Some(_owner) = pool.lock_for_recovery(id, &directory, lock_id.as_deref())? else {
-            return Ok(());
-        };
-        if native::finished(&directory, &backend).unwrap_or(false) {
-            pool.remove(id)?;
-        } else {
-            pool.uncertain(id)?;
+        if let Some(_owner) = pool.lock_orphan(id, &directory, owner.as_deref())? {
+            if native::finished(&directory, &backend).unwrap_or(false) {
+                pool.remove(id, &directory)?;
+            } else {
+                pool.uncertain(id)?;
+            }
         }
         Ok(())
     }
@@ -666,7 +711,7 @@ impl LocalResourcePool {
             let _ = self
                 .signal
                 .1
-                .wait_timeout(epoch, RECHECK)
+                .wait_timeout(epoch, POOL_WAIT)
                 .unwrap();
         }
     }
@@ -677,7 +722,7 @@ fn migrate_reservations(db: &Connection, settings: &Settings) -> Result<()> {
         return Ok(());
     }
     let mut changed = false;
-    for record in selected_rows(db, true)? {
+    for record in selected_rows(db, "WHERE coalesce(json_extract(need,'$.accounting_version'),0)=0", [])? {
         let Ok(request) = storage::read_json::<ExecutionRequest>(&record.directory.join("request.json")) else {
             continue;
         };
@@ -726,41 +771,16 @@ fn open_database(root: &Path) -> Result<(PathBuf, Connection)> {
     Ok((root, db))
 }
 
-// Recovery must not create a lock in an empty replacement directory.
-// Leases written by older versions can only be matched by the original path.
-fn existing_owner(directory: &Path, expected: Option<&str>) -> Result<Option<fs::File>> {
-    use io::ErrorKind;
-    let owner = match fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(directory.join("owner.lock"))
-    {
-        Ok(owner) => owner,
-        Err(e) if matches!(
-            e.kind(),
-            ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::PermissionDenied
-                | ErrorKind::ReadOnlyFilesystem | ErrorKind::IsADirectory
-        ) => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    if let Some(id) = expected {
-        if storage::native_identity(&owner)? != id {
-            return Ok(None);
-        }
-    }
-    Ok(Some(owner))
-}
-
 pub(crate) struct ResourceLease {
     pool: Arc<LocalResourcePool>,
     id: String,
-    lock_id: String,
+    owner: String,
     directory: PathBuf,
-    backend: BackendConfig,
+    check_on_drop: Option<BackendConfig>,
 }
 impl ResourceLease {
-    fn connected(&self) -> Result<bool> {
-        Ok(existing_owner(&self.directory, Some(&self.lock_id))?.is_some())
+    pub(crate) fn release_after_exit(mut self) {
+        self.check_on_drop = None;
     }
 
     fn set_ready(&self, ready: bool) -> Result<()> {
@@ -783,70 +803,83 @@ impl ResourceLease {
         self.set_ready(true)
     }
 
+    fn wait_for_owner(&self) -> Result<()> {
+        self.while_blocked(|| loop {
+            let epoch = *self.pool.signal.0.lock().unwrap();
+            if job_control::owner_attached(&self.directory, &self.owner)? {
+                return Ok(());
+            }
+            self.pool.wait(epoch);
+        })
+    }
+
     pub(crate) fn acquire<T>(
         &self,
         receipt: &mut ExecutionReceipt,
-        supervised: bool,
+        detached: bool,
         mut acquire_slot: impl FnMut() -> Result<Option<T>>,
     ) -> Result<Option<T>> {
+        let attached = || job_control::owner_attached(&self.directory, &self.owner);
         self.set_ready(true)?;
         let mut seen_revision = None;
-        let mut detached = false;
         #[cfg(target_os = "linux")]
-        let mut wakeup = wakeup::PoolWakeup::new(supervised);
+        let mut peers = peers::PeerWake::Unarmed;
         loop {
             let epoch = *self.pool.signal.0.lock().unwrap();
-            if !self.connected()? {
-                if !detached {
-                    self.set_ready(false)?;
-                    detached = true;
+            let paused = crate::job_control::pause_requested(&self.directory)?;
+            let cancelled = self.directory.join("cancel").exists();
+            let plan = if paused || cancelled {
+                None
+            } else {
+                self.pool.plan(self, &mut seen_revision)?
+            };
+            if !paused && !cancelled && plan.is_none() {
+                #[cfg(target_os = "linux")]
+                if detached && peers.wait(&self.pool.root, seen_revision, POOL_WAIT) {
+                    continue;
                 }
                 self.pool.wait(epoch);
                 continue;
             }
-            detached = false;
-            if crate::job_control::pause_requested(&self.directory)? {
-                self.while_blocked(|| crate::job_control::await_admission(&self.directory, receipt))?;
+            // The supervisor still holds the original lock. A replacement path
+            // cannot accept its receipt or supply control for the queued job.
+            if !attached()? {
+                self.wait_for_owner()?;
                 seen_revision = None;
+                continue;
             }
-            if self.directory.join("cancel").exists() {
+            if cancelled {
                 return Ok(None);
             }
-            if let Some(plan) = self.pool.plan(self, &mut seen_revision)? {
-                // A GPU/memory wait owns neither a native execution slot nor
-                // an allocation. Native IO never holds the pool database lock.
-                if let Some(slot) = acquire_slot()? {
-                    if !self.connected()? {
-                        seen_revision = None;
-                        continue;
-                    }
-                    if self.directory.join("cancel").exists() {
-                        return Ok(None);
-                    }
-                    if crate::job_control::pause_requested(&self.directory)? {
-                        drop(slot);
-                        seen_revision = None;
-                        continue;
-                    }
-                    if self.pool.commit(&plan)? {
-                        receipt.resources = Some(plan.binding);
-                        storage::write_json(&self.directory.join("receipt.json"), receipt)?;
-                        self.pool.notify();
-                        return Ok(Some(slot));
-                    }
-                    // Two supervisors can compete for a grant at the same revision.
-                    // Drop the temporary slot and reassess before another wait.
-                    if cfg!(target_os = "linux") && supervised {
-                        seen_revision = None;
-                        continue;
-                    }
-                }
-                // Legacy owners may release a file slot without a pool revision.
+            let Some(plan) = plan else {
+                self.while_blocked(|| crate::job_control::await_admission(&self.directory, receipt))?;
                 seen_revision = None;
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(revision) = seen_revision {
-                if wakeup.wait(&self.pool.root, revision) {
+                continue;
+            };
+            // Legacy owners may release a file slot without a pool revision.
+            // A competing allocation can also invalidate the initial plan.
+            seen_revision = None;
+            // A GPU/memory wait owns neither a native execution slot nor
+            // an allocation. Native IO never holds the pool database lock.
+            if let Some(slot) = acquire_slot()? {
+                if !attached()? {
+                    continue;
+                }
+                if self.directory.join("cancel").exists() {
+                    return Ok(None);
+                }
+                if crate::job_control::pause_requested(&self.directory)? {
+                    continue;
+                }
+                if self.pool.commit(&plan)? {
+                    receipt.resources = Some(plan.binding);
+                    storage::write_json(&self.directory.join("receipt.json"), receipt)?;
+                    self.pool.notify();
+                    return Ok(Some(slot));
+                }
+                // Peers can wake together. If the pool revision changed while
+                // taking a slot, release it and rank the current queue again.
+                if cfg!(target_os = "linux") && detached {
                     continue;
                 }
             }
@@ -856,12 +889,11 @@ impl ResourceLease {
 }
 impl Drop for ResourceLease {
     fn drop(&mut self) {
-        // Before launch and after ordinary process cleanup the witness is safe.
-        // Containers are always checked natively, including on error returns.
-        if self.connected().unwrap_or(false)
-            && native::finished(&self.directory, &self.backend).unwrap_or(false)
-        {
-            let _ = self.pool.remove(&self.id);
+        if self.check_on_drop.as_ref().is_none_or(|backend| {
+            job_control::owner_attached(&self.directory, &self.owner).unwrap_or(false)
+                && native::finished(&self.directory, backend).unwrap_or(false)
+        }) {
+            let _ = self.pool.remove_owned(&self.id, &self.directory, &self.owner);
         } else {
             let _ = self.pool.uncertain(&self.id);
         }

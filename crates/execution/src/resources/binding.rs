@@ -1,6 +1,6 @@
 use super::{invalid, LocalResourcePool, LocalResourceSnapshot, ResourceLease};
 use crate::{storage, BackendConfig, ExecutionError, LocalExecutor, Result};
-use aros_protocol::{ExecutionReceipt, ExecutionRequest};
+use aros_protocol::{ExecutionReceipt, ExecutionRequest, ExecutionResourceBinding, JobReservation};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,25 +15,6 @@ pub(crate) struct PoolBinding {
     pub pool: Arc<LocalResourcePool>,
     pub user_id: String,
 }
-
-impl PoolBinding {
-    fn owned_lease(&self, directory: &Path) -> Result<Option<(String, String)>> {
-        let id = super::lease_key(&self.user_id, directory);
-        let lease: Option<(String, Option<String>)> = self.pool.db.lock().unwrap().query_row(
-            "SELECT backend,json_extract(need,'$.lock_id') FROM leases WHERE id=?1 AND user_id=?2 AND directory=?3",
-            params![id, self.user_id, directory.to_string_lossy()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(super::sql)?;
-        let Some((backend, lock_id)) = lease else {
-            return Ok(None);
-        };
-        if super::existing_owner(directory, lock_id.as_deref())?.is_none() {
-            return Err(crate::ExecutionError::ExecutionDirectoryUnavailable);
-        }
-        Ok(Some((id, backend)))
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 struct StoredBinding {
     root: PathBuf,
@@ -101,18 +82,6 @@ pub(crate) fn restore(workspace: &Path, state: &Path) -> Result<Option<PoolBindi
 }
 
 impl LocalExecutor {
-    /// A queued or running lease can outlive its mount. Keep its original
-    /// identity until the supervisor finishes, even across a Host restart.
-    pub(crate) fn attached_execution_dir(&self, id: &str) -> Result<PathBuf> {
-        let directory = self.execution_dir(id)?;
-        if let Some(binding) = self.local_resources.get() {
-            if binding.owned_lease(&directory)?.is_some() && !directory.join("request.json").try_exists()? {
-                return Err(crate::ExecutionError::ExecutionDirectoryUnavailable);
-            }
-        }
-        Ok(directory)
-    }
-
     /// Bind before dispatch. Identity comes from the deployment's authenticated
     /// account, never from an execution's model-controlled request.
     pub fn bind_local_resources(&self, pool: Arc<LocalResourcePool>, user_id: &str) -> Result<()> {
@@ -210,9 +179,51 @@ impl LocalExecutor {
             .transpose()
     }
 
+    pub(crate) fn job_reservation(
+        &self,
+        execution_id: &str,
+        previous: Option<&ExecutionResourceBinding>,
+    ) -> Result<Option<JobReservation>> {
+        let Some(binding) = self.local_resources.get() else {
+            return Ok(None);
+        };
+        let directory = self.execution_dir(execution_id)?;
+        let id = super::lease_id(&binding.user_id, &directory);
+        if previous.is_some_and(|r| {
+            r.pool_id != binding.pool.settings.pool_id
+                || r.user_id != binding.user_id
+                || r.lease_id != id
+        }) {
+            return Ok(None);
+        }
+        let db = binding.pool.db.lock().unwrap();
+        let state = db
+            .prepare_cached(
+                "SELECT allocation IS NOT NULL, uncertain FROM leases
+            WHERE id=?1 AND user_id=?2 AND directory=?3",
+            )
+            .map_err(super::sql)?
+            .query_row(
+                params![id, binding.user_id, directory.to_string_lossy()],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()
+            .map_err(super::sql)?;
+        Ok(match state {
+            Some((false, _)) => Some(JobReservation::Unallocated),
+            Some((true, false)) => Some(JobReservation::Reserved),
+            Some((true, true)) => Some(JobReservation::Uncertain),
+            None => previous.map(|_| JobReservation::Released),
+        })
+    }
+
     pub fn execution_waiting_for_resources(&self, execution_id: &str) -> Result<bool> {
+        let directory = self.execution_dir(execution_id)?;
+        if crate::backends::waiting_for_capacity(&directory)? {
+            return Ok(true);
+        }
         let Some(binding) = self.local_resources.get() else { return Ok(false); };
-        binding.pool.waiting_for_resources(&binding.user_id, &self.execution_dir(execution_id)?)
+        binding.pool.waiting_for_resources(&binding.user_id, &directory)
     }
 
     pub(crate) fn user_container_slice(&self) -> Option<String> {
@@ -277,11 +288,37 @@ impl LocalExecutor {
         }
     }
 
+    pub(crate) fn resource_owner_matches(&self, directory: &Path) -> Result<bool> {
+        let Some(binding) = self.local_resources.get() else {
+            return Ok(true);
+        };
+        let owner = binding.pool.db.lock().unwrap().prepare_cached(
+            "SELECT COALESCE(json_extract(need,'$.owner_lock'),json_extract(need,'$.lock_id')) FROM leases WHERE id=?1",
+        ).map_err(super::sql)?.query_row(
+            [super::lease_id(&binding.user_id, directory)],
+            |row| row.get::<_, Option<String>>(0),
+        ).optional().map_err(super::sql)?;
+        match owner {
+            None => Ok(true),
+            Some(_) if !directory.join("request.json").try_exists()? => Ok(false),
+            Some(Some(expected)) => crate::job_control::owner_attached(directory, &expected),
+            Some(None) => Ok(true),
+        }
+    }
+
+    pub(crate) fn require_resource_owner(&self, directory: &Path, id: &str) -> Result<()> {
+        if !self.resource_owner_matches(directory)? {
+            return Err(ExecutionError::Disconnected(id.to_owned()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn release_unstarted_allocation(&self, directory: &Path) -> Result<()> {
         if let Some(binding) = self.local_resources.get() {
-            if let Some((id, _)) = binding.owned_lease(directory)? {
-                binding.pool.release_unstarted_allocation(&id)?;
+            if !self.resource_owner_matches(directory)? {
+                return Err(invalid("resource request belongs to a different execution directory"));
             }
+            binding.pool.release_unstarted_allocation(&binding.user_id, directory)?;
         }
         Ok(())
     }
@@ -290,13 +327,21 @@ impl LocalExecutor {
         let Some(binding) = self.local_resources.get() else {
             return Ok(true);
         };
-        let Some((id, backend)) = binding.owned_lease(directory)? else {
+        let lease: Option<(String, String)> = binding.pool.db.lock().unwrap().query_row(
+            "SELECT id,backend FROM leases WHERE user_id=?1 AND directory=?2",
+            params![binding.user_id, directory.to_string_lossy()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(super::sql)?;
+        let Some((id, backend)) = lease else {
             return Ok(true);
         };
+        if !self.resource_owner_matches(directory)? {
+            return Err(invalid("cannot purge a disconnected execution"));
+        }
         if !super::native::finished(directory, &serde_json::from_str(&backend)?)? {
             return Ok(false);
         }
-        binding.pool.remove(&id)?;
+        binding.pool.remove(&id, directory)?;
         Ok(true)
     }
 

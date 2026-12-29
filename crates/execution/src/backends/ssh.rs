@@ -2,8 +2,9 @@ use super::{invalid, transport, BackendConfig};
 use crate::EnvironmentConfigExt;
 use crate::{storage, Result};
 use aros_protocol::{
-    ExecutionEnvironmentBinding, ExecutionReceipt, ExecutionRequest, OutputChunk, OutputStream,
-    TerminalAttachment, TerminalInputReceipt, TerminalInputRequest, TerminalRequest, TerminalSize,
+    ExecutionEnvironmentBinding, ExecutionReceipt, ExecutionRequest, ExecutionStatus, OutputChunk,
+    OutputStream, TerminalAttachment, TerminalInputReceipt, TerminalInputRequest, TerminalRequest,
+    TerminalSize,
 };
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command, time::Duration};
@@ -145,11 +146,10 @@ fn start_io(
     let native = super::native_identity(dir, &r.execution_id)?;
     receipt.backend_execution_id = Some(native.clone());
     storage::write_json(&dir.join("receipt.json"), receipt)?;
-    *receipt = serde_json::from_value(call(
-        b,
+    *receipt = observe(
+        b, dir, receipt,
         json!({"op":if size.is_some(){"terminal_start"}else{"start"},"size":size,"native_id":native,"request":r,"receipt":receipt,"environment":crate::environments::stored_definition(r,dir)?}),
-    )?)?;
-    storage::write_json(&dir.join("receipt.json"), receipt)?;
+    )?;
     if dir.join("cancel").exists() {
         *receipt = cancel(b, dir, receipt)?;
     } else {
@@ -216,11 +216,32 @@ fn update(
         .clone()
         .map(Ok)
         .unwrap_or_else(|| super::native_identity(dir, &r.execution_id))?;
-    let receipt: ExecutionReceipt =
-        serde_json::from_value(call(b, json!({"op":op,"sequence":sequence,"admission":admission,"native_id":native}))?)?;
-    storage::write_json(&dir.join("receipt.json"), &receipt)?;
+    observe(b, dir, r, json!({"op":op,"sequence":sequence,"admission":admission,"native_id":native,"execution_id":r.execution_id,"run_id":r.run_id}))
+}
+
+fn observe(
+    backend: &BackendConfig,
+    dir: &Path,
+    previous: &ExecutionReceipt,
+    payload: Value,
+) -> Result<ExecutionReceipt> {
+    let mut response = call(backend, payload)?;
+    let waiting = response
+        .as_object_mut()
+        .and_then(|data| data.remove("capacity_wait"))
+        == Some(Value::Bool(true));
+    let receipt: ExecutionReceipt = serde_json::from_value(response)?;
+    if receipt.status == ExecutionStatus::Queued
+        || matches!(previous.status, ExecutionStatus::Queued | ExecutionStatus::Unknown)
+    {
+        super::set_capacity_wait(dir, waiting && receipt.status == ExecutionStatus::Queued)?;
+    }
+    if receipt != *previous {
+        storage::write_json(&dir.join("receipt.json"), &receipt)?;
+    }
     Ok(receipt)
 }
+
 pub(super) fn receipt(
     b: &BackendConfig,
     dir: &Path,
@@ -233,7 +254,7 @@ pub(super) fn cancel(
     dir: &Path,
     r: &ExecutionReceipt,
 ) -> Result<ExecutionReceipt> {
-    update(b, dir, r, "cancel", None, None)
+    update(b, dir, r, crate::job_control::cancellation(dir)?.as_str(), None, None)
 }
 
 pub(crate) fn control(
@@ -243,7 +264,7 @@ pub(crate) fn control(
     job: Option<crate::job_control::Intent>,
     admission: Option<crate::job_control::Intent>,
 ) -> Result<ExecutionReceipt> {
-    let action = job.map(|value| value.action);
+    let action = job.map(|value| value.action());
     let op = action.as_ref().map_or("admission", |action| action.as_str());
     update(b, dir, r, op, job.map(|value| value.sequence), admission)
 }
