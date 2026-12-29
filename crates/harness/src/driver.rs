@@ -22,7 +22,7 @@ struct DriveGuard {
 enum PreparedAttempt {
     Reprepare,
     Stopped,
-    Request((String, String), ModelConfig, Arc<Value>),
+    Request((String, String), ModelConfig, Arc<Value>, Option<Arc<crate::scheduling::Probe>>),
 }
 
 impl Drop for DriveGuard {
@@ -186,12 +186,12 @@ impl Harness {
             let Some(route) = self.blocking_run(id, Self::configured_route).await? else {
                 return self.blocking_run(id, Self::get_run).await;
             };
-            let recovery::ConfiguredRoute { scope, domain, pool, initial_delay_ms } = route;
+            let recovery::ConfiguredRoute { scope, domain, pool, recovery } = route;
             // Drop the queued ticket before awaiting tool and process cleanup.
             let admitted = 'admit: {
                 let admission = async {
                     // A shared provider wait must not occupy a model or budget slot.
-                    while let Some(until) = self.inner.scheduler.cooldown(&pool) {
+                    while let Err(wait) = self.inner.scheduler.limits.admission(&pool, false) {
                         let changed = state_changed.notified();
                         tokio::pin!(changed);
                         changed.as_mut().enable();
@@ -202,7 +202,7 @@ impl Harness {
                             break;
                         }
                         tokio::select! {
-                            _ = tokio::time::sleep_until(until) => {}
+                            _ = wait.ready() => {}
                             _ = changed => {}
                         }
                     }
@@ -273,9 +273,9 @@ impl Harness {
                     let selected_model = recovery::selected_model(&snapshot)?.clone();
                     // A previous permit holder may have reported a limit while
                     // this Run was queued. Rejoin without writing a new attempt.
-                    if harness.inner.scheduler.cooldown(&(&selected_model).into()).is_some() {
+                    let Ok(probe) = harness.inner.scheduler.limits.admission(&(&selected_model).into(), true) else {
                         return Ok(PreparedAttempt::Reprepare);
-                    }
+                    };
                     let mut prepared_messages = None;
                     let request = if let Some((_, request)) = &pending {
                         let mut request = request.clone();
@@ -347,23 +347,24 @@ impl Harness {
                     }
                     Ok(harness
                         .begin_attempt_prepared(id, snapshot.revision, pending.map(|(id, _)| id), &request, &selected_model, &prepared, &forecast)?
-                        .map(|identity| PreparedAttempt::Request(identity, selected_model, Arc::new(request)))
+                        .map(|identity| PreparedAttempt::Request(identity, selected_model, Arc::new(request), probe))
                         .unwrap_or(PreparedAttempt::Reprepare))
                 })
                 .await?;
-            let ((turn_id, attempt_id), selected_model, request) = match prepared {
+            let ((turn_id, attempt_id), selected_model, request, probe) = match prepared {
                 PreparedAttempt::Reprepare => continue,
                 PreparedAttempt::Stopped => {
                     drop(permits);
                     return self.blocking_run(id, Self::get_run).await;
                 }
-                PreparedAttempt::Request(identity, model, request) => (identity, model, request),
+                PreparedAttempt::Request(identity, model, request, probe) => (identity, model, request, probe),
             };
             let (on_delta, stream_written) = stream_writer::start(
                 self.clone(),
                 id.to_owned(),
                 turn_id.clone(),
                 attempt_id.clone(),
+                probe.clone(),
             );
             let mut attempt_interrupted = false;
             let response: Result<_> = async {
@@ -407,10 +408,11 @@ impl Harness {
                 code, retryable: true, retry_after_ms, ..
             }))) = &response {
                 if code == "rate_limited" {
-                    let delay = retry_after_ms.unwrap_or(initial_delay_ms);
-                    self.inner.scheduler.rate_limited((&selected_model).into(), delay);
+                    self.inner.scheduler.limits.rejected((&selected_model).into(), &recovery, *retry_after_ms);
                 }
             }
+            if let (Some(probe), Ok(Some(Ok(_)))) = (&probe, &response) { probe.accept(); }
+            drop(probe);
             let settling = self.inner.settlements.begin(budgets::BudgetOwner::Run(id.to_owned()));
             drop(permits);
             let stream_error = stream_written.finish().await.err();

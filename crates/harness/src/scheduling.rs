@@ -1,4 +1,6 @@
 mod lane;
+mod limits;
+pub(crate) use limits::Probe;
 use crate::{HarnessError, Result};
 use aros_protocol::{DomainKind, DomainRef, Scope};
 use std::collections::{HashMap, HashSet};
@@ -65,7 +67,7 @@ impl From<&aros_protocol::ModelConfig> for ModelPool {
 }
 
 pub(crate) struct Scheduler {
-    cooldowns: Mutex<HashMap<ModelPool, tokio::time::Instant>>,
+    pub limits: limits::Limits,
     slots: Arc<ModelSlots>,
     users: Mutex<HashMap<String, UserLane>>,
 }
@@ -118,26 +120,8 @@ impl Scheduler {
         Self {
             slots: Arc::new(ModelSlots::new(options)),
             users: Mutex::new(HashMap::new()),
-            cooldowns: Mutex::new(HashMap::new()),
+            limits: limits::Limits::default(),
         }
-    }
-
-    pub fn rate_limited(&self, pool: ModelPool, delay_ms: u64) {
-        let now = tokio::time::Instant::now();
-        let Some(until) = now.checked_add(std::time::Duration::from_millis(delay_ms)) else { return };
-        let mut deadlines = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-        deadlines.retain(|_, deadline| *deadline > now);
-        deadlines.entry(pool).and_modify(|at| *at = (*at).max(until)).or_insert(until);
-    }
-
-    pub fn cooldown(&self, pool: &ModelPool) -> Option<tokio::time::Instant> {
-        let mut deadlines = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-        let until = *deadlines.get(pool)?;
-        if until > tokio::time::Instant::now() {
-            return Some(until);
-        }
-        deadlines.remove(pool);
-        None
     }
 
     pub fn bind_global(&self, semaphore: Arc<Semaphore>) -> Result<()> {
@@ -321,20 +305,20 @@ mod quota_tests {
             model: "research".into(),
             ..Default::default()
         };
-        scheduler.rate_limited((&route).into(), 60000);
-        let first = scheduler.cooldown(&(&route).into()).unwrap();
+        scheduler.limits.rejected((&route).into(), &Default::default(), Some(60000));
+        let Err(limits::Wait::Deadline(first)) = scheduler.limits.admission(&(&route).into(), false) else { panic!() };
         route.base_url.pop();
         route.provider = "openai-compatible".into();
         route.temperature = Some(0.5);
-        scheduler.rate_limited((&route).into(), 10);
-        assert_eq!(scheduler.cooldown(&(&route).into()), Some(first));
+        scheduler.limits.rejected((&route).into(), &Default::default(), Some(10));
+        assert!(matches!(scheduler.limits.admission(&(&route).into(), false), Err(limits::Wait::Deadline(at)) if at == first));
         route.credential_ref = Some("connection:two".into());
-        assert!(scheduler.cooldown(&(&route).into()).is_none());
+        assert!(matches!(scheduler.limits.admission(&(&route).into(), true), Ok(None)));
         route.credential_ref = Some("connection:one".into());
         route.provider_options.insert("quota_project".into(), "independent".into());
-        assert!(scheduler.cooldown(&(&route).into()).is_none());
+        assert!(matches!(scheduler.limits.admission(&(&route).into(), true), Ok(None)));
         route.provider_options.clear();
         route.model = "other".into();
-        assert!(scheduler.cooldown(&(&route).into()).is_none());
+        assert!(matches!(scheduler.limits.admission(&(&route).into(), true), Ok(None)));
     }
 }

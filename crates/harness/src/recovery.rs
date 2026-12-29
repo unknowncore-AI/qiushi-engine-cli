@@ -17,7 +17,7 @@ fn retry_delay_ms(backoff: u64, retry_after: Option<u64>) -> u64 {
 
 pub(crate) struct ConfiguredRoute {
     pub pool: crate::scheduling::ModelPool,
-    pub initial_delay_ms: u64,
+    pub recovery: RecoveryPolicy,
     pub scope: Scope,
     pub domain: DomainRef,
 }
@@ -76,7 +76,7 @@ impl Harness {
             match check {
                 Ok(()) => return Ok(Some(ConfiguredRoute {
                     pool: model.into(),
-                    initial_delay_ms: snapshot.spec.recovery.initial_delay_ms.min(snapshot.spec.recovery.max_delay_ms),
+                    recovery: snapshot.spec.recovery.clone(),
                     scope: snapshot.spec.scope.clone(),
                     domain: snapshot.spec.domain.clone(),
                 })),

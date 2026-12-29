@@ -36,10 +36,13 @@ pub(crate) fn start(
     run_id: String,
     turn_id: String,
     attempt_id: String,
+    probe: Option<Arc<crate::scheduling::Probe>>,
 ) -> (DeltaObserver, Completion) {
     let (sender, mut receiver) = mpsc::channel::<Pending>(MAX_BATCH_EVENTS);
     let budget = Arc::new(Semaphore::new(MAX_PENDING_BYTES as usize));
     let observer = DeltaObserver::new(move |mut data| {
+        // Receiving data opens the route without waiting for long generations to finish.
+        if let Some(probe) = &probe { probe.accept(); }
         if let Some(fields) = data.as_object_mut() {
             fields.insert("turn_id".into(), Value::String(turn_id.clone()));
             fields.insert("attempt_id".into(), Value::String(attempt_id.clone()));
@@ -162,6 +165,7 @@ mod tests {
             "backpressure".into(),
             "turn".into(),
             "attempt".into(),
+            None,
         );
         // Model storage is busy, while the async runtime must remain available.
         let locked = harness.inner.store.connection.lock().unwrap();
