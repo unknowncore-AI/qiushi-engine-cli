@@ -412,7 +412,8 @@ class ResearchApplication:
                     result = fork(service, session_id, command_id=command_id, **payload)
                     return session_view(service, result["id"])
                 if len(parts) == 4 and parts[2] == "steps" and method == "GET":
-                    return step_view(service, session_id, parts[3], view=query.get("view", ["full"])[0])
+                    return step_view(service, session_id, parts[3], view=query.get("view", ["full"])[0],
+                                     previous_files=query.get("previous_files", ["0"])[0] == "1")
                 if len(parts) >= 3 and parts[2] in {"trajectory", "progress", "copilot"}:
                     from .observers.api import dispatch as observers
                     result = observers(self, service, method, session_id, parts[2:], query, payload, command_id)

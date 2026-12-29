@@ -38,6 +38,60 @@ class BranchViewsTests(TestCase):
                     {"id": self.sid, "payload": encode(saved)})
             self.assertEqual(self.get("origin?view=summary"), expected)
 
+    def test_previous_files_use_the_nearest_visible_committed_step_across_loops(self):
+        with self.app.service() as service:
+            for loop in (1, 2):
+                service.db.execute("""INSERT INTO research_loops
+                    (id,session_id,ordinal,goal_revision,mode,status,next_role,next_phase,created_at)
+                    VALUES(:id,:session,:ordinal,1,'discovery','completed','Agent1','Explore','now')""",
+                    {"id": f"loop{loop}", "session": self.sid, "ordinal": loop})
+
+            def step(number, files, *, legacy=False, stale=False, status="committed"):
+                outputs = {"files": [{"mode": mode, "path": "table.csv"} for mode in files]}
+                checkpoint = {"outputs": outputs}
+                if stale:
+                    checkpoint["workspace_capture"] = {"command_id": "step-files:replaced"}
+                service.db.execute("""INSERT INTO research_steps
+                    (id,session_id,loop_id,ordinal,role,phase,status,run_id,checkpoint,trace_record,created_at)
+                    VALUES(:id,:session,:loop,:ordinal,'Agent1','Explore',:status,:run,:saved,:record,'now')""",
+                    {"id": f"s{number}", "session": self.sid, "loop": "loop1" if number < 3 else "loop2",
+                     "ordinal": number, "status": status, "run": f"run{number}", "saved": encode(checkpoint),
+                     "record": None if legacy else encode({"outputs": outputs})})
+
+            step(1, ["snapshot"], legacy=True)
+            step(2, ["snapshot"], stale=True)
+            step(3, ["current"], status="cancelled")
+            step(4, [])
+            step(5, ["snapshot", "current"], stale=True)
+            step(6, [])
+
+        def previous(number):
+            return self.get(f"steps/s{number}?view=record&previous_files=1")
+
+        plain = self.get("steps/s4?view=record")
+        hinted = previous(4)
+        self.assertEqual(hinted["trace"].pop("previous_files_step"), 1)
+        self.assertEqual(hinted, plain)
+        self.assertEqual(previous(2)["trace"]["previous_files_step"], 1)
+        self.assertEqual(previous(6)["trace"]["previous_files_step"], 5)
+        for entry in (previous(1), previous(3), previous(5), self.get("steps/s4?previous_files=1")):
+            self.assertNotIn("previous_files_step", entry["trace"])
+
+    def test_previous_files_can_skip_legacy_text_with_escaped_nul(self):
+        with self.app.service() as service:
+            service.start_loop(self.sid, include_snapshot=False)
+            for ordinal in (1, 2, 3):
+                saved = {} if ordinal == 3 else {"notes": "old\0text"}
+                if ordinal == 1:
+                    saved["outputs"] = {"label": "original\0text", "files": [{"mode": "current", "path": "note.md"}]}
+                service.db.execute("""INSERT INTO research_steps
+                    (id,session_id,loop_id,ordinal,role,phase,status,run_id,checkpoint,created_at)
+                    SELECT :id,id,current_loop,:ordinal,'Agent1','Explore','committed',:run,:saved,'now'
+                    FROM research_sessions WHERE id=:session""", {"id": f"s{ordinal}", "session": self.sid,
+                    "ordinal": ordinal, "run": f"run{ordinal}", "saved": encode(saved)})
+        self.assertEqual(self.get("steps/s3?view=record&previous_files=1")["trace"]["previous_files_step"], 1)
+        self.assertEqual(self.get("steps/s1?view=record")["outputs"]["label"], "original\0text")
+
     def test_latest_results_continue_backwards_across_a_timestamp_tie(self):
         with self.app.service() as service:
             work = register(service, "knowledge", "sample", session_id=self.sid)

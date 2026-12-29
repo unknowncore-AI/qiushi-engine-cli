@@ -3,8 +3,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 import json
+
+from sqlalchemy.exc import DataError
+
 from . import outputs
-from .storage.sql import json_text
+from .storage.sql import json_array_length, json_text
 
 
 @contextmanager
@@ -215,21 +218,67 @@ def session_view(service, session_id, *, view="full"):
     return session
 
 
-def step_view(service, session_id, step_id, *, view="full"):
+def _step_record(service, session_id, *, step_id=None, before=None):
+    dialect = service.db.dialect
+    source = "COALESCE(trace_record, checkpoint)"
+
+    def select(fields, file_count_source):
+        if before is None:
+            return service.store.one(f"""SELECT id,session_id,loop_id,ordinal,role,phase,status,run_id,
+                    meta_trace,artifacts,error,created_at,committed_at,{fields}
+                FROM research_steps WHERE id=:step AND session_id=:session""",
+                {"step": step_id, "session": session_id})
+        length = json_array_length(dialect, file_count_source, "outputs", "files")
+        return service.store.one(f"""SELECT ordinal,run_id,{fields} FROM research_steps
+            WHERE session_id=:session AND status='committed' AND ordinal>0 AND ordinal<:before AND {length}>0
+            ORDER BY ordinal DESC LIMIT 1""", {"session": session_id, "before": before})
+
+    path = ("outputs",) if before is None else ("outputs", "files")
+    try:
+        row = select(f"""{json_text(dialect, 'checkpoint', 'workspace_capture', 'command_id')} AS capture_command,
+            {json_text(dialect, source, *path)} AS outputs""", source)
+    except DataError as error:
+        if getattr(error.orig, "sqlstate", None) != "22P05" or service.db.in_transaction:
+            raise
+        # PostgreSQL cannot decode escaped NUL in unrelated legacy text. Only
+        # count the files on a sanitized expression. Decode the selected originals.
+        row = select("checkpoint,trace_record", f"replace({source},chr(92)||'u0000',chr(92)||'u0001')")
+        if not row:
+            return None
+        checkpoint = json.loads(row.pop("checkpoint"))
+        record = row.pop("trace_record")
+        saved = (json.loads(record) if record is not None else checkpoint).get("outputs")
+        command = (checkpoint.get("workspace_capture") or {}).get("command_id")
+    else:
+        if not row:
+            return None
+        saved = json.loads(row["outputs"]) if row["outputs"] is not None else None
+        if before is not None:
+            saved = {"files": saved}
+        command = row.pop("capture_command")
+    row["outputs"] = outputs.visible_files(saved, command, row["run_id"])
+    return row
+
+
+def _previous_files_step(service, session_id, before):
+    while before > 1:
+        row = _step_record(service, session_id, before=before)
+        if not row:
+            return None
+        if (row["outputs"] or {}).get("files"):
+            return row["ordinal"]
+        # A replaced Run may have left only snapshots that are no longer visible.
+        before = row["ordinal"]
+
+
+def step_view(service, session_id, step_id, *, view="full", previous_files=False):
     if view not in {"full", "record"}:
         raise ValueError("Step view must be full or record")
     if view == "record":
-        row = service.store.one(f"""SELECT id,session_id,loop_id,ordinal,role,phase,status,run_id,
-            meta_trace,artifacts,error,created_at,committed_at,
-            {json_text(service.db.dialect, 'checkpoint', 'workspace_capture', 'command_id')} AS capture_command,
-            CASE WHEN trace_record IS NULL THEN {json_text(service.db.dialect, 'checkpoint', 'outputs')}
-                ELSE {json_text(service.db.dialect, 'trace_record', 'outputs')} END AS outputs
-            FROM research_steps WHERE id=:step AND session_id=:session""",
-            {"step": step_id, "session": session_id})
+        row = _step_record(service, session_id, step_id=step_id)
         if row is None:
             raise KeyError(step_id)
-        result = decode(row, "meta_trace", "artifacts", "outputs")
-        result["outputs"] = outputs.visible_files(result["outputs"], result.pop("capture_command"), result["run_id"])
+        result = decode(row, "meta_trace", "artifacts")
     else:
         row = service.store.require("research_steps", step_id)
         if row["session_id"] != session_id:
@@ -244,6 +293,9 @@ def step_view(service, session_id, step_id, *, view="full"):
         trace["reused_publication"] = reused
     record = result.get("meta_trace") or {}
     delivery = result.get("outputs") or {}
+    if previous_files and view == "record" and result["status"] == "committed" and not delivery.get("files"):
+        if previous := _previous_files_step(service, session_id, result["ordinal"]):
+            trace["previous_files_step"] = previous
     if (result["status"] == "committed" and result["run_id"] and delivery.get("artifacts")
             and delivery.get("source_run_id") == result["run_id"]
             and not record.get("message") and not record.get("published_message_id")):
