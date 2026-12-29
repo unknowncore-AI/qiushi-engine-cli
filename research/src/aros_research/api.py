@@ -1,13 +1,14 @@
 """Local research-domain adapter. The Rust host remains the execution owner."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, suppress
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
 import os
-import socket
 from pathlib import Path
+import socket
+import threading
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .client import HarnessError
@@ -73,13 +74,12 @@ class ResearchApplication:
         from .tools import TTCS_TOOL
         from .knowledge.request_tool import KNOWLEDGE_REQUEST_TOOL
         from .source_tools import add_sources
-        from .extension_actions import with_extensions
-        tools = with_extensions(self.gateway.capabilities())
-        tools.append(TTCS_TOOL)
+        from .extension_actions import catalog
+        capabilities = self.gateway.capabilities()
+        tools = catalog([*capabilities["tools"], TTCS_TOOL], services=capabilities.get("extension_services", False))
         if self.universe_executable:
             tools.append(KNOWLEDGE_REQUEST_TOOL)
-        add_sources(tools, universe=bool(self.universe_executable),
-                    combined={"grep", "glob"} <= {tool["name"] for tool in tools})
+        add_sources(tools, knowledge=bool(self.universe_executable))
         return tools
 
     def prepare_session_areas(self, service, session_id):
@@ -109,6 +109,7 @@ class ResearchApplication:
 
     @contextmanager
     def service(self, *, sql_only=False):
+        """Keep the schema check and a short query batch on one connection when no external calls are needed."""
         from .core import ResearchService
         with closing(connect(self.db_target("research"))) as db, (db.session() if sql_only else nullcontext()):
             shared_context = (lambda scope, *, task=None: self.memory().shared_context(scope, task=task)) if self.universe_executable else None
@@ -325,7 +326,8 @@ class ResearchApplication:
                     return result
                 if action == "work" and method == "GET":
                     from .loop_work import read
-                    return {"session_id": session_id, **read(service, session_id)}
+                    owner = project_access is None or project_access.actor == project_access.owner
+                    return {"session_id": session_id, **read(service, session_id, include_details=owner)}
                 if action == "support-results" and method == "GET":
                     from .support_results import list_results
                     service.store.require("research_sessions", session_id)
@@ -456,8 +458,9 @@ class ResearchApplication:
                 if action == "messages" and method == "GET":
                     publication = query.get("publication_run_id")
                     response_step = query.get("response_step_id")
-                    if response_step is not None and (len(response_step) != 1 or query.get("view") == ["outline"]):
-                        raise ValueError("Select one response Step without an outline")
+                    if response_step is not None and (len(response_step) != 1 or not response_step[0].strip()
+                            or "message_ids" in query or query.get("view") == ["outline"]):
+                        raise ValueError("Select one reply Step without message IDs or an outline")
                     if publication is not None and (len(publication) != 1 or query.get("view") == ["outline"]):
                         raise ValueError("Select one publication Run without an outline")
                     if query.get("view") == ["outline"]:
@@ -619,15 +622,37 @@ class ResearchHTTPServer(ThreadingHTTPServer):
         self.application = application
         self.maintenance = maintenance if maintenance is not None else Maintenance()
         self.maintenance.bind_storage(getattr(application, "data_dir", None))
+        self._idle_lock = threading.Lock()
+        self._idle: set[socket.socket] = set()
         super().__init__(address, ResearchHandler)
 
     def server_close(self):
         self.maintenance.begin_shutdown()
         super().server_close()
+        # ThreadingHTTPServer closes the listener but leaves persistent clients
+        # connected to this owner, even after a replacement binds the same port.
+        with self._idle_lock:
+            for client in self._idle:
+                with suppress(OSError):
+                    client.shutdown(socket.SHUT_RDWR)
 
 
 class ResearchHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def handle_one_request(self):
+        with self.server._idle_lock:
+            if self.server.fileno() < 0:
+                self.close_connection = True
+                return
+            self.server._idle.add(self.connection)
+        super().handle_one_request()
+
+    def finish(self):
+        with self.server._idle_lock:
+            self.server._idle.discard(self.connection)
+        super().finish()
 
     def log_message(self, format, *args):
         LOG.debug("HTTP " + format, *args)
@@ -642,6 +667,8 @@ class ResearchHandler(BaseHTTPRequestHandler):
         self._dispatch()
 
     def _dispatch(self):
+        with self.server._idle_lock:
+            self.server._idle.discard(self.connection)
         path = urlsplit(self.path).path
         control = path == "/_aros/maintenance"
         health = self.command == "GET" and path == "/health"

@@ -1,23 +1,30 @@
 import json
 
+from aros_research.run_statistics import model_queue_view
 from aros_research.storage.sql import json_int, json_text
 
 MODEL_WAIT_REASONS = ("configuration", "model_error", "model_recovery", "provider_unavailable", "context_limit",
                       "context_refresh", "output_limit", "model_limit", "model", "model_unavailable", "waiting_for_model")
+STOPPED_MODEL = "reason IN ('configuration','model_error','model_limit') AND COALESCE(code,'')!=''"
+RESERVED_HEADROOM = "budget_headroom_reserved"
+INPUT_TOO_LARGE = "budget_input_too_large"
+CLOSING_CONFLICT = ("The delegated request needs tokens reserved for this Run to finish. "
+                    "Increase the session token limit to continue.")
+BUDGET_WAIT = f"(reason='budget' OR (reason='budget_group' AND COALESCE(code,'')!='{RESERVED_HEADROOM}'))"
 
 
 def waiting_review_sql(dialect):
-    from aros_research.spirit.boundary import current_step_sql, latest_review_sql, outcome_id_sql
+    from aros_research.spirit.boundary import latest_review_sql, outcome_id_sql
     outcome = json_text(dialect, "completion.result", "status")
-    return f"""SELECT review.id FROM research_runs review
-        JOIN research_steps step ON step.id=review.step_id AND step.loop_id=s.current_loop
+    return f"""SELECT review.id FROM research_steps step
+        JOIN research_runs review ON review.id=({latest_review_sql('step.id')})
         JOIN research_loops loop ON loop.id=step.loop_id AND loop.status='active'
         JOIN research_commands completion ON completion.id={outcome_id_sql('review.id')}
             AND completion.operation='spirit_completion'
-        WHERE review.session_id=s.id AND review.kind='spirit' AND review.consumed=1
+        WHERE step.session_id=s.id AND step.loop_id=s.current_loop AND review.consumed=1
             AND step.status='committed' AND {outcome}='waiting_for_work'
-            AND {current_step_sql('s', 'step')}
-            AND review.id=({latest_review_sql('step.id')})"""
+            AND NOT EXISTS(SELECT 1 FROM research_steps newer
+                WHERE newer.session_id=s.id AND newer.loop_id=step.loop_id AND newer.ordinal>step.ordinal)"""
 
 
 def session_status_sql(service):
@@ -55,37 +62,80 @@ def control_view(command):
             "requested_at": command["requested_at"], "error": command["control_error"]}
 
 
-def budget_child_sql(dialect, parent):
-    # The parent snapshot is replaced on its next revision. The child must
-    # still be at the same waiting revision, even if it has moved on alone.
-    links = json_text(dialect, parent + ".control_data", "snapshot", "closing_dependencies")
-    pairs = f"jsonb_each_text(CAST({links} AS jsonb))" if dialect == "postgresql" else f"json_each({links})"
-    reason = json_text(dialect, "child.control_data", "snapshot", "waiting_reason")
+def _context_request_join(dialect, run):
+    def source(key):
+        return json_text(dialect, "request.job", "source_cursor", key)
+
+    def current(key):
+        return json_text(dialect, f"{run}.control_data", "snapshot", key)
+
+    return f"""LEFT JOIN research_context_requests request ON request.seq=CASE
+        WHEN {run}.status='waiting' AND {current('waiting_reason')} IN ('context_limit','context_refresh')
+        THEN (SELECT MAX(seq) FROM research_context_requests
+            WHERE run_id={run}.id AND session_id={run}.session_id) END
+        AND (request.state IN ('pending','organizing','resume_pending')
+            OR (request.state='needs_capacity' AND (
+                CAST({source('revision')} AS BIGINT)={run}.revision OR (
+                    {source('context_version')}={current('context_version')}
+                    AND {source('message_count')}={current('message_count')}
+                    AND COALESCE({source('context_policy')},'')=COALESCE({current('context_policy')},'')))))"""
+
+
+def _budget_wait_join(dialect, run):
+    control = f"{run}.control_data"
+    # A main Run can wait for a set of tool calls or for its current organizer.
+    # Match only the live dependency even if an older wait is still recorded.
+    reason = json_text(dialect, control, "snapshot", "waiting_reason")
+    saved = json_text(dialect, control, "snapshot", "closing_dependencies")
+    legacy = json_text(dialect, control, "snapshot", "budget_waits")
+    # Older snapshots have only Run ids. Preserve their unversioned wait until re-observed.
+    if dialect == "postgresql":
+        old = f"(SELECT jsonb_object_agg(value,CAST(NULL AS bigint)) FROM jsonb_array_elements_text(CAST({legacy} AS jsonb)))"
+        entries = "jsonb_each_text"
+        targets = f"COALESCE(CAST({saved} AS jsonb),{old})"
+    else:
+        entries = "json_each"
+        targets = f"COALESCE({saved},(SELECT json_group_object(value,NULL) FROM json_each({legacy})))"
+    group = json_text(dialect, control, "spec", "budget_group_id")
+    organizer = json_text(dialect, "request.job", "organizer", "run_id")
+    child_reason = json_text(dialect, "child.control_data", "snapshot", "waiting_reason")
+    child_code = json_text(dialect, "child.control_data", "snapshot", "error_code")
+    dependencies = f"{entries}(CASE WHEN {run}.status='waiting' AND {reason}='external_tools' THEN {targets} END)"
+    return f"""LEFT JOIN {dependencies} dependency ON TRUE
+        LEFT JOIN research_runs child ON child.id=COALESCE(dependency.key,
+            CASE WHEN request.state!='needs_capacity' THEN {organizer} END)
+            AND child.session_id={run}.session_id AND child.kind='auxiliary'
+            AND child.consumed=0 AND child.status='waiting'
+            AND {child_reason} IN ('budget','budget_group')
+            AND ((dependency.key IS NULL AND child.actor='ContextOrganizer')
+                OR (dependency.key IS NOT NULL
+                    AND (dependency.value IS NULL OR child.revision=CAST(dependency.value AS bigint))
+                    AND {json_text(dialect, "child.control_data", "spec", "budget_group_id")}={group}
+                    AND ({child_reason}='budget_group' OR {child_code}='{INPUT_TOO_LARGE}')))"""
+
+
+def _delegated_budget_error(dialect, run):
+    error = json_text(dialect, "child.control_data", "snapshot", "error")
     code = json_text(dialect, "child.control_data", "snapshot", "error_code")
-    parent_group = json_text(dialect, parent + ".control_data", "spec", "budget_group_id")
-    child_group = json_text(dialect, "child.control_data", "spec", "budget_group_id")
-    return f"""CASE WHEN {parent}.status='waiting' THEN
-        (SELECT child.id FROM {pairs} dep JOIN research_runs child ON child.id=dep.key
-         WHERE child.session_id={parent}.session_id AND child.revision=CAST(dep.value AS BIGINT)
-           AND child.status='waiting' AND child.consumed=0
-           AND (({reason}='budget_group' AND {code}='budget_headroom_reserved')
-                OR ({reason} IN ('budget','budget_group') AND {code}='budget_input_too_large'
-                    AND {child_group}={parent_group}))
-         ORDER BY CASE WHEN {code}='budget_headroom_reserved' THEN 0 ELSE 1 END,child.id LIMIT 1) END"""
+    holder = json_text(dialect, error, "details", "closing_reservation_run_id")
+    return f"""CASE WHEN {code}='{INPUT_TOO_LARGE}' OR (dependency.key IS NOT NULL
+        AND {code}='{RESERVED_HEADROOM}' AND {holder}={run}.id) THEN {error} END"""
 
 
-def activity_error(row):
-    if row["child_error"]:
-        error = json.loads(row["child_error"])
-        if error["code"] == "budget_headroom_reserved":
-            error.update(code="budget_closing_conflict", retryable=True,
-                         message="The delegated request needs this Run's reserved closing allowance. "
-                                 "Increase the shared token budget or cancel the waiting task.")
-        error["details"] = {**(error.get("details") or {}), "run_id": row["budget_child"]}
+def _run_error(row):
+    if row["capacity_request"]:
+        return {"code": "needs_capacity", "message": row["context_error"] or "Context needs more capacity.",
+                "retryable": False, "details": {"job_id": row["capacity_request"]}}
+    if row["delegated_error"]:
+        error = json.loads(row["delegated_error"])
+        if error["code"] == RESERVED_HEADROOM:
+            error.update(code="budget_closing_conflict", message=CLOSING_CONFLICT, retryable=True)
+        error["details"] = {**(error.get("details") or {}), "run_id": row["child_id"]}
         if row["child_reason"] == "budget":
             error["details"]["budget_scope"] = "run"
         return error
-    return json.loads(row["run_error"]) if row["run_error"] is not None else None
+    if row["run_error"] is not None:
+        return json.loads(row["run_error"])
 
 
 def activity(service, session_ids):
@@ -106,10 +156,10 @@ def activity(service, session_ids):
         c.command_id,{json_text(dialect, 'c.payload', 'action')} AS action,
         c.state AS control_state,c.created_at AS requested_at,c.error AS control_error,
         r.id AS run_id,r.actor,r.kind,r.status,r.revision,
-        {json_text(dialect, 'r.control_data', 'snapshot', 'waiting_reason')} AS waiting_reason,
+        r.reason AS waiting_reason,
+        {json_text(dialect, 'r.control_data', 'model_queue')} AS model_queue,
         {json_text(dialect, 'r.control_data', 'snapshot', 'error')} AS run_error,
-        held.id AS budget_child,{json_text(dialect, 'held.control_data', 'snapshot', 'error')} AS child_error,
-        {json_text(dialect, 'held.control_data', 'snapshot', 'waiting_reason')} AS child_reason,
+        r.capacity_request,r.context_error,r.delegated_error,r.child_id,r.child_reason,
         review.id AS waiting_review_id,review.step_id AS waiting_step_id,
         (SELECT error FROM research_outbox o WHERE o.run_id=r.id AND o.state='pending'
             AND o.error IS NOT NULL ORDER BY o.seq LIMIT 1) AS delivery_error
@@ -122,12 +172,27 @@ def activity(service, session_ids):
             ORDER BY e.seq DESC LIMIT 1) END
         LEFT JOIN research_outbox c ON c.command_id=(SELECT command_id FROM research_outbox
             WHERE session_id=s.id AND operation='domain_control' ORDER BY seq DESC LIMIT 1)
-        LEFT JOIN research_runs r ON r.id=(SELECT id FROM research_runs candidate
-            WHERE session_id=s.id AND consumed=0 AND kind IN ('core','spirit','dialogue','branch')
-            ORDER BY CASE WHEN status IN ('completed','failed','cancelled') THEN 2
-                WHEN {budget_child_sql(dialect, 'candidate')} IS NOT NULL THEN 0 ELSE 1 END,
-                created_at DESC,id DESC LIMIT 1)
-        LEFT JOIN research_runs held ON held.id={budget_child_sql(dialect, 'r')}
+        LEFT JOIN (SELECT live.*,ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY CASE
+                WHEN status='waiting' AND {STOPPED_MODEL} THEN 0
+                WHEN status IN ('ready','running','pending_create') THEN 1
+                WHEN status='waiting' AND ({BUDGET_WAIT} OR child_code!='{RESERVED_HEADROOM}') THEN 2
+                WHEN capacity_request IS NOT NULL OR delegated_error IS NOT NULL THEN 3
+                WHEN status IN ('completed','failed','cancelled') THEN 5 ELSE 4 END,
+                CASE WHEN child_code='{INPUT_TOO_LARGE}' THEN 1 ELSE 0 END,
+                created_at DESC,id DESC,child_id) AS position
+            FROM (SELECT r.id,r.session_id,r.step_id,r.actor,r.kind,r.status,r.revision,r.control_data,r.created_at,
+                    {json_text(dialect, 'r.control_data', 'snapshot', 'waiting_reason')} AS reason,
+                    {json_text(dialect, 'r.control_data', 'snapshot', 'error_code')} AS code,
+                    {json_text(dialect, 'child.control_data', 'snapshot', 'waiting_reason')} AS child_reason,
+                    child.id AS child_id,{json_text(dialect, 'child.control_data', 'snapshot', 'error_code')} AS child_code,
+                    {_delegated_budget_error(dialect, 'r')} AS delegated_error,
+                    CASE WHEN request.state='needs_capacity' THEN request.id END AS capacity_request,
+                    request.error AS context_error
+                FROM research_runs r {_context_request_join(dialect, 'r')}
+                    {_budget_wait_join(dialect, 'r')}
+                WHERE r.session_id IN ({placeholders}) AND r.consumed=0
+                    AND r.kind IN ('core','spirit','dialogue','branch')) live
+            ) r ON r.session_id=s.id AND r.position=1
         LEFT JOIN research_steps step ON step.id=r.step_id AND step.loop_id=s.current_loop
         LEFT JOIN research_runs review ON r.id IS NULL AND review.id=({waiting_review_sql(dialect)})
         WHERE s.id IN ({placeholders})""", values)
@@ -139,7 +204,8 @@ def activity(service, session_ids):
         "step_number": row["step_number"], "phase": row["step_phase"],
         "id": row["run_id"], "actor": row["actor"], "kind": row["kind"], "status": row["status"],
         "revision": row["revision"], "waiting_reason": row["waiting_reason"],
-        "error": activity_error(row),
+        **model_queue_view(row),
+        "error": _run_error(row),
         "delivery_error": row["delivery_error"]}, "pending_work": None} for row in rows}
     waiting = {row["id"]: row for row in rows if row["waiting_review_id"] is not None}
     if waiting:
@@ -150,49 +216,63 @@ def activity(service, session_ids):
         placeholders = ",".join(f":{name}" for name in values)
         pending = service.store.all(f"""SELECT r.id,r.session_id,r.actor,r.kind,r.status,r.revision,
             {json_text(dialect, 'r.control_data', 'snapshot', 'waiting_reason')} AS waiting_reason,
+            {json_text(dialect, 'r.control_data', 'model_queue')} AS model_queue,
             {json_text(dialect, 'r.control_data', 'snapshot', 'error_code')} AS error_code
             FROM research_runs r JOIN research_sessions s ON s.id=r.session_id
             WHERE s.id IN ({placeholders}) AND {json_text(dialect, 'r.control_data', 'spec', 'domain', 'loop_id')}=s.current_loop
                 AND r.status NOT IN ('completed','failed','cancelled')
             ORDER BY r.created_at,r.id""", values)
         for run in pending:
+            run.update(model_queue_view(run))
             result[run.pop("session_id")]["pending_work"]["runs"].append(run)
     return result
 
 
 def model_attention_sql(dialect, session):
-    """A stopped model request is actionable; an earlier error is not activity."""
+    return f"EXISTS({stopped_model_runs_sql(dialect, session)})"
+
+
+def stopped_model_runs_sql(dialect, session):
     reason = json_text(dialect, "r.control_data", "snapshot", "waiting_reason")
     code = json_text(dialect, "r.control_data", "snapshot", "error_code")
-    return f"""EXISTS(SELECT 1 FROM research_runs r
-        WHERE r.session_id={session} AND r.kind!='auxiliary' AND r.consumed=0
-          AND r.status='waiting' AND {reason} IN ('configuration','model_error','model_limit')
-          AND COALESCE({code},'')!='')"""
+    return f"""SELECT id,revision FROM (SELECT r.id,r.revision,{reason} AS reason,{code} AS code
+        FROM research_runs r WHERE r.session_id={session} AND r.kind!='auxiliary'
+        AND r.consumed=0 AND r.status='waiting') waiting WHERE {STOPPED_MODEL}"""
 
 
-def waiting_status_sql(dialect):
-    parent_reason = json_text(dialect, "parent.control_data", "snapshot", "waiting_reason")
-    organizer_id = json_text(dialect, "request.job", "organizer", "run_id")
-    organizer_reason = json_text(dialect, "organizer.control_data", "snapshot", "waiting_reason")
-    owner = "COALESCE(held.control_data,organizer.control_data,parent.control_data)"
+def _waiting_runs_sql(dialect, session):
+    owner = "COALESCE(child.control_data,parent.control_data)"
     reason = json_text(dialect, owner, "snapshot", "waiting_reason")
     code = json_text(dialect, owner, "snapshot", "error_code")
-    waits = ",".join(f"'{value}'" for value in MODEL_WAIT_REASONS)
-    return f"""SELECT CASE
-        WHEN COUNT(CASE WHEN held.id IS NOT NULL AND {code}='budget_headroom_reserved' THEN 1 END)>0 THEN 'needs_attention'
-        WHEN COUNT(CASE WHEN {reason}='budget' OR ({reason}='budget_group'
-            AND COALESCE({code},'')!='budget_headroom_reserved') THEN 1 END)>0 THEN 'budget_exhausted'
-        WHEN COUNT(CASE WHEN {reason} IN ({waits}) THEN 1 END)>0 THEN 'waiting_for_model'
-        ELSE 'waiting_for_condition' END
+    return f"""SELECT COALESCE(child.id,parent.id) AS id,
+            COALESCE(child.revision,parent.revision) AS revision,
+            {reason} AS reason, {code} AS code,
+            {_delegated_budget_error(dialect, 'parent')} AS delegated_error,
+            CASE WHEN request.state='needs_capacity' THEN request.id END AS capacity_request
         FROM research_runs parent
-        LEFT JOIN research_runs held ON held.id={budget_child_sql(dialect, 'parent')}
-        LEFT JOIN research_context_requests request ON request.run_id=parent.id AND request.session_id=parent.session_id
-            AND {parent_reason} IN ('context_limit','context_refresh')
-            AND request.state IN ('pending','organizing','resume_pending')
-        LEFT JOIN research_runs organizer ON organizer.id={organizer_id} AND organizer.session_id=parent.session_id
-            AND organizer.kind='auxiliary' AND organizer.actor='ContextOrganizer' AND organizer.consumed=0
-            AND organizer.status='waiting' AND {organizer_reason} IN ('budget','budget_group')
-        WHERE parent.session_id=s.id AND parent.kind!='auxiliary' AND parent.consumed=0 AND parent.status='waiting'
+        {_context_request_join(dialect, 'parent')}
+        {_budget_wait_join(dialect, 'parent')}
+        WHERE parent.session_id={session} AND parent.kind!='auxiliary' AND parent.consumed=0 AND parent.status='waiting'
             AND NOT EXISTS(
                 SELECT 1 FROM research_budget_groups g WHERE g.session_id=parent.session_id AND {reason}='budget_group'
                     AND g.synced_revision>0 AND g.synced_revision<g.revision)"""
+
+
+def blocked_runs_sql(dialect, session, state):
+    condition = (BUDGET_WAIT if state == "budget_exhausted" else
+                 f"{STOPPED_MODEL} OR (code='{RESERVED_HEADROOM}' AND delegated_error IS NOT NULL)")
+    return f"""SELECT id,revision,reason,CASE WHEN delegated_error IS NOT NULL THEN code END AS delegated_code
+        FROM ({_waiting_runs_sql(dialect, session)}) waiting WHERE {condition}"""
+
+
+def capacity_blocked_requests_sql(dialect, session):
+    return f"SELECT capacity_request FROM ({_waiting_runs_sql(dialect, session)}) waiting WHERE capacity_request IS NOT NULL"
+
+
+def waiting_status_sql(dialect):
+    waits = ",".join(f"'{value}'" for value in MODEL_WAIT_REASONS)
+    return f"""SELECT CASE
+        WHEN COUNT(CASE WHEN {BUDGET_WAIT} THEN 1 END)>0 THEN 'budget_exhausted'
+        WHEN COUNT(capacity_request)>0 OR COUNT(delegated_error)>0 THEN 'needs_attention'
+        WHEN COUNT(CASE WHEN reason IN ({waits}) THEN 1 END)>0 THEN 'waiting_for_model'
+        ELSE 'waiting_for_condition' END FROM ({_waiting_runs_sql(dialect, 's.id')}) waiting"""

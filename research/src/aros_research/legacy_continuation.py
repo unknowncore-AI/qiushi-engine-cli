@@ -9,6 +9,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 
+from aros_research.source_tools import can_read_ref
 from .context.history_selection import history_step_is_complete
 from .core.store import encode, identity, validate_session_id
 from .core.allowance import usage_projection
@@ -130,7 +131,6 @@ def _prepare(material, archive, target, request, key, source_sha256, catalog):
         "llm_calls":[r for r in material["records"]["llm_calls"] if r["id"] not in claimed_calls]},
         "runtime":{**material["runtime"], "tool_calls":[r for r in material["runtime"]["tool_calls"]
             if r["_legacy_observation_ref"] not in claimed_observations]}}
-    from .external_tools import external_names
     runs = []
     for step in steps:
         step_id, run_id = ident(source_key, "step", step["ordinal"]), ident(source_key, "run", step["ordinal"])
@@ -138,7 +138,7 @@ def _prepare(material, archive, target, request, key, source_sha256, catalog):
                 "domain": {"kind": "research_step", "id": step_id, "session_id": sid, "step_id": step_id,
                            "loop_id": step_loop(loop_records, step["ordinal"])["id"]},
                 "model": model, "workspace_root": str(root), "working_directory": cwd, "budget_group_id": group,
-                "tools": catalog, "external_tools": external_names(catalog, main=True)}
+                "tools": catalog, "external_tools": [t["name"] for t in catalog if t["name"] in {"active", "session", "ttcs", "knowledge", "extensions"} or can_read_ref(t)]}
         run = core_run(core_material, step, archive, source_key, spec, max_turns)
         run["source"]["record"]["source_sha256"] = source_sha256
         run["source"]["record"]["handoff"] = handoff
@@ -204,7 +204,7 @@ def _commit(service, material, frozen, request, receipts, group, budget, loop_re
          "session_directory":session_directory(sid, cwd)})
     for number, goal in enumerate(material["goal_versions"], 1):
         service.db.execute("""INSERT INTO research_goals(session_id,revision,goal,reason,created_at)
-            VALUES(:session,:revision,:goal,'Retained v08 human goal',:created)""", {"session":sid,"revision":number,"goal":goal,"created":created})
+            VALUES(:session,:revision,:goal,'Retained v08 goal',:created)""", {"session":sid,"revision":number,"goal":goal,"created":created})
     source_key = request["source_identity"] + "/" + digest(scope)
     latest = material["steps"][-1] if material["steps"] else None
     relay = (latest.get("meta_trace") or {}).get("Cell-Relay", {}) if latest else {}

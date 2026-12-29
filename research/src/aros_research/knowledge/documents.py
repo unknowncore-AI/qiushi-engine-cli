@@ -265,6 +265,12 @@ class KnowledgeDocuments:
     def save(self, *, scope, command_id, kind, title, text, **options):
         return self._save(scope=scope, command_id=command_id, kind=kind, title=title, text=text, **options)
 
+    def has_command(self, *, scope, command_id):
+        """Let the owner resume an accepted edit even if an older tool ignored a field."""
+        key = encoded([normalize_scope(scope), command_id])
+        return self.db.execute("SELECT 1 FROM knowledge_document_commands WHERE key=:key",
+                               {"key": key}).fetchone() is not None
+
     def save_from_run(self, research, spec, *, command_id, **options):
         return self._save(_save_location(research, spec), scope=spec["scope"], command_id=command_id, **options)
 

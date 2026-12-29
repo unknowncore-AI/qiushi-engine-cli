@@ -10,7 +10,6 @@ from aros_research.core.store import encode, identity, now
 from aros_research.human_identity import message_author
 from aros_research.ttcs import NotReady
 from .finalization import response_contract
-from .observations import project as project_observations
 
 
 class NativeBranchUnavailable(NotReady):
@@ -41,9 +40,18 @@ def control_epoch(service, session_id):
     return service.db.execute("SELECT COALESCE(MAX(seq),0) FROM research_events WHERE session_id=:session AND kind IN ('pause','resume','cancel')", {"session": session_id}).fetchone()[0]
 
 
+def _run_identity(service, run_id):
+    row = service.store.one("""SELECT id,session_id,step_id,actor,kind,parent_run_id,status,consumed
+        FROM research_runs WHERE id=:id""", {"id": run_id})
+    if row is None:
+        raise KeyError(run_id)
+    return row
+
+
 def association(service, run_id):
-    row = service.store.require("research_runs", run_id)
-    return {key: row[key] for key in ("id", "session_id", "step_id", "actor", "kind", "parent_run_id", "status")}
+    row = _run_identity(service, run_id)
+    del row["consumed"]
+    return row
 
 
 def _existing_dialogue(service, request, command_id, input_id, *, actor, kind, operation):
@@ -93,7 +101,7 @@ def main_dialogue(service, session_id, actor, task, *, command_id=None, input_id
 
 def _terminal_prefix(service, session_id, source_run_id, actor):
     from aros_research.core.service import TERMINAL
-    source = service.store.require("research_runs", source_run_id)
+    source = _run_identity(service, source_run_id)
     if (source["session_id"] != session_id or source["actor"] != actor
             or source["kind"] not in {"core", "spirit", "dialogue", "branch"}):
         raise ValueError("Continue an actual Main of this actor in the same Session")
@@ -113,7 +121,7 @@ def _inherited_prompt_files(service, run_id):
                                             {"run": run_id}), "checkpoint")
         if context and context["checkpoint"].get("prompt_files") is not None:
             return context["checkpoint"]["prompt_files"]
-        run_id = service.store.require("research_runs", run_id)["parent_run_id"]
+        run_id = _run_identity(service, run_id)["parent_run_id"]
 
 
 def _source_context(service, run_id):
@@ -125,12 +133,15 @@ def _source_context(service, run_id):
     return (saved or {}).get("checkpoint") or {}
 
 
-def _goal_update(session, previous, messages):
+def _goal_update(service, session, previous, messages):
     """Append a changed goal without altering the native context that preceded it."""
     if (previous.get("goal_revision") == session["goal_revision"]
             and previous.get("goal") == session["goal"]):
         return {}
-    latest = next((row for row in reversed(session["conversation"]) if row["kind"] == "goal_revision"), None)
+    from aros_research.core.service import decoded
+    latest = decoded(service.store.one("""SELECT id,content FROM research_messages
+        WHERE session_id=:session AND kind='goal_revision' ORDER BY seq DESC LIMIT 1""",
+        {"session": session["id"]}), "content")
     if latest and latest["content"] == [{"type": "text", "text": session["goal"]}]:
         # Only a retained original or its actual live-delivery representation
         # establishes coverage; a pending outbox entry does not.
@@ -138,18 +149,19 @@ def _goal_update(session, previous, messages):
                and (item["message_id"] == latest["id"] or item["message_id"].startswith(latest["id"] + ":"))
                and all(block in item["content"] for block in latest["content"]) for item in messages):
             return {}
+    goal = session["goal_source"]
     return {"goal": session["goal"], "goal_revision": session["goal_revision"],
-            "goal_source": session["goal_source"]}
+            "goal_source": {**goal, "actor": goal["actor"] or "human"}}
 
 
 def _dialogue_source(service, session, actor, kind, parent):
     from aros_research.context.conversation import select_conversation
     from aros_research.core.models import resolve
 
-    source = service.admission_context_source(session)
+    model = resolve(service, session["id"], actor, mode=None if kind == "dialogue" else session["mode"])
+    source = service.admission_context_source(session, model=model)
     source.pop("pending_human_message_ids")
     source["conversation"] = select_conversation(session, actor)
-    source["model"] = resolve(service, session["id"], actor, mode=None if kind == "dialogue" else session["mode"])
     source["control_epoch"] = control_epoch(service, session["id"])
     source["runs"] = service.store.all("""SELECT r.id,r.revision,r.status,r.consumed FROM research_runs r
         LEFT JOIN research_steps s ON s.id=r.step_id
@@ -179,10 +191,6 @@ def _dialogue_run(service, session_id, task, *, actor, kind, command_id, input_i
         return association(service, run_id)
     native = _terminal_prefix(service, session_id, source_run_id, actor) if source_run_id else None
     shared = service.read_shared_context(session_id, task=task) if native is None else None
-    from aros_research.job_results import pending
-    core = service.store.one("""SELECT id FROM research_runs WHERE session_id=:session AND kind='core'
-        AND status NOT IN ('completed','failed','cancelled') LIMIT 1""", {"session": session_id})
-    initial_jobs = [] if core else pending(service, session_id)
     with service.db.transaction():
         session = service.context_state(session_id)
         source = _dialogue_source(service, session, actor, kind, source_run_id)
@@ -205,7 +213,7 @@ def _dialogue_run(service, session_id, task, *, actor, kind, command_id, input_i
             checkpoint = {"schema": "research-context.v1", "session_id": session_id,
                           "actor": actor, "purpose": purpose, "source_run_snapshot": reference,
                           "goal": session["goal"], "goal_revision": session["goal_revision"],
-                          **{key: previous[key] for key in ("instructions", "instruction_files", "session_instructions")
+                          **{key: previous[key] for key in ("instructions", "session_instructions", "instruction_files")
                              if key in previous}}
             retained_ids = {message["message_id"] for message in messages}
             if previous:
@@ -213,13 +221,13 @@ def _dialogue_run(service, session_id, task, *, actor, kind, command_id, input_i
                                                       if identifier in retained_ids]
             from .continuity import append_human_inputs
             append_human_inputs(service, session, source_run_id, messages, actor=actor)
-            updates = _goal_update(session, previous, messages)
+            updates = _goal_update(service, session, previous, messages)
             messages.append(text_message(identity("dialogue-source"), "user",
                 "Continue the human conversation from the saved Main context above. "
                 "Its operations are historical evidence, not requests to execute again. "
                 "The source Run ended; that does not establish a committed research Step. "
                 "Any messages after the closed tool boundary remain in the exact source snapshot "
-                "and are not replayed in this dialogue. Keep the methods from this context.\n" + encode({
+                "and are not replayed in this dialogue.\n" + encode({
                     **updates,
                     **({"error": snapshot["error"]} if snapshot.get("error") else {}),
                     "read": {"action": "read", "ref": {
@@ -301,6 +309,9 @@ def _dialogue_run(service, session_id, task, *, actor, kind, command_id, input_i
         if native is None:
             omitted = {row["id"] for row in source["conversation"] if row["actor"] == "human"}
             omitted.difference_update(session["pending_human_message_ids"], checkpoint["conversation_message_ids"])
+    from aros_research.job_results import dialogue_can_receive, pending
+    recipient = session["scope"], step["loop_id"] if step else None
+    initial_jobs = pending(service, session_id, recipient=recipient) if dialogue_can_receive(service, session_id) else []
     with service.store.transaction(session_id, command_id=command_id):
         run_id = _existing_dialogue(service, request, command_id, input_id, actor=actor, kind=kind, operation=operation)
         if not run_id:
@@ -310,6 +321,8 @@ def _dialogue_run(service, session_id, task, *, actor, kind, command_id, input_i
                 raise DialoguePreparationChanged("Session changed during dialogue preparation; retry with the current context")
             if native is not None:
                 session = {**session, "tools": deepcopy(native[0]["spec"].get("tools", []))}
+            if initial_jobs and not dialogue_can_receive(service, session_id):
+                initial_jobs = []
             run = prepare_run(service, session, actor=actor, kind=kind, messages=messages,
                               step=step, parent=source_run_id, initial_job_deliveries=initial_jobs)
             run_id = run["id"]
@@ -344,7 +357,7 @@ def consume_dialogue(service, run_id):
             actor=run["actor"], questions=obj.get("questions"),
             run_id=run_id, command_id=f"result-decision:{run_id}")
     with service.store.transaction(run["session_id"]):
-        if service.store.require("research_runs", run_id)["consumed"]:
+        if _run_identity(service, run_id)["consumed"]:
             return True
         if run["status"] == "completed" and obj.get("Method") != "Research-Decision":
             if response_error is not None:
@@ -410,7 +423,7 @@ def branch(service, session_id, run_id, prompt, *, command_id=None, input_id=Non
     saved = service.store.replay(command_id, "branch", request)
     if saved:
         return service.store.require("research_branches", saved["id"])
-    source = service.store.require("research_runs", run_id)
+    source = _run_identity(service, run_id)
     if source["session_id"] != session_id or source["kind"] not in {"core", "spirit", "dialogue"}:
         raise ValueError("Branch source must be a Main Run in this Session")
     captured = capture_snapshot(service, run_id)
@@ -426,7 +439,11 @@ def branch(service, session_id, run_id, prompt, *, command_id=None, input_id=Non
             raise ValueError("Session is cancelled")
         if session["paused"]:
             raise NativeBranchUnavailable("human_pause")
-        source = decoded(service.store.require("research_runs", run_id), "snapshot")
+        source = service.store.one("""SELECT step_id,actor,kind,status,snapshot
+            FROM research_runs WHERE session_id=:session AND id=:id""", {"session": session_id, "id": run_id})
+        if source is None:
+            raise KeyError(run_id)
+        source = decoded(source, "snapshot")
         latest = source["snapshot"] or captured["snapshot"]
         _require_branch_context(service, run_id, latest)
         if latest.get("context_version") != captured["snapshot"].get("context_version"):
@@ -447,7 +464,7 @@ def branch(service, session_id, run_id, prompt, *, command_id=None, input_id=Non
             {"session": session_id, "run": run_id, "command": f"input:{run_id}:{source_message_id}"}), "payload") if source_message_id else None
         if delivered and any(message["message_id"] == delivered["payload"]["message_id"] for message in messages):
             prompt = "Respond to the human message already in this context:\n" + encode({"source_message_id": source_message_id})
-        goal_update = _goal_update(session, _source_context(service, run_id), messages)
+        goal_update = _goal_update(service, session, _source_context(service, run_id), messages)
         if goal_update:
             messages.append(text_message(identity("branch-goal"), "user",
                 "Current Session working goal for this exchange:\n" + encode(goal_update)))
@@ -506,11 +523,11 @@ def merge_branch(service, branch_id, *, command_id=None):
         if service.store.one("SELECT id FROM research_decisions WHERE run_id=:run AND status='pending'", {"run": run["id"]}):
             raise ValueError("An unanswered branch decision must be resolved before merge")
         snapshot = run["snapshot"] or {}
-        from .branch_context import inherited_prefix, observations as branch_observations
+        from .branch_context import inherited_prefix, observations as branch_observations, source_view
         prefix = inherited_prefix(service, branch)
         actual = native_observations(snapshot, prefix=prefix)
-        observations = branch_observations(service, run, branch, prefix)
-        source = service.store.require("research_runs", branch["source_run_id"])
+        observations, refs = branch_observations(service, run, branch, prefix)
+        source = _run_identity(service, branch["source_run_id"])
         # Publication can only use this branch's output, never its inherited answer.
         # Use the complete native response even when delivery uses source references.
         publication_run = {**run, "snapshot": {**snapshot, "messages": actual}}
@@ -536,22 +553,18 @@ def merge_branch(service, branch_id, *, command_id=None):
         receipt += "The branch's instructions and response format below belong to its recorded dialogue; retain your own Run's role and response contract. "
         if source["kind"] == "core":
             receipt += "Continue the existing Core Step; use active for ongoing human communication and Meta-Trace for the Step's final handoff. "
-        receipt += "This merge neither commits a Step nor authorizes research completion.\n" + encode(project_observations(observations))
+        receipt += "This merge neither commits a Step nor authorizes research completion.\n" + encode(
+            source_view(service, branch, observations, refs))
         mid, created = publish_result(service, publication_run, record, fallback=human_response, kind="branch_result")
         # A terminal Main cannot receive input, but its successor still needs
         # the branch's actual observations, not only the public reply text.
         handoff = text_message(mid, "user", receipt)
-        replies = observations.get("reply_to")
-        method = "Spirit-Response" if source["actor"] == "SessionSpirit" else "Main-Response"
-        if replies and record.get("Method") == method and record.get("reconsider_pending") is True:
-            original = decoded(service.store.one("""SELECT payload FROM research_outbox
-                WHERE session_id=:session AND run_id=:run AND command_id=:command""",
-                {"session": branch["session_id"], "run": source["id"],
-                 "command": f"input:{source['id']}:{replies[-1]}"}), "payload")
-            if original:
-                handoff["provider_extensions"] = {"aros": {"reconsider_for": original["payload"]["message_id"]}}
+        answered = observations.get("reply_to")
+        if (answered and record.get("reconsider_pending") is True
+                and record.get("Method") == ("Spirit-Response" if source["actor"] == "SessionSpirit" else "Main-Response")):
+            handoff["provider_extensions"] = {"aros": {"reconsider_for": f"{answered[-1]}:{source['id']}"}}
         service.store.enqueue(branch["session_id"], source["id"], "input", handoff, f"branch-result:{branch_id}")
-        service._deliver_message(mid, source_run_id=run["id"], observations=observations,
+        service._deliver_message(mid, source_run_id=run["id"], observations=observations, observation_refs=refs,
                                  exclude_run_ids=(source["id"],), reuse=not created)
         service.db.execute("UPDATE research_branches SET status='merged',receipt_message_id=:message WHERE id=:id", {"message": mid, "id": branch_id})
         from .branch_pause import release

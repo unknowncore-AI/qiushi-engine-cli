@@ -34,7 +34,7 @@ def _body(notice):
         if notice.get("active_number"):
             body += f"\nDecision #{notice['active_number']}"
         body += "\nReply through the original Session to continue this decision."
-    else:
+    elif notice["kind"] != "needs_attention":
         body += "\nOpen the original Session to read the full message and reply."
     origin = os.environ.get("AROS_NOTIFICATION_PUBLIC_ORIGIN", "").rstrip("/")
     if origin:

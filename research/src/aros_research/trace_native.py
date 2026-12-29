@@ -24,16 +24,18 @@ EVENT_BATCH_BYTES = 1024 * 1024
 
 def _event_batches(gateway, run_id, after, through):
     # Older embedded gateways still provide the original finite list interface.
-    events = getattr(gateway, "iter_events", gateway.events)(run_id, after)
+    frames = getattr(gateway, "iter_event_frames", None)
+    events = (frames or getattr(gateway, "iter_events", gateway.events))(run_id, after)
     batch, size = [], 0
     try:
-        for event in events:
+        for item in events:
+            event, length = item if frames else (item, None)
             if event["seq"] <= after:
                 continue
             if through is not None and event["seq"] > through:
                 break
             batch.append(event)
-            size += len(json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            size += length if length is not None else len(json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
             if through is not None and event["seq"] >= through:
                 break
             if len(batch) >= EVENT_BATCH_SIZE or size >= EVENT_BATCH_BYTES:
@@ -266,20 +268,40 @@ def _compact_turn_files(state, fragments, files, kind):
     files.update({path: text for path, text in fragments.items() if not path.startswith("Turn-")})
 
 
-def render(previous, events, *, run_id, actor, layout="turns"):
-    """Return changed readable files and a source index; no native action occurs."""
-    state = deepcopy(previous) if previous else _state(run_id, actor, layout)
-    if state.get("schema") != SCHEMA or state.get("run_id") != run_id:
-        raise ValueError("Native trace source belongs to another Run or format")
-    changed_files = {}
-    files = {}
+def _updates(events, run_id, after):
+    deltas = []
+    target = None
     for event in sorted(events, key=lambda item: item["seq"]):
         if event["run_id"] != run_id:
             raise ValueError("Native trace event belongs to another Run")
-        if event["seq"] <= state["event_cursor"]:
+        if event["seq"] <= after:
             continue
+        kind, data = event["kind"], event.get("data") or {}
+        stream = (data.get("turn_id"), data.get("attempt_id"), data.get("turn_count")) if kind == "model_delta" else None
+        if deltas and stream != target:
+            yield "model_delta", deltas, after
+            deltas = []
+        after = event["seq"]
+        if stream is None:
+            yield kind, (data,), after
+        else:
+            target = stream
+            deltas.append(data)
+    if deltas:
+        yield "model_delta", deltas, after
+
+
+def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
+    """Return changed readable files and a source index; no native action occurs."""
+    state = previous or _state(run_id, actor, layout)
+    if previous and not in_place:
+        state = deepcopy(previous)
+    if state.get("schema") != SCHEMA or state.get("run_id") != run_id:
+        raise ValueError("Native trace source belongs to another Run or format")
+    changed_files = {}
+    for kind, parts, seq in _updates(events, run_id, state["event_cursor"]):
         files = {}
-        kind, data, seq = event["kind"], event.get("data") or {}, event["seq"]
+        data = parts[0]
         if kind == "created":
             state["created_event"] = seq
             state["status"] = "ready"
@@ -294,13 +316,13 @@ def render(previous, events, *, run_id, actor, layout="turns"):
             _, attempt = _attempt(state, data)
             attempt.update(status="running", started_event=seq, stream_text="")
         elif kind == "model_delta":
-            text = _delta(data)
+            text = "".join(map(_delta, parts))
             if text:
                 _, attempt = _attempt(state, data)
                 attempt["stream_text"] = attempt.get("stream_text", "") + text
                 attempt["output_available"] = True
                 files[attempt["directory"] + "/Output.md"] = attempt["stream_text"]
-            reasoning = reasoning_delta(data)
+            reasoning = "".join(map(reasoning_delta, parts))
             if reasoning:
                 _, attempt = _attempt(state, data)
                 attempt["stream_reasoning"] = attempt.get("stream_reasoning", "") + reasoning
@@ -427,18 +449,23 @@ def project(gateway, directory, run_id, through_event=None, *, actor="Agent", ch
             check()
         return {"directory": directory, "through_event": after, "changed": refresh_readme, "index": previous}
     changed = False
+    published_readme = None
     batches = _event_batches(gateway, run_id, after, through_event)
     try:
         for events in batches:
-            files, state = render(previous, events, run_id=run_id, actor=actor, layout=layout)
+            files, state = render(previous, events, run_id=run_id, actor=actor, layout=layout, in_place=changed)
             _context_inputs(gateway, state, files)
             state.update(source or {})
             state["directory"] = directory
             if rebuild_id is not None:
                 state["rebuild_id"] = rebuild_id
             for relative, text in files.items():
+                if relative == "README.md" and text == published_readme:
+                    continue
                 gateway.write_text(directory + "/" + relative, text)
                 check()
+                if relative == "README.md":
+                    published_readme = text
             changed = True
             previous, after = state, state["event_cursor"]
     finally:

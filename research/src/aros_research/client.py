@@ -55,32 +55,38 @@ class _HarnessProxyHandler(ProxyHandler):
         return super().proxy_open(request, proxy, scheme)
 
 
-def sse_events(stream: BinaryIO) -> Iterator[dict[str, Any]]:
-    data: list[str] = []
-    kind = "message"
+def _sse_frames(stream: BinaryIO) -> Iterator[tuple[dict[str, Any], int]]:
+    data: list[bytes] = []
+    kind = b"message"
     for raw in stream:
-        line = raw.decode("utf-8").rstrip("\r\n")
+        line = raw.rstrip(b"\r\n")
         if not line:
             if data:
-                payload = json.loads("\n".join(data))
-                if kind == "stream_error":
+                body = b"\n".join(data)
+                payload = json.loads(body.decode("utf-8"))
+                if kind == b"stream_error":
                     details = payload.get("details")
                     status = details.get("http_status") if isinstance(details, dict) else None
                     if type(status) is not int or not 400 <= status < 600:
                         status = 500
                     raise HarnessError(status, payload)
-                yield payload
+                yield payload, len(body)
             data = []
-            kind = "message"
-        elif not line.startswith(":"):
-            field, _, value = line.partition(":")
-            value = value[1:] if value.startswith(" ") else value
-            if field == "data":
+            kind = b"message"
+        elif not line.startswith(b":"):
+            field, _, value = line.partition(b":")
+            value = value[1:] if value.startswith(b" ") else value
+            if field == b"data":
                 data.append(value)
-            elif field == "event":
+            elif field == b"event":
                 kind = value
     # An unfinished frame is not a committed event; reconnect from the last
     # complete event rather than advancing a cursor past incomplete delivery.
+
+
+def sse_events(stream: BinaryIO) -> Iterator[dict[str, Any]]:
+    for event, _ in _sse_frames(stream):
+        yield event
 
 
 class HttpHarnessClient:
@@ -108,8 +114,16 @@ class HttpHarnessClient:
                 body = exc.read()
             try:
                 error = json.loads(body)
-            except (ValueError, UnicodeDecodeError):
-                error = {"code": "http_error", "message": f"Harness returned HTTP {exc.code}"}
+            except ValueError:
+                error = None
+            if not isinstance(error, dict):
+                # The Host can reject a request before its JSON handler runs.
+                message = f"Harness returned HTTP {exc.code}"
+                media = (exc.headers or {}).get("Content-Type", "").partition(";")[0].strip().lower()
+                if media == "text/plain" and body.strip():
+                    detail = " ".join(body.decode("utf-8", errors="replace").split())
+                    message += ": " + (detail if len(detail) <= 512 else detail[:511] + "…")
+                error = {"code": "http_error", "message": message}
             raise HarnessError(exc.code, error) from exc
         except URLError as exc:
             if isinstance(exc.reason, ConnectionRefusedError) and _loopback(self.base_url):
@@ -152,8 +166,9 @@ class HttpHarnessClient:
     def _run_path(run_id: str) -> str:
         return "/v1/runs/" + quote(run_id, safe="")
 
-    def capabilities(self) -> HostCapabilities:
-        capabilities = self._json("/v1/capabilities")
+    def capabilities(self, *, include_tools: bool = True) -> HostCapabilities:
+        path = "/v1/capabilities" if include_tools else "/v1/capabilities?include_tools=false"
+        capabilities = self._json(path)
         self._job_result_inbox = capabilities.get("job_result_inbox", False)
         return capabilities
 
@@ -304,9 +319,12 @@ class HttpHarnessClient:
         return self._json("/v1/jobs/" + quote(delivery_id, safe="") + "/deliver",
                           {"command_id": command_id, "target_run_id": target_run_id})
 
-    def jobs(self, scope, session_id, *, loop_id=None, domain_id=None, outstanding_only=False, after=None, limit=100):
+    def jobs(self, scope, session_id, *, loop_id=None, domain_id=None, outstanding_only=False,
+             after=None, limit=100, include_details=False):
         query = {**scope, "session_id": session_id, "limit": limit,
                  "outstanding_only": str(outstanding_only).lower()}
+        if include_details:
+            query["include_details"] = "true"
         if after is not None:
             query["after"] = after
         if loop_id is not None:
@@ -485,6 +503,19 @@ class HttpHarnessClient:
 
     def iter_events(self, run_id: str, after: int = 0) -> Iterator[RunEvent]:
         """Read the Host's fixed history tail without retaining earlier events."""
-        query = urlencode({"after": after, "follow": "false"})
+        return self._event_stream(run_id, after)
+
+    def iter_work_events(self, run_id: str, after: int = 0) -> Iterator[RunEvent]:
+        return self._event_stream(run_id, after, view="work")
+
+    def iter_receipt_events(self, run_id: str, after: int = 0) -> Iterator[RunEvent]:
+        return self._event_stream(run_id, after, projection="receipts")
+
+    def _event_stream(self, run_id: str, after: int, **options: str) -> Iterator[RunEvent]:
+        for event, _ in self.iter_event_frames(run_id, after, **options):
+            yield event
+
+    def iter_event_frames(self, run_id: str, after: int = 0, **options: str) -> Iterator[tuple[RunEvent, int]]:
+        query = urlencode({"after": after, "follow": "false", **options})
         with self._open(self._run_path(run_id) + "/events?" + query, stream=True) as stream:
-            yield from sse_events(stream)
+            yield from _sse_frames(stream)

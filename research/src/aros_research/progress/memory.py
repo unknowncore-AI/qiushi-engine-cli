@@ -55,15 +55,11 @@ def source_ids(memory):
     return {ref for thread in (memory or {}).get("threads", []) for ref in thread.get("source_ids", [])}
 
 
-def rename_sources(memory, names):
-    value = deepcopy(memory)
-    if value:
-        for thread in value.get("threads", []):
-            thread["source_ids"] = [names[ref] for ref in thread.get("source_ids", [])]
-    return value
+def _named_thread(thread, names):
+    return {**thread, "source_ids": [names[ref] for ref in thread.get("source_ids", [])]}
 
 
-def preview(memory):
+def preview(memory, names):
     """A bounded entry into the map; originals remain in the frozen publication."""
     if not memory:
         return None
@@ -72,9 +68,9 @@ def preview(memory):
     selected = []
     for ident in focus[:4]:
         thread = threads[ident]
-        selected.append({**thread, "text": thread["text"][:1800],
-                         "excerpt": len(thread["text"]) > 1800,
-                         "source_ids": thread["source_ids"][:8], "links": thread["links"][:8]})
+        excerpt = {**thread, "text": thread["text"][:1800], "excerpt": len(thread["text"]) > 1800,
+                   "source_ids": thread["source_ids"][:8], "links": deepcopy(thread["links"][:8])}
+        selected.append(_named_thread(excerpt, names))
     return {"overview": memory["overview"][:4000],
             "overview_excerpt": len(memory["overview"]) > 4000,
             "focus": memory["focus"][:4], "threads": selected,
@@ -83,14 +79,14 @@ def preview(memory):
                     "node_id expands a thread. Omitted threads remain saved."}
 
 
-def read(memory, *, node_id=None, query="", offset=0, limit=20):
+def read(memory, *, names=None, node_id=None, query="", offset=0, limit=20):
     """Read this update's frozen memory, without selecting a newer publication."""
     value = memory or {"overview": "", "focus": [], "threads": []}
     if node_id:
         thread = next((thread for thread in value["threads"] if thread["id"] == node_id), None)
         if thread is None:
             raise KeyError(f"Unknown memory thread: {node_id}")
-        text = json.dumps(thread, ensure_ascii=False)
+        text = json.dumps(_named_thread(thread, names) if names is not None else thread, ensure_ascii=False)
         end = min(len(text), offset + limit)
         return {"node_id": node_id, "text": text[offset:end], "offset": offset,
                 "next_offset": end if end < len(text) else None, "total_characters": len(text)}

@@ -31,7 +31,7 @@ class SupportRepetitionTests(TestCase):
             workspace_root=root, model={"model": "fixture"}, sync_instruction_files=False)["id"]
         support_results.register(service, "ttcs", "task", session_id=sid)
         self.enterContext(patch("aros_research.ttcs.results.report_origin", return_value=("task", "scan")))
-        spec = {"run_id": "r", "domain": {"session_id": sid}}
+        spec = {"run_id": "r", "domain": {"kind": "research_task", "session_id": sid}}
 
         def observe(messages, status="running", initial=()):
             snapshot = {"status": status, "messages": messages, "spec": {**spec, "messages": initial}}

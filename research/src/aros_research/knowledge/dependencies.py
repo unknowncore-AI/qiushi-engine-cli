@@ -88,7 +88,7 @@ def pending_dependencies(gateway, state):
     return selected
 
 
-def model_blockers(knowledge, state, *, spec=None, research=None, calls=None, closing=None):
+def model_blockers(knowledge, state, *, spec=None, research=None, calls=None, budget_waits=None):
     blockers, seen = {}, set()
     pending = [(state, spec or state.get("spec"), calls)]
     while pending:
@@ -99,7 +99,7 @@ def model_blockers(knowledge, state, *, spec=None, research=None, calls=None, cl
         seen.add(run_id)
         if current.get("domain_status") in {"paused", "cancelled"} or current.get("interruption") is not None:
             continue
-        blocker = model_blocker(current, closing=closing)
+        blocker = model_blocker(current, budget_waits=budget_waits)
         if blocker is not None:
             blockers[run_id] = {**blocker, "run_id": run_id}
             continue
@@ -135,9 +135,10 @@ def model_blockers(knowledge, state, *, spec=None, research=None, calls=None, cl
     return list(blockers.values())
 
 
-def operation_blockers(knowledge, scope, operation, kind, *, research=None, closing=None):
+def operation_blockers(knowledge, scope, operation, kind, *, research=None, budget_waits=None):
     blockers = {}
     for spec in _stages(knowledge, scope, operation, kind):
-        for item in model_blockers(knowledge, knowledge.gateway.state(spec["run_id"]), spec=spec, research=research, closing=closing):
+        for item in model_blockers(knowledge, knowledge.gateway.state(spec["run_id"]), spec=spec,
+                                   research=research, budget_waits=budget_waits):
             blockers[item["run_id"]] = item
     return list(blockers.values())

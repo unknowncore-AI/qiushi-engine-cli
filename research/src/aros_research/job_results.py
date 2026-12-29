@@ -2,8 +2,11 @@
 import json
 
 from .client import HarnessError
+from .core.run_identity import same_owner, same_scope
+from .core.store import encode
 from .storage.sql import json_text
 from .support_parent import memory_run
+from .support_results import dialogue_result_scope, is_step_main, main_recipient
 from .preparatory_work import first_loop, includes, loop_filter
 
 # CreateRunRequest.initial_job_deliveries and the Host's per-boundary delivery contract.
@@ -22,11 +25,24 @@ def job_observation_ready(job):
                 and (delivery.get("receipt") or {}).get("execution_id") == job["execution_id"])
 
 
-def _main_origin(service, session_id, loop_id, run_id):
-    origin = service.store.one("SELECT status,spec,actor,kind FROM research_runs WHERE id=:run AND session_id=:session",
+def _origin_spec(service, session_id, run_id):
+    origin = service.store.one("SELECT status,control_data,actor,kind FROM research_runs WHERE id=:run AND session_id=:session",
                                {"run": run_id, "session": session_id})
-    return (origin and not memory_run(origin) and origin["status"] in {"completed", "failed", "cancelled"}
-            and includes(service, session_id, loop_id, json.loads(origin["spec"])["domain"].get("loop_id")))
+    if not origin or memory_run(origin) or origin["status"] not in {"completed", "failed", "cancelled"}:
+        return None
+    return json.loads(origin["control_data"])["spec"]
+
+
+def _main_origin(service, session_id, loop_id, run_id, recipient):
+    spec = _origin_spec(service, session_id, run_id)
+    if not spec:
+        return False
+    source_loop = spec["domain"].get("loop_id")
+    if recipient is not None:
+        scope, target_loop = recipient
+        if not same_scope(scope, spec["scope"]) or source_loop not in (None, target_loop):
+            return False
+    return includes(service, session_id, loop_id, source_loop)
 
 
 def _outstanding(service, session_id, loop_id):
@@ -51,56 +67,117 @@ def _outstanding(service, session_id, loop_id):
             after = page["next_after"]
 
 
-def _unapplied(service, session_id, loop_id, jobs):
+def _unapplied(service, session_id, loop_id, jobs, recipient):
     """The inbox omits claimed results. A new Step already has the outstanding jobs."""
     for item in jobs:
         delivery = item.get("delivery") or {}
         target = delivery.get("delivered_to_run_id")
         if not target or not item.get("delivery_pending"):
             continue
-        recipient = service.store.one("SELECT status FROM research_runs WHERE id=:run AND session_id=:session",
-                                       {"run": target, "session": session_id})
-        if (recipient and recipient["status"] in {"completed", "failed", "cancelled"}
-                and _main_origin(service, session_id, loop_id, item["origin_run_id"])):
+        previous = service.store.one("SELECT status FROM research_runs WHERE id=:run AND session_id=:session",
+                                     {"run": target, "session": session_id})
+        if (previous and previous["status"] in {"completed", "failed", "cancelled"}
+                and _main_origin(service, session_id, loop_id, item["origin_run_id"], recipient)):
             yield delivery["delivery_id"]
 
 
-def pending(service, session_id, *, limit=INITIAL_DELIVERY_LIMIT, work=None):
+def _inbox(reader, session_id, limit):
+    after = 0
+    while True:
+        page = reader(session_id, after=after, limit=limit)
+        yield from page["items"]
+        if not page["has_more"]:
+            return
+        after = page["next_after"]
+
+
+def pending(service, session_id, *, limit=INITIAL_DELIVERY_LIMIT, work=None, recipient=None):
     reader = getattr(service.gateway, "job_inbox", None)
-    if reader is None:
+    if reader is None or limit <= 0:
         return []
-    after, selected = 0, []
+    selected = []
     session = service.store.one("SELECT current_loop FROM research_sessions WHERE id=:id", {"id": session_id})
     if session is None:
         return []
     loop_id = session["current_loop"]
-    while len(selected) < limit:
-        page = reader(session_id, after=after, limit=limit)
-        for item in page["items"]:
-            if _main_origin(service, session_id, loop_id, item["origin_run_id"]):
-                selected.append(item["delivery_id"])
-                if len(selected) == limit:
-                    break
-        if not page["has_more"]:
-            break
-        after = page["next_after"]
-    if len(selected) < limit:
-        jobs = work["jobs"] if work and work["loop_id"] == loop_id else _outstanding(service, session_id, loop_id)
-        for delivery_id in _unapplied(service, session_id, loop_id, jobs):
-            if delivery_id not in selected:
-                selected.append(delivery_id)
-                if len(selected) == limit:
-                    break
+
+    for item in _inbox(reader, session_id, limit):
+        if _main_origin(service, session_id, loop_id, item["origin_run_id"], recipient):
+            selected.append(item["delivery_id"])
+            if len(selected) == limit:
+                return selected
+    jobs = work["jobs"] if work and work["loop_id"] == loop_id else _outstanding(service, session_id, loop_id)
+    for delivery_id in _unapplied(service, session_id, loop_id, jobs, recipient):
+        if delivery_id not in selected:
+            selected.append(delivery_id)
+            if len(selected) == limit:
+                break
     return selected
 
 
+def defer_rejected_deliveries(service, command, payload, error):
+    if not isinstance(error, HarnessError) or error.status != 400 or error.error.get("code") != "invalid_request":
+        return False
+    spec, deliveries = payload["spec"], payload["initial_job_deliveries"]
+    session_id = command["session_id"]
+    domain = spec["domain"]
+    if (domain["kind"] not in {"standalone", "spirit"} or domain.get("loop_id") is not None
+            or domain.get("session_id") != session_id or spec["run_id"] != command["run_id"]):
+        return False
+    try:
+        service.gateway.state(spec["run_id"])
+    except HarnessError as missing:
+        if missing.status != 404 or missing.error.get("code") != "not_found":
+            raise
+    else:
+        return False
+    remaining, deferred = set(deliveries), {}
+    for item in _inbox(service.gateway.job_inbox, session_id, INITIAL_DELIVERY_LIMIT):
+        ident = item["delivery_id"]
+        if ident not in remaining:
+            continue
+        origin = _origin_spec(service, session_id, item["origin_run_id"])
+        if (not origin or not same_owner(origin, item) or not same_scope(spec["scope"], item["scope"])
+                or item.get("delivered_to_run_id")):
+            return False
+        if item["domain"].get("loop_id") is not None:
+            deferred[ident] = item["domain"]["loop_id"]
+        remaining.remove(ident)
+        if not remaining:
+            break
+    if remaining or not deferred:
+        return False
+    corrected = {**payload, "initial_job_deliveries": [item for item in deliveries if item not in deferred]}
+    with service.store.transaction(session_id):
+        session = service.store.one("SELECT current_loop,paused,cancelled FROM research_sessions WHERE id=:id", {"id": session_id})
+        if session["paused"] or session["cancelled"] or set(deferred.values()) != {session["current_loop"]}:
+            return False
+        changed = service.db.execute("""UPDATE research_outbox SET payload=:changed,error=NULL
+            WHERE command_id=:id AND operation='create' AND state='pending' AND payload=:original""",
+            {"id": command["command_id"], "changed": encode(corrected), "original": command["payload"]}).rowcount
+        if changed:
+            service.store.event(session_id, "job_deliveries_deferred",
+                                {"run_id": spec["run_id"], "loop_id": session["current_loop"], "delivery_ids": list(deferred)})
+    return bool(changed)
+
+
+def dialogue_can_receive(service, session_id):
+    return not is_step_main(main_recipient(service, session_id)) and dialogue_result_scope(service, session_id)[1]
+
+
 def deliver(service, session_id):
-    target = service.store.one("""SELECT id FROM research_runs WHERE session_id=:session AND consumed=0
-        AND kind IN ('core','spirit','dialogue') AND status IN ('ready','running','waiting','paused')
-        ORDER BY CASE kind WHEN 'core' THEN 0 WHEN 'spirit' THEN 1 ELSE 2 END,created_at DESC LIMIT 1""", {"session": session_id})
-    if target is None:
+    target = main_recipient(service, session_id)
+    if target is None or target["status"] == "pending_create":
         return
-    for delivery_id in pending(service, session_id, limit=CONTINUING_DELIVERY_LIMIT):
+    recipient = None
+    if not is_step_main(target):
+        data = service.store.one("SELECT control_data FROM research_runs WHERE id=:id", {"id": target["id"]})
+        spec = json.loads(data["control_data"])["spec"]
+        loop_id = spec["domain"].get("loop_id")
+        if not dialogue_result_scope(service, session_id, loop_id)[1]:
+            return
+        recipient = spec["scope"], loop_id
+    for delivery_id in pending(service, session_id, limit=CONTINUING_DELIVERY_LIMIT, recipient=recipient):
         try:
             service.gateway.deliver_job_result(delivery_id, target["id"], f"job-result:{delivery_id}:{target['id']}")
         except HarnessError as error:

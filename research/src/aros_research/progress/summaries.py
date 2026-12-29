@@ -3,7 +3,9 @@ from copy import deepcopy
 import json
 
 from aros_research.auxiliary_recovery import route
+from aros_research.context.capacity import output_limit
 from aros_research.context.compiler import text_message
+from aros_research.context.measurement import measure
 from aros_research.core.store import encode
 from aros_research.observers import runs
 from . import context, models
@@ -27,34 +29,33 @@ def correction_token_error(budget, usage):
     used = usage.get("total_tokens")
     if any(type(count) is int and count >= limit for count in (used, usage.get("known_total_tokens"))):
         return "The Progress token allowance is exhausted."
-    if type(used) is not int or usage.get("unknown_attempt_ids") or usage.get("in_flight_attempt_ids"):
-        return "The remaining Progress token allowance is unknown."
+    if usage.get("in_flight_attempt_ids"):
+        return "Progress correction requires the usage of model requests still in flight."
+    if type(used) is not int or usage.get("unknown_attempt_ids"):
+        return "The remaining Progress token allowance is unknown because token usage was not fully reported."
     return None
 
 
 def start_rewrite(service, job, request, invalid, *, output_error):
-    """Reserve one successor under this publication owner, before any Host I/O."""
+    """Return an error if the original publication cannot reserve one correction."""
     row = service.store.one("SELECT checkpoint,usage FROM research_observer_runs WHERE run_id=:run",
                             {"run": job["run_id"]})
     checkpoint = json.loads(row["checkpoint"])
     if checkpoint.get("summary_rewrite"):
-        return False, "The Progress result already received one correction."
+        return {"message": "The Progress result already received one correction."}
     native = service.gateway.get(job["run_id"])
     usage = json.loads(row["usage"]) if row["usage"] else {}
     budget = deepcopy(native["spec"].get("budget", {}))
     if error := correction_token_error(budget, usage):
-        return False, error
+        return {"message": error}
     if budget.get("max_total_tokens") is not None:
         budget["max_total_tokens"] -= usage["total_tokens"]
 
     turns = budget.get("max_turns")
     if turns is not None and native["turn_count"] >= turns:
-        return False, "The Progress model-turn allowance is exhausted."
+        return {"message": "The Progress model-turn allowance is exhausted."}
     if turns is not None:
         budget["max_turns"] = turns - native["turn_count"]
-    model, fallbacks = route(native)
-    remaining = budget.get("max_total_tokens")
-    model, *fallbacks = [models.for_run(choice, remaining=remaining) for choice in [model, *fallbacks]]
 
     names = {source["id"]: short for short, source in request["source_refs"].items()}
     targets = [{"source_id": names[target["source_id"]], "language": language,
@@ -82,13 +83,26 @@ def start_rewrite(service, job, request, invalid, *, output_error):
     source_spec = deepcopy(native["spec"])
     source_spec.update(tools=[tool for tool in source_spec.get("tools", []) if tool["name"] == "research_read"],
                        external_tools=["research_read"], allowed_tools=["research_read"])
+    model, fallbacks = route(native)
+    choices = [models.for_run(choice) for choice in [model, *fallbacks]]
+    remaining = budget.get("max_total_tokens")
+    if remaining is not None:
+        estimate = measure({"messages": messages, "tools": source_spec["tools"]})["tokens"]
+        available = remaining - estimate
+        if available <= 0:
+            return {"code": "budget_input_too_large",
+                    "message": f"The estimated Progress correction input needs {estimate} tokens. "
+                               f"Only {remaining} remain for input and output."}
+        choices = [runs.with_output_limit(choice, min(output_limit(choice) or available, available))
+                   for choice in choices]
+    model, *fallbacks = choices
     revision = {"source_run_id": job["run_id"],
                 "targets": [{"step_id": key[0], "language": key[1]} for key in invalid]}
     revision["output_error"] = output_error
     with service.store.transaction(job["session_id"]):
         current = service.store.require("research_progress_jobs", job["id"])
         if current["state"] != "running" or current["run_id"] != job["run_id"]:
-            return True, None
+            return
         successor = runs.create(service, job["session_id"], role="progress", owner_id=job["id"],
             follow_session_control=context.automatic(request),
             messages=messages, source_spec=source_spec, model=model, fallback_models=fallbacks,
@@ -97,4 +111,3 @@ def start_rewrite(service, job, request, invalid, *, output_error):
         service.db.execute("UPDATE research_progress_jobs SET run_id=:run,error=NULL WHERE id=:job",
                            {"run": successor, "job": job["id"]})
         service.store.event(job["session_id"], "progress_updated", {"job_id": job["id"], "run_id": successor})
-    return True, None

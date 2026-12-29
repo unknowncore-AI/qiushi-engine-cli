@@ -15,6 +15,7 @@ from .context.capacity import input_limit, output_reserve
 from .continuation_sources import archive_text, select_groups
 from .database import connect, migrate
 from .harness import RunGateway
+from .run_projection import context_position
 from .storage.heads import HEADS
 from .ttcs._runs import TERMINAL, Conflict, NotReady, RunBindings, digest, encode, project_run, transaction, usage_sum
 
@@ -104,29 +105,28 @@ def _source(run_id, messages):
     return source
 
 
-def _pending_result(groups, inherited):
-    """Keep the last tool reply until the model gets another turn to use it."""
-    for group in reversed(groups):
-        if group[0]["role"] != "assistant":
-            continue
-        if len(group) == 1:
-            return None
-        # A new user message can follow the reply. Only a complete, unchanged
-        # group in the opening context is already history in that case.
-        if group is not groups[-1]:
-            start = next((i for i, item in enumerate(inherited)
-                          if item["message_id"] == group[0]["message_id"]), None)
-            if start is not None and start + len(group) <= len(inherited):
-                if all(same_message(item, inherited[start + i]) for i, item in enumerate(group)):
-                    return None
-        return group
+def _unseen_tool_group(groups, initial):
+    """Protect a live result even after a correction, but allow inherited history to move."""
+    turn = next((group for group in reversed(groups) if group[0]["role"] == "assistant"), None)
+    if not turn or len(turn) == 1:
+        return None
+    if turn is groups[-1]:
+        return turn
+    for start, message in enumerate(initial):
+        if message["message_id"] == turn[0]["message_id"]:
+            if start + len(turn) <= len(initial) and all(
+                    same_message(item, initial[start + i]) for i, item in enumerate(turn)):
+                return None
+            break
+    return turn
 
 
 def _compressible(snapshot, previous, derived, retained=()):
     groups = _groups(snapshot["messages"])
-    pending = _pending_result(groups, snapshot["spec"]["messages"])
+    unseen = _unseen_tool_group(groups, snapshot["spec"]["messages"])
     return [group for index, group in enumerate(groups)
-            if group is not pending and (index < len(groups) - 1 or all(
+            if group is not unseen
+            and (index < len(groups) - 1 or all(
                 item["message_id"] in derived or item["message_id"] in retained for item in group))
             and previous not in group and all(
                 item["role"] in {"assistant", "tool"} or item["message_id"] in derived for item in group)]
@@ -288,10 +288,9 @@ class ContinuationService:
         return identifiers
 
     @staticmethod
-    def _pending_job(db, run_id):
-        return db.execute("""SELECT job_id,request FROM continuation_jobs
-            WHERE run_id=:run_id AND status IN ('running','ready','publishing','applying')""",
-            {"run_id": run_id}).fetchone()
+    def _active_for_run(db, run_id):
+        return db.execute("""SELECT job_id,request FROM continuation_jobs WHERE run_id=:run_id
+            AND status IN ('running','ready','publishing','applying')""", {"run_id": run_id}).fetchone()
 
     def submit(self, job_id: str, *, run_id: str, model: dict, budget: dict,
                memory_target_tokens: int, source_message_ids=None,
@@ -346,7 +345,7 @@ class ContinuationService:
                 if old["request"] != encode(request):
                     raise Conflict("job_id already identifies a different continuation")
             else:
-                if self._pending_job(db, run_id):
+                if self._active_for_run(db, run_id):
                     raise Conflict("this Run already has an unfinished continuation")
                 db.execute("""INSERT INTO continuation_jobs(job_id,run_id,request,status,record)
                     VALUES(:job_id,:run_id,:request,:status,:record)""",
@@ -628,11 +627,11 @@ class ContinuationService:
             if error is None and run["status"] == "waiting":
                 error = run["error"]
         return {"job_id": job_id, "run_id": row["run_id"], "status": row["status"],
-            "retained_context": record.get("retained_context", False),
             "ready_for_apply": row["status"] in {"ready", "publishing", "applying"},
+            "retained_context": record.get("retained_context", False),
             "scope": deepcopy(source["spec"]["scope"]), "budget_group_id": source["spec"].get("budget_group_id"),
-            "source_cursor": {"context_version": source.get("context_version", 0),
-                              "revision": source["revision"], "event_seq": source["last_event_seq"]},
+            "source_cursor": {**context_position(source), "revision": source["revision"],
+                              "event_seq": source["last_event_seq"]},
             "organizer": organizer, "memory": deepcopy(record.get("draft")),
             "source_ref": record.get("source_ref"), "receipt": record.get("receipt"),
             "organizer_measurement": record.get("organizer_measurement"),

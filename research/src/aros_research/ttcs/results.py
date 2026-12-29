@@ -3,7 +3,7 @@ import json
 from copy import deepcopy
 
 from ._runs import Conflict, NotReady, transaction
-from aros_research.storage.sql import json_int, json_text
+from aros_research.storage.sql import json_int
 from aros_research.workspace_layout import tool_location
 
 
@@ -26,16 +26,19 @@ def collection_key(result, consumer_id, *, complete):
 
 
 RUN_READ_PROPERTIES = {
-    "run_id": {"type": "string", "description": "For read: run_id from trace_ref; mutually exclusive with source_id."},
-    "record": {"type": "string", "enum": ["snapshot", "observations", "spec"]},
+    "run_id": {"type": "string", "description": "Copy from trace_ref with revision and event_cursor."},
+    "record": {"type": "string", "enum": ["snapshot", "observations", "spec"],
+               "description": "Use snapshot for current messages and result, observations for tools and usage."},
     "revision": {"type": "integer", "minimum": 0},
     "event_cursor": {"type": "integer", "minimum": 0},
-    "pointer": {"type": "string", "description": "Optional JSON Pointer within the selected Run record; page the selected text in characters."},
+    "pointer": {"type": "string", "description": "JSON Pointer into the Run record. Offsets count characters."},
 }
-RUN_READ_DESCRIPTION = ("Read frozen TTCS material using task_id/source_id, or retained Run records using "
-    "task_id/run_id from trace_ref. For Run records preserve revision/event_cursor, select "
-    "record=snapshot|observations|spec and follow next_offset. Snapshot is the current observed context, "
-    "not older Harness context archives. Native source blocks and original bytes remain available.")
+RUN_READ_DESCRIPTION = "Read with task_id and either source_id or run_id. Page with next_offset."
+READ_DESCRIPTIONS = {
+    "status": "Status shows progress, blockers, known usage and materials.sources.",
+    "wait": "Wait returns contributions, assets and result.materials.sources or an interim update (terminal=false, work continues).",
+    "read": RUN_READ_DESCRIPTION,
+}
 RUN_READ_INSTRUCTION = ("Use ttcs(action=read) with task_id, run_id, revision and event_cursor from trace_ref; "
     "record is snapshot, observations or spec. Page with offset/limit and next_offset, keeping the same reference.")
 
@@ -49,20 +52,17 @@ def reader_tool(tool, actions=("read",), *, report=False):
     }
     result = project(tool, {action: {"fields": names, "required": {"task_id"}}
                             for action, names in fields.items()}, actions)
-    result["description"] = RUN_READ_DESCRIPTION
-    if {"status", "wait"}.intersection(result["input_schema"]["properties"]["action"]["enum"]):
-        result["description"] += " status and wait retrieve an existing task using task_id."
-    result["input_schema"]["required"] = ["action", "task_id"]
+    schema = result["input_schema"]
+    available = schema["properties"]["action"]["enum"]
+    result["description"] = " ".join(READ_DESCRIPTIONS[action] for action in available)
+    schema["required"] = ["action", "task_id"]
     if report:
-        schema = result["input_schema"]
-        schema["properties"]["action"]["enum"].append("report")
+        available.append("report")
         schema["properties"]["text"] = {"type": "string", "minLength": 1,
-            "description": "For report, send a new finding, useful interim result or blocker to Main. Include conditions and evidence locations."}
+            "description": "Report a new finding or blocker, its conditions, evidence location and implication for Main."}
         schema["required"] = ["action"]
-        result["description"] += (" Read your own work, declared dependencies and sources assigned by Main. "
-                                  "As soon as a finding changes Main's next action, use action=report with text "
-                                  "giving the finding, evidence and implication. Your task is implicit. "
-                                  "Continue your work. Omit routine progress and repeated findings.")
+        result["description"] += (" Read your work, dependencies and assigned sources. "
+                                  "Report each actionable finding once and continue working. The task is implicit for report.")
     return result
 
 
@@ -268,44 +268,73 @@ def task_view(value, *, preserve_empty_text=False, compact_assets=True, director
                      for run in value.get("runs", [])]}
 
 
-def same_collection(left, right):
-    """Older views omitted the assignment of every physical partition."""
+def _run_refs(runs):
+    return {ref["run_id"]: ref for run in runs if (ref := run.get("trace_ref"))}
+
+
+def _answers(task):
+    refs = _run_refs(task.get("runs", []))
+
+    def resolve(item):
+        ref = item and item.get("trace_ref")
+        if ref and ref["kind"] == "run" and ref["run_id"] in refs:
+            return {**item, "trace_ref": refs[ref["run_id"]]}
+        return item
+
+    return [resolve(item) for item in task.get("branches", [])], resolve(task.get("integration"))
+
+
+def same_task_view(left, right):
     if left == right:
         return True
     if not left.get("runs") or not right.get("runs"):
         return False
     if any("logical_branch_id" in run for run in left["runs"]):
         left, right = right, left
-    return left == {**right, "runs": [
-        {key: value for key, value in run.items() if key != "logical_branch_id"}
-        for run in right["runs"]]}
+    return left == {**right, "runs": [{k: v for k, v in run.items() if k != "logical_branch_id"}
+                                      for run in right["runs"]]}
+
+
+def _only_reference_changed(old, item, updated_refs):
+    ref = item.get("trace_ref") or {}
+    if (not old or ref.get("kind") != "ttcs_run" or updated_refs.get(ref["run_id"]) != ref
+            or item.get("status") != "completed" or item.get("partial") or not item.get("events_complete")
+            or not item.get("content") or any(block.get("type") != "text" for block in item["content"])):
+        return False
+    previous = old.get("trace_ref") or {}
+    earlier = {**ref, "revision": previous.get("revision"), "event_cursor": previous.get("event_cursor")}
+    return old == {**item, "trace_ref": earlier}
 
 
 def changes_since(task, previous):
     """Project additions for this recipient without changing either receipt."""
-    def changed(key):
-        earlier = {item["branch_id"]: item for item in previous.get(key, [])}
-        if key == "branches" and (integration := previous.get("integration")):
-            earlier[integration["branch_id"]] = integration
-        updates = []
-        for item in task.get(key, []):
+    def changed(items, prior, updated_refs=None):
+        earlier = {item["branch_id"]: item for item in prior}
+        for item in items:
             old = earlier.get(item["branch_id"])
-            ref = item.get("trace_ref") or {}
-            if old and ref.get("run_id") and ref["run_id"] == (old.get("trace_ref") or {}).get("run_id"):
-                # Extending a task archives its integration as an answer. Branches
-                # then carry short links, while runs keep the exact observations.
-                if item.get("stage") == "answer" and old.get("stage") in (None, "integration"):
+            if old and item.get("stage") == "answer" and old.get("stage") in (None, "integration"):
+                run_id = (item.get("trace_ref") or {}).get("run_id")
+                if "stage" not in old or (run_id and run_id == (old.get("trace_ref") or {}).get("run_id")):
                     old = {**old, "stage": "answer"}
-                if key == "runs" and "logical_branch_id" not in old and "logical_branch_id" in item:
-                    old = {**old, "logical_branch_id": item["logical_branch_id"]}
-                if key == "branches" and ref.get("kind") == "run":
-                    old = {**old, "trace_ref": ref}
-            if old != item:
-                updates.append(item)
-        return updates
+            if old and "logical_branch_id" not in old and "logical_branch_id" in item:
+                old = {**old, "logical_branch_id": item["logical_branch_id"]}
+            if old != item and not (updated_refs and _only_reference_changed(old, item, updated_refs)):
+                yield item
 
-    return {**task, "branches": changed("branches"), "runs": changed("runs"),
-            "integration": task["integration"] if task["integration"] != previous.get("integration") else None}
+    branches, integration = _answers(task)
+    prior, prior_integration = _answers(previous)
+    if prior_integration:
+        prior.append(prior_integration)
+    runs = list(changed(task.get("runs", []), previous.get("runs", [])))
+    refs = _run_refs(runs)
+    if integration and (integration == prior_integration or _only_reference_changed(prior_integration, integration, refs)):
+        integration = None
+    # Compare the exact references, retaining a branch's compact link only
+    # when this same delivery also carries the corresponding observation.
+    changed_ids = {item["branch_id"] for item in changed(branches, prior, refs)}
+    replies = [item if (item.get("trace_ref") or {}).get("run_id") in refs else resolved
+               for item, resolved in zip(task.get("branches", []), branches) if resolved["branch_id"] in changed_ids]
+    return {**task, "branches": replies, "runs": runs, "integration": integration}
 
 
 def first_delivery(view):
@@ -313,13 +342,8 @@ def first_delivery(view):
     from aros_research.context.measurement import text_size
 
     task = view.get("result", view)
+    task["branches"], task["integration"] = _answers(task)
     branches = task["branches"]
-    # Material answers may retain a short Run link. Resolve it against the
-    # same collection so Main can pass this exact observation to a reviewer.
-    refs = {item["trace_ref"]["run_id"]: item["trace_ref"] for item in task["runs"] if item.get("trace_ref")}
-    for item in [*branches, task.get("integration")]:
-        if item and (ref := item.get("trace_ref")) and ref["kind"] == "run":
-            item["trace_ref"] = refs.get(ref["run_id"], ref)
     if not task.get("terminal") or task.get("integration") or len(branches) < 2:
         return view
 
@@ -335,6 +359,8 @@ def first_delivery(view):
     projected = any("preview" in branch for branch in branches)
     if not projected and sum(len(text.encode()) for _, text in texts) > remaining:
         sizes = sorted(((text_size(text), branch, text) for branch, text in texts), key=lambda item: item[0])
+        excess = sum(size for size, _, _ in sizes) - remaining
+        candidates = []
         for index, (size, branch, text) in enumerate(sizes):
             share = remaining // (len(sizes) - index)
             if size <= share:
@@ -356,10 +382,18 @@ def first_delivery(view):
             excerpt_size = text_size(opening) + text_size(closing)
             if excerpt_size > share:
                 continue
-            branch["preview"] = {"opening": opening, "closing": closing, "characters": len(text)}
+            preview = {"opening": opening, "closing": closing, "characters": len(text)}
+            candidates.append((size - excerpt_size, branch, preview))
+            remaining -= share
+        # Each preview costs the reader a separate lookup. Use the fewest
+        # eligible previews that bring the combined text within its allowance.
+        for saved, branch, preview in sorted(candidates, key=lambda item: item[0], reverse=True):
+            if excess <= 0:
+                break
+            branch["preview"] = preview
             del branch["content"]
             projected = True
-            remaining -= share
+            excess -= saved
     if projected:
         task["expand"] = ("Previews omit part of the argument. Before relying on one, use ttcs(action=read) with its "
                           "trace_ref, record=snapshot and pointer=/result/content. Follow next_offset.")
@@ -382,24 +416,28 @@ def legacy_evidence(value, contribution):
             ("role", "status", "content", "assets", "tool_results", "error")}}
 
 
-def _collected_content(db, ref):
-    """Only the completed answer survives in a collection after a Run advances."""
-    # PostgreSQL cannot decode NUL in unrelated text. Match Run metadata
-    # on a parseable copy and read the answer from the untouched receipt.
-    runs = (r"json_array_elements(CAST(replace(c.receipt,'\u0000','\u0001') AS json)->'result'->'runs')"
-            if db.dialect == "postgresql" else "json_each(c.receipt,'$.result.runs')")
-    row = db.execute(f"""SELECT c.receipt FROM ttcs_collections c
-        WHERE c.task_id=:task_id AND EXISTS (SELECT 1 FROM {runs} r
-            WHERE {json_text(db.dialect, 'r.value', 'run_id')}=:run_id
-            AND {json_int(db.dialect, 'r.value', 'revision')}=:revision
-            AND {json_int(db.dialect, 'r.value', 'event_cursor')}=:event_cursor)
-        LIMIT 1""", ref).fetchone()
-    if row:
-        task = json.loads(row["receipt"])["result"]
-        for branch in (*task["branches"], task.get("integration")):
-            if (branch and branch["status"] == "completed" and not branch.get("partial")
-                    and branch.get("events_complete") and trace_ref(task["task_id"], branch) == ref):
-                return branch.get("content")
+def _published_content(db, task_id, run_id, revision, event_cursor):
+    if db.dialect == "postgresql":
+        branches = r"""json_to_record(CAST(replace(c.receipt, '\u', '\u005cu') AS json)->'result')
+            AS task(branches JSON, integration JSON)
+            CROSS JOIN LATERAL (SELECT value FROM json_array_elements(task.branches)
+                UNION ALL SELECT task.integration WHERE task.integration IS NOT NULL) answer
+            CROSS JOIN json_to_record(answer.value)
+            AS b(run_id TEXT, status TEXT, events_complete BOOLEAN, partial BOOLEAN,
+                 revision BIGINT, event_cursor BIGINT, content JSON)"""
+        content = r"replace(CAST(b.content AS TEXT), '\u005cu', '\u')"
+        matches = """b.run_id=:run AND b.status='completed'
+            AND b.events_complete AND NOT COALESCE(b.partial,false) AND b.revision=:revision AND b.event_cursor=:cursor"""
+    else:
+        branches = """json_each(json_insert(json_extract(c.receipt,'$.result.branches'),'$[#]',
+            json_extract(c.receipt,'$.result.integration'))) b"""
+        content = "json_extract(b.value,'$.content')"
+        matches = """json_extract(b.value,'$.run_id')=:run AND json_extract(b.value,'$.status')='completed'
+            AND json_extract(b.value,'$.events_complete')=1 AND COALESCE(json_extract(b.value,'$.partial'),0)=0
+            AND json_extract(b.value,'$.revision')=:revision AND json_extract(b.value,'$.event_cursor')=:cursor"""
+    return db.execute(f"""SELECT {content} AS content FROM ttcs_collections c CROSS JOIN {branches}
+        WHERE c.task_id=:task AND {matches}
+        LIMIT 1""", {"task": task_id, "run": run_id, "revision": revision, "cursor": event_cursor}).fetchone()
 
 
 def read_run(path, task_id, run_id, *, record="snapshot", revision=None, event_cursor=None,
@@ -415,43 +453,49 @@ def read_run(path, task_id, run_id, *, record="snapshot", revision=None, event_c
     if pointer is not None and (not isinstance(pointer, str) or pointer and not pointer.startswith("/")):
         raise ValueError("pointer must be an empty string or a JSON Pointer starting with /")
     selection = record if pointer else f"substr({record},:start,:length)"
+    size = "0" if pointer else f"length({record})"
     # Both stores cap text below the signed 32-bit end position used by substr.
     # Past that point still check ownership and version, then return an empty page.
     end = 2**31 - 1
     start = min(offset + 1, end)
     with transaction(path) as db:
-        version = json_int(db.dialect, "control_data", "snapshot", "revision")
-        answer = (revision is not None and event_cursor is not None and record == "snapshot"
-                  and (pointer == "/result/content" or (pointer or "").startswith("/result/content/")))
-        if answer:
-            selection = f"CASE WHEN COALESCE({version},0)=:revision AND cursor=:cursor THEN snapshot END"
+        version = json_int(db.dialect, 'control_data', 'snapshot', 'revision')
+        pinned_content = (record == "snapshot" and revision is not None and event_cursor is not None
+                          and (pointer == "/result/content" or (pointer or "").startswith("/result/content/")))
+        if record == "snapshot" and pointer and pointer.startswith("/result/"):
+            if db.dialect == "postgresql":
+                selection = r"""CASE WHEN strpos(snapshot, '\u0000') = 0
+                    THEN COALESCE('{"result":' || CAST(CAST(snapshot AS json)->'result' AS TEXT) || '}', snapshot)
+                    ELSE snapshot END"""
+            else:
+                selection = "json_remove(snapshot,'$.messages','$.spec')"
+        if pinned_content:
+            selection = f"CASE WHEN COALESCE({version},0)=:revision AND cursor=:cursor THEN {selection} END"
         row = db.execute(f"""SELECT run_id,cursor,{version} AS revision,
-            length({record}) AS size,{selection} AS text
+            {size} AS size,{selection} AS text
             FROM auxiliary_runs WHERE owner=:owner AND run_id=:run""",
-            {"owner": "ttcs:" + task_id, "run": run_id, "revision": revision, "cursor": event_cursor,
-             "start": start, "length": min(limit, end - start)}).fetchone()
-        if row is None:
-            raise KeyError(run_id)
-        ref = trace_ref(task_id, dict(run_id=run_id, revision=row["revision"] or 0, event_cursor=row["cursor"]))
-        changed = revision is not None and revision != ref["revision"]
-        archived = None
-        if changed or event_cursor is not None and event_cursor != ref["event_cursor"]:
-            if answer:
-                ref.update(revision=revision, event_cursor=event_cursor)
-                archived = _collected_content(db, ref)
-            if archived is None:
-                field = "revision" if changed else "observations"
-                raise Conflict(f"Run {field} changed; read the current task's trace_ref")
-    if row["size"] is None:
+            {"owner": "ttcs:" + task_id, "run": run_id, "start": start, "length": min(limit, end - start),
+             "revision": revision, "cursor": event_cursor}).fetchone()
+        if pinned_content and row is not None and (revision != (row["revision"] or 0) or event_cursor != row["cursor"]):
+            saved = _published_content(db, task_id, run_id, revision, event_cursor)
+            if saved and saved["content"] is not None:
+                row = {"run_id": run_id, "cursor": event_cursor, "revision": revision, "size": 0,
+                       "text": '{"result":{"content":' + saved["content"] + '}}'}
+    if row is None:
+        raise KeyError(run_id)
+    if revision is not None and revision != (row["revision"] or 0):
+        raise Conflict("Run revision changed; read the current task's trace_ref")
+    if event_cursor is not None and event_cursor != row["cursor"]:
+        raise Conflict("Run observations changed; read the current task's trace_ref")
+    if row["text"] is None:
         raise NotReady("The Run snapshot has not been observed yet")
     size, text = row["size"], row["text"]
     if pointer:
         from aros_research.knowledge.structured import select
-        value = (select(archived, pointer[len("/result/content"):]) if archived is not None
-                 else select(json.loads(text), pointer))
+        value = select(json.loads(text), pointer)
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         size, text = len(text), text[offset:offset + limit]
-    return {"ref": ref,
+    return {"ref": trace_ref(task_id, {**dict(row), "revision": row["revision"] or 0, "event_cursor": row["cursor"]}),
             "record": record, **({"pointer": pointer} if pointer is not None else {}),
             "offset": offset, "total_characters": size, "range_unit": "characters",
             "next_offset": offset + limit if offset + limit < size else None,

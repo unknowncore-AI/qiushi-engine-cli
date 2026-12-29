@@ -2,15 +2,14 @@
 import json
 
 from aros_research.context.compiler import conversation_message, text_message
+from aros_research.continuation import same_message
 from aros_research.ttcs._runs import digest
 
 
-def organized_inputs(service, source_run_id, messages, *, ttcs_runs=None, observations=None):
+def organized_inputs(service, source_run_id, messages, *, observations=None, ttcs_runs=None):
     """Source identities represented by adopted memory in this native prefix."""
-    from aros_research.continuation import same_message
-
-    present = {m["message_id"]: m for m in messages
-               if m["role"] == "user" and m["message_id"].startswith("continuation-memory-")}
+    present = {item["message_id"]: item for item in messages
+               if item["role"] == "user" and item["message_id"].startswith("continuation-memory-")}
     if not present:
         return set()
     if observations is None:
@@ -23,32 +22,31 @@ def organized_inputs(service, source_run_id, messages, *, ttcs_runs=None, observ
           WHERE q.session_id=a.session_id AND q.job IS NOT NULL""", {"source": source_run_id})
     else:
         rows = service.store.all("""SELECT id,job FROM research_context_requests
-            WHERE run_id=:source AND job IS NOT NULL""", {"source": source_run_id})
-    covered, confirmed = set(), set()
+            WHERE run_id=:source AND job IS NOT NULL ORDER BY seq""", {"source": source_run_id})
+    covered, observed = {}, {}
     for row in rows:
         job = json.loads(row["job"])
         if job.get("status") != "applied":
             continue
         saved = job["memory"]
         identifier = "continuation-memory-" + digest([row["id"], saved])
+        adopted = identifier in present
         receipt = observations.get(row["id"]) if observations else None
-        if identifier not in present and not receipt:
+        if not adopted and not receipt:
             continue
-        versions = {(item["message_id"], item.get("sha256"))
+        versions = {item["message_id"]: item.get("sha256")
                     for source in saved["covered_sources"] for item in source["messages"]}
-        # A later cut can retain sources from an earlier one. Match the exact
-        # input version across both cuts and require the adopted memory text.
-        if receipt and job["source_cursor"]["revision"] == receipt["revision"]:
-            inputs = set(receipt["observed_inputs"])
-            confirmed.update(pair for pair in versions if pair[0] in inputs and pair[1])
-        if identifier in present and same_message(present[identifier], text_message(identifier, "user", saved["text"])):
+        if adopted and ((observations is None and "content" not in present[identifier])
+                        or same_message(present[identifier], text_message(identifier, "user", saved["text"]))):
             covered.update(versions)
             if ttcs_runs is not None:
                 for source in saved["covered_sources"]:
                     ttcs_runs.update(source.get("ttcs_runs", ()))
-    if observations is not None:
-        covered.intersection_update(confirmed)
-    return {key for key, _ in covered}
+        if receipt and job.get("source_cursor", {}).get("revision") == receipt["revision"]:
+            observed.update((mid, versions[mid]) for mid in receipt["observed_inputs"] if mid in versions)
+    if observations is None:
+        return set(covered)
+    return {mid for mid, version in covered.items() if version and observed.get(mid) == version}
 
 
 def append_human_inputs(service, session, source_run_id, messages, *, actor, organized=None):

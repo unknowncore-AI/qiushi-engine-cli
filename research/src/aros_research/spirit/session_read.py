@@ -61,12 +61,12 @@ def read(service, session_id, arguments, run):
     content["human_messages"] = [{**row, "content": json.loads(row["content"])} for row in reversed(page)]
     content["next_before"] = rows[limit - 1]["seq"] if pageable and len(rows) > limit else None
     content["mode_selection"] = mode_view(service, session_id)
-    inquiries = service.store.all("""SELECT id,session_id,question,actor,step_id FROM research_decisions
+    inquiries = service.store.all("""SELECT id,session_id,question,options,questions,actor,step_id FROM research_decisions
         WHERE session_id=:session AND status='open' ORDER BY created_at,id""", {"session": session_id})
     if inquiries:
         from aros_research.core.active_numbers import short_ref
-        from aros_research.core.decisions import records
-        content["open_inquiries"] = [{"inquiry_id": short_ref(item), "question": item["question"]}
+        from aros_research.core.decisions import prompt, records
+        content["open_inquiries"] = [{"inquiry_id": short_ref(item), **prompt(item)}
             for item in records(service, inquiries)]
     # A retained Run keeps its old tool contract until its next context boundary.
     if arguments.get("view") == "models" or "view" not in declared:

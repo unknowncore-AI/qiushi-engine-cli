@@ -10,6 +10,8 @@ from tempfile import TemporaryDirectory
 
 from aros_research.knowledge_access import source_path
 from aros_research.workspace_layout import tool_location
+from aros_research.context.capacity import output_limit
+from aros_research.context.contribution import working_policy
 from aros_research.context.measurement import measure
 from ._runs import digest, encode, transaction
 
@@ -208,10 +210,12 @@ def prepare_source(path, task_id, ident, position, material, request, version=No
                 {**values, "position": position, "reference": encode(material["ref"]), "content": encode(material["content"])})
 
 
-def capacity(branch):
-    limits, routes = [], []
+def capacity(branch, request, *, planned=None):
+    # Recheck physical capacity on dispatch, keeping a previously packed unit's limit across upgrades.
+    target = planned["input_tokens"] if planned else (working_policy(request) or {}).get("target_input_tokens")
+    limits, routes = [target] if target else [], []
     for model in [branch["model"], *branch.get("fallback_models", [])]:
-        window, output = model.get("context_window"), model.get("max_output_tokens")
+        window, output = model.get("context_window"), output_limit(model)
         reserve = max(output or 0, window // 8) if window else None
         available = window - reserve - max(128, window // 20) if window else None
         if available is not None:

@@ -9,8 +9,9 @@ from aros_research.context.capacity import output_limit
 from aros_research.core import models
 from aros_research.core.store import encode, identity
 from aros_research.observers.runs import with_output_limit
-from aros_research.storage.sql import json_int, json_text
+from aros_research.storage.sql import json_text
 from . import context
+from .context import INPUT_TOKENS, OUTPUT_TOKENS
 
 ACTOR = "Memory/Progress"
 ROUTE_FIELDS = ("provider", "base_url", "api_key_env", "credential_ref",
@@ -34,24 +35,24 @@ def explanation_output_tokens(*choices):
     limits = [value for choice in choices for value in (
         output_limit(choice), (choice.get("capabilities") or {}).get("max_output_tokens"))
         if type(value) is int and value > 0]
-    return min([context.OUTPUT_TOKENS, *limits])
+    return min([OUTPUT_TOKENS, *limits])
 
 
 def trace_capacity(*choices, selection=None):
-    """Use the smallest usable input window across routes for this progress update."""
-    room = context.RUN_TOKENS - context.OUTPUT_TOKENS
+    """Leave room for the answer on every route, including native output overrides."""
+    limits = [context.RUN_TOKENS - OUTPUT_TOKENS]
     if selection and selection.get("input_token_limit"):
-        room = min(room, selection["input_token_limit"])
+        limits.append(selection["input_token_limit"])
     for choice in choices:
-        window = choice.get("context_window")
-        declared = choice.get("input_token_limit")
+        model = for_run(choice)
+        window = model.get("context_window")
         if window:
-            room = min(room, window - (output_limit(for_run(choice)) or context.OUTPUT_TOKENS))
-        if declared:
-            room = min(room, declared)
+            limits.append(window - (output_limit(model) or OUTPUT_TOKENS))
+        if model.get("input_token_limit"):
+            limits.append(model["input_token_limit"])
         elif not window:
-            room = min(room, context.INPUT_TOKENS)
-    return max(room, 0)
+            limits.append(context.INPUT_TOKENS)
+    return max(0, min(limits))
 
 
 def _price(metadata):
@@ -60,15 +61,15 @@ def _price(metadata):
     if (not value.get("currency") or any(type(cost) not in {int, float} or
             not math.isfinite(cost) or cost < 0 for cost in costs)):
         return None
-    return value["currency"], costs[0] * context.INPUT_TOKENS + costs[1] * context.OUTPUT_TOKENS
+    return value["currency"], costs[0] * INPUT_TOKENS + costs[1] * OUTPUT_TOKENS
 
 
 def _eligible(metadata):
     caps = metadata.get("capabilities") or {}
     return (caps.get("tool_use") is True and
-            (metadata.get("context_window") or 0) >= context.INPUT_TOKENS + context.OUTPUT_TOKENS and
-            (metadata.get("input_token_limit") or context.INPUT_TOKENS) >= context.INPUT_TOKENS and
-            (metadata.get("max_output_tokens") or caps.get("max_output_tokens") or context.OUTPUT_TOKENS) >= context.OUTPUT_TOKENS)
+            (metadata.get("context_window") or 0) >= INPUT_TOKENS + OUTPUT_TOKENS and
+            (metadata.get("input_token_limit") or INPUT_TOKENS) >= INPUT_TOKENS and
+            (metadata.get("max_output_tokens") or caps.get("max_output_tokens") or OUTPUT_TOKENS) >= OUTPUT_TOKENS)
 
 
 def _configuration(service, session_id):
@@ -204,13 +205,64 @@ def select(service, session_id):
     return choice, fallbacks, key
 
 
-def recover(service, job, outcome, *, command_id=None, start=True, receipt=None):
+def _plan_update(service, run_id, checkpoint, revision, model, fallbacks, selection, command_id):
+    remaining = None
+    if "summary_rewrite" in checkpoint:
+        # A change of route cannot restore the allowance spent on the first draft.
+        budget = json_text(service.db.dialect, "spec", "budget", "max_total_tokens")
+        saved = service.store.one(f"SELECT {budget} AS tokens FROM research_observer_runs WHERE run_id=:run",
+                                  {"run": run_id})
+        if saved["tokens"] is not None:
+            remaining = int(saved["tokens"])
+    command = {"command_id": identity("progress-model"), "expected_revision": revision,
+               "model": for_run(model, remaining=remaining),
+               "fallback_models": [for_run(item, remaining=remaining) for item in fallbacks],
+               "selection": selection, "status": "planned", "refresh_command_id": command_id}
+    checkpoint["progress_model_update"] = command
+    service.db.execute("UPDATE research_observer_runs SET checkpoint=:checkpoint WHERE run_id=:run",
+                       {"checkpoint": encode(checkpoint), "run": run_id})
+    return command
+
+
+def retry_page(service, session, job_id, target, command_id):
+    """Resume the saved route of a waiting page in the refresh transaction."""
+    if not job_id or session["cancelled"]:
+        return
+    row = service.store.one("""SELECT j.run_id,j.request,r.checkpoint,r.snapshot FROM research_progress_jobs j
+        JOIN research_observer_runs r ON r.run_id=j.run_id
+        WHERE j.id=:job AND j.session_id=:session AND j.state='running' AND r.status='waiting'""",
+        {"job": job_id, "session": session["id"]})
+    if not row or not row["snapshot"]:
+        return
+    outcome = json.loads(row["snapshot"])
+    if outcome.get("waiting_reason") not in MODEL_WAITS:
+        return
+    checkpoint = json.loads(row["checkpoint"])
+    if checkpoint.get("progress_model_update", {}).get("status") in {"planned", "accepted"}:
+        return
+    rewrite = checkpoint.get("summary_rewrite")
+    if rewrite and target not in rewrite["targets"]:
+        return
+    request = json.loads(row["request"])
+    if session["paused"] and context.automatic(request):
+        return
+    selection = applied_selection(request, checkpoint)
+    if changed(service, session["id"], selection):
+        return
+    spec = outcome.get("spec")
+    if spec is None:
+        saved = service.store.one("SELECT spec FROM research_observer_runs WHERE run_id=:run", {"run": row["run_id"]})
+        spec = json.loads(saved["spec"])
+    _plan_update(service, row["run_id"], checkpoint, outcome["revision"], spec["model"],
+                 spec.get("fallback_models", []), selection, command_id)
+
+
+def recover(service, job, outcome, *, command_id=None, start=True):
     """Apply a changed effective choice to this Progress Run, not Main's outbox."""
     row = service.store.one("SELECT checkpoint FROM research_observer_runs WHERE run_id=:run", {"run": job["run_id"]})
     checkpoint = json.loads(row["checkpoint"])
     command = checkpoint.get("progress_model_update")
-    operation, request, result = receipt or ("progress.refresh", {"session_id": job["session_id"]}, job["id"])
-    replay = service.store.replay(command_id, operation, request)
+    replay = service.store.replay(command_id, "progress.refresh", {"session_id": job["session_id"]})
     if replay is not None and (not command or command.get("refresh_command_id") != command_id
                               or command["status"] not in {"planned", "accepted"}):
         return False
@@ -223,13 +275,9 @@ def recover(service, job, outcome, *, command_id=None, start=True, receipt=None)
             if not changed(service, job["session_id"], applied_selection(json.loads(job["request"]), checkpoint)):
                 return False
         model, fallbacks, selection = select(service, job["session_id"])
-        remaining = json_int(service.db.dialect, "spec", "budget", "max_total_tokens") if "summary_rewrite" in checkpoint else "NULL"
         with service.store.transaction(job["session_id"], command_id=command_id):
-            if command_id and service.store.replay(command_id, operation, request) is not None:
-                return False
             current = service.store.require("research_progress_jobs", job["id"])
-            row = service.store.one(f"""SELECT checkpoint,{remaining} AS remaining FROM research_observer_runs
-                WHERE run_id=:run""", {"run": job["run_id"]})
+            row = service.store.one("SELECT checkpoint FROM research_observer_runs WHERE run_id=:run", {"run": job["run_id"]})
             checkpoint = json.loads(row["checkpoint"])
             if (current["state"] != "running" or current["run_id"] != job["run_id"]
                     or configuration_key(service, job["session_id"]) != selection["configuration"]
@@ -239,18 +287,13 @@ def recover(service, job, outcome, *, command_id=None, start=True, receipt=None)
             command = checkpoint.get("progress_model_update")
             if command is None or (command["status"] in {"applied", "conflict"} and (
                     command_id is not None or _saved_configuration(command["selection"]) != selection["configuration"])):
-                command = {"command_id": identity("progress-model"), "expected_revision": outcome["revision"],
-                           "model": for_run(model, remaining=row["remaining"]),
-                           "fallback_models": [for_run(item, remaining=row["remaining"]) for item in fallbacks],
-                           "selection": selection, "status": "planned", "refresh_command_id": command_id}
-                checkpoint["progress_model_update"] = command
-                service.db.execute("UPDATE research_observer_runs SET checkpoint=:checkpoint WHERE run_id=:run",
-                                   {"checkpoint": encode(checkpoint), "run": job["run_id"]})
+                command = _plan_update(service, job["run_id"], checkpoint, outcome["revision"],
+                                       model, fallbacks, selection, command_id)
             if command_id is not None:
-                service.store.remember(command_id, operation, request, result)
+                service.store.remember(command_id, "progress.refresh", {"session_id": job["session_id"]}, job["id"])
     elif command_id is not None:
         with service.store.transaction(job["session_id"], command_id=command_id):
-            service.store.remember(command_id, operation, request, result)
+            service.store.remember(command_id, "progress.refresh", {"session_id": job["session_id"]}, job["id"])
     if not start:
         return False
     if command["status"] == "planned":

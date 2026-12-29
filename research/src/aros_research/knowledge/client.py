@@ -12,6 +12,7 @@ import time
 from typing import Any, Iterable, Mapping, TypedDict
 
 from ..storage.config import StorageConfig
+from ._storage import encoded
 
 
 class ObjectRef(TypedDict):
@@ -179,21 +180,36 @@ class UniverseClient:
         return self.request({"op": "read", "ref": ref, "scope": self._scope(scope), "offset": offset, "limit": limit,
                              **({"include_object": False} if not include_object else {})})
 
-    def read_objects(self, refs: Iterable[ObjectRef], *, scope: Mapping[str, str]) -> list[dict | None]:
-        """Return metadata in receipt order, retaining a slot for each missing version."""
-        def read_group(group):
+    def read_objects(self, refs: Iterable[ObjectRef], *, scope: Mapping[str, str]) -> list[dict[str, Any] | None]:
+        """Read a page of exact versions in order, with None for unavailable objects."""
+        def batch(versions):
             try:
-                page = self.request({"op": "read_batch", "scope": self._scope(scope), "refs": group, "limit": 1})
+                page = self.request({"op": "read_batch", "scope": self._scope(scope), "refs": versions, "limit": 1})
+                return [item["object"] for item in page["items"]]
             except UniverseNotFound:
-                if len(group) == 1:
-                    return [None]
-                mid = len(group) // 2
-                return read_group(group[:mid]) + read_group(group[mid:])
-            return [entry["object"] for entry in page["items"]]
+                return None
 
-        references = list(refs)
-        return [obj for start in range(0, len(references), 100)
-                for obj in read_group(references[start:start + 100])]
+        refs = list(refs)
+        if len(refs) > 1 and (page := batch(refs)) is not None:
+            return page
+        objects: list[dict[str, Any] | None] = [None] * len(refs)
+        if len(refs) > 2:
+            selection = self.select(refs, scope=scope, include_history=True, library_filter={"state": "all"})
+            listed = {encoded(item["ref"]) for item in selection["items"]}
+            positions = [i for i, ref in enumerate(refs) if encoded(ref) in listed]
+            if 1 < len(positions) < len(refs):
+                available = batch([refs[i] for i in positions])
+                if available is not None:
+                    for i, item in zip(positions, available, strict=True):
+                        objects[i] = item
+        for i, ref in enumerate(refs):
+            if objects[i] is not None:
+                continue
+            try:
+                objects[i] = self.read(ref, scope=scope, limit=1)["object"]
+            except UniverseNotFound:
+                pass
+        return objects
 
     def read_ranges(
         self, ranges: Iterable[Mapping[str, Any]], *, scope: Mapping[str, str] | None = None,

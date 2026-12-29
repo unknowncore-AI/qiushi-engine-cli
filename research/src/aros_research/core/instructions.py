@@ -67,14 +67,14 @@ def read(service, session_id, *, target, revision=None):
             "command_id": None, "created_at": session["created_at"]}
 
 
-def provenance(source):
-    """Retain the original author and version of each fork, without ancestor bodies."""
-    parent = source.get("instruction")
-    if source.get("kind") != "historical_step" or not parent:
+def source_reference(source):
+    """Keep each parent Step, revision and original author without embedding ancestor documents."""
+    if source.get("kind") != "historical_step" or not source.get("instruction"):
         return source
-    reference = {key: parent[key] for key in ("session_id", "revision", "target") if key in parent}
-    reference["source"] = provenance(parent.get("source", {}))
-    return dict(source, instruction=reference)
+    parent = source["instruction"]
+    ref = {key: parent[key] for key in ("session_id", "target", "revision") if key in parent}
+    ref["source"] = source_reference(parent.get("source") or {})
+    return {**source, "instruction": ref}
 
 
 def _insert(db, record):

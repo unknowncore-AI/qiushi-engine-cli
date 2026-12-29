@@ -52,6 +52,7 @@ def item_work_pending(dialect, *, publish_files):
     error = json_text(dialect, "result_json", "error", "code")
     return f"(done=0 OR (COALESCE({error},'')<>'file_conflict' AND ({missing_files})))"
 
+
 def transfer_ready(dialect):
     retry_at = json_text(dialect, "result_json", "error", "retry_at")
     return f"(done<>0 OR COALESCE(CAST({retry_at} AS DOUBLE PRECISION), 0)<=:at)"

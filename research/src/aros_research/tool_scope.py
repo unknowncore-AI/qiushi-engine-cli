@@ -19,7 +19,7 @@ def restricted(spec, root="."):
                                          for allowed in policy["roots"])
 
 
-def check(spec, name, arguments, *, research=None):
+def check(spec, name, arguments, *, research=None, tool_call_id=None):
     fields = {}
     for tool in spec.get("tools", []):
         if tool.get("name") == name:
@@ -35,13 +35,15 @@ def check(spec, name, arguments, *, research=None):
         name == "knowledge" and arguments.get("action") == "collection"
         and arguments.get("collection_action", "list") not in {"read", "list"})
     if restricted(spec, "Knowledge" if name == "knowledge" else ".") and shared_write:
+        # A previously submitted blocking call still owns its result after an upgrade.
         if (name == "knowledge" and arguments.get("action") == "investigate"
-                and "request" in fields and research is not None):
-            from .support_parent import memory_run
-            run = research.store.one("SELECT kind,actor FROM research_runs WHERE id=:run AND session_id=:session",
-                                     {"run": spec["run_id"], "session": spec["domain"].get("session_id")})
-            if run and memory_run(run):
-                return
+                and "request" in fields and research is not None and tool_call_id
+                and research.store.one("""SELECT 1 FROM research_support_work
+                    WHERE kind='knowledge' AND task_id=:task AND session_id=:session
+                    AND origin_run_id=:run AND tool_call_id=:call""",
+                    {"task": f"{spec['run_id']}:{tool_call_id}", "session": spec["domain"].get("session_id"),
+                     "run": spec["run_id"], "call": tool_call_id})):
+            return
         raise ValueError(f"{name}({arguments.get('action')}) updates shared research assets outside this Run's write area. "
                          "Keep this contribution in the assigned area and return it to Main for shared publication.")
 
@@ -68,8 +70,9 @@ def catalog(spec, tools):
                     collection["enum"] = [action for action in collection["enum"] if action in {"list", "read"}]
                 tool = project_tool(tool, actions=allowed)
             elif tool["name"] == "extensions":
-                from .extension_actions import scoped_tool
-                tool = scoped_tool(tool, allowed)
+                from .extension_actions import SERVICE_ACTIONS, projected_tool
+                # The native registry checks the server's read-only declaration at invocation.
+                tool = projected_tool(tool, actions=allowed.union(SERVICE_ACTIONS))
             elif tool["name"] == "ttcs":
                 from .ttcs.results import reader_tool
                 tool = reader_tool(tool, allowed)

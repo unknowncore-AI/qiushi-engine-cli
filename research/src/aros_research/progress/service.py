@@ -45,11 +45,13 @@ def pending(service, *, limit=100, positions=None):
         WHERE j.state='running' AND NOT EXISTS (
             SELECT 1 FROM research_sessions s JOIN research_observer_runs r ON r.session_id=s.id
             WHERE s.id=j.session_id AND r.run_id=j.run_id AND r.status='pending_create'
-              AND s.paused=1 AND (COALESCE({follow},FALSE) OR
-                  (NOT COALESCE({overview},FALSE) AND NOT COALESCE({explanation},FALSE)))
+              AND s.paused=1 AND NOT COALESCE({overview},FALSE)
+              AND (NOT COALESCE({explanation},FALSE) OR COALESCE({follow},FALSE))
         )""", {"limit": limit}, positions)
     values = {"limit": limit, "quiet": (datetime.now(timezone.utc) - QUIET).isoformat(),
               "oldest": (datetime.now(timezone.utc) - MAX_DELAY).isoformat()}
+    # An empty queue only needs events that collect(include_native=False) can
+    # publish. Deferred work can also become ready on a control or model change.
     # Keep a saved goal for naming the Session when work or discussion starts.
     sessions = page(service, "progress_admit", """SELECT s.id,s.created_at FROM research_sessions s
         LEFT JOIN research_progress_state p ON p.session_id=s.id
@@ -135,32 +137,58 @@ def _split_pending(service, session_id, queued):
             [item for item in classified if item["attempted"]])
 
 
+def _scan_sources(service, session_id, state):
+    pending = json.loads(state["pending_sources"]) if state else []
+    queued = [{**item, "ref": sources.event_reference(service, session_id, item.get("ref", {}))}
+              for item in pending]
+    unattempted, failed = _split_pending(service, session_id, queued)
+    batch = sources.collect(service, session_id, after_event=state["scanned_event"] if state else 0,
+                            limit=max(1, SOURCE_BATCH - len(unattempted)),
+                            native_cursor=json.loads(state["native_cursor"]) if state else {}, include_native=False)
+    return unattempted, failed, batch
+
+
 def _prepare(service, session_id):
-    """Advance source cursors in a short transaction, without Harness I/O."""
+    """Read evidence without the writer. Advance only the queue we actually selected."""
+    from aros_research.purge import session_selected
+
+    control = """SELECT s.id,s.paused,s.cancelled,s.original_goal,s.goal_revision,
+            COALESCE(c.enabled,1) AS explanations_enabled,
+            (SELECT MAX(e.seq) FROM research_events e WHERE e.session_id=s.id) AS last_event
+        FROM research_sessions s LEFT JOIN research_step_explanation_config c ON c.session_id=s.id
+        WHERE s.id=:session"""
+    with service.db.transaction():
+        before = service.store.one(control, {"session": session_id})
+        if before is None:
+            raise KeyError(session_id)
+        if before["paused"] or before["cancelled"] or session_selected(service, session_id):
+            return None
+        selected = _state(service, session_id)
+        if selected and selected["active_job_id"]:
+            return selected["active_job_id"]
+        unattempted, failed, batch = _scan_sources(service, session_id, selected)
     with service.store.transaction(session_id):
-        session = service.store.require("research_sessions", session_id)
-        if session["paused"] or session["cancelled"]:
+        session = service.store.one(control, {"session": session_id})
+        if not session or session["paused"] or session["cancelled"] or session_selected(service, session_id):
             return None
-        from aros_research.purge import session_selected
-        if session_selected(service, session_id):
-            return None
-        service.db.execute("""INSERT INTO research_progress_state(session_id)
-            VALUES(:session) ON CONFLICT(session_id) DO NOTHING""", {"session": session_id})
         state = _state(service, session_id)
-        if state["active_job_id"]:
-            return state["active_job_id"]
-        step_explanations.reconcile_progress_outcomes(service, session_id)
-        queued = [{**item, "ref": sources.event_reference(service, session_id, item.get("ref", {}))}
-                  for item in json.loads(state["pending_sources"])]
-        unattempted, failed = _split_pending(service, session_id, queued)
-        batch = sources.collect(service, session_id, after_event=state["scanned_event"],
-                                limit=max(1, SOURCE_BATCH - len(unattempted)),
-                                native_cursor=json.loads(state["native_cursor"]), include_native=False)
-        if step_explanations.configuration(service, session_id)["enabled"]:
-            selected = {item["id"] for item in [*unattempted, *failed, *batch["items"]]}
+        if state != selected:
+            return state["active_job_id"] if state else None
+        # A newer event can refer to a replacement Run snapshot. Include the
+        # latest page without starving a Session that continuously receives input.
+        changed = session.pop("last_event") != before["last_event"]
+        if state is None:
+            service.db.execute("INSERT INTO research_progress_state(session_id) VALUES(:session)",
+                               {"session": session_id})
+            state = _state(service, session_id)
+        repaired = step_explanations.reconcile_progress_outcomes(service, session_id)
+        if changed or repaired:
+            unattempted, failed, batch = _scan_sources(service, session_id, state)
+        if session.pop("explanations_enabled"):
+            seen = {item["id"] for item in [*unattempted, *failed, *batch["items"]]}
             batch["items"].extend(item for item in sources.initial_completion(
-                service, session_id, batch["through_event"], limit=max(1, SOURCE_BATCH - len(selected)))
-                if item["id"] not in selected)
+                service, session_id, batch["through_event"], limit=max(1, SOURCE_BATCH - len(seen)))
+                if item["id"] not in seen)
             batch["items"].sort(key=lambda item: item["event_seq"])
         evidence.preserve(service, session_id, batch["items"])
         unattempted.extend({**item, "attempted": False} for item in batch["items"])
@@ -170,25 +198,29 @@ def _prepare(service, session_id):
         state["native_cursor"] = encode(batch["native_cursor"])
         queued = [*unattempted, *failed]
         ownership = spectrum_sources.Ownership(service, session_id)
-        ready, deferred = [], []
+        ready, deferred, complete_step = [], [], False
         for item in queued:
             location = ownership.locate(item)
-            (deferred if location and location[0] is not None and not ownership.complete(location[0]) else ready).append(item)
-        complete_step = any(not item.get("attempted") and ownership.locate(item) is not None
-                            and ownership.locate(item)[0] is not None
-                            and item["kind"] in {"meta_trace", "spirit_record"} for item in ready)
+            if location and location[0] is not None:
+                if not ownership.complete(location[0]):
+                    deferred.append(item)
+                    continue
+                if not item.get("attempted") and item["kind"] in {"meta_trace", "spirit_record"}:
+                    complete_step = True
+            ready.append(item)
         important = any(not item.get("attempted") and EVENTS.get(item["kind"], item["kind"]) in {
             "human_message", "goal_revision", "spirit_record", "spirit_message",
             "spirit_completion_reviewed", "loop_started"} for item in ready)
-        retry, repair = False, None
+        retry = False
+        repair = None
         if any(item.get("attempted") for item in ready):
             latest = service.store.one("""SELECT j.state,j.request,r.checkpoint FROM research_progress_jobs j
                 JOIN research_observer_runs r ON r.run_id=j.run_id WHERE j.session_id=:session
                 ORDER BY j.created_at DESC,j.id DESC LIMIT 1""", {"session": session_id})
             if latest and models.changed(service, session_id, models.applied_selection(
                     json.loads(latest["request"]), json.loads(latest["checkpoint"]))):
-                if not unattempted:
-                    repair = spectrum.repair(service, session_id, ready)
+                if not unattempted and (latest["state"] == "published" or json.loads(latest["request"]).get("explanations_only")):
+                    repair = spectrum.pending_repair(service, session_id, ready)
                 retry = latest["state"] == "failed" or repair is not None
         # A committed Core record can update the overview while a long Spirit
         # review is in flight. Keep it for the complete Step explanation.
@@ -214,7 +246,8 @@ def _prepare(service, session_id):
         if not (complete_step or retry or previews or important and due):
             return None
         if repair:
-            return {"repair": repair, "state": _state(service, session_id)}
+            return {"repair": repair, "state": _state(service, session_id),
+                    "configuration": models.configuration_key(service, session_id)}
         published = _published(service, state)
         previous = json.loads(published["landscape"]) if published else None
         if previous:
@@ -234,40 +267,38 @@ def admit(service, session_id):
     prepared = _prepare(service, session_id)
     if prepared is None or isinstance(prepared, str):
         return prepared
-    if "repair" in prepared:
-        job = prepared["repair"]
-        request = {**job["repair"], "follow_session_control": True}
+    native_tools = runs.read_tools(service)
+    model, fallbacks, selection = models.select(service, session_id)
+    if repair := prepared.get("repair"):
+        request = {**spectrum.page_request(repair), "follow_session_control": True}
         messages = context.messages_for(request)
-        native_tools = runs.read_tools(service)
-        model, fallbacks, selection = models.select(service, session_id)
         with service.store.transaction(session_id):
-            session = service.store.require("research_sessions", session_id)
             state = _state(service, session_id)
-            if (session["paused"] or session["cancelled"] or state != prepared["state"]
+            session = service.store.require("research_sessions", session_id)
+            if (state != prepared["state"] or session["paused"] or session["cancelled"]
+                    or prepared["configuration"] != selection["configuration"]
                     or models.configuration_key(service, session_id) != selection["configuration"]
-                    or spectrum.repair(service, session_id, json.loads(state["pending_sources"])) != job):
+                    or spectrum.pending_repair(service, session_id, json.loads(state["pending_sources"])) != repair):
                 return None
             return _start_job(service, session_id, state, request, messages, model, fallbacks, selection,
-                              native_tools=native_tools, from_event=job["from_event"], through_event=job["through_event"])
-    config = step_explanations.configuration(service, session_id)
+                              native_tools=native_tools, from_event=repair["from_event"], through_event=repair["through_event"])
+    config = step_explanations.settings(service, session_id)
     queued = prepared["queue"]
     def step_sources(items):
         return [item for item in items if item["id"] not in prepared["previews"]]
 
-    targets = step_explanations.progress_targets(service, session_id, step_sources(queued))
-    native_tools = runs.read_tools(service)
+    targets = spectrum_sources.targets(service, session_id, step_sources(queued), config)
     tools = [*native_tools, RESEARCH_READ]
-    model, fallbacks, selection = models.select(service, session_id)
     output_tokens = models.explanation_output_tokens(model, *fallbacks)
-    capacity = models.trace_capacity(model, *fallbacks, selection=selection)
+    trace_capacity = models.trace_capacity(model, *fallbacks, selection=selection)
     while True:
         request, messages, count = context.prepare(prepared["session"], prepared["goal"],
-            prepared["previous"], queued, tools=tools, trace_capacity=capacity,
-            read_record=lambda item: sources.record_text(service, session_id, item),
+            prepared["previous"], queued, tools=tools,
+            read_record=lambda item: sources.record_text(service, session_id, item), trace_capacity=trace_capacity,
             name_session=prepared["name_session"], step_explanations=targets, output_tokens=output_tokens)
         if count == len(queued):
             break
-        selected_targets = step_explanations.progress_targets(service, session_id, step_sources(queued[:count]))
+        selected_targets = spectrum_sources.targets(service, session_id, step_sources(queued[:count]), config)
         languages = {target["step_id"]: target["languages"] for target in targets}
         selected_languages = {target["step_id"]: target["languages"] for target in selected_targets}
         if selected_languages == {target["step_id"]: languages[target["step_id"]]
@@ -280,7 +311,7 @@ def admit(service, session_id):
         if state["active_job_id"]:
             return state["active_job_id"]
         session = service.store.require("research_sessions", session_id)
-        config = step_explanations.configuration(service, session_id)
+        config = step_explanations.settings(service, session_id)
         if (session["paused"] or session["cancelled"] or session["goal_revision"] != request["goal"]["revision"]
                 or state["revision"] != prepared["state"]["revision"]
                 or state["scanned_event"] != prepared["state"]["scanned_event"]
@@ -333,7 +364,7 @@ def _start_job(service, session_id, state, request, messages, model, fallbacks, 
         VALUES(:id,:session,:revision,:run,:start,:end,:request,'running',:created)""",
         {"id": job_id, "session": session_id, "revision": state["revision"], "run": run_id,
          "start": from_event, "end": through_event, "request": encode(request), "created": now()})
-    step_explanations.attach_progress(service, service.store.require("research_progress_jobs", job_id))
+    step_explanations.attach_progress(service, {"id": job_id, "session_id": session_id, "run_id": run_id, "request": request})
     service.db.execute("UPDATE research_progress_state SET active_job_id=:job WHERE session_id=:session",
                        {"job": job_id, "session": session_id})
     service.store.event(session_id, "progress_requested", {"job_id": job_id, "run_id": run_id,
@@ -363,8 +394,9 @@ def _refresh_target(service, session_id, command_id):
         if session["paused"] or session["cancelled"]:
             raise NotReady("Resume the Session before retrying its failed Progress update")
         return session, state, failed
-    if state and (repair := spectrum.repair(service, session_id, json.loads(state["pending_sources"]))):
-        return session, state, repair
+    if failed and failed["state"] == "published" and not session["paused"] and not session["cancelled"]:
+        if repair := spectrum.pending_repair(service, session_id, json.loads(state["pending_sources"])):
+            return session, state, repair
     if published is None:
         raise NotReady("There is no published Progress overview to refresh")
     return session, state, published
@@ -382,6 +414,8 @@ def _take_retry_sources(service, session_id, state, request):
 
 
 def _retry_completed_result(service, session_id, state, job, request, command_id):
+    if json.loads(job["error"] or "{}").get("code") == "budget_input_too_large":
+        return False
     row = service.store.one("SELECT status,snapshot,spec,checkpoint,usage FROM research_observer_runs WHERE run_id=:run",
                             {"run": job["run_id"]})
     if (row["status"] != "completed" or json.loads(row["checkpoint"]).get("summary_rewrite")
@@ -447,20 +481,19 @@ def refresh(service, session_id, *, command_id):
         if isinstance(target, str):
             return target
         session, state, published = target
-        retry = published["state"] == "failed" or "repair" in published
-        if "repair" in published:
-            request = dict(published["repair"])
-        elif retry:
-            request = json.loads(published["request"])
-            if _retry_completed_result(service, session_id, state, published, request, command_id):
-                return published["id"]
-            if request.get("step_explanations"):
-                steps = [target["step_id"] for target in request["step_explanations"]]
-                missing = spectrum.missing_pages(service, session_id, steps, manual=request.get("explanations_only"))
-                request["step_explanations"] = spectrum.retry_targets(request, missing.get(published["id"], {}))
-                if not request["step_explanations"] and request.get("explanations_only"):
-                    raise NotReady("This page has already been replaced. Refresh the current Step instead.")
-            request["retry_of"] = published["id"]
+        retry = published["state"] == "failed" or "missing_pages" in published
+        if retry:
+            if "missing_pages" in published:
+                request = spectrum.page_request(published)
+            else:
+                request = json.loads(published["request"])
+                if _retry_completed_result(service, session_id, state, published, request, command_id):
+                    return published["id"]
+                if request.get("step_explanations"):
+                    request["step_explanations"] = spectrum.retry_targets(service, published, request)
+                    if not request["step_explanations"] and request.get("explanations_only"):
+                        raise NotReady("The failed page has been replaced; refresh the current Step instead")
+                request["retry_of"] = published["id"]
         else:
             previous = json.loads(published["landscape"])
             goal = service.store.one("""SELECT goal,revision FROM research_goals
@@ -479,7 +512,7 @@ def refresh(service, session_id, *, command_id):
             return current
         _, current_state, current_publication = current
         if (current_state["revision"] != state["revision"] or current_publication["id"] != published["id"]
-                or current_publication.get("repair") != published.get("repair")
+                or current_publication.get("missing_pages") != published.get("missing_pages")
                 or models.configuration_key(service, session_id) != selection["configuration"]):
             raise NotReady("Progress or its model selection changed; retry the refresh")
         if retry and not request.get("explanations_only"):
@@ -592,16 +625,15 @@ def advance(service, job_id):
                         if (target["step_id"], language) not in narratives})
     if (invalid or output_error) and not rewrite:
         try:
-            started, failure = summaries.start_rewrite(service, job, request, invalid, output_error=output_error)
+            failure = summaries.start_rewrite(service, job, request, invalid, output_error=output_error)
         except (HarnessError, OSError) as exc:
-            started, failure = False, str(exc)
-        if started:
+            failure = {"message": str(exc)}
+        if failure is None:
             return service.store.require("research_progress_jobs", job_id)
-        if output_error and failure:
-            error = {"message": output_error["message"] + ". " + failure}
-        if failure:
-            invalid = {key: {"message": problem["message"] + " " + failure}
-                       for key, problem in invalid.items()}
+        if output_error:
+            error = {**failure, "message": output_error["message"] + ". " + failure["message"]}
+        invalid = {key: {**failure, "message": problem["message"] + " " + failure["message"]}
+                   for key, problem in invalid.items()}
     summary_errors.update(invalid)
     for key in summary_errors:
         narratives.pop(key, None)
@@ -638,8 +670,8 @@ def advance(service, job_id):
              "session": job["session_id"]})
         failed_sources = step_explanations.finish_progress(service, {**job, "state": state}, narratives,
                                                           explanation_error, errors=summary_errors)
-        if explanations_only and request.get("retry_of") and state == "published" and not failed_sources:
-            _take_retry_sources(service, job["session_id"], owner, request)
+        if explanations_only:
+            spectrum.settle_pages(service, owner, request, failed_sources)
         if (state == "failed" or failed_sources) and not request.get("overview_only") and not explanations_only:
             # Keep the evidence for the next substantive update, without a
             # self-triggered retry loop or pretending that it was published.

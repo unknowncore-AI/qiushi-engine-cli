@@ -90,10 +90,9 @@ class UserKnowledgeTasks:
     def _child(self, row):
         return self.knowledge._overviews() if row["kind"] == "overview" else self.knowledge._syntheses()
 
-    def _project(self, row, result=None):
+    def _project(self, row, result):
         from .control_state import HELD, user_state
         scope = json.loads(row["scope_json"])
-        result = result if result is not None else json.loads(row["result_json"]) if row["result_json"] else None
         status = (result or {}).get("status", row["status"])
         status = {"paused": "waiting", "unavailable": "failed"}.get(status, status)
         control = user_state(self.knowledge, row)
@@ -159,19 +158,25 @@ class UserKnowledgeTasks:
             {"key": identity([normalize_scope(scope), operation_id])}).fetchone()
         if row is None:
             raise KeyError(operation_id)
-        result = None
+        pending = row["status"] in {"pending", "running", "waiting"}
         if row["has_spec"] and not row["error_json"]:
             try:
                 if row["kind"] == "organize":
                     from .organization import result as organization_result
                     result = organization_result(self, row)
+                elif row["kind"] == "overview":
+                    result = self._child(row).get(self._child_id(row), scope=json.loads(row["scope_json"]),
+                                                  defer_ready=pending)
                 else:
                     result = self._child(row).get(self._child_id(row), scope=json.loads(row["scope_json"]))
             except KeyError:
                 pass
-        if result and result["status"] == "ready" and row["status"] in {"pending", "running", "waiting"}:
-            result = None
-        return self._project(row, result)
+            else:
+                # Until publication the parent's saved result can still describe a previous attempt.
+                if pending and result and result["status"] == "ready":
+                    result = None
+                return self._project(row, result)
+        return self._project(row, json.loads(row["result_json"]) if row["result_json"] else None)
 
     def list(self, *, scope, before=None, limit=50, kind=None, status=None):
         scope = normalize_scope(scope)

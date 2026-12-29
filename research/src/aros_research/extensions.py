@@ -131,14 +131,21 @@ def source_action(workspace_root: str | Path, arguments: dict[str, Any], *,
                   run_id: str | None = None, tool_call_id: str | None = None,
                   source_workspace: str | None = None) -> dict[str, Any] | None:
     from aros_extensions.sources import ExtensionSources, SourceCacheMiss
-    from .extension_actions import EXTENSIONS_TOOL as source_tool
+    from .extension_actions import EXTENSION_FIELDS
 
     args = dict(arguments)
     action = args.pop("action", None)
     actions = {**SOURCE_READ_ACTIONS, **SOURCE_WRITE_ACTIONS}
     if not isinstance(action, str) or action not in actions:
         raise PackageError("Unknown extension source action")
-    args = action_arguments(action, args, actions[action], source_tool["input_schema"]["properties"])
+    # The source worker receives the original call, including unused fields
+    # from a unified service catalog. Keep it intact for receipt matching.
+    args = action_arguments(action, args, actions[action], EXTENSION_FIELDS)
+    if action == "source_search":
+        if args.get("query") is None:
+            args.pop("query", None)
+        elif not isinstance(args["query"], str):
+            raise PackageError("query must be text")
     if action in SOURCE_WRITE_ACTIONS:
         if not command_id:
             raise PackageError("Extension source changes require a command_id")
@@ -385,7 +392,8 @@ def _environment_locations(environment, working_directory):
             resource["path"] = model_location(path, working_directory)
 
 
-def _tool_view(action: str, value: dict[str, Any], working_directory: str = ".") -> dict[str, Any]:
+def _tool_view(action: str, value: dict[str, Any], working_directory: str = ".", *,
+               unified_catalog: bool = False) -> dict[str, Any]:
     from .workspace_layout import model_location
     if action == "read":
         return _read_view(value, working_directory)
@@ -405,6 +413,11 @@ def _tool_view(action: str, value: dict[str, Any], working_directory: str = ".")
         ) if key in item}
         if action == "catalog" and item.get("entrypoint"):
             entry["read"] = _catalog_read(item)
+            # The earlier package tool also described ref + entrypoint as a call.
+            if unified_catalog:
+                del entry["entrypoint"]
+                if entry.get("capability_name") == item["entrypoint"]:
+                    del entry["capability_name"]
         if action == "discover":
             for key in ("base_revision", "bundle_version", "environment", "has_mcp_services"):
                 if item.get(key) is not None:
@@ -433,6 +446,7 @@ def handle_extension_call(workspace_root: str | Path, call: ToolCall, *, run_id:
     if not result["is_error"]:
         block = result["content"][0]
         value = _workspace_paths(json.loads(block["text"]), store_root=store_relative_path(root))
-        value = _tool_view(call["arguments"]["action"], value, working_directory)
+        value = _tool_view(call["arguments"]["action"], value, working_directory,
+                           unified_catalog="server" in (declared_fields or {}))
         block["text"] = json.dumps(value, ensure_ascii=False)
     return result

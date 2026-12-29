@@ -20,9 +20,9 @@ def can_expand(tools):
 
 
 def reading_view(material, *, expandable=True):
-    if expandable and "scope" in material["ref"]:
-        ref = dict(material["ref"])
-        material = {**material, "scope": ref.pop("scope"), "ref": ref}
+    if expandable and "scope" in (ref := material["ref"]):
+        material = {**material, "scope": ref["scope"],
+                    "ref": {key: value for key, value in ref.items() if key != "scope"}}
     try:
         source = json.loads(material["text"])
     except (ValueError, TypeError):

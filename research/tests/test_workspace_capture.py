@@ -41,9 +41,9 @@ class CaptureTests(TestCase):
             self.capture()
         self.assertEqual(self.receipts, {"a": "initial", "b": "revised"})
         checkpoint = json.loads(self.step["checkpoint"])
-        self.assertTrue(history._capture_matches(checkpoint, "b"))
-        self.assertFalse(history._capture_matches(checkpoint, "a"))
-        self.assertTrue(history._capture_matches({}, "b"))
+        self.assertTrue(history.capture_matches(checkpoint["workspace_capture"]["command_id"], "b"))
+        self.assertFalse(history.capture_matches(checkpoint["workspace_capture"]["command_id"], "a"))
+        self.assertTrue(history.capture_matches(None, "b"))
 
     def test_late_success_does_not_clear_the_successor_error(self):
         def finish(path, key):

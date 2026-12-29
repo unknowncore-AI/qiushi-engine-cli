@@ -8,9 +8,9 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 
+from aros_research.source_tools import external_names
 from aros_research.context.compiler import text_message
 from aros_research.context.meta_trace import output_object, result_text, relay_state
-from aros_research.external_tools import external_names
 from aros_research.run_projection import (
     spec_projection, snapshot_projection, spec_control_projection, snapshot_control_projection,
 )
@@ -18,14 +18,37 @@ from .service import TERMINAL, decoded
 from .store import encode, identity, now
 
 
-def prepare_run(service, session, *, actor, kind, messages, step=None, parent=None,
+class StepInput:
+    """The compiled request shared by the checkpoint and a fresh Core or Spirit Run."""
+
+    def __init__(self, checkpoint, source):
+        from aros_research.context.measurement import measure
+
+        self.source = source
+        self.model, self.fallbacks = source["model"]
+        self.tools = checkpoint["tools"]
+        self.messages = checkpoint["messages"]
+        self.serialized = encode(checkpoint)
+        self.measurement = None
+        # These two Run kinds close at their working target. Only a known
+        # provider window can require organization before their first request.
+        if self.model.get("context_window") is not None:
+            self.measurement = measure({"messages": self.messages, "tools": self.tools})
+
+
+def prepare_run(service, session, *, actor, kind, messages=None, step=None, parent=None,
                 parent_spec=None, initial_job_deliveries=(), terminal_review=False, step_handoff=False,
-                run_id=None):
+                run_id=None, step_input=None):
     from .allowance import register
     service.lifecycle.ensure_active("session", session["id"])
-    if kind != "branch" and parent is None:
+    if step_input is not None:
+        tools = step_input.tools
+        messages = step_input.messages
+    elif kind != "branch" and parent is None:
         from aros_research.instruction_access import main_tools
-        session = {**session, "tools": main_tools(session["tools"], actor, kind=kind)}
+        tools = main_tools(session["tools"], actor, kind=kind)
+    else:
+        tools = session["tools"]
     run_id = run_id or identity("run")
     domain_kind = "research_step" if kind == "core" else "standalone" if kind == "dialogue" else "spirit"
     domain = {"kind": domain_kind, "id": step["id"] if kind == "core" else run_id,
@@ -37,17 +60,24 @@ def prepare_run(service, session, *, actor, kind, messages, step=None, parent=No
         domain["loop_id"] = session["current_loop"]
     spec = {"run_id": run_id, "scope": deepcopy(session["scope"]), "domain": domain,
             "budget_group_id": register(service, session["id"]),
-            "model": deepcopy(session["model"]), "workspace_root": session["workspace_root"],
+            "model": session["model"], "workspace_root": session["workspace_root"],
             "working_directory": session.get("working_directory", "."),
-            "messages": deepcopy(messages), "tools": deepcopy(session["tools"]),
-            "external_tools": external_names(session["tools"], main=True)}
+            "messages": list(messages), "tools": tools,
+            "external_tools": external_names(tools, main=True)}
     from aros_research.context import ROLES
     if parent and actor in (*ROLES, "SessionSpirit"):
         from aros_research.context.file_locations import notice
         update = notice(spec["messages"], spec, session)
         if update:
             spec["messages"].append(update)
-    if kind != "branch":
+    if step_input is not None:
+        # Both admission paths have rechecked the model and Session against the
+        # compilation source in this transaction. Continuations keep their own spec.
+        spec.update(model=step_input.model, fallback_models=step_input.fallbacks,
+                    context_policy=session["context_policy"])
+        if session["execution_target"]:
+            spec["execution_target"] = session["execution_target"]
+    elif kind != "branch":
         from .execution_target import read
         target = deepcopy(parent_spec.get("execution_target")) if parent_spec is not None else read(service, session["id"])
         if target:
@@ -84,27 +114,34 @@ def prepare_run(service, session, *, actor, kind, messages, step=None, parent=No
         remaining = session["max_total_tokens"] - session["usage"]["known_total_tokens"]
         if remaining <= 0:
             raise ValueError("The cumulative token budget is exhausted")
+    serialized = encode(spec)
     service.db.execute("""INSERT INTO research_runs
         (id,session_id,step_id,actor,kind,parent_run_id,spec,trace_spec,trace_snapshot,control_data,created_at)
         VALUES(:id,:session,:step,:actor,:kind,:parent,:spec,:trace,'{}',:control,:created)""",
         {"id": run_id, "session": session["id"], "step": step["id"] if step else None, "actor": actor,
-         "kind": kind, "parent": parent, "spec": encode(spec),
+         "kind": kind, "parent": parent, "spec": serialized,
          "trace": encode(spec_projection(spec, actor)),
          "control": encode({"spec": spec_control_projection(spec), "snapshot": {}}), "created": now()})
+    measurement = step_input.measurement if step_input is not None else None
     if kind in {"core", "spirit", "dialogue"}:
         from aros_research.support_results import initial_inputs
-        spec["messages"].extend(initial_inputs(service, session["id"], domain.get("loop_id"), run_id))
-        service.db.execute("UPDATE research_runs SET spec=:spec,trace_spec=:trace,control_data=:control WHERE id=:id",
-            {"spec": encode(spec), "trace": encode(spec_projection(spec, actor)),
-             "control": encode({"spec": spec_control_projection(spec), "snapshot": {}}), "id": run_id})
+        inputs = initial_inputs(service, session["id"], domain.get("loop_id"), run_id, spec=spec)
+        if inputs:
+            measurement = None
+            spec["messages"].extend(inputs)
+            serialized = encode(spec)
+            service.db.execute("UPDATE research_runs SET spec=:spec WHERE id=:id",
+                               {"spec": serialized, "id": run_id})
     from aros_research.context.measurement import needs_initial_refresh
-    initial_refresh = kind in {"core", "spirit", "dialogue", "branch"} and needs_initial_refresh(spec)
+    initial_refresh = kind in {"core", "spirit", "dialogue", "branch"} and needs_initial_refresh(
+        spec, measurement=measurement)
     payload = {"spec": spec} if initial_job_deliveries or initial_refresh else spec
     if initial_job_deliveries:
         payload["initial_job_deliveries"] = list(initial_job_deliveries)
     if initial_refresh:
         payload["initial_context_refresh"] = True
-    service.store.enqueue(session["id"], run_id, "create", payload, f"create:{run_id}")
+    service.store.enqueue(session["id"], run_id, "create", payload, f"create:{run_id}",
+                          serialized=serialized if payload is spec else None)
     service.store.event(session["id"], "run_prepared", {"run_id": run_id, "actor": actor, "kind": kind,
                                                      "step_id": step["id"] if step else None})
     return service.store.require("research_runs", run_id)
@@ -139,20 +176,19 @@ def admit_step(service, session_id, *, execution_allowed=None):
             if context_source != shared["admission_source"]:
                 return
             source_loop = next((row for row in source["loops"] if row["status"] == "active"), None)
-            if source_loop:
-                if work["loop_id"] != source_loop["id"]:
-                    return
-                source["in_flight"] = work["in_flight"]
-                messages, checkpoint = service.compile_context(source, actor=source_loop["next_role"],
-                    phase=source_loop["next_phase"], step_index=len(source["steps"]) + 1, shared_snapshot=shared)
-                review = shared["completion_review"]
-                if review:
-                    if not review.get("routing"):
-                        messages.append(text_message("spirit-completion:" + review["run_id"], "user",
-                            "SessionSpirit's review:\n" + encode(review.get("completion_reason"))))
-                    from aros_research.context.compiler import digest
-                    checkpoint.update(messages=deepcopy(messages), content_sha256=digest(messages), completion_review=review)
-                prepared = context_source, messages, checkpoint
+            if not source_loop or work["loop_id"] != source_loop["id"]:
+                return
+            source["in_flight"] = work["in_flight"]
+            messages, checkpoint = service.compile_context(source, actor=source_loop["next_role"],
+                phase=source_loop["next_phase"], step_index=len(source["steps"]) + 1, shared_snapshot=shared)
+            review = shared["completion_review"]
+            if review:
+                if not review.get("routing"):
+                    messages.append(text_message("spirit-completion:" + review["run_id"], "user",
+                        "SessionSpirit's review:\n" + encode(review.get("completion_reason"))))
+                from aros_research.context.compiler import digest
+                checkpoint.update(messages=deepcopy(messages), content_sha256=digest(messages), completion_review=review)
+        prepared = StepInput(checkpoint, context_source)
     with service.store.transaction(session_id):
         current = service.store.one("SELECT status FROM research_steps WHERE session_id=:session AND status NOT IN ('committed','cancelled')", {"session": session_id})
         if current and current["status"] != "continuation_ready":
@@ -163,7 +199,7 @@ def admit_step(service, session_id, *, execution_allowed=None):
             return
         service.lifecycle.ensure_active("session", session_id)
         session = service.context_state(session_id)
-        if prepared is not None and service.admission_context_source(session) != prepared[0]:
+        if prepared is not None and service.admission_context_source(session) != prepared.source:
             return
         if session["paused"] or session["cancelled"] or service._pending_decisions(session_id):
             return
@@ -235,15 +271,14 @@ def admit_step(service, session_id, *, execution_allowed=None):
         index = len(session["steps"]) + 1
         if prepared is None:
             return
-        _, messages, checkpoint = prepared
         step_id = identity("step")
         service.db.execute("""INSERT INTO research_steps
             (id,session_id,loop_id,ordinal,role,phase,status,checkpoint,created_at)
             VALUES(:id,:session,:loop,:ordinal,:role,:phase,'prepared',:checkpoint,:created)""",
             {"id": step_id, "session": session_id, "loop": loop["id"], "ordinal": index,
-             "role": loop["next_role"], "phase": loop["next_phase"], "checkpoint": encode(checkpoint), "created": now()})
-        step = service.store.require("research_steps", step_id)
-        run = prepare_run(service, session, actor=step["role"], kind="core", messages=messages, step=step,
+             "role": loop["next_role"], "phase": loop["next_phase"], "checkpoint": prepared.serialized, "created": now()})
+        step = {"id": step_id, "loop_id": loop["id"]}
+        run = prepare_run(service, session, actor=loop["next_role"], kind="core", step=step, step_input=prepared,
                           initial_job_deliveries=initial_jobs, run_id=prepared_run_id)
         service.db.execute("UPDATE research_steps SET run_id=:run WHERE id=:id", {"run": run["id"], "id": step_id})
         service.store.event(session_id, "step_prepared", {"step_id": step_id, "ordinal": index, "run_id": run["id"]})
@@ -331,17 +366,17 @@ def refresh(service, run_id):
 
 def collect_usage(service, run_id):
     """Project actual Harness usage events, including running auxiliary work."""
+    from aros_research.run_statistics import observe as observe_statistics, read_events
     from .allowance import refresh_usage
     refresh_usage(service, run_id)
     cursor = service.store.one("SELECT event_seq,tool_event_seq FROM research_run_cursors WHERE run_id=:id", {"id": run_id})
     after = min(cursor["event_seq"], cursor["tool_event_seq"] or 0) if cursor else 0
-    events = service.gateway.events(run_id, after)
-    if not events and cursor and cursor["tool_event_seq"] is not None:
+    batch = read_events(service.gateway, run_id, after)
+    last = batch.through
+    if last is None and cursor and cursor["tool_event_seq"] is not None:
         return True
     session_id = service.store.one("SELECT session_id FROM research_runs WHERE id=:id", {"id": run_id})["session_id"]
-    if not events:
-        # A retained/imported Run can lack native events. Remember the read
-        # without inventing a zero count or repeatedly scanning empty history.
+    if last is None:
         with service.store.transaction(session_id):
             service.db.execute("""INSERT INTO research_run_cursors(run_id,event_seq,tool_event_seq)
                 VALUES(:run,:after,:after) ON CONFLICT(run_id) DO UPDATE
@@ -349,21 +384,16 @@ def collect_usage(service, run_id):
                 {"run": run_id, "after": after})
         return True
     with service.store.transaction(session_id):
-        for event in events:
-            if event["run_id"] != run_id:
-                raise ValueError("Run event belongs to a different Run")
-            if event["kind"] == "usage_recorded":
-                usage = normalized_usage({"result": {"usage": event["data"].get("usage")}})
-                service.db.execute("""INSERT INTO research_usage_events(run_id,seq,usage)
-                    VALUES(:run,:seq,:usage) ON CONFLICT(run_id,seq) DO NOTHING""",
-                    {"run": run_id, "seq": event["seq"], "usage": encode(usage) if usage is not None else None})
-        last = max(event["seq"] for event in events)
+        for seq, recorded in batch.usage:
+            usage = normalized_usage({"result": {"usage": recorded}})
+            service.db.execute("""INSERT INTO research_usage_events(run_id,seq,usage)
+                VALUES(:run,:seq,:usage) ON CONFLICT(run_id,seq) DO NOTHING""",
+                {"run": run_id, "seq": seq, "usage": encode(usage) if usage is not None else None})
         service.db.execute("""INSERT INTO research_run_cursors(run_id,event_seq) VALUES(:run,:seq)
             ON CONFLICT(run_id) DO UPDATE SET event_seq=CASE
               WHEN research_run_cursors.event_seq>excluded.event_seq THEN research_run_cursors.event_seq
               ELSE excluded.event_seq END""", {"run": run_id, "seq": last})
-        from aros_research.run_statistics import observe as observe_statistics
-        observe_statistics(service, run_id, events)
+        observe_statistics(service, run_id, batch)
         from aros_research.trace_files import enqueue_native
         enqueue_native(service, run_id=run_id, through_event=last)
     # Read the latest observed boundary after publishing this event batch. A
@@ -391,14 +421,15 @@ def dispatch(service, session_id, *, command_ids=None):
     if command_ids is not None:
         parameters.update({f"command{index}": command_id for index, command_id in enumerate(command_ids)})
         selected = " AND command_id IN (" + ",".join(f":command{index}" for index in range(len(command_ids))) + ")"
-    commands = service.store.all(f"""SELECT * FROM research_outbox WHERE session_id=:session
+    commands = service.store.all(f"""SELECT command_id FROM research_outbox WHERE session_id=:session
         AND operation NOT IN ('domain_control','domain_interruption','trace_export') AND state='pending'
         {selected} ORDER BY seq""", parameters)
     deferred_budgets, blocked = set(), set()
-    for command in commands:
-        # Re-read before dispatch: another worker may already have delivered it.
-        command = service.store.one("SELECT * FROM research_outbox WHERE command_id=:id", {"id": command["command_id"]})
-        if command["state"] != "pending":
+    for pending in commands:
+        command = service.store.one("""SELECT * FROM research_outbox
+            WHERE session_id=:session AND command_id=:id AND state='pending'""",
+            {"session": session_id, "id": pending["command_id"]})
+        if command is None:
             continue
         payload = json.loads(command["payload"])
         owner = ("run", command["run_id"]) if command["run_id"] else (command["operation"], payload.get("target"))
@@ -460,7 +491,7 @@ def _dispatch_command(service, command, payload, deferred_budgets):
         from aros_research.instruction_files import advance as sync_instructions
         sync_instructions(service, command)
         return
-    owner = {"run": command["run_id"], "session": session_id}
+    owner = {"session": session_id, "run": command["run_id"]}
     observer = service.store.one("""SELECT run_id,session_id,role,owner_id,status FROM research_observer_runs
         WHERE run_id=:run AND session_id=:session""", owner) if operation == "model" else None
     run = {"id": observer["run_id"], "status": observer["status"]} if observer else service.store.one(
@@ -536,7 +567,11 @@ def _dispatch_command(service, command, payload, deferred_budgets):
             else:
                 snapshot = service.gateway.control(run["id"], payload["operation"], command["command_id"])
         prepared = prepare_result(snapshot)
-    except Exception:
+    except Exception as error:
+        if operation == "create" and run["status"] == "pending_create" and payload.get("initial_job_deliveries"):
+            from aros_research.job_results import defer_rejected_deliveries
+            if defer_rejected_deliveries(service, command, payload, error):
+                return
         if operation in {"input", "control", "tool_result", "budget", "model", "context_policy"}:
             try:
                 actual = service.gateway.get(run["id"])
@@ -665,20 +700,31 @@ def consume(service, run_id, *, retry_step_id=None):
     row = service.store.one("SELECT kind,session_id,consumed,status FROM research_runs WHERE id=:id", {"id": run_id})
     if row is None:
         raise KeyError(run_id)
-    if retry_step_id is None and row["kind"] == "spirit" and not row["consumed"] and row["status"] in TERMINAL:
+    if (row["consumed"] and retry_step_id is None) or row["status"] not in TERMINAL:
+        return
+    if retry_step_id is None and row["kind"] == "dialogue":
+        from aros_research.spirit.dialogue import consume_dialogue
+        consume_dialogue(service, run_id)
+        return
+    if retry_step_id is None and row["kind"] == "spirit":
         from aros_research.loop_work import coordinate
         with coordinate(service, row["session_id"]):
             return _consume(service, run_id)
     return _consume(service, run_id, retry_step_id=retry_step_id)
 
 
-def _consume(service, run_id, *, retry_step_id=None):
-    state = service.store.one("SELECT consumed,status FROM research_runs WHERE id=:id", {"id": run_id})
+def _result_current(service, run):
+    state = service.store.one("SELECT revision,status,consumed FROM research_runs WHERE id=:id", {"id": run["id"]})
     if state is None:
-        raise KeyError(run_id)
-    if (state["consumed"] and retry_step_id is None) or state["status"] not in TERMINAL:
+        raise KeyError(run["id"])
+    return all(run[key] == value for key, value in state.items())
+
+
+def _consume(service, run_id, *, retry_step_id=None):
+    run = service.store.require("research_runs", run_id)
+    if (run["consumed"] and retry_step_id is None) or run["status"] not in TERMINAL:
         return
-    run = decoded(service.store.require("research_runs", run_id), "snapshot")
+    run = decoded(run, "snapshot")
     if retry_step_id is not None:
         if (run["kind"] != "core" or run["status"] != "completed" or not run["consumed"]
                 or run["step_id"] != retry_step_id):
@@ -695,12 +741,10 @@ def _consume(service, run_id, *, retry_step_id=None):
         retry_control_cursor = command_cursor(service, run["session_id"])
         if blocked(service, run["session_id"]):
             return False
-    if run["kind"] == "dialogue":
-        from aros_research.spirit.dialogue import consume_dialogue
-        consume_dialogue(service, run_id)
-        return
     if run["kind"] == "auxiliary":
         with service.store.transaction(run["session_id"]):
+            if not _result_current(service, run):
+                return
             from aros_research.trace_files import enqueue_run
             enqueue_run(service, run)
             service.db.execute("UPDATE research_runs SET consumed=1 WHERE id=:id", {"id": run_id})
@@ -720,7 +764,7 @@ def _consume(service, run_id, *, retry_step_id=None):
     if run["status"] == "completed" and obj.get("Method") == "Research-Decision":
         command_id = f"result-decision:{run_id}"
         with service.store.transaction(run["session_id"], command_id=command_id):
-            if service.store.require("research_runs", run_id)["consumed"]:
+            if not _result_current(service, run):
                 return
             session = service.store.require("research_sessions", run["session_id"])
             step = service.store.require("research_steps", run["step_id"]) if run["step_id"] else None
@@ -766,15 +810,8 @@ def _consume(service, run_id, *, retry_step_id=None):
         if run["kind"] == "spirit":
             from aros_research.loop_work import check
             check(service, run["session_id"])
-        # Capture can span a correction. Only consume the revision whose output we parsed.
-        current = service.store.one("""SELECT revision,status,consumed FROM research_runs
-            WHERE id=:run AND session_id=:session""", {"run": run_id, "session": run["session_id"]})
-        if current is None:
-            raise KeyError(run_id)
-        if any(current[field] != run[field] for field in current):
+        if not _result_current(service, run):
             return retry_step_id is not None
-        if run["consumed"] and retry_step_id is None:
-            return
         if retry_step_id is not None:
             step = service.store.require("research_steps", retry_step_id)
             if (step["run_id"] != run_id or step["status"] != "continuation_ready"
@@ -857,7 +894,7 @@ def _consume(service, run_id, *, retry_step_id=None):
                 artifacts = (record.get("artifacts", []) + (snapshot.get("result") or {}).get("assets", [])
                              + checkpoint.get("continuation_result_assets", []) + recovered_assets(checkpoint))
                 unique = {encode(item): item for item in artifacts}
-                snapshot_id = service.store.archive_run_revision(run["session_id"], run_id, snapshot["revision"])
+                snapshot_id = service.store.preserve_native_snapshot(run["session_id"], run_id, snapshot["revision"])
                 normalization = record.pop("_meta_trace_syntax_normalization", None)
                 if normalization:
                     checkpoint["meta_trace_syntax_normalization"] = {
@@ -912,13 +949,22 @@ def _consume(service, run_id, *, retry_step_id=None):
         return True
 
 
+# A terminal Core has already saved its result when its Step enters this
+# wait. The last answer or withdrawal makes the same Run eligible again.
+PARKED_CORE_SQL = """(r.kind='core' AND r.status IN ('completed','failed','cancelled')
+    AND EXISTS(SELECT 1 FROM research_steps t WHERE t.id=r.step_id AND t.run_id=r.id
+        AND t.status='waiting_for_human')
+    AND EXISTS(SELECT 1 FROM research_decisions d WHERE d.session_id=r.session_id AND d.status='pending'))"""
+
+
 def pending_runs(service, session_id=None):
     selected = " AND r.session_id=:session" if session_id is not None else ""
     return service.store.all(f"""SELECT r.id,r.session_id,r.status,r.kind,r.revision,r.consumed FROM research_runs r
         WHERE r.kind!='auxiliary' AND r.status!='pending_create'
-        AND (r.consumed=0 OR EXISTS(SELECT 1 FROM research_branches b
-            WHERE b.run_id=r.id AND b.status IN ('completed','failed','cancelled')
-            AND NOT EXISTS(SELECT 1 FROM research_decisions d WHERE d.run_id=r.id AND d.status='pending')))
+        AND r.id IN (SELECT r.id FROM research_runs r WHERE r.consumed=0{selected} AND NOT {PARKED_CORE_SQL}
+            UNION ALL SELECT b.run_id FROM research_branches b
+            WHERE b.status IN ('completed','failed','cancelled')
+            AND NOT EXISTS(SELECT 1 FROM research_decisions d WHERE d.run_id=b.run_id AND d.status='pending'))
         AND NOT EXISTS(SELECT 1 FROM research_deleted_objects d
             WHERE d.kind='session' AND d.id=r.session_id AND d.deleted_at IS NOT NULL)
         {selected} ORDER BY r.created_at,r.id""", {"session": session_id} if selected else {})

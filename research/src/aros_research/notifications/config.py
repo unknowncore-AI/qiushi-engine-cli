@@ -4,7 +4,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
-EVENTS = {"decision_requested", "reply", "communication"}
+EVENTS = {"decision_requested", "reply", "communication", "needs_attention"}
 
 
 class CredentialError(ValueError):
@@ -44,7 +44,7 @@ def validate(settings):
         raise ValueError("enabled must be a boolean")
     events = settings["events"]
     if not isinstance(events, list) or not events or any(not isinstance(item, str) or item not in EVENTS for item in events):
-        raise ValueError("Select decision_requested, reply or communication events")
+        raise ValueError("Select one or more notification events from " + ", ".join(sorted(EVENTS)))
     filters = settings["scope_filter"]
     if not isinstance(filters, dict) or set(filters) - {"workspace_id", "project_id", "session_id"}:
         raise ValueError("scope_filter selects workspace_id, project_id or session_id")

@@ -1,4 +1,16 @@
+from copy import deepcopy
+
 from .capacity import output_limit
+
+
+def working_policy(parent):
+    from ..core.context_policy import DEFAULT
+    return parent.get("context_policy", DEFAULT)
+
+
+def run_policy(parent, model):
+    """Knowledge and TTCS inherit the caller's working target and close on their own model."""
+    return {"context_policy": deepcopy(working_policy(parent)), "finalization": closing_policy(model)}
 
 
 def closing_policy(model):

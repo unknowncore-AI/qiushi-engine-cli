@@ -10,6 +10,11 @@ def spec_control_projection(spec):
     return control
 
 
+def context_position(snapshot):
+    return {"context_version": snapshot.get("context_version", 0), "message_count": len(snapshot["messages"]),
+            "context_policy": (snapshot.get("spec") or {}).get("context_policy")}
+
+
 def snapshot_control_projection(snapshot):
     if not snapshot:
         return {}
@@ -19,6 +24,8 @@ def snapshot_control_projection(snapshot):
     value["error_code"] = error.get("code") if error else None
     value["error"] = json.dumps(error, ensure_ascii=True, separators=(",", ":")) if error is not None else None
     value["spec"] = {"budget": (snapshot.get("spec") or {}).get("budget")}
+    if snapshot.get("waiting_reason") in {"context_limit", "context_refresh"} and "messages" in snapshot:
+        value.update(context_position(snapshot))
     return value
 
 

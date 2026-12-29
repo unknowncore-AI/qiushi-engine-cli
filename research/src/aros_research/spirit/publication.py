@@ -20,11 +20,12 @@ def _recent_communication(service, run, content):
         "SELECT prior.id FROM research_messages prior WHERE prior.session_id=:session AND prior.source_run_id=:run "
         "AND prior.actor=:actor AND prior.kind='communication' AND prior.content=:content "
         "AND NOT EXISTS (SELECT 1 FROM research_messages human WHERE human.session_id=:session "
-        "AND human.actor='human' AND human.seq>prior.seq) ORDER BY prior.seq DESC LIMIT 1",
+        "AND human.actor='human' AND human.kind<>'mode_revision' AND human.seq>prior.seq) "
+        "ORDER BY prior.seq DESC LIMIT 1",
         {"session": run["session_id"], "run": run["id"], "actor": run["actor"], "content": encode(content)})
 
 
-def publish_active(service, run, tool_call_id, text):
+def publish_active(service, run, tool_call_id, text, *, has_choices=False):
     from aros_research.core.service import decoded, nonempty
 
     nonempty(text, "message")
@@ -40,6 +41,9 @@ def publish_active(service, run, tool_call_id, text):
         saved = service.store.replay(command, "message", request)
         if saved:
             mid = saved["id"]
+        elif has_choices:
+            raise ValueError("Communication publishes text only. Use inquiry for an optional answer or "
+                             "decision when work depends on the answer. Nothing was published.")
         else:
             content = [{"type": "text", "text": text}]
             repeated = _recent_communication(service, run, content)
@@ -166,11 +170,13 @@ def publish_result(service, run, record, *, fallback="", kind="response", output
         service.store.event(run["session_id"], "publication_reference_invalid",
             {"run_id": run["id"], "published_message_id": reference})
     has_artifacts = bool(outputs and outputs["artifacts"])
-    needs_receipt = (structured and run["kind"] != "core"
-                     and (kind == "branch_result" or reference is not None or has_artifacts))
-    # A failed attachment to a cited reply still needs its own file-only response.
-    separate_files = reference is not None and has_artifacts
-    if not text and not (needs_receipt or separate_files):
+    # Intermediate Core files normally stay on the Step. When an explicit
+    # publication cannot carry them, keep that delivery with its real author.
+    if run["kind"] == "core":
+        needs_receipt = structured and reference is not None and has_artifacts
+    else:
+        needs_receipt = structured and (kind == "branch_result" or reference is not None or has_artifacts)
+    if not text and not needs_receipt:
         return None, False
     from aros_research.conversation_order import publication_anchor
     anchor = publication_anchor(service, run, run["snapshot"] or {}, source["source_message_id"])

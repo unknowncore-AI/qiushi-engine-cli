@@ -54,12 +54,29 @@ def core_calls(material, step):
                  or str(row.get("component", "")).startswith(component + "."))]
 
 
+def instruction_record(material, actor):
+    target = "spirit" if actor == "SessionSpirit" else "core"
+    saved = material["instructions"].get(target)
+    if saved:
+        return {"content": saved["content"], "source": {"kind": "v08_import", "path": saved["path"]}}
+
+
+def snapshot_note(context, history):
+    note = next((m for m in context["messages"] if m["message_id"] == "context-instructions"), None)
+    if not note:
+        return []
+    original = [{"type": "text", "text": context["instructions"]["content"]}]
+    if any(m["role"] == "user" and m["content"] in (original, note["content"]) for m in history):
+        return []
+    return [note]
+
+
 def compiled_context(material, step, spec):
     from .context.compiler import ContextCompiler
     session = {"id": spec["domain"]["session_id"], "mode": material["mode"],
         "original_goal": material["original_goal"], "goal": material["goal"],
         "goal_revision": len(material["goal_versions"]),
-        "instructions": material["instructions"].get("core", {}).get("content", ""),
+        "instruction_record": instruction_record(material, step["role"]),
         "budget": {"max_steps": int(material["legacy_metadata"]["max_steps"])},
         "steps": [s for s in material["steps"] if s["ordinal"] < step["ordinal"]], "conversation": [],
         "spirit_memory": material["spirit_memory"], "model": spec["model"],
@@ -87,8 +104,6 @@ def core_run(material, step, root, source, spec, max_turns):
     compiled, checkpoint = compiled_context(material, step, spec)
     if requests:
         initial = requests[boundary]
-        # Old system text remains exact in the frozen request/Turn ledger.
-        # Recompile only runtime instructions for the current tool interfaces.
         messages.append(compiled[0])
         messages.extend(canonical(row, ident(source, ordinal, "request", boundary, index), call_id)
                         for index, row in enumerate(initial["messages"]))
@@ -104,6 +119,8 @@ def core_run(material, step, root, source, spec, max_turns):
                   "step_id": ordinal, "actor": step["role"], "stage": step["phase"],
                   "original_records": f"workspace:///Sessions/{spec['domain']['session_id']}/.aros-continuation.json",
                   "original_session_archive": f"workspace:///Sessions/{spec['domain']['session_id']}/session.db"})))
+    if requests:
+        messages.extend(snapshot_note(checkpoint, messages))
     for turn, records in sorted(by_turn.items()):
         current = []
         turn_id = ident(source, ordinal, "turn", turn)

@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from aros_research.context.step_events import _run_events, _session_read
+from aros_research.context.step_events import _run_events, _session_read_view
 
 
 class GoalHistoryTests(unittest.TestCase):
@@ -32,7 +32,8 @@ class GoalHistoryTests(unittest.TestCase):
         event = {"call": {"request": {"name": "session", "arguments": {"action": "read"}}},
                  "content": [{"type": "text", "text": json.dumps(receipt)}]}
         state = {"id": "s", "goal": "Measure", "goal_revision": 2}
-        result = _session_read(event, state, {"human": row})
+        result = dict(event)
+        _session_read_view(result, state, {"human": row})
         view = json.loads(result["content"][0]["text"])
         self.assertNotIn("goal", view)
         self.assertEqual(view["budget"], receipt["budget"])

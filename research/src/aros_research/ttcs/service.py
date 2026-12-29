@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, Literal, Mapping, Sequence
 from uuid import uuid4
 
 from aros_research.database import connect, migrate, transaction as database_transaction
-from aros_research.context.contribution import closing_policy
+from aros_research.context.contribution import run_policy
+from aros_research.core.context_policy import UNSET, validate as validate_policy
 from aros_research.harness import RunGateway
 from aros_research.storage.heads import HEADS
 from aros_research.storage.sql import json_text
@@ -105,7 +106,7 @@ class TTCSService:
                integrator: BranchSpec | None = None, working_directory: str = ".",
                context_files: Sequence[str] = (), materials: Sequence[dict] = (),
                scaling_directory: str | None = None, write_scope: Mapping | None = None,
-               execution_target: Mapping | None = None) -> dict:
+               execution_target: Mapping | None = None, context_policy=UNSET) -> dict:
         if not task_id.strip() or not goal.strip() or not branches:
             raise ValueError("task_id, goal and at least one branch are required")
         if any(not branch.branch_id.strip() or branch.role not in ROLES for branch in branches):
@@ -125,6 +126,8 @@ class TTCSService:
         request = {"goal": goal, "scope": scope, "workspace_root": workspace_root,
                    "branches": [configuration(branch) for branch in branches], "context": list(context),
                    "parent": dict(parent or {})}
+        if context_policy is not UNSET:
+            request["context_policy"] = validate_policy(context_policy)
         if integrator:
             request["integrator"] = configuration(integrator)
         if working_directory != ".":
@@ -169,7 +172,7 @@ class TTCSService:
                             "working_directory": working_directory,
                             "fallback_models": list(branch.fallback_models),
                             "tools": list(branch.tools), "budget": branch.budget,
-                            "finalization": closing_policy(branch.model),
+                            **run_policy(request, branch.model),
                             "messages": [
                                 {"message_id": run_id + ":role", "role": "system", "content": [{"type": "text", "text": system}]},
                                 {"message_id": run_id + ":goal", "role": "user", "content": [{"type": "text", "text": goal}, *context]},
@@ -353,7 +356,7 @@ class TTCSService:
                     "working_directory": request.get("working_directory", "."),
                     "fallback_models": branch["fallback_models"], "tools": branch["tools"],
                     "external_tools": branch["external_tools"], "budget": branch["budget"],
-                    "finalization": closing_policy(branch["model"]),
+                    **run_policy(request, branch["model"]),
                     "messages": [
                         {"message_id": run_id + ":role", "role": "system", "content": [{"type": "text", "text": role_prompt("Integrator")}]},
                         {"message_id": run_id + ":goal", "role": "user", "content": [{"type": "text", "text": request["goal"]}, *request["context"]]},
@@ -364,9 +367,10 @@ class TTCSService:
             spec["messages"][0]["content"][0]["text"] += "\n\n" + working_context(request, spec["working_directory"])
             if branch.get("budget_group_id"):
                 spec["budget_group_id"] = branch["budget_group_id"]
-            spec["messages"].extend(retained_inputs(db, task_id, request, branch["branch_id"]))
+            messages, _ = retained_inputs(db, task_id, request, branch["branch_id"])
+            spec["messages"].extend(messages)
             from .materials import capacity, measure
-            limits = capacity(branch)
+            limits = capacity(branch, request)
             measured = measure({"model": spec["model"], "messages": spec["messages"], "tools": spec["tools"]})
             if ((limits["input_tokens"] is not None and measured["tokens"] > limits["input_tokens"])
                     or limits["input_tokens"] is None and measured["text_bytes"] > 1024 * 1024):

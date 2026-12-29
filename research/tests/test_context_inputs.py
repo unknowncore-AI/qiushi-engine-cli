@@ -10,7 +10,7 @@ from aros_research.continuation import _compressible
 from aros_research.core.dispatch import admit_step
 from aros_research.core.service import ResearchService
 from aros_research.database import connect
-from aros_research.spirit.boundary import observed_human_seq
+from aros_research.spirit.boundary import _observed_human_seq
 
 
 def message(key, role, text, **fields):
@@ -59,6 +59,6 @@ class ContextInputsTests(TestCase):
         after = owner._derived(run, snapshot)
         self.assertIn(first["message_id"], after)
         self.assertNotIn(second["message_id"], after)
-        self.assertIsNotNone(observed_human_seq(service, sid, rid, {}, snapshot))
+        self.assertIsNotNone(_observed_human_seq(service, {**run, "snapshot": snapshot}, {}))
         first["content"][-1]["text"] = "Use the last column."
-        self.assertIsNone(observed_human_seq(service, sid, rid, {}, snapshot))
+        self.assertIsNone(_observed_human_seq(service, {**run, "snapshot": snapshot}, {}))

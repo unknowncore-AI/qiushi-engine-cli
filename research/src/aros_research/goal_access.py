@@ -1,12 +1,8 @@
 """Human corrections and Spirit alignment share the versioned Session goal."""
-from .core.decisions import resolved_decision
+import json
+from .storage.sql import json_text
+
 from .spirit.communication import MAIN_ACTORS, tool_result
-
-
-def goal_record(goal, event):
-    """Keep authorship from the corresponding revision event when it is available."""
-    return {**{key: goal[key] for key in ("goal", "reason") if key in goal},
-            **{key: event[key] for key in ("actor", "source_actor") if event.get(key)}}
 
 
 def decision_matches_goal(service, session_id, revision, current_revision):
@@ -20,26 +16,42 @@ def decision_matches_goal(service, session_id, revision, current_revision):
         {"session": session_id, "revision": revision, "current": current_revision}) is None
 
 
-def human_source(service, session_id, arguments, *, goal_revision=None):
-    source = arguments.get("source_message_id")
-    decision_id = arguments.get("decision_id")
-    if bool(source) == bool(decision_id):
-        raise ValueError("Cite one human source_message_id or answered decision_id for this correction")
-    decision = None
-    if decision_id:
-        decision = resolved_decision(service, session_id, decision=decision_id)
-        source = decision["reply_id"]
-        if not source:
-            raise ValueError("The decision has no saved human response")
+def require_resolved_decision(service, session_id, decision, goal_revision):
+    if (not decision or decision["session_id"] != session_id or decision["status"] != "resolved"
+            or (goal_revision is not None and not decision_matches_goal(
+                service, session_id, decision["goal_revision"], goal_revision))):
+        raise ValueError("The decision is pending, stale or belongs to another Session")
+
+
+def human_message(service, session_id, source):
+    if not isinstance(source, str) or not source:
+        raise ValueError("Cite a human source_message_id")
     message = service.store.require("research_messages", source)
     if (message["session_id"] != session_id or message["actor"] != "human"
             or message["kind"] in {"goal_revision", "mode_revision"}):
         raise ValueError("Cite the original human message, not an agent response or derived goal record")
-    if goal_revision is not None:
-        if not decision and message["kind"] == "decision_reply":
-            decision = resolved_decision(service, session_id, reply=source)
-        if decision and not decision_matches_goal(service, session_id, decision["goal_revision"], goal_revision):
-            raise ValueError("The human decision is stale after a goal change")
+    return message
+
+
+def human_source(service, session_id, arguments, *, goal_revision=None):
+    source = arguments.get("source_message_id")
+    decision_id = arguments.get("decision_id")
+    if bool(source) == bool(decision_id) or not isinstance(source or decision_id, str):
+        raise ValueError("Cite one human source_message_id or answered decision_id for this correction")
+    if decision_id:
+        decision = service.store.require("research_decisions", decision_id)
+        require_resolved_decision(service, session_id, decision, goal_revision)
+        event = service.store.one(f"""SELECT data FROM research_events
+            WHERE session_id=:session AND kind='decision_resolved'
+              AND {json_text(service.db.dialect, 'data', 'decision_id')}=:decision ORDER BY seq DESC LIMIT 1""",
+            {"session": session_id, "decision": decision_id})
+        if not event:
+            raise ValueError("The decision has no saved human response")
+        source = json.loads(event["data"])["message_id"]
+    message = human_message(service, session_id, source)
+    if not decision_id and message["kind"] == "decision_reply" and goal_revision is not None:
+        from .core.decisions import reply_decision
+        require_resolved_decision(service, session_id, reply_decision(service, session_id, message), goal_revision)
     return source
 
 
@@ -62,10 +74,13 @@ def revise(service, session_id, arguments, *, actor, run_id, tool_call_id):
     if actor not in MAIN_ACTORS:
         raise ValueError("Only a Session Main can apply a human goal correction")
     goal, reason, revision = goal_arguments(arguments)
+    from .instruction_access import check_action_fields
+    command = f"goal-tool:{run_id}:{tool_call_id}"
+    check_action_fields(service, arguments, command_id=command)
     source = human_source(service, session_id, arguments, goal_revision=revision)
     service.revise_goal(session_id, goal, reason=reason,
-        expected_revision=revision, source_message_id=source, author=actor,
-        command_id=f"goal-tool:{run_id}:{tool_call_id}")
+        expected_revision=revision, source_message_id=source, author=actor, include_snapshot=False,
+        command_id=command)
     result = service.store.one("SELECT * FROM research_goals WHERE session_id=:session AND revision=:revision",
                                {"session": session_id, "revision": revision + 1})
     return {"status": "completed", "result": tool_result(tool_call_id, result)}
@@ -82,6 +97,8 @@ def align(service, session_id, arguments, *, actor, run_id, tool_call_id):
     with service.store.transaction(session_id, command_id=command):
         saved = service.store.replay(command, "align_goal", request)
         if saved is None:
+            from .instruction_access import check_action_fields
+            check_action_fields(service, arguments)
             session = service.store.require("research_sessions", session_id)
             if revision != session["goal_revision"]:
                 raise ValueError("Goal changed; read its current revision")

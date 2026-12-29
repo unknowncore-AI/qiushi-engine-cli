@@ -439,8 +439,7 @@ def _owner_locks(db, domain, data, stack):
         checks.append(stack.enter_context(operation_lock(target, lock_path, kind, key, database=db)))
     for owner in sorted({item["owner"] for item in data["bindings"]}):
         lock_path = path.with_suffix(".auxiliary-commands") / digest(owner)
-        lock = operation_lock(target, lock_path, "auxiliary-commands", owner, database=db)
-        checks.append(stack.enter_context(lock))
+        checks.append(stack.enter_context(operation_lock(target, lock_path, "auxiliary-commands", owner, database=db)))
     return checks
 
 

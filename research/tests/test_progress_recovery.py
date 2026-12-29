@@ -172,13 +172,14 @@ class ProgressRecovery(TestCase):
     def test_repair_only_pending_languages_and_keep_original_selection(self):
         service, sid = self.service, self.sid
         run, request, target = self.pages()
-        missing = spectrum.missing_pages(service, sid, [None], manual=True)
-        pages = spectrum.retry_targets(request, missing["overview"])
+        missing = spectrum._missing(service, sid, [None], explicit=True)
+        pages = spectrum.retry_targets(service, {"session_id": sid, "id": "overview"}, request, missing=missing)
         self.assertEqual(pages, [{**target, "source_version": "original", "languages": ["de"]}])
         ref = {"kind": "run", "run_id": run}
         selected, = copilot._pointed(service, sid, [ref], ".")
         self.assertEqual(selected["record"]["step_explanations"],
                          [{"ordinal": 0, "language": "en", "text": "Residual"}])
-        self.assertEqual(copilot._pointed(service, "other-session", [ref], "."), [{"ref": ref}])
+        with self.assertRaises(copilot.MissingReference):
+            copilot._pointed(service, "other-session", [ref], ".")
         self.assertTrue(context.automatic({"explanations_only": True, "follow_session_control": True}))
         self.assertFalse(context.automatic({"explanations_only": True}))

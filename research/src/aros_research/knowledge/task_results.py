@@ -2,7 +2,7 @@
 import json
 from copy import deepcopy
 
-from ..source_tools import receipt_arguments, source_call
+from aros_research.source_tools import is_source_call
 from ._storage import encoded
 from .layout import source_ref
 from .overview_identity import FIELDS as IDENTITY_FIELDS, fields as identity_fields
@@ -130,12 +130,12 @@ def _merge(materials, item, scope):
     for record in versions.values():
         record.update(original)
     parsed = item.get("representation_ref")
-    if parsed is None and versions:
+    if parsed is None and versions and not item.get("overview_ref"):
         return
     key = encoded(parsed)
-    base = versions.pop("null", None) if parsed is not None else None
-    if base is None:
-        base = next(iter(versions.values()), {})
+    base = next(iter(versions.values()), {})
+    if parsed is not None and "null" in versions and not versions["null"].get("readings"):
+        base = versions.pop("null")
     record = versions.setdefault(key, {"material_ref": item["material_ref"], "scope": scope,
         "title": None, "representation_ref": parsed, "material_file": None, "representation_file": None,
         "overview_ref": None, "summary": None, "coverage": None, "semantic_status": "unavailable",
@@ -144,18 +144,23 @@ def _merge(materials, item, scope):
     for name in ("representation_file", "parsing"):
         if item.get(name):
             record[name] = item[name]
-    # A new parser version has its own reading. Null/pending retry receipts do
-    # not erase completed semantics; replacing an overview replaces its context.
-    if item.get("overview_ref"):
-        if item["overview_ref"] != record.get("overview_ref"):
-            for name in _SEMANTIC:
-                record.pop(name, None)
-            record["semantic_status"] = "unavailable"
-        record.update({name: item[name] for name in _SEMANTIC if name in item})
-        if item.get("semantic_status"):
-            record["semantic_status"] = item["semantic_status"]
-    elif not record.get("overview_ref") and item.get("semantic_status"):
+    if ref := item.get("overview_ref"):
+        readings = record.setdefault("readings", {})
+        key = encoded(ref)
+        reading = readings.pop(key, {"semantic_status": "unavailable"})
+        reading.update({name: item[name] for name in (*_SEMANTIC, "semantic_status") if item.get(name) is not None})
+        readings[key] = reading
+    elif not record.get("readings") and item.get("semantic_status"):
         record["semantic_status"] = item["semantic_status"]
+
+
+def _material_result(record):
+    if readings := record.pop("readings", None):
+        _, latest = readings.popitem()
+        record.update(latest)
+        if readings:
+            record["other_overview_refs"] = [reading["overview_ref"] for reading in readings.values()]
+    return record
 
 
 def source_contexts(gateway, snapshot):
@@ -173,7 +178,7 @@ def _receipts(contexts):
     seen = set()
     for messages in contexts:
         calls = {call["tool_call_id"]: call for message in messages
-                 for call in message.get("tool_calls", []) if call.get("name") == "knowledge" or source_call(call)}
+                 for call in message.get("tool_calls", []) if call.get("name") == "knowledge" or is_source_call(call)}
         for message in messages:
             call_id = message.get("tool_call_id")
             call = calls.get(call_id)
@@ -187,6 +192,7 @@ def _receipts(contexts):
                     value = json.loads(block["text"])
                 except (ValueError, KeyError):
                     continue
+                from ..source_tools import receipt_arguments
                 arguments = receipt_arguments(call, message, value)
                 if arguments is not None:
                     yield arguments, value
@@ -227,13 +233,15 @@ def response(task_id, snapshot, result_ref, coverage=None, *, contexts=None, sou
             syntheses[key] = {name: value[name] for name in (
                 "operation_id", "scope", "question", "status", "synthesis_ref", "synthesis_file", "summary", "coverage",
                 "part_refs", "previous_ref", "previous_scope", "errors") if name in value}
-    collected = [item for versions in materials.values() for item in versions.values()]
+    collected = [_material_result(item) for versions in materials.values() for item in versions.values()]
     for section in (collected, syntheses.values()):
         for item in section:
             _restore_workspace_paths(item, snapshot["spec"])
     if source_scopes and collected:
-        owners = source_scopes([item[name] for item in collected
-                               for name in ("material_ref", "representation_ref", "overview_ref") if item.get(name)])
+        refs = [item[name] for item in collected
+                for name in ("material_ref", "representation_ref", "overview_ref") if item.get(name)]
+        refs.extend(ref for item in collected for ref in item.get("other_overview_refs", ()))
+        owners = source_scopes(refs)
         for item in collected:
             owner = owners.get(encoded(item["material_ref"]))
             envelopes = [item]

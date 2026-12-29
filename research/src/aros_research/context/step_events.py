@@ -23,7 +23,7 @@ INTRO = (
     "A tool request alone does not prove completion; retain result errors and qualifications. "
     "Arguments appear once when a complete request is selected; its results refer to the same call label. "
     "Research-Relay rx_task is a future responsibility, not an observed result. Do not replay completed tools. "
-    "Expand a source.read_ref with knowledge(action=\"read\", ref=..., offset=0); follow next_offset for the rest. "
+    "{source_reader}"
     "Reference-only or unselected bodies remain in the source Run/events; use retained file/output references to read artifacts. "
     "Human conversation references point to the original messages included separately.\n"
 )
@@ -31,34 +31,6 @@ INTRO = (
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
-def _receipt(event):
-    blocks = event.get("content", [])
-    if (event.get("is_error") or len(blocks) != 1 or blocks[0].get("type") != "text"
-            or blocks[0].keys() - {"type", "text"}
-            or not isinstance(blocks[0].get("text"), str)):
-        return None
-    try:
-        data = json.loads(blocks[0]["text"])
-    except ValueError:
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _goal_edit(event, request):
-    receipt = _receipt(event)
-    args = request["arguments"]
-    if (not receipt or type(receipt.get("revision")) is not int or receipt["revision"] < 1
-            or "source_message_id" not in receipt or not isinstance(args.get("goal"), str)
-            or receipt.get("goal") != args["goal"]
-            or receipt.keys() - {"session_id", "revision", "goal", "reason", "source_message_id", "created_at", "rowid"}):
-        return event
-    # The projected request is shared with its result. Only a confirmed edit
-    # can stand for both texts. The source Run keeps both native messages.
-    del args["goal"]
-    request["goal_revision"] = receipt["revision"]
-    return dict(_reference(event), goal_revision=receipt["revision"])
 
 
 def _ref(run, snapshot, message, index, origin):
@@ -90,15 +62,31 @@ def _spirit_result(run, snapshot):
     return source["source_message_id"], content
 
 
+def _goal_receipt(event, arguments):
+    blocks = event["content"]
+    if len(blocks) != 1 or blocks[0].get("type") != "text" or not isinstance(arguments.get("goal"), str):
+        return None
+    try:
+        receipt = json.loads(blocks[0]["text"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    # Existing PostgreSQL receipts also include the storage rowid.
+    fields = {"session_id", "revision", "goal", "source_message_id", "reason", "created_at", "rowid"}
+    if (isinstance(receipt, dict) and receipt.keys() <= fields and receipt.get("goal") == arguments["goal"]
+            and type(receipt.get("revision")) is int and "source_message_id" in receipt):
+        return receipt["revision"]
+
+
 def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=None):
     prefix = {message["message_id"] for message in run["spec"]["messages"]}
-    human = {key: row for row in conversation if message_author(row) == "human"
-             for key in (row["id"], f"{row['id']}:{run['id']}")}
     seen = set() if seen is None else seen
     events, calls = [], {}
     for origin, snapshot in snapshots:
         spirit_message, spirit_result = _spirit_result(run, snapshot)
-        originals = [(index, message) for index, message in enumerate(snapshot.get("messages", []))
+        candidates = enumerate(snapshot.get("messages", []))
+        if run["kind"] == "branch":
+            candidates = ((i, m) for i, m in candidates if m["message_id"] not in prefix)
+        originals = [(index, message) for index, message in candidates
                      if message.get("tool_calls") or (message["message_id"] not in seen
                          and (message["message_id"] not in prefix or message["role"] == "tool"))]
         projected = project({"run_id": run["id"], "revision": snapshot["revision"],
@@ -125,30 +113,42 @@ def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=No
                 call = calls.get(message["tool_call_id"])
                 if call:
                     event["call"] = call
+                    # The compiler already supplies the current actor's note.
+                    # Retain the original lookup without replaying both actors' old notes.
                     request = call["request"]
                     args = request.get("arguments")
-                    if request.get("name") == "session" and not event.get("is_error") and isinstance(args, dict):
-                        action = args.get("action")
-                        if action in {"methods", "set_methods", "read_instructions", "revise_instructions"}:
-                            # The next actor receives its own selected methods. Keep
-                            # old versions and Spirit-only notes in the original.
-                            args.pop("content", None)
+                    if (request.get("name") == "session" and isinstance(args, dict)
+                            and args.get("action") in ("methods", "set_methods", "read_instructions", "revise_instructions")
+                            and not event.get("is_error")):
+                        args.pop("content", None)
+                        event = _reference(event)
+                    elif (request.get("name") == "session" and isinstance(args, dict)
+                          and args.get("action") in ("revise_goal", "align_goal") and not event.get("is_error")):
+                        revision = _goal_receipt(event, args)
+                        if revision is not None:
+                            # Only the projected call and its receipt share this copy.
+                            # The current goal is separate and the original remains addressable.
+                            del args["goal"]
+                            request["goal_revision"] = revision
                             event = _reference(event)
-                        elif action in {"revise_goal", "align_goal"}:
-                            event = _goal_edit(event, request)
+                            event["goal_revision"] = revision
                 else:
                     event["call_unavailable"] = True
             elif message["role"] == "assistant" and message.get("tool_calls"):
                 event.update(kind="tool_request", tool_calls=message["tool_calls"],
                              content=message.get("content", []))
             elif message["role"] == "user":
-                original = human.get(mid)
-                if original:
+                original = conversation.get(mid) or conversation.get(mid.removesuffix(":" + run["id"]))
+                if original and message_author(original) == "human":
                     if original["id"] not in visible:
                         continue
                     event.update(kind="human_input", conversation_message_id=original["id"])
                 else:
                     event.update(kind="input_observation", content=message.get("content", []))
+                    if (original and original.get("kind") == "goal_revision" and len(event["content"]) == 2
+                            and event["content"][1:] == original["content"]):
+                        event = _reference(event)
+                        event["conversation_message_id"] = original["id"]
             elif mid == spirit_message and spirit_result:
                 event.update(kind="spirit_response", content=[{"type": "text", "text": _json(spirit_result)}])
             else:
@@ -185,18 +185,23 @@ def _run_source(run):
             "working_directory": run["spec"].get("working_directory", ".")}
 
 
-def _retained_branches(service, session_id):
-    """Index only merged receipts which could have missed their terminal parent."""
-    result = {}
-    for row in service.store.all("""SELECT b.source_run_id,b.run_id,b.receipt_message_id
-            FROM research_runs r JOIN research_branches b ON b.run_id=r.id AND b.session_id=r.session_id
-            JOIN research_outbox o ON o.command_id='branch-result:' || b.id
-                AND o.session_id=b.session_id AND o.run_id=b.source_run_id
-            WHERE r.session_id=:session AND r.kind='branch' AND b.status='merged'
-                AND b.receipt_message_id IS NOT NULL AND o.operation='input' AND o.state IN ('retained','pending')
-            ORDER BY o.seq""", {"session": session_id}):
-        result.setdefault(row["source_run_id"], []).append(row)
-    return result
+CURRENT_INPUT = """r.spec, CASE WHEN NOT EXISTS (
+    SELECT 1 FROM research_native_snapshots n
+    WHERE n.run_id=r.id AND n.revision=r.revision AND n.session_id=r.session_id
+) THEN r.snapshot END AS snapshot"""
+
+# A responsive branch can return after its parent has finished. Read that
+# branch's observations from the original Run unless the parent got them.
+STEP_RUNS = """SELECT r.id,r.actor,r.kind,r.step_id,r.revision,r.status,{payload},b.receipt_message_id
+    FROM research_runs r LEFT JOIN research_branches b ON r.kind='branch'
+        AND b.run_id=r.id AND b.session_id=r.session_id AND b.status='merged'
+    WHERE r.session_id=:session AND r.step_id=:step AND (
+        r.kind IN ('core','spirit') OR (:current=1 AND b.receipt_message_id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM research_outbox o JOIN research_runs parent ON parent.id=o.run_id
+            WHERE o.command_id='branch-result:' || b.id AND o.run_id=b.source_run_id
+                AND parent.step_id=r.step_id AND parent.status IN ('completed','failed','cancelled')
+                AND o.state IN ('pending','retained'))))
+    ORDER BY r.created_at,b.id IS NOT NULL,r.id"""
 
 
 def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(), recent_limit=None):
@@ -211,7 +216,6 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
     steps = inherited_steps(service, inherited) + [
         (session["id"], step, None) for step in sorted(session["steps"], key=lambda row: row["ordinal"])
         if step["status"] == "committed"]
-    from aros_research.core.service import TERMINAL
     from aros_research.storage.sql import json_text
     run_id = json_text(service.db.dialect, "e.data", "run_id")
     step_order = {row["step_id"]: row["source_seq"] for row in service.store.all(f"""SELECT r.step_id,MAX(e.seq) AS source_seq
@@ -223,36 +227,42 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
     sources.extend((item["source_seq"] or 0, 0, session["id"], None, None, item)
                    for item in session.get("context_dialogues", []))
     sources.sort(key=lambda item: item[:2], reverse=True)
-    conversation = inherited.get("conversation", []) + session["conversation"]
+    conversation = {row["id"]: row for row in inherited.get("conversation", []) + session["conversation"]}
     from aros_research.spirit.native_coverage import NativeCoverage
     coverage = NativeCoverage(service, session["id"], session.get("spirit_memory"))
-    branches = _retained_branches(service, session["id"]) if sources else {}
     selected = {"step": 0, "dialogue": 0}
     for _, _, session_id, step, through, dialogue in sources:
         kind = "step" if step else "dialogue"
         if recent_limit is not None and selected[kind] >= recent_limit:
             continue
         selected[kind] += 1
+        payload = CURRENT_INPUT if through is None else "NULL AS snapshot"
         if dialogue:
-            # Independent work retains its Run source, not a synthetic Step.
-            source = {"kind": "dialogue_source", "session_id": session_id, "run_id": dialogue["id"], "runs": []}
-            rows = [service.store.require("research_runs", dialogue["id"])]
-        else:
-            source = {"kind": "step_source", "session_id": session_id, "step_id": step["id"],
-                      "ordinal": step["ordinal"], "role": step["role"], "phase": step["phase"],
-                      "step_ref": f"/v1/research/sessions/{quote(session_id, safe='')}/steps/{quote(step['id'], safe='')}",
-                      "runs": []}
-            snapshot_column = "snapshot" if through is None else "NULL AS snapshot"
-            rows = service.store.all(f"""SELECT id,actor,kind,step_id,spec,{snapshot_column},revision,status FROM research_runs
-                WHERE session_id=:session AND step_id=:step AND kind IN ('core','spirit')
-                ORDER BY created_at,id""", {"session": session_id, "step": step["id"]})
-        events, seen = [], set()
-        for row in rows:
-            if row["id"] in excluded_run_ids:
-                continue
+            row = service.store.one(f"""SELECT r.id,r.actor,r.kind,r.step_id,r.revision,r.status,{payload}
+                FROM research_runs r WHERE r.session_id=:session AND r.id=:run""",
+                {"session": session_id, "run": dialogue["id"]})
+            if row is None:
+                raise KeyError(dialogue["id"])
             run = {**row, "spec": json.loads(row["spec"])}
+            events = _run_events(run, native_snapshots(service, run, session_id), conversation,
+                                 visible_conversation_ids, coverage=coverage)
+            yield {"kind": "dialogue_source", "session_id": session_id,
+                   "run_id": run["id"], "runs": [_run_source(run)], "events_available": len(events)}, events
+            continue
+        source = {"kind": "step_source", "session_id": session_id, "step_id": step["id"],
+                  "ordinal": step["ordinal"], "role": step["role"], "phase": step["phase"],
+                  "step_ref": f"/v1/research/sessions/{quote(session_id, safe='')}/steps/{quote(step['id'], safe='')}",
+                  "runs": []}
+        events, seen = [], set()
+        rows = service.store.all(STEP_RUNS.format(payload=payload),
+            {"session": session_id, "step": step["id"], "current": int(through is None)})
+        for run in rows:
+            if run["id"] in excluded_run_ids or run["receipt_message_id"] in seen:
+                continue
             snapshots = native_snapshots(service, run, session_id, through=through)
-            if through is not None:
+            if through is None:
+                run["spec"] = json.loads(run["spec"])
+            else:
                 if not snapshots:
                     continue
                 frozen = snapshots[-1][1]
@@ -260,21 +270,6 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
             source["runs"].append(_run_source(run))
             events.extend(_run_events(run, snapshots, conversation, visible_conversation_ids, seen=seen,
                                       coverage=coverage if session_id == session["id"] else None))
-            if through is not None or run["status"] not in TERMINAL or run["id"] not in branches:
-                continue
-            # A lost delivery acknowledgement can leave a retained command
-            # whose observation already occurs in the parent's original input.
-            inputs = {m["message_id"] for _, snapshot in snapshots for m in snapshot.get("messages", [])
-                      if m["role"] == "user"}
-            for receipt in branches[run["id"]]:
-                if receipt["receipt_message_id"] in inputs or receipt["run_id"] in excluded_run_ids:
-                    continue
-                child = service.store.require("research_runs", receipt["run_id"])
-                child["spec"] = json.loads(child["spec"])
-                prefix = {m["message_id"] for m in child["spec"]["messages"]}
-                source["runs"].append(_run_source(child))
-                events.extend(_run_events(child, native_snapshots(service, child, session_id),
-                                          conversation, visible_conversation_ids, seen=prefix, coverage=coverage))
         source["events_available"] = len(events)
         yield source, events
 
@@ -313,7 +308,69 @@ def _model_header(header):
     return view
 
 
-def _model_event(event, call_ids):
+def _visible_conversation(session, messages):
+    # A publication can be outside this actor's selected conversation.
+    visible = {m["message_id"]: m["content"] for m in messages if m["role"] == "user"}
+    publications, humans = {}, {}
+    for row in session.get("conversation", []):
+        if row["id"] not in visible:
+            continue
+        # Only a verbatim body following its conversation header can replace
+        # the same message in a saved session.read page.
+        if (row.get("actor") == "human" and row.get("content")
+                and visible[row["id"]][1:] == row["content"]):
+            humans[row["id"]] = row
+        if row.get("kind") != "communication" or not row.get("active_number"):
+            continue
+        key = (row.get("source_run_id"), row.get("source_message_id"), row.get("source_tool_call_id"))
+        if all(key):
+            publications[key] = (str(row["active_number"]), visible[row["id"]])
+    return publications, humans
+
+
+def _session_read_view(view, session, humans):
+    # An old read can predate a goal change. Match by revision or original
+    # message identity, never by wording alone.
+    blocks = view.get("content", [])
+    if view.get("is_error") or len(blocks) != 1 or blocks[0].get("type") != "text":
+        return
+    try:
+        result = json.loads(blocks[0]["text"])
+    except (ValueError, KeyError, TypeError):
+        return
+    if not isinstance(result, dict) or not isinstance(result.get("human_messages"), list):
+        return
+    current = (result.get("goal_revision") == session["goal_revision"]
+               and result.get("goal") == session["goal"])
+    if current:
+        del result["goal"]
+        result["goal_reference"] = "current goal above"
+    changed = current
+    for row in result["human_messages"]:
+        if not isinstance(row, dict):
+            continue
+        if (current and row.get("kind") == "original_goal"
+                and row.get("content") == [{"type": "text", "text": session["goal"]}]):
+            row.pop("content")
+            row["goal_reference"] = result["goal_reference"]
+            continue
+        mid = row.get("id")
+        original = humans.get(mid) if isinstance(mid, str) else None
+        if original and all(row.get(k) == original.get(k) for k in
+                            ("seq", "kind", "human_user_id", "recipient", "content")):
+            if (row.get("kind") == "original_goal" and result.get("goal_revision") == 1
+                    and session["goal_revision"] > 1
+                    and row["content"] == [{"type": "text", "text": result.get("goal")}]):
+                del result["goal"]
+                result["goal_reference"] = "original goal in Session conversation"
+            del row["content"]
+            row["content_reference"] = "Session conversation"
+            changed = True
+    if changed:
+        view["content"] = [{**blocks[0], "text": _json(result)}]
+
+
+def _model_event(event, call_ids, publications, humans, session):
     view = dict(event)
 
     def source(value):
@@ -327,6 +384,12 @@ def _model_event(event, call_ids):
             result["arguments"] = start_fields(arguments)
         if "tool_call_id" in result:
             key = (origin.get("run_id"), result["tool_call_id"])
+            if (result.get("name") == "active" and isinstance(arguments, dict)
+                    and arguments.get("mode") == "communication" and arguments.get("message")):
+                publication = publications.get((key[0], origin.get("message_id"), key[1]))
+                if publication and {"type": "text", "text": arguments["message"]} in publication[1]:
+                    result["arguments"] = {k: v for k, v in arguments.items() if k != "message"}
+                    result["published_message_id"] = publication[0]
             result["tool_call_id"] = call_ids[key]
         return result
 
@@ -345,7 +408,12 @@ def _model_event(event, call_ids):
         view["tool_calls"] = [call(item, origin) for item in event["tool_calls"]]
     if "call" in view:
         saved = event["call"]
-        view["call"] = {"source": source(saved["source"]), "request": call(saved["request"], saved["source"])}
+        request = call(saved["request"], saved["source"])
+        view["call"] = {"source": source(saved["source"]), "request": request}
+        args = request.get("arguments")
+        if (session and request.get("name") == "session" and isinstance(args, dict)
+                and args.get("action") == "read"):
+            _session_read_view(view, session, humans)
     return view
 
 
@@ -361,53 +429,15 @@ def _repeated_arguments(event, requests):
     return requests.get(key) == (saved["source"], saved["request"])
 
 
-def _session_read(event, session, humans):
-    request = event.get("call", {}).get("request", {})
-    args = request.get("arguments")
-    if request.get("name") != "session" or not isinstance(args, dict) or args.get("action") != "read":
-        return event
-    data = _receipt(event)
-    if (not data or type(data.get("goal_revision")) is not int
-            or data.get("session_id", session["id"]) != session["id"]
-            or not isinstance(data.get("human_messages", []), list)):
-        return event
-    revision = data["goal_revision"]
-    current = revision == session["goal_revision"] and data.get("goal") == session["goal"]
-    if not current and not (0 < revision < session["goal_revision"]):
-        return event
-    original = None
-    changed = False
-    for entry in data.get("human_messages", []):
-        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
-            continue
-        row = humans.get(entry["id"])
-        if (not row or not entry.get("content") or row["content"] != entry["content"]
-                or any(entry[k] != row.get(k) for k in ("kind", "seq", "recipient", "human_user_id") if k in entry)):
-            continue
-        if row["kind"] == "original_goal":
-            original = row["content"][0]
-        del entry["content"]
-        entry["content_reference"] = "Session conversation"
-        changed = True
-    if original and original == {"type": "text", "text": data.get("original_goal")}:
-        del data["original_goal"]
-        data["original_goal_reference"] = "Session conversation"
-    if current:
-        del data["goal"]
-        data["goal_reference"] = "current Session goal"
-    elif revision == 1 and original == {"type": "text", "text": data.get("goal")}:
-        del data["goal"]
-        data["goal_reference"] = "original goal in Session conversation"
-    elif not changed:
-        return event
-    return {**event, "content": [{"type": "text", "text": _json(data)}]}
-
-
 def select_events(session, messages, history, source, *, actor):
     """Select observations within working input space; keep originals expandable."""
-    from aros_research.source_tools import available, name
-    intro = (INTRO.replace('knowledge(action="read", ref=..., offset=0)', f'{name(session["tools"])}(ref=..., offset=0)')
-             if available(session["tools"]) else INTRO)
+    from aros_research.source_tools import name, read_call
+    tools = session["tools"]
+    reader = name(tools)
+    instruction = ""
+    if any(tool["name"] == reader for tool in tools):
+        instruction = f"Expand a source.read_ref with {read_call(tools)} and follow next_offset. "
+    intro = INTRO.format(source_reader=instruction)
     from aros_research.core.context_policy import initial_input_limit, input_limit
     model = session["model"]
     window = model.get("context_window")
@@ -460,11 +490,10 @@ def select_events(session, messages, history, source, *, actor):
                 and (char_limit is None or chars + len(text) <= char_limit))
 
     if fits("", wire_size("")):
+        publications, humans = _visible_conversation(session, messages)
         inherited_view = history.payload.get("inherited_context") or {}
-        visible = {m["message_id"] for m in messages}
-        humans = {row["id"]: row for row in session["conversation"]
-                  if row["id"] in visible and message_author(row) == "human"}
-        visible.update(m["id"] for m in inherited_view.get("conversation", []))
+        visible = ({m["message_id"] for m in messages}
+                   | {m["id"] for m in inherited_view.get("conversation", [])})
         options = {"recent_limit": policy["recent_full_steps"]} if dialogue_count and limit is None else {}
         iterator = iter(source(visible_conversation_ids=visible, **options))
         while len(selected) < count + dialogue_count:
@@ -473,6 +502,7 @@ def select_events(session, messages, history, source, *, actor):
             header, events = next(iterator, (None, None))
             if header is None:
                 break
+            local = session if header.get("session_id") == session["id"] else None
             heading, size = line(_model_header(header))
             if not fits(heading, size):
                 break
@@ -487,11 +517,8 @@ def select_events(session, messages, history, source, *, actor):
                         key = (event["source"].get("run_id"), call["tool_call_id"])
                         call_ids.setdefault(key, f"call-{len(call_ids) + 1}")
             for index in range(len(events) - 1, -1, -1):
-                item = events[index]
-                if header.get("session_id") == session["id"] and item.get("call"):
-                    item = _session_read(item, session, humans)
-                for event in _candidates(item):
-                    view = _model_event(event, call_ids)
+                for event in _candidates(events[index]):
+                    view = _model_event(event, call_ids, publications, humans, local)
                     text, size = line(view)
                     if fits(text, size):
                         used += size

@@ -80,7 +80,7 @@ def handoff_instructions() -> str:
         'reference objects, such as {"path": "relative/path"} for a file. '
         "Preserve other substantive fields and references. Put any still-unpublished answer "
         "to the human in message, including an answer from a failed active call. "
-        "A published_message_id confirms an earlier publication; then leave message empty "
+        "Use published_message_id only for an active receipt from this Step; then leave message empty "
         "or omitted unless there is new content. Write message in the person's requested language, for someone who "
         "set the goal and has not watched the work: the answer first, things called by what they "
         "are, with unfamiliar names explained when needed."

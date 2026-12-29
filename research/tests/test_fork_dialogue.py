@@ -7,8 +7,9 @@ from aros_research.context.conversation import goal_editor
 from aros_research.context.history_selection import select_history
 from aros_research.context.history_view import inherited
 from aros_research.core import ResearchService
+from aros_research.core.store import now
 from aros_research.database import connect
-from aros_research.history import _step_dialogue
+from aros_research.history import _records_at_commit
 
 
 class ForkDialogueTests(unittest.TestCase):
@@ -29,9 +30,16 @@ class ForkDialogueTests(unittest.TestCase):
         step = {"session_id": sid, "id": "s", "ordinal": 1, "role": "Agent2", "phase": "Explore", "artifacts": [],
                 "meta_trace": {"Deep-Reasoning": "Calibrated.",
                                "Research-Relay": {"tx_task": "Read", "rx_task": "Compare"}}}
+        service.start_loop(sid, include_snapshot=False)
+        step["committed_at"] = now()
+        db.execute("""INSERT INTO research_steps(id,session_id,loop_id,ordinal,role,phase,status,checkpoint,
+                      created_at,committed_at)
+                   SELECT :id,:session_id,id,:ordinal,:role,:phase,'committed','{}',:committed_at,:committed_at
+                   FROM research_loops WHERE session_id=:session_id""",
+                   {k: v for k, v in step.items() if k not in ("meta_trace", "artifacts")})
         service.store.event(sid, "step_committed", {"step_id": step["id"]})
         service.message(sid, "A later correction.")
-        rows, _ = _step_dialogue(service, step)
+        rows, _, _ = _records_at_commit(service, step)
         inherited = {"origin": {"session_id": sid, "step_id": step["id"], "snapshot_id": "snap"},
                      "steps": [step], "conversation": rows}
         prompt = select_history({"id": "copy", "inherited_context": inherited}, actor="Agent3").render()
@@ -54,7 +62,7 @@ class ForkDialogueTests(unittest.TestCase):
         session = {"goal_revision": 2, "goal_source": source, "goal": goal["goal"], "original_goal": "Measure",
                    "inherited_context": {"origin": {"step_id": "chosen"}, "goal_versions": [goal],
                                          "checkpoint": {"goal_revision": 5}}}
-        self.assertEqual(goal_editor(session), source)
+        self.assertEqual(goal_editor(session, source), source)
         goal.update(actor="Agent4", source_actor="human")
-        self.assertEqual(goal_editor(session), {**source, "actor": "Agent4", "source_actor": "human"})
-        self.assertEqual(goal_editor({**session, "goal_revision": 3}), source)
+        self.assertEqual(goal_editor(session, source), {**source, "actor": "Agent4", "source_actor": "human"})
+        self.assertEqual(goal_editor({**session, "goal_revision": 3}, source), source)

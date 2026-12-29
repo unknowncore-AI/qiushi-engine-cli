@@ -28,6 +28,10 @@ def validate_session_id(value):
     return value
 
 
+class CommandConflict(ValueError):
+    """A committed command cannot be replayed with a different request."""
+
+
 class ResearchStore:
     def __init__(self, database: Connection):
         self.db = database
@@ -58,20 +62,24 @@ class ResearchStore:
             raise KeyError(identifier)
         return row
 
-    def archive_run_revision(self, session_id, run_id, revision):
-        """Keep the exact revision selected by a Step or a progress report."""
-        key = dict(session=session_id, run=run_id, revision=revision)
-        archived = self.one("""SELECT id FROM research_native_snapshots
-            WHERE session_id=:session AND run_id=:run AND revision=:revision""", key)
-        if archived is None:
-            archived = self.one("""INSERT INTO research_native_snapshots
-                (id,session_id,run_id,revision,snapshot,created_at)
-                SELECT :archive,session_id,id,revision,snapshot,:created FROM research_runs
-                WHERE session_id=:session AND id=:run AND revision=:revision AND snapshot IS NOT NULL
-                RETURNING id""", {**key, "archive": identity("native"), "created": now()})
-        if archived is None:
+    def preserve_native_snapshot(self, session_id, run_id, revision):
+        """Pin the selected Run revision within its Session transaction."""
+        source = {"session": session_id, "run": run_id, "revision": revision}
+        saved = self.one("""SELECT id FROM research_native_snapshots
+            WHERE session_id=:session AND run_id=:run AND revision=:revision""", source)
+        if saved:
+            return saved["id"]
+        # Copy the stored text directly. A bound copy can outlive this transaction
+        # in each SQLite connection's statement cache.
+        snapshot_id = identity("native")
+        inserted = self.db.execute("""INSERT INTO research_native_snapshots
+            (id,session_id,run_id,revision,snapshot,created_at)
+            SELECT :id,session_id,id,revision,snapshot,:created FROM research_runs
+            WHERE id=:run AND session_id=:session AND revision=:revision AND snapshot IS NOT NULL""",
+            {**source, "id": snapshot_id, "created": now()})
+        if inserted.rowcount != 1:
             raise ValueError("The selected native source is no longer available at its recorded revision")
-        return archived["id"]
+        return snapshot_id
 
     def save_run_context(self, run_id, checkpoint, *, serialized=None):
         from aros_research.run_projection import checkpoint_projection
@@ -104,7 +112,7 @@ class ResearchStore:
         saved_operation = OPERATIONS.get(row["operation"], row["operation"])
         if (saved_operation != operation or
                 encode(command_request(operation, json.loads(row["request"]))) != encode(command_request(operation, request))):
-            raise ValueError("Command identity was already used for a different operation")
+            raise CommandConflict("Command identity was already used for a different operation")
         return metadata(json.loads(row["result"]))
 
     def remember(self, command_id, operation, request, result):
@@ -115,12 +123,12 @@ class ResearchStore:
             if self.replay(command_id, operation, request) != result:
                 raise ValueError("Command identity already has a different result")
 
-    def enqueue(self, session_id, run_id, operation, payload, command_id):
+    def enqueue(self, session_id, run_id, operation, payload, command_id, *, serialized=None):
         self.db.execute("""INSERT INTO research_outbox
             (command_id,session_id,run_id,operation,payload,created_at)
             VALUES(:command,:session,:run,:operation,:payload,:created)""",
             {"command": command_id, "session": session_id, "run": run_id, "operation": operation,
-             "payload": encode(payload), "created": now()})
+             "payload": serialized if serialized is not None else encode(payload), "created": now()})
 
     def message(self, session_id, actor, content, *, recipient=None, kind="communication", step_id=None,
                 source_run_id=None, source_message_id=None, source_tool_call_id=None, sources=None,

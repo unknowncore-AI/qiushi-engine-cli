@@ -6,48 +6,50 @@ from ..tool_projection import project as project_operations
 OPERATIONS = {
     "providers": {"fields": ('detail',), "description": "List configured external search providers."},
     "find": {"fields": ("query", "kind", "category", "filter", "cursor", "limit", "detail"),
-        "description": "Find retained materials, notes, topics and references; follow next_cursor."},
-    "read": {"fields": ("ref", "offset", "limit", "pointer", "original", "query", "detail"), "required": ("ref",),
-        "description": "Read an exact ref. For native observations, query finds literal text. Continue at next_offset."},
+        "description": "Find retained materials, notes, topics and references."},
+    "read": {"fields": ("ref", "offset", "limit", "pointer", "original", "detail"), "required": ("ref",),
+        "description": "Read an original or parsed ref. Resume at next_offset."},
     "entries": {"fields": ("ref", "path", "cursor", "limit", "detail"), "required": ("ref",),
-        "description": "Browse the members of one frozen material collection; follow next_cursor."},
+        "description": "Browse a frozen collection by ref."},
     "ingest": {"fields": ("path", "title", "kind", "object_id", "base_version", "sources", "metadata", "text_representation", "detail"),
-        "required": ("path",), "description": "Retain an existing local file, with optional separate text representation."},
+        "required": ("path",), "description": "Retain a file at path, optionally with parsed text."},
     "save": {"fields": ('kind', 'title', 'text', 'base_ref', 'sources', 'relations', 'metadata', 'profile', 'citations', 'expected_file_text', 'path', 'detail', 'working_text'),
         "required": ("kind", "title", "text"),
-        "description": "Save a complete Markdown note or topic with retained evidence; base_ref selects the version to revise."},
+        "description": "Supply kind, title and complete Markdown text. Revise with base_ref."},
     "reference": {"fields": ("csl", "attachments", "base_ref", "detail"), "required": ("csl",),
-        "description": "Save CSL bibliographic data and optional retained attachments as a citable entry; base_ref revises an entry."},
+        "description": "Save csl with optional attachments. Revise with base_ref."},
     "history": {"fields": ("object_id", "cursor", "limit", "detail"), "required": ("object_id",),
-        "description": "List the retained versions of one object; follow next_cursor."},
+        "description": "List versions by object_id."},
     "related": {"fields": ('ref', 'cursor', 'limit', 'direction', 'predicate', 'through', 'target_history', 'detail'), "required": ("ref",),
-        "description": "Follow relationships to or from an exact source version; follow next_cursor."},
+        "description": "Follow links to or from ref."},
     "investigate": {"fields": ('question', 'sources', 'materials', 'context', 'background', 'inquiries', 'detail', 'requirements'),
         "description": "Delegate a knowledge question with relevant inputs, or submit independent inquiries in parallel."},
     "interpret": {"fields": ('question', 'sources', 'context', 'background', 'detail', 'requirements'), "required": ("question",),
         "description": "Request a visual reading with source paths, pages or native image context."},
     "acquire": {"fields": ("sources", "operation_id", "background", "after", "limit", "detail"),
-        "description": "Acquire originals and parsed text. Supply sources for new work or operation_id to read accepted work. Follow the returned read handle to refresh pending materials or next_after for the next page."},
+        "description": "Acquire sources or check operation_id. Use the returned read handle for pending work and next_after for paging."},
     "query": {"fields": ("query", "kind", "category", "mode", "include_history", "filter", "cursor", "limit", "detail"),
-        "description": "Search retained material with keyword, semantic and relation retrieval; follow next_cursor."},
+        "description": "Search retained material by keyword, meaning or relation."},
     "search": {"fields": ("query", "queries", "providers", "operation_id", "offset", "limit", "detail"),
-        "description": "Search external providers with query or independent queries. Read saved results with operation_id and offset, without resubmitting query, queries or providers."},
+        "description": "Search external providers with query or independent queries. Continue with operation_id and next_offset as offset."},
     "overview": {"fields": ('material_ref', 'representation_ref', 'question', 'context', 'detail', 'requirements', 'sources'), "required": ("material_ref",),
-        "description": "Interpret one selected material version. Supply its representation_ref when available; an exact collection manifest can be read through its frozen members. Retain completed sections when requesting more detail."},
+        "description": "Interpret material_ref with representation_ref when available. Collections use frozen members. Retain completed sections when expanding."},
     "synthesize": {"fields": ('materials', 'question', 'context', 'previous_ref', 'detail', 'requirements', 'sources'), "required": ("materials", "question"),
-        "description": "Compare explicitly selected material versions for a question. Read exact parsed sources; saved overviews are expandable secondary interpretations. previous_ref compares an earlier synthesis without implicitly adding its old materials."},
+        "description": "Supply materials and question. Compare original passages, treating overviews as interpretations. previous_ref adds an earlier synthesis without its inputs."},
     "map": {"fields": ("kind", "cursor", "limit", "detail"),
-        "description": "Browse published material summaries and their exact source refs; follow next_cursor."},
-    "result": {"fields": ("task_id", "source_run_id", "section", "offset", "limit", "detail"), "required": ("task_id",),
-        "description": "Read a saved contribution directory for one task and completed Run; follow its section and page handles."},
+        "description": "Browse published summaries and their exact source refs."},
+    "result": {"fields": ("task_id", "source_run_id", "section", "offset", "limit", "detail"),
+        "required": ("task_id", "source_run_id", "section"),
+        "description": "Page a saved section using task_id, source_run_id and section."},
     "status": {"fields": ("task_id", "detail"), "required": ("task_id",),
-        "description": "Read an existing task and its saved contribution handles."},
+        "description": "Get state and saved refs by task_id."},
     "wait": {"fields": ("task_id", "detail"), "required": ("task_id",),
-        "description": "Wait for an existing task's contribution or return its current blocker."},
+        "description": "Wait on task_id for results or a blocker."},
     "input": {"fields": ("task_id", "text", "message", "detail"), "required": ("task_id",),
         "description": "Supply text or a native user message to an existing task."},
-    "continue": {"fields": ("task_id", "text", "message", "source_run_id", "detail"), "required": ("task_id",),
-        "description": "Continue an existing contribution with text or a native user message."},
+    "continue": {"fields": ("task_id", "text", "message", "source_run_id", "detail"),
+        "required": ("task_id", "source_run_id"),
+        "description": "Follow up on task_id and source_run_id with text or a native user message."},
     "pause": {"fields": ("task_id", "detail"), "required": ("task_id",), "description": "Pause an existing task."},
     "resume": {"fields": ("task_id", "detail"), "required": ("task_id",), "description": "Resume an existing task."},
     "cancel": {"fields": ("task_id", "detail"), "required": ("task_id",), "description": "Cancel an existing task."},
@@ -56,7 +58,7 @@ OPERATIONS = {
     "organize": {"fields": ("ref", "state", "favorite", "labels", "add_labels", "remove_labels", "expected_revision", "detail"), "required": ("ref",),
         "description": "Update a source's library state without rewriting it; parsed refs select their original."},
     "annotations": {"fields": ("ref", "cursor", "limit", "detail"), "required": ("ref",),
-        "description": "List comments linked to one exact source ref; follow next_cursor."},
+        "description": "List comments on an exact source ref."},
     "annotate": {"fields": ("source_ref", "text", "anchor", "title", "base_ref", "detail"), "required": ("source_ref", "text"),
         "description": "Save a comment linked to source_ref, with optional original quote or location in anchor."},
     "cite": {"fields": ("document_ref", "text", "citations", "detail"),
@@ -94,6 +96,7 @@ FIELD_DESCRIPTIONS = {
     "category": "Retained original, note, topic or reference category. Parsed passages keep their original material category; all excludes processing records.",
     "context": "Relevant native content blocks, source excerpts, observations or images. Current research goals are supplied automatically.",
     "sources": "Known sources relevant to the question, using their supplied paths, URLs or exact retained references.",
+    "cursor": "Continue a list with its next_cursor.",
     "message": "Native user content instead of text for this task.",
     "base_ref": "Exact saved document, annotation, reference or collection version being revised; omit to create. Unchanged provenance is retained.",
     "citations": "CSL style, optional locale (default en-US), and exact reference bindings. Keys contain no whitespace or [];,@. Omit to retain document settings; supplied settings replace them.",
@@ -125,9 +128,9 @@ ACTION_DESCRIPTIONS = {
         "input": "For input: new information for the existing task, instead of message.",
         "continue": "For continue: the follow-up question or correction, instead of message."},
     "kind": {
-        "find": "For find: retained object kind.", "query": "For query: retained object kind.",
-        "library": "For library: retained object kind.", "ingest": "For ingest: retained object kind, default material.",
-        "save": "For save: note or topic.", "map": "For map: session selects this Session; otherwise browse visible material."},
+        "find": "Retained object kind.", "query": "Retained object kind.",
+        "library": "Retained object kind.", "ingest": "For ingest: default material.",
+        "save": "For save: note or topic.", "map": "For map: session selects this Session, otherwise all visible materials."},
     "title": {
         "ingest": "For ingest: optional source title.", "save": "For save: complete title, including revisions.",
         "annotate": "For annotate: optional comment title."},
@@ -138,19 +141,54 @@ ACTION_DESCRIPTIONS = {
         "investigate": "For investigate: known URLs, paths or retained sources relevant to the question.",
         "interpret": "For interpret: selected visual source paths or pages."},
     "operation_id": {
-        "search": "For search: accepted search to read with offset/limit, without query, queries or providers.",
-        "acquire": "For acquire: accepted acquisition to read with after/limit, without sources."},
+        "search": "For search: omit query, queries and providers.",
+        "acquire": "For acquire: page with after, omitting sources."},
     "source_run_id": {
         "result": "For result: exact completed Run identified by the saved contribution.",
         "continue": "For continue: exact completed Run to follow up from status/wait."},
     "limit": {
-        "read": "For read: page size, default 8192 and maximum 32768; original files use bytes and native text readers use characters.",
-        "search": "For a new search: results per query and provider, default 5 and maximum 10. For accepted search pages: default 20 and maximum 100; follow next_offset.",
-        "acquire": "For acquire pages: material count, default 20 and maximum 200.",
-        "entries": "For entries: member count, default 50.",
-        "result": "For result: item count, default 20 and maximum 100.",
-        **{action: "Page size, at most 20 items." for action in ("find", "query", "history", "related", "map", "library", "annotations", "collection")}},
+        "read": "For read: 8192 by default, up to 32768 bytes for files or characters for native text.",
+        "search": "For search: 5 results per query and provider (max 10). With operation_id: 20 per page (max 100).",
+        "acquire": "For acquire: 20 materials (max 200).",
+        "entries": "For entries: 50 members (max 200).",
+        "result": "For result: 20 items (max 100)."},
 }
+
+
+def _accepted_edit(knowledge, action, scope, command_id):
+    if action == "save":
+        return knowledge.documents().has_command(scope=scope, command_id=command_id)
+    if action == "reference":
+        from .bibliography import KnowledgeBibliography
+        return KnowledgeBibliography(knowledge).has_command(scope=scope, command_id=command_id)
+    if action == "annotate":
+        from .annotations import publication_id
+        command_id = publication_id(scope, command_id)
+    return knowledge.universe.publication_receipt(command_id, scope=scope) is not None
+
+
+def validate_edit(knowledge, arguments, *, scope, command_id):
+    """A discarded version selector would turn a revision into a new publication."""
+    action = arguments["action"]
+    if action == "collection" and arguments.get("collection_action") == "save":
+        operation = COLLECTION_OPERATIONS["save"]
+        selectors = {"action", "collection_action"}
+    elif action in {"save", "reference", "annotate", "ingest"}:
+        operation = OPERATIONS[action]
+        selectors = {"action"}
+    else:
+        return
+    unexpected = arguments.keys() - operation["fields"] - selectors
+    if not unexpected or not set(operation["required"]).issubset(arguments):
+        return  # The action handler explains how to supply any missing content.
+    # An older tool may already have applied this call. Let the original owner
+    # check its recorded arguments and return the result in that case.
+    if not _accepted_edit(knowledge, action, scope, command_id):
+        hint = ("To revise, pass object_id and base_version from the saved material."
+                if action == "ingest" else "To revise, pass the exact version being edited as base_ref.")
+        if action == "save":
+            hint += " To cite a source, use sources."
+        raise ValueError(f"knowledge {action} does not accept {', '.join(sorted(unexpected))}. {hint}")
 
 
 def project_tool(tool, actions=None):
@@ -167,6 +205,14 @@ def project_tool(tool, actions=None):
         operations["collection"] = {"fields": tuple(schema["properties"]),
             "required": tuple(name for name in schema.get("required", []) if name not in {"action", "collection_action"}),
             "description": collection["description"], "properties": schema["properties"]}
+    # Cursor lists share one limit. Only name actions this particular reader can call.
+    choices = fields.get("action", {}).get("enum", ())
+    lists = [a for a in choices if (actions is None or a in actions)
+             and a in operations and "limit" in operations[a]["fields"] and a not in ACTION_DESCRIPTIONS["limit"]]
+    if lists:
+        page = {"description": f"For {', '.join(lists)}: up to 20 items."}
+        for action in lists:
+            operations[action].setdefault("properties", {})["limit"] = page
     for action, operation in operations.items():
         properties = operation.setdefault("properties", {})
         for name in operation["fields"]:

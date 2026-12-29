@@ -8,6 +8,7 @@ from .storage.sql import json_text
 
 def read(service, session_id, *, language="auto"):
     language = _language(language)
+    primary = language.split("-", 1)[0]
     snapshot = json_text(service.db.dialect, "retained.payload", "step", "checkpoint", "workspace_snapshot", "snapshot_id")
     snapshot_root = json_text(service.db.dialect, "retained.payload", "step", "checkpoint", "workspace_snapshot", "relative_path")
     capture_root = json_text(service.db.dialect, "retained.payload", "step", "checkpoint", "workspace_capture", "relative_path")
@@ -21,8 +22,10 @@ def read(service, session_id, *, language="auto"):
     ), accounts AS (
         SELECT j.id,j.step_id,j.language,j.source_version,
             ROW_NUMBER() OVER(PARTITION BY j.step_id ORDER BY
-                CASE WHEN j.language=:language THEN 0 WHEN j.language LIKE :family THEN 1
+                CASE WHEN j.language=:language THEN 0
+                     WHEN j.language=:primary_language OR j.language LIKE :family THEN 1
                      WHEN j.language='auto' THEN 2 ELSE 3 END,
+                CASE WHEN j.language LIKE :family THEN j.language ELSE '' END,
                 s.source_event DESC,s.created_at DESC,j.created_at DESC,j.id DESC) AS position
         FROM research_step_explanation_jobs j JOIN sources s ON s.version=j.source_version
         WHERE j.session_id=:session AND j.state='available'
@@ -42,7 +45,7 @@ def read(service, session_id, *, language="auto"):
         LEFT JOIN sources current_source ON COALESCE(current_source.step_id,'')=COALESCE(owners.step_id,'')
             AND current_source.position=1
         WHERE s.id=:session ORDER BY owners.ordinal""",
-        {"session": session_id, "language": language, "family": language.split("-", 1)[0] + "-%"})
+        {"session": session_id, "language": language, "primary_language": primary, "family": primary + "-%"})
     if not rows:
         raise KeyError(session_id)
     return {"session_id": session_id, "title": rows[0]["title"], "goal": rows[0]["goal"],

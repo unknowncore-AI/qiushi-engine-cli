@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
+from aros_research.source_tools import external_names
 from .api import ApiError
 from .context.measurement import summary_counter
 from .universe_adapter import DreamingPublisher
@@ -51,7 +52,6 @@ class SupportAPI:
             return delegated_selection(research, "ttcs", task_id, actor)
 
     def support_profile(self, spec):
-        from .external_tools import external_names
         from .tools import ResearchTools
         from .knowledge.delegation import worker_tools
         tools = ResearchTools._child_tools({**spec, "tools": spec.get("tools") or self.app.default_tools()})

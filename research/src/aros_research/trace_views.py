@@ -7,6 +7,7 @@ from .core.allowance import usage_at
 from .core.store import now
 from .storage.sql import json_int, json_text
 from .run_projection import spec_projection
+from .run_statistics import model_queue_view
 from .support_parent import SPIRIT_MEMORY_ACTORS
 
 
@@ -91,6 +92,7 @@ def _runs(service, session_id, *, step_id=None, run_id=None, run_ids=None,
         {json_text(dialect, snapshot, 'created_at')} AS native_created_at,
         {json_text(dialect, snapshot, 'updated_at')} AS native_updated_at,
         {json_text(dialect, snapshot, 'waiting_reason')} AS waiting_reason,
+        {json_text(dialect, 'r.control_data', 'model_queue')} AS model_queue,
         CASE WHEN r.status='waiting' THEN {json_text(dialect, 'r.control_data', 'snapshot', 'error_code')} END AS error_code,
         {json_int(dialect, snapshot, 'stream_after_seq')} AS stream_after_seq,
         {json_int(dialect, snapshot, 'turn_count')} AS turn_count,
@@ -107,6 +109,7 @@ def _runs(service, session_id, *, step_id=None, run_id=None, run_ids=None,
     as_of = now() if include_usage else None
     by_run = {}
     for row in rows:
+        row.update(model_queue_view(row))
         if row["error_code"] is None:
             row.pop("error_code")
         trace_spec = row.pop("trace_spec")

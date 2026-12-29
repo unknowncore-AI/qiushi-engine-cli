@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 from aros_research.continuation import CONTEXT_REASONS, CapacityUnknown, ContinuationService, _compressible, _model
+from aros_research.context.measurement import needs_initial_refresh
 from aros_research.database import transaction
 from aros_research.ttcs._runs import Conflict, NotReady, RunBindings, encode, digest, project_run
 
@@ -17,6 +18,13 @@ def message(identifier, payload):
 
 
 class DreamingContinuation(ContinuationService):
+    def reservation(self, run_id):
+        with transaction(self.path) as db:
+            row = self._active_for_run(db, run_id)
+        if row and row["job_id"].startswith("dreaming-context:"):
+            return row
+        return None
+
     @staticmethod
     def can_retain_initial_context(snapshot):
         # Dreaming has already tried the original and its expandable reading
@@ -90,30 +98,52 @@ class DreamingRecovery:
                 raise
         self._enforce_control(job_id)
 
-    def _recover_selection(self, row, *, stopping=False):
-        """Submit and saving the owner's reference can straddle a restart."""
+    def _enforce_control(self, job_id, *, terminal=False):
+        if not terminal and self._control(job_id)["operation"] != "cancel":
+            return
+        row = self._row(job_id)
+        if not row:
+            return
+        ident = row["record"].get("continuation_id") or self._restore_selection(row)
+        if ident:
+            self.continuation.retire(ident, "Dreaming stopped before context adoption")
+
+    def _restore_selection(self, row):
         record = row["record"]
-        with transaction(self.path) as db:
-            job = self.continuation._pending_job(db, record["run_id"])
-        if not job or not job["job_id"].startswith("dreaming-context:"):
+        pending = self.continuation.reservation(record["run_id"])
+        if not pending or record.get("continuation_id") not in (None, pending["job_id"]):
             return None
-        if record.get("continuation_id") not in (None, job["job_id"]):
-            raise Conflict("A different Dreaming selection is active for this Run")
-        if stopping:
-            return job["job_id"]
-        record.update(continuation_id=job["job_id"], status="organizing",
-                      selected=json.loads(job["request"])["source_message_ids"], waiting_reason=None, error=None)
+        record.update(status="organizing", continuation_id=pending["job_id"],
+                      selected=json.loads(pending["request"])["source_message_ids"], waiting_reason=None, error=None)
         record.pop("blocked_boundary", None)
         self._save(row, record)
-        return job["job_id"]
+        return pending["job_id"]
 
-    def _enforce_control(self, job_id, *, terminal=False):
-        if terminal or self._control(job_id)["operation"] == "cancel":
-            row = self._row(job_id)
-            if row:
-                ident = row["record"].get("continuation_id") or self._recover_selection(row, stopping=True)
-                if ident:
-                    self.continuation.retire(ident, "Dreaming stopped before context adoption")
+    def _reselect(self, row, snapshot):
+        record = row["record"]
+        if record.get("command") and "preparing_from" in record:
+            self._retry_frame(row, snapshot)
+            return
+        ident = record.get("continuation_id")
+        if not ident or record.get("blocked_boundary") == record["boundary"]:
+            return
+        prior = self.continuation._row(ident)
+        if prior["status"] != "stale" or prior["run_id"] != record["run_id"]:
+            return
+        source = prior["record"]["snapshot"]
+        original = source["messages"]
+        if (snapshot.get("context_version", 0) <= source.get("context_version", 0)
+                or snapshot["messages"][:len(original)] != original):
+            record["blocked_boundary"] = record["boundary"]
+            self._save(row, record)
+            return
+        record.update(status="organizing", continuation_id=None, error=None, waiting_reason=None)
+        record.pop("blocked_boundary", None)
+        if prior["record"].get("previous_message") and self.continuation._base(snapshot)[1] is None:
+            self._prepare(row, snapshot, snapshot["messages"], record["derived"],
+                          memory_ref=source["context_source_ref"])
+        else:
+            self._save(row, record)
 
     def view(self, job_id, run_id=None):
         row = self._row(job_id)
@@ -162,17 +192,17 @@ class DreamingRecovery:
                 return messages, {}, True
         protected = {key: value for key, value in context.items()
                      if key not in {"working_memory", "source_materials", "published", "mature_publications"}}
-        materials_with_owner = selected["source_materials"]
-        protected["source_material_refs"] = [item["ref"] for item in materials_with_owner]
+        sources = [{key: item[key] for key in ("ref", "scope") if key in item}
+                   for item in selected["source_materials"]]
+        protected["source_material_refs"] = [source["ref"] for source in sources]
         protected["published"] = {k: v for k, v in context["published"].items() if k != "text"} if context["published"] else None
         protected["mature_publications"] = [{k: v for k, v in item.items() if k != "text"}
                                             for item in context.get("mature_publications", [])]
         materials = [("working_memory", context["working_memory"], {"memory_revision": context["memory_revision"]})]
         if context["published"]:
             materials.append(("published", context["published"]["text"], {"ref": context["published"]["ref"]}))
-        for i, item in enumerate(materials_with_owner):
-            origin = {key: item[key] for key in ("scope", "ref") if key in item}
-            materials.append((f"source_materials:{i}", context["source_materials"][i]["text"], origin))
+        materials.extend((f"source_materials:{i}", item["text"], sources[i])
+                         for i, item in enumerate(context["source_materials"]))
         materials.extend((f"mature_publications:{i}", item["text"], {"ref": item["ref"], "topic": item["topic"]})
                          for i, item in enumerate(context.get("mature_publications", [])))
         model = _model(snapshot)
@@ -205,8 +235,7 @@ class DreamingRecovery:
         return limit is not None and size["tokens"] is not None and size["tokens"] < limit
 
     @staticmethod
-    def _memory_ref(snapshot):
-        source = snapshot.get("context_source_ref")
+    def _memory_ref(source):
         try:
             ref = json.loads(source or "null")
         except (ValueError, TypeError):
@@ -214,63 +243,45 @@ class DreamingRecovery:
         return (ref.get("memory_source_ref") if isinstance(ref, dict) and ref.get("schema") == PARTITION
                 and not ref.get("rebuild_memory") else source)
 
-    def _prepare(self, row, snapshot, messages, derived, *, parent=None):
-        from aros_research.context.measurement import needs_initial_refresh
-
+    def _prepare(self, row, snapshot, messages, derived, *, memory_ref=None):
         record = row["record"]
         ref = encode({"schema": PARTITION, "run_id": record["run_id"],
             "archived_context_version": snapshot.get("context_version", 0),
-            "memory_source_ref": self._memory_ref(parent or snapshot), "source_manifest_sha256": digest(derived)})
+            "memory_source_ref": self._memory_ref(memory_ref or snapshot.get("context_source_ref")),
+            "source_manifest_sha256": digest(derived)})
         command = {"messages": messages, "source_ref": ref, "expected_revision": snapshot["revision"],
                    "command_id": "dreaming-frame:" + digest([row["job_id"], snapshot["revision"], messages])}
-        if not snapshot["turn_count"] and needs_initial_refresh(
+        if snapshot["turn_count"] == 0 and needs_initial_refresh(
                 {**snapshot["spec"], "model": _model(snapshot)}, messages=messages):
             command["initial_context_refresh"] = True
-        record.update(status="preparing", derived=derived, command=command, error=None,
+        record.update(status="preparing", derived=derived, command=command,
                       preparing_from=snapshot["messages"], preparing_version=snapshot.get("context_version", 0))
         self._save(row, record)
 
-    def _rebase(self, row, snapshot):
-        """Carry forward additions only if all original inputs are still intact."""
+    def _retry_frame(self, row, current):
         record = row["record"]
-        if record.get("blocked_boundary") == record["boundary"]:
+        original, command = record["preparing_from"], record["command"]
+        if current["messages"][:len(original)] != original:
+            if record["status"] != "stale":
+                record.update(status="stale", error="Source context changed during lossless framing")
+                self._save(row, record)
             return
-        command = record.get("command")
-        if command:
-            prefix = record["preparing_from"]
-        else:
-            prior = self.continuation._row(record["continuation_id"])
-            if prior["run_id"] != record["run_id"] or prior["status"] != "stale":
-                return
-            source = prior["record"]["snapshot"]
-            prefix = source["messages"]
-        if snapshot["messages"][:len(prefix)] != prefix or (
-                not command and snapshot.get("context_version", 0) <= source.get("context_version", 0)):
-            record.update(status="stale", error="The previously selected source changed",
-                          blocked_boundary=record["boundary"])
-            self._save(row, record)
-            return
-        record.pop("blocked_boundary", None)
-        if command:
-            additions = snapshot["messages"][len(prefix):]
-            prior_frame = {"context_source_ref": command["source_ref"]}
-            self._prepare(row, snapshot, command["messages"] + additions, record["derived"],
-                          parent=None if self.continuation._base(snapshot)[1] else prior_frame)
-            return
-        record.update(continuation_id=None, status="organizing", error=None, waiting_reason=None)
-        if prior["record"].get("previous_message") and not self.continuation._base(snapshot)[1]:
-            self._prepare(row, snapshot, snapshot["messages"], record["derived"], parent=source)
-        else:
-            self._save(row, record)
+        memory_ref = command["source_ref"]
+        if (current.get("context_version", 0) != record["preparing_version"]
+                and self.continuation._base(current)[1] is not None):
+            memory_ref = current["context_source_ref"]
+        record.pop("error", None)
+        self._prepare(row, current, command["messages"] + current["messages"][len(original):],
+                      record["derived"], memory_ref=memory_ref)
 
     def _apply_frame(self, row):
-        record = row["record"]
+        record, command = row["record"], row["record"]["command"]
         try:
-            receipt = self.gateway.update_context(record["run_id"], **record["command"])
+            receipt = self.gateway.update_context(record["run_id"], **command)
         except Exception as error:
             if getattr(error, "status", None) != 409:
                 raise
-            self._rebase(row, self.gateway.get(record["run_id"]))
+            self._retry_frame(row, self.gateway.get(record["run_id"]))
             return
         with transaction(self.path, write=True, owner=("auxiliary-run", record["run_id"])) as db:
             RunBindings._snapshot(db, record["run_id"], receipt)
@@ -315,10 +326,11 @@ class DreamingRecovery:
         record["boundary"] = digest([snapshot.get("context_version", 0), snapshot.get("turn_count", 0),
                                       _model(snapshot), snapshot["spec"].get("budget_group_id")])
         if record["status"] == "stale":
-            self._rebase(row, snapshot)
+            self._reselect(row, snapshot)
             return
+        ident = record.get("continuation_id")
         if record["status"] == "needs_capacity":
-            if record.get("continuation_id") and not record.get("error") and self._recover_selection(row):
+            if ident and not record.get("error") and self._restore_selection(row):
                 return
             if record.get("blocked_boundary") == record["boundary"]:
                 return
@@ -351,9 +363,8 @@ class DreamingRecovery:
             record.update(status="organizing", continuation_id=None)
             self._save(row, record)
             return
-        ident = record.get("continuation_id")
         if ident is None:
-            if not self._recover_selection(row):
+            if not self._restore_selection(row):
                 self._select(row, snapshot)
             return
         continued = self.continuation.sync(ident)
@@ -405,7 +416,7 @@ class DreamingRecovery:
             budget=snapshot["spec"].get("budget", {}), memory_target_tokens=memory_target(model),
             source_message_ids=ids, derived_message_ids=sorted(derived), start=False)
         record.update(continuation_id=ident, selected=ids, waiting_reason=None)
-        if continued["status"] not in {"ready", "running"}:
+        if continued["status"] != "running" and not continued["ready_for_apply"]:
             record.update(status="needs_capacity", error=continued.get("error"))
         self._save(row, record)
 

@@ -11,6 +11,28 @@ import warnings
 _O200K_CACHE_FILE = "fb374d419588a4632f3f557e76b4b70aebbca790"
 
 
+def _use_runtime_vocabulary():
+    """Honor a prepared cache, including when the installed interpreter runs directly."""
+    prefix = Path(sys.prefix)
+    if prefix.name != "environment":
+        return
+    root = prefix.parent
+    cache = root / "python" / "tokenizer-cache"
+    configured = os.environ.get("TIKTOKEN_CACHE_DIR", os.environ.get("DATA_GYM_CACHE_DIR"))
+    if configured == str(cache) or not (root / "runtime.json").is_file() or not cache.is_dir():
+        return
+    manifest = root / "manifest.json"
+    if not manifest.is_file():
+        return
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    vocabulary = metadata.get("python_runtime", {}).get("tokenizer", {})
+    if metadata.get("product") != "agentic-research-os" or vocabulary.get("encoding") != "o200k_base":
+        return
+    filename = vocabulary["file"]
+    if (cache / filename).is_file() and not (configured and (Path(configured) / filename).is_file()):
+        os.environ["TIKTOKEN_CACHE_DIR"] = str(cache)
+
+
 @lru_cache(maxsize=1)
 def _encoding():
     try:
@@ -18,8 +40,8 @@ def _encoding():
     except ModuleNotFoundError as error:
         if error.name != "tiktoken":
             raise
-        warnings.warn("Install the Research dependencies in this interpreter. Without tiktoken, "
-                      "UTF-8 byte estimates can exclude recent history.", RuntimeWarning)
+        warnings.warn("Research is missing tiktoken. UTF-8 byte estimates can exclude recent "
+                      "history. Install the Research dependencies in this interpreter.", RuntimeWarning)
         return None
     try:
         return _load_vocabulary(tiktoken)
@@ -31,6 +53,9 @@ def _encoding():
 
 def _load_vocabulary(tiktoken):
     prefix = Path(sys.prefix)
+    if prefix.name == "environment":
+        _use_runtime_vocabulary()
+        return tiktoken.get_encoding("o200k_base")
     cache = prefix.parent / "python" / "tokenizer-cache"
     if prefix.name != "venv" or not cache.is_dir() or not any(
             (prefix.parent / "bin" / name).is_file() for name in ("origo", "origo.exe")):

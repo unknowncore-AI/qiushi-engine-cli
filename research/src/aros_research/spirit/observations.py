@@ -75,7 +75,7 @@ def project(observations, *, include_runtime=False):
     return result
 
 
-def model_messages(observations, *, read_refs, include_runtime=False):
+def model_messages(observations, *, read_refs, include_runtime=False, delivered=None):
     """Quote research evidence without native identities or replay bookkeeping.
 
     read_refs follows the original observations.messages order, before runtime
@@ -91,10 +91,15 @@ def model_messages(observations, *, read_refs, include_runtime=False):
             calls[identifier] = "call-" + str(len(calls) + 1)
         return calls[identifier]
 
-    for original in project(observations, include_runtime=include_runtime)["messages"]:
+    view = observations if observations.get("schema") == SCHEMA else project(observations, include_runtime=include_runtime)
+    for original in view["messages"]:
         ref = refs[original["message_id"]]
         item = {"role": original["role"], "content": []}
-        for block in original.get("content", []):
+        blocks = original.get("content", [])
+        if delivered and original["message_id"] in delivered:
+            item.update(delivered[original["message_id"]], selection="reference_only", read_ref=ref)
+            blocks = []
+        for block in blocks:
             if block.get("type") != "source_reference":
                 item["content"].append(deepcopy(block))
                 continue

@@ -8,7 +8,7 @@ import base64
 from uuid import uuid4
 
 from aros_research.storage.sql import json_bool, json_text
-from aros_research.context.contribution import closing_policy
+from aros_research.context.contribution import run_policy
 from ._runs import Conflict, RunBindings, TERMINAL, digest, encode, project_run, transaction, usage_sum
 from .run_projection import uncreated_projection
 from .materials import MaterialError, block_view, capacity, content_block, content_blocks, measure, pack, prepare_source, source_ids, source_items, source_reference, source_requests
@@ -370,10 +370,11 @@ class MaterialWorkflow:
         from .files import working_context
         guidance = PARTITION if stage == "partition" else SYNTHESIS if stage in {"synthesis", "integration"} else ""
         if guidance:
-            limit = capacity(branch)["input_tokens"]
+            limit = capacity(branch, request)["input_tokens"]
             if limit:
                 guidance += f"\nFor intermediate work aim for at most {max(128, limit // 5)} tokens, retaining necessary reasoning and references."
-        goals = goal_blocks(request, branch)
+        messages, feedback = human
+        goals = goal_blocks(request, branch, feedback)
         versions = [{"task_id": source["task_id"], "source_id": source["source_id"],
                      "source": source_reference(source)}
                     for source in sources.values() if source["reference"].get("input_version")]
@@ -382,11 +383,11 @@ class MaterialWorkflow:
         return [{"message_id": "role", "role": "system", "content": [{"type": "text", "text": role_prompt(branch["role"]) + guidance
                     + "\n\n" + working_context(request, directory)}]},
                 {"message_id": "goal", "role": "user", "content": goals},
-                {"message_id": "material", "role": "user", "content": self._blocks(inputs, sources, actual)}, *human]
+                {"message_id": "material", "role": "user", "content": self._blocks(inputs, sources, actual)}, *messages]
 
     def _layout(self, plan, branch, stage, inputs, sources, actual, human):
         from .files import execution
-        limits = capacity(branch)
+        limits = capacity(branch, plan["request"])
         directory = execution(plan["request"], plan["task_sequence"], branch).get(
             "working_directory", plan["request"].get("working_directory", "."))
 
@@ -432,7 +433,7 @@ class MaterialWorkflow:
         execution_context = execution(request, plan["task_sequence"], branch)
         directory = execution_context.get("working_directory", request.get("working_directory", "."))
         messages = self._messages(request, branch, unit["stage"], unit["inputs"], sources, actual, human, directory)
-        limit = capacity(branch)["input_tokens"]
+        limit = capacity(branch, request, planned=unit["measurement"])["input_tokens"]
         if limit and measure({"model": branch["model"], "messages": messages, "tools": branch["tools"]})["tokens"] > limit:
             raise MaterialError("New human input exceeds the planned material window; no source was discarded")
         run_id = "ttcs-" + uuid4().hex
@@ -444,7 +445,7 @@ class MaterialWorkflow:
                 "model": branch["model"], "fallback_models": branch.get("fallback_models", []),
                 "tools": branch["tools"], "external_tools": branch.get("external_tools", []),
                 "budget": branch["budget"], "messages": messages,
-                "finalization": closing_policy(branch["model"])}
+                **run_policy(request, branch["model"])}
         spec.update(execution_context)
         group = branch.get("budget_group_id")
         if group is None and branch["budget"].get("max_total_tokens") is not None:

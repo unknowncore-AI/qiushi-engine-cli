@@ -6,27 +6,22 @@ from contextlib import nullcontext
 from hashlib import sha256
 from http.client import HTTPException
 import json
+import logging
 from typing import TYPE_CHECKING, Any
 from urllib.error import URLError
 
+from aros_research.source_tools import is_source_call
 from .harness import RunGateway
 from .client import HarnessError
 from .continuation_errors import category
 from .knowledge import UniverseError
-from .source_tools import is_reader, source_call
 from .storage.config import local_path
 from .storage.locks import OperationBusy, operation_lock
 
 if TYPE_CHECKING:
     from aros_protocol import RunControlState, RunSnapshot, ToolCall, ToolResult
 
-
-def external_names(tools, *, main=False):
-    """Research owns the listed tools and the ref variant of the native reader."""
-    names = {"ttcs", "extensions", "knowledge"}
-    if main:
-        names.update(("active", "session"))
-    return [tool["name"] for tool in tools if tool["name"] in names or is_reader(tool)]
+LOG = logging.getLogger(__name__)
 
 
 def pending_tools(snapshot: RunSnapshot) -> list[ToolCall]:
@@ -42,11 +37,31 @@ def pending_tools(snapshot: RunSnapshot) -> list[ToolCall]:
         if message["role"] == "assistant"
         for call in message.get("tool_calls", [])
         if call["name"] in external and call["tool_call_id"] not in completed
-        and (call["name"] != "read" or source_call(call))
+        and (call["name"] != "read" or is_source_call(call))
     ]
 
 
 ToolHandler = Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None]
+
+
+def _main_run(snapshot):
+    domain = snapshot["spec"].get("domain") or {}
+    return bool(domain.get("session_id")) and domain.get("kind") in ("research_step", "spirit", "standalone")
+
+
+def _read_only(call):
+    args = call.get("arguments")
+    if not isinstance(args, dict):
+        return False
+    name, action = call["name"], args.get("action")
+    if name == "extensions":
+        return action in ("catalog", "discover")
+    if name == "session":
+        return action == "read"
+    if is_source_call(call) or (name == "knowledge" and action == "read"):
+        ref = args.get("ref")
+        return isinstance(ref, dict) and ref.get("kind") in ("native_observation", "session_spirit_memory", "long_memory_raw")
+    return False
 
 
 def can_advance_tools(state: RunControlState | RunSnapshot) -> bool:
@@ -145,7 +160,7 @@ class ExternalTools:
                 result = handler(snapshot, call)
         except UniverseError as exc:
             action = call["arguments"].get("action")
-            read_timeout = (exc.code == "timeout" and (source_call(call)
+            read_timeout = (exc.code == "timeout" and (is_source_call(call)
                 or (call["name"] == "knowledge" and action in {"find", "query", "read", "history", "related", "entries"})))
             if exc.code not in {"not_found", "invalid_request", "conflict"} and not read_timeout:
                 raise
@@ -158,8 +173,17 @@ class ExternalTools:
             result = {"tool_call_id": call["tool_call_id"], "is_error": True,
                       "content": [{"type": "text", "text": json.dumps(detail)}]}
         except (ValueError, KeyError) as exc:
+            if _main_run(snapshot) and category(exc) == "contract":
+                raise
             result = {"tool_call_id": call["tool_call_id"], "is_error": True,
                       "content": [{"type": "text", "text": json.dumps(_argument_error(call, exc))}]}
+        except (AttributeError, NameError, TypeError, IndexError, ArithmeticError):
+            if not _main_run(snapshot) or not _read_only(call):
+                raise
+            LOG.exception("Read %s (%s) failed for Run %s", call["tool_call_id"], call["name"], run_id)
+            result = {"tool_call_id": call["tool_call_id"], "is_error": True,
+                      "content": [{"type": "text", "text": json.dumps({
+                          "error": "internal_error", "message": "This read failed. Continue with other available sources."})}]}
         if result is not None:
             if result["tool_call_id"] != call["tool_call_id"]:
                 raise ValueError("Research result belongs to another tool call")

@@ -120,13 +120,14 @@ def _refresh(service, session_id):
     return execution
 
 
-def _execution(service, session):
+def _execution(service, session, *, include_details=False):
     session_id, loop_id = session["id"], session["current_loop"]
     preparation = first_loop(service, session_id, loop_id)
     reader = getattr(service.gateway, "jobs", None)
     jobs = []
     producers = []
     executions = []
+    details = {}
     if reader:
         scope_sql = json_text(service.db.dialect, "control_data", "spec", "scope")
         loop_sql = json_text(service.db.dialect, "control_data", "spec", "domain", "loop_id")
@@ -140,8 +141,11 @@ def _execution(service, session):
         for scope in scopes:
             after = None
             while True:
-                page = reader(scope, session_id, loop_id=None if preparation else loop_id, outstanding_only=True, after=after)
+                page = reader(scope, session_id, loop_id=None if preparation else loop_id, outstanding_only=True,
+                              after=after, **({"include_details": True} if include_details else {}))
                 jobs.extend(page["items"])
+                if include_details:
+                    details.update(page.get("execution_details", {}))
                 if after is None:
                     producers.extend(page.get("producer_runs", []))
                     executions.extend(page.get("active_executions", []))
@@ -159,21 +163,29 @@ def _execution(service, session):
         jobs = [row for row in jobs if row["origin_run_id"] not in memory]
         executions = [row for row in executions if row["origin_run_id"] not in memory]
         producers = [row for row in producers if row["run_id"] not in independent | memory]
-    return {"loop_id": loop_id, "jobs": jobs, "producer_runs": producers,
-            "active_executions": executions}
+    result = {"loop_id": loop_id, "jobs": jobs, "producer_runs": producers,
+              "active_executions": executions}
+    if details:
+        result["execution_details"] = {key: details[key] for item in jobs + executions
+                                       if (key := item["execution_id"]) in details}
+    return result
 
 
-def _observe_work(service, session_id):
-    execution = _execution(service, service.store.require("research_sessions", session_id))
+def _observe_work(service, session_id, *, include_details=False):
+    execution = _execution(service, service.store.require("research_sessions", session_id),
+                           include_details=include_details)
     execution["support"] = (service.support_work(service, session_id, execution["loop_id"], publish_results=False)
                             if service.support_work else None)
     return execution
 
 
-def read(service, session_id):
-    execution = _observe_work(service, session_id)
+def read(service, session_id, *, include_details=False):
+    execution = _observe_work(service, session_id, include_details=include_details)
     with service.db.transaction():
-        return view(service, session_id, execution=execution)
+        work = view(service, session_id, execution=execution)
+        if execution["loop_id"] == work["loop_id"] and execution.get("execution_details"):
+            work["execution_details"] = execution["execution_details"]
+        return work
 
 
 def step_work(service, session_id):

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol, Sequence
 from uuid import uuid4
 
+from aros_research.source_tools import can_read_ref
 from aros_research.database import connect, migrate, transaction
 from aros_research.harness import RunGateway
 from aros_research.storage.heads import HEADS
@@ -254,8 +255,8 @@ class DreamingService(AutomaticDreaming):
         for key in ("external_tools", "budget_group_id", "fallback_models", "working_directory"):
             if key in request and (request[key] or key in {"budget_group_id", "working_directory"}):
                 spec[key] = request[key]
-        from ..external_tools import external_names
-        spec["external_tools"] = list(dict.fromkeys([*spec.get("external_tools", []), *external_names(tools)]))
+        spec["external_tools"] = list(dict.fromkeys([*spec.get("external_tools", []),
+            *(tool["name"] for tool in tools if tool["name"] in {"knowledge", "extensions", "ttcs"} or can_read_ref(tool))]))
         if working_directory is not None and "working_directory" not in spec:
             spec["working_directory"] = working_directory
         RunBindings.reserve(db, owner, "main", spec, initial_context_refresh=needs_initial_refresh(spec))

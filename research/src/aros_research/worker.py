@@ -12,6 +12,7 @@ import time
 from .client import HarnessError, LocalHostRefused
 from .external_tools import ExternalTools
 from .maintenance import Maintenance
+from .storage.connection import POSTGRES_POOL_SIZE
 from .loop_work import LoopWorkBusy, nonblocking
 from .work_discovery import DiscoveryPage, KnowledgeWork, PendingResearch, ScopedWork
 from .support_tool_errors import tool_failures
@@ -119,7 +120,15 @@ class ResearchWorker:
 
     def _run(self):
         sources = self._discovery_sources()
-        self.discovery_pool = ThreadPoolExecutor(max_workers=len(sources), thread_name_prefix="research-discovery")
+        # Periodic scans can otherwise create and discard a fresh TLS connection
+        # per source on every poll. Explicit wakeups need a free worker even then.
+        storage = getattr(self.application, "storage", None)
+        scans = len(sources)
+        if storage is not None and storage.kind == "postgres":
+            scans = min(scans, POSTGRES_POOL_SIZE)
+        self.capacity.update(discovery=scans, requests=1)
+        self.discovery_pool = ThreadPoolExecutor(max_workers=min(len(sources), scans + 1),
+                                                 thread_name_prefix="research-discovery")
         with self.lock:
             now = time.monotonic()
             for index, name in enumerate(sources):
@@ -149,9 +158,9 @@ class ResearchWorker:
                     scopes = {key: self._work_scope(key) for key in pending | self.active}
                     self.fairness.retain(scopes.values())
                     occupied = Counter(scopes[key] for key in self.active if key[0] != "discover")
-                    available = {lane: capacity - sum(key[0] != "discover" and self._lane(key) == lane
-                                                     for key in self.active)
-                                 for lane, capacity in self.capacity.items()}
+                    available = self.capacity.copy()
+                    for key in self.active:
+                        available[self._lane(key)] -= 1
                     selected = []
                     queue = WorkQueue(ready, scopes, lane=self._lane, demanded=self.knowledge_demand,
                                       requested=self.requested, work_at=self.work_at)
@@ -164,8 +173,8 @@ class ResearchWorker:
                         selected.append(key)
                         self.work_at[key] = time.monotonic()
                         queue.remove(key)
+                        available[lane] -= 1
                         if key[0] != "discover":
-                            available[lane] -= 1
                             occupied[scopes[key]] += 1
                         urgent = key in self.knowledge_demand
                         if key[0] != "discover":
@@ -226,6 +235,8 @@ class ResearchWorker:
 
     @staticmethod
     def _lane(key):
+        if key[0] == "discover":
+            return "requests" if key[1] == "requests" else "discovery"
         if key[0] in CONTROL:
             return "control"
         return "interactive" if key[0] in INTERACTIVE else "background"
@@ -633,11 +644,12 @@ class ResearchWorker:
 
                 def control(run, call):
                     domain = run["spec"]["domain"]
-                    handler = service.handle_active if call["name"] == "active" else service.handle_session
-                    handled = handler(
-                        domain.get("session_id", session_id), call["arguments"], actor=row["actor"],
-                        run_id=run["spec"]["run_id"], tool_call_id=call["tool_call_id"],
-                    )
+                    sid = domain.get("session_id", session_id)
+                    caller = dict(actor=row["actor"], run_id=run["spec"]["run_id"], tool_call_id=call["tool_call_id"])
+                    if call["name"] == "active":
+                        handled = service.handle_active(sid, call["arguments"], **caller)
+                    else:
+                        handled = service.handle_session(sid, call["arguments"], snapshot=run, **caller)
                     return handled.get("result")
 
                 handlers = {"active": control, "session": control, **self.application.tool_handlers(service)}

@@ -11,7 +11,7 @@ from aros_research.core.service import ResearchService
 from aros_research.database import connect
 from aros_research.support_results import deliver, register, report_ttcs, wait_notice
 from aros_research.ttcs._runs import digest
-from aros_research.ttcs.results import changes_since, result_view, same_collection, task_view
+from aros_research.ttcs.results import changes_since, result_view, same_task_view, task_view
 
 
 class SupportUpdates(TestCase):
@@ -172,11 +172,11 @@ class SupportUpdates(TestCase):
         legacy = task_view(task)
         for part in legacy["runs"]:
             part.pop("logical_branch_id")
-        self.assertTrue(same_collection(view, legacy))
+        self.assertTrue(same_task_view(view, legacy))
         self.assertEqual(changes_since(view, legacy)["runs"], [])
         swapped = task_view(task)
         swapped["runs"][0]["logical_branch_id"] = "cooled"
-        self.assertFalse(same_collection(view, swapped))
+        self.assertFalse(same_task_view(view, swapped))
         self.assertEqual(changes_since(swapped, view)["runs"], swapped["runs"][:1])
 
     def test_branch_directory_preserves_reserved_characters(self):

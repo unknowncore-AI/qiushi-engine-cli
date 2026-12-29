@@ -12,18 +12,15 @@ from . import lineage as lineage_view
 RESEARCH_READ = {
     "name": "research_read",
     "description": (
-        "Read this Session's research records without changing them. "
-        "session: goal, status, current Agent Loop and Step, saved Main/dialogue Run states; "
-        "cumulative usage is accounting, not liveness. "
-        "lineage: Agent Loops, Steps with research handoffs and outputs, delegated support work, interventions "
-        "and forks; from_step/to_step select a Step range (default: the last 40 Steps). "
-        "step: the complete record of one Step by ordinal — Deep-Reasoning, Research-Relay (or historical Cell-Relay), declared outputs, "
-        "the Spirit guidance that followed it and its saved explanation. "
-        "source: read an exact native observation reference or the organizer's source_index alias in character pages; "
-        "content_index selects one block. Continue at next_offset. "
-        "messages: the research conversation with human reply owners, waits and errors; "
-        "before/after are message seq cursors. "
-        "Use workspace tools for files."),
+        "Read-only Session records. session shows goal, status, current Loop, Step and Main/dialogue states. "
+        "Use status to check activity. Usage is cumulative. "
+        "lineage covers Loops, handoffs, outputs, delegation, interventions and forks "
+        "(from_step/to_step, default last 40 Steps). "
+        "step gives Deep-Reasoning, Research-Relay (legacy Cell-Relay), outputs, Spirit guidance and explanation by ordinal. "
+        "source reads ref or source_index in character pages. content_index selects a block. "
+        "query locates the first literal at or after offset (match_offset, null if absent). "
+        "Continue at next_offset without query. "
+        "messages lists replies, owners, waits and errors by seq (before/after). Use file tools for paths."),
     "input_schema": {"type": "object", "properties": {
         "action": {"type": "string", "enum": ["session", "lineage", "step", "source", "messages"]},
         "step": {"type": "integer", "minimum": 0},
@@ -41,8 +38,8 @@ RESEARCH_READ = {
                 "source_index": {"type": "integer", "minimum": 1},
                 "content_index": {"type": "integer", "minimum": 0}},
              "required": ["kind", "source_index"], "additionalProperties": False}]},
-        "query": {"type": "string", "minLength": 1, "description": "For source, find literal text at or after offset. Continue at match_offset + 1 for the next occurrence."},
         "offset": {"type": "integer", "minimum": 0},
+        "query": {"type": "string"},
         "from_step": {"type": "integer", "minimum": 0},
         "to_step": {"type": "integer", "minimum": 0},
         "before": {"type": "integer", "minimum": 0},
@@ -54,6 +51,61 @@ RESEARCH_READ = {
 LINEAGE_WINDOW = 40
 SOURCE_PAGE = 8192
 MAX_SOURCE_PAGE = 32768
+
+
+def source_result(run, call, page):
+    _fit_source_page(run, call, page)
+    return tool_result(call, page)
+
+
+def _reads_page(call):
+    args = call.get("arguments")
+    return call["name"] == RESEARCH_READ["name"] and isinstance(args, dict) and (
+        args.get("action") == "source" or (args.get("action") == "memory" and bool(args.get("node_id"))))
+
+
+def _fit_source_page(run, call, page):
+    text = page["text"]
+    if (len(text) < 2 or "limit" in call["arguments"] or not run.get("messages")
+            or run["spec"]["domain"]["kind"] != "observer"):
+        return
+    from aros_research.auxiliary_recovery import route
+    from aros_research.context.capacity import input_limit
+    from aros_research.context.measurement import measure
+    from aros_research.external_tools import pending_tools
+    model, _ = route(run)
+    limit, _ = input_limit(model)
+    if limit is None:
+        return
+    remaining = limit - measure({"messages": run["messages"], "tools": run["spec"].get("tools", [])})["tokens"]
+    pages = sum(1 for pending in pending_tools(run) if _reads_page(pending))
+    remaining //= max(1, pages)
+
+    def fits(value):
+        message = {"role": "tool", **tool_result(call, value)}
+        return measure({"messages": [message]})["tokens"] < remaining
+
+    if fits(page):
+        return
+
+    def portion(size):
+        from aros_research.context.native_source import match_start
+        offset = page["offset"]
+        if page.get("match_offset") is not None:
+            offset = match_start(offset, page["match_offset"], len(call["arguments"]["query"]), size)
+        start = offset - page["offset"]
+        end = min(offset + size, page["total_characters"])
+        return {**page, "text": text[start:start + size], "offset": offset,
+                "next_offset": end if end < page["total_characters"] else None}
+
+    low, high = 1, len(text)
+    while high - low > 1:
+        mid = (low + high) // 2
+        if fits(portion(mid)):
+            low = mid
+        else:
+            high = mid
+    page.update(portion(low))
 
 
 def _run_state(service, session_id, run_id):
@@ -203,17 +255,19 @@ def step_record(service, session_id, ordinal, *, working_directory=None):
             "spirit_guidance": [text for text in guidance if text.strip()], "explanation": explanation}
 
 
-def messages(service, session_id, *, before=None, after=None, limit=30, selected=None):
-    from aros_research.core.decisions import annotate
-    from aros_research.human_identity import attributed
+def message_records(service, session_id, items):
+    from aros_research.core.decisions import freeze_answers
+    from aros_research.spirit.publication_view import messages as published_messages
+    records = published_messages(service, items)
+    freeze_answers(service, session_id, records)
+    return records
+
+
+def messages(service, session_id, *, before=None, after=None, limit=30):
     from aros_research.spirit.reply_view import query as reply_query, message as reply_message
-    from aros_research.views import read_snapshot
+    from aros_research.views import decode, read_snapshot
     from .lineage import _message_text
     clauses, values = ["m.session_id=:session"], {"session": session_id, "limit": limit}
-    if selected is not None:
-        refs = {f"seq{i}": seq for i, seq in enumerate(selected)}
-        clauses.append("m.seq IN (" + ",".join(":" + key for key in refs) + ")")
-        values.update(refs, limit=len(refs))
     if before is not None:
         clauses.append("m.seq<:before")
         values["before"] = before
@@ -224,57 +278,19 @@ def messages(service, session_id, *, before=None, after=None, limit=30, selected
     columns, joins = reply_query(service.db.dialect)
     with read_snapshot(service.db):
         session = service.store.require("research_sessions", session_id)
-        rows = service.store.all(f"""SELECT m.id,m.seq,m.actor,m.recipient,m.kind,m.content,m.created_at,{columns}
+        rows = service.store.all(f"""SELECT m.id,m.session_id,m.seq,m.actor,m.recipient,m.kind,m.content,m.created_at,
+                m.source_run_id,m.source_message_id,m.source_tool_call_id,s.ordinal AS step_ordinal,{columns}
             FROM research_messages m {joins}
+            LEFT JOIN research_steps s ON s.id=m.step_id AND s.session_id=m.session_id
             WHERE {' AND '.join(clauses)} ORDER BY m.seq {order} LIMIT :limit""", values)
-        rows = [reply_message(session, attributed(row)) for row in rows]
-        annotate(service, session_id, rows, for_observer=True)
-    rows.sort(key=lambda row: row["seq"])
-    if selected is not None:
-        return [{"seq": row["seq"], "actor": row["actor"], "content": json.loads(row["content"]),
-                 **{key: row[key] for key in ("active_number", "in_reply_to") if key in row}} for row in rows]
+        rows = message_records(service, session_id, [reply_message(session, decode(row, "content")) for row in rows])
+    if after is None:
+        rows.reverse()
     return [{"id": row["id"], "seq": row["seq"], "actor": row["actor"], "recipient": row["recipient"], "kind": row["kind"],
              "text": _message_text(row["content"]), "at": row["created_at"],
-             **{key: row[key] for key in ("reply", "active_number", "in_reply_to") if key in row}} for row in rows]
-
-
-def source_reply(run, call, page):
-    """Fit one page alongside the other outstanding calls from this turn."""
-    from aros_research.auxiliary_recovery import route
-    from aros_research.context.capacity import input_limit
-    from aros_research.context.measurement import measure, text_size
-    from aros_research.core.store import encode
-
-    spec = run["spec"]
-    messages = run.get("messages") or spec.get("messages", [])
-    result = tool_result(call, page)
-    if not page["text"] or not messages or "model" not in spec:
-        return result
-    limit, _ = input_limit(route(run)[0], spec.get("context_policy"))
-    if limit is None:
-        return result
-    available = limit - measure({"messages": messages, "tools": spec.get("tools", [])})["tokens"]
-    pending = 1
-    answered = set()
-    for message in reversed(messages):
-        if message["role"] == "tool":
-            answered.add(message.get("tool_call_id"))
-        if message["role"] == "assistant":
-            pending = max(1, sum(c["tool_call_id"] not in answered for c in message.get("tool_calls", [])))
-            break
-    share = available // pending
-    text, offset = page["text"], page["offset"]
-    width = len(text)
-    while text_size(encode({"role": "tool", **result})) + 1 > share:
-        if width <= 1:
-            raise ValueError("No room for a source page in this turn")
-        width //= 2
-        match = page.get("match_offset")
-        start = 0 if match is None else min(len(text) - width, max(0, match - offset - width // 4))
-        result = tool_result(call, {**page, "text": text[start:start + width], "offset": offset + start,
-                                   "next_offset": offset + start + width if start + width < len(text)
-                                   else page["next_offset"]})
-    return result
+             **{key: row[key] for key in ("active_number", "step_ordinal", "source_run_id", "in_reply_to")
+                if row.get(key) is not None},
+             **({"reply": row["reply"]} if row["actor"] == "human" else {})} for row in rows]
 
 
 def research_read(service):
@@ -312,10 +328,11 @@ def research_read(service):
             value = step_record(service, session_id, ordinal, working_directory=directory)
         elif action == "source":
             from aros_research.context.native_source import read_source
-            value = read_source(service, arguments.get("ref"), caller=run["spec"], query=arguments.get("query"),
+            value = read_source(service, arguments.get("ref"), caller=run["spec"],
                                 offset=arguments.get("offset", 0),
+                                query=arguments.get("query"),
                                 limit=min(arguments.get("limit", SOURCE_PAGE), MAX_SOURCE_PAGE))
-            return source_reply(run, call, value)
+            return source_result(run, call, value)
         elif action == "messages":
             value = messages(service, session_id, before=arguments.get("before"),
                              after=arguments.get("after"), limit=min(100, arguments.get("limit", 30)))

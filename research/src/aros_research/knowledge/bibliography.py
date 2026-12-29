@@ -155,11 +155,18 @@ class KnowledgeBibliography:
             return None
         return _entry(rows[0]) if rows else None
 
+    def _stored_command(self, scope, command_id):
+        key = identity([normalize_scope(scope), command_id])
+        row = self.db.execute("SELECT * FROM knowledge_bibliography_commands WHERE key=:key", {"key": key}).fetchone()
+        return key, row
+
+    def has_command(self, *, scope, command_id):
+        return self._stored_command(scope, command_id)[1] is not None
+
     def _command(self, scope, command_id, request):
         if not isinstance(command_id, str) or not command_id.strip():
             raise ValueError("command_id is required")
-        key = identity([normalize_scope(scope), command_id])
-        row = self.db.execute("SELECT * FROM knowledge_bibliography_commands WHERE key=:key", {"key": key}).fetchone()
+        key, row = self._stored_command(scope, command_id)
         if row and json.loads(row["request_json"]) != request:
             raise UniverseConflict("conflict", "This command_id was already used for different bibliographic input")
         if row is None:

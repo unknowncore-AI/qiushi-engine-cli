@@ -10,11 +10,11 @@ from .document import system_prompt
 from .references import model_view
 from .explanations import select_targets
 from .output import instructions as output_instructions
-from .sources import STEP_RECORDS, _clip, support_excerpt
+from .sources import EXPANDABLE, STEP_RECORDS, _clip, human_updates, support_excerpt
 
-RUN_TOKENS = 80_000
 INPUT_TOKENS = 24_000
 SOURCE_TOKENS = 8_000
+RUN_TOKENS = 80_000
 OUTPUT_TOKENS = 8_192
 EXPLANATION_OUTPUT_TOKENS = 2_048
 OVERVIEW_OUTPUT_TOKENS = 2_048
@@ -23,8 +23,7 @@ EXPLANATION_MEDIA_TYPE = "text/markdown"
 
 def automatic(request):
     """Explicit overview and Step refreshes remain available during a pause."""
-    return request.get("follow_session_control", False) or not (
-        request.get("overview_only") or request.get("explanations_only"))
+    return request.get("follow_session_control", False) or not (request.get("overview_only") or request.get("explanations_only"))
 
 
 def _excerpt(text, budget):
@@ -62,33 +61,39 @@ def messages_for(request, *, prompt=None):
     """Render one frozen request with the current Tracer instructions."""
     request["step_explanation_media_type"] = EXPLANATION_MEDIA_TYPE
     wire, request["source_refs"] = model_view(request)
-    previous = [text for target in wire.get("step_explanations", []) for text in target.get("previous_texts", [])]
+    targets = wire.get("step_explanations", [])
+    limit = request.get("previous_text_chars")
+    if limit == 0:
+        for target in targets:
+            target.pop("previous_texts", None)
+    previous = [text for target in targets for text in target.get("previous_texts", [])]
     for text in previous:
-        text.update(_excerpt(text["text"], request.get("previous_text_tokens", INPUT_TOKENS // (4 * len(previous)))))
-    if request.get("previous_view") == "reference":
-        wire["previous"] = {"read": "research_read(action=previous) returns the saved overview in character pages."}
-        wire.pop("memory", None)
-    goals = request["goal"]
-    original = {"session_id": request["session_id"], "original_goal": goals["original"]}
-    # The protected task keeps the current goal through context recovery.
-    # The replaceable evidence message must not inject another copy of it.
-    task = {"goal": {key: value for key, value in goals.items() if key != "original"},
+        original = text["text"]
+        value = original if limit is None else _clip(original, limit, marker="…")
+        text.update(_excerpt(value, max(1, INPUT_TOKENS // (4 * len(previous)))))
+        if value != original:
+            text.update(excerpt=True, source_characters=len(original))
+    goals = wire.pop("goal").copy()
+    original = goals.pop("original")
+    if isinstance(original, dict) and not original.get("excerpt") and original.get("text"):
+        if goals.get("revision") == 1 and goals.get("current") == original:
+            goals["current"] = {"same_as": "original_goal"}
+        for saved, item in zip(request["fresh"], wire["fresh"]):
+            ref = saved.get("ref", {})
+            if (ref.get("kind", "research_message") == "research_message" and ref.get("field") == "original_goal"
+                    and ref.get("session_id", request["session_id"]) == request["session_id"]
+                    and not item.get("excerpt") and item.get("text") == original["text"]):
+                del item["text"]
+                item["text_ref"] = "original_goal"
+    task = {"goal": goals,
             "step_explanations": [{key: target[key] for key in ("source_id", "ordinal", "languages")}
                                   for target in wire.get("step_explanations", [])]}
-    if goals.get("revision") == 1 and goals["current"] == goals["original"]:
-        task["goal"]["current"] = {"same_as": "original_goal"}
-    for source, item in zip(request["fresh"], wire["fresh"], strict=True):
-        if (source.get("ref", {}).get("field") == "original_goal"
-                and item.get("text") == goals["original"].get("text")):
-            item["text_ref"] = "original_goal"
-            del item["text"]
-    wire.pop("goal")
     selected_prompt = system_prompt(
         explanations_only=request.get("explanations_only", False),
         include_step_guidance=bool(request.get("step_explanations")),
     ) if prompt is None else prompt
     return [text_message("progress-system", "system", selected_prompt),
-            text_message("progress-goal", "user", encode(original)),
+            text_message("progress-goal", "user", encode({"session_id": request["session_id"], "original_goal": original})),
             text_message("progress-task", "user", encode(task)),
             text_message("progress-update", "user", json.dumps(wire, ensure_ascii=False, separators=(",", ":"))),
             text_message("progress-output", "user", output_instructions(request))]
@@ -101,7 +106,6 @@ def derived_message_ids(messages):
 
 def retained_update(service, snapshot):
     """Protect the original human corrections when a progress page is reorganized."""
-    from .sources import human_updates
     update = next((message for message in snapshot["messages"] if message["message_id"] == "progress-update"), None)
     if not update:
         return None
@@ -131,14 +135,19 @@ def _trace_input(request, index, text, length, prompt):
 
 
 def expand_traces(request, messages, tools, read, *, capacity=None):
+    def priority(entry):
+        item = entry[1]
+        if item["kind"] != "human_message":
+            return 0
+        return -item["event_seq"] if request.get("explanations_only") else 1
+
     fresh = request["fresh"]
-    corrections = sorted(
-        (i for i, item in enumerate(fresh) if item["kind"] == "human_message" and item.get("excerpt")),
-        key=lambda i: fresh[i]["event_seq"], reverse=True,
-    )
-    records = [i for i, item in enumerate(fresh) if item["kind"] in STEP_RECORDS and item.get("excerpt")]
-    for index in corrections + records:
-        item = fresh[index]
+    selected = [(index, item) for index, item in enumerate(fresh)
+                if item["kind"] in EXPANDABLE and item.get("excerpt") and item["text"]]
+    for index, item in sorted(selected, key=priority):
+        human = item["kind"] == "human_message"
+        if human and item.get("ref", {}).get("field") == "original_goal":
+            continue
         text = read(item)
         if not text or len(text) <= len(item["text"]):
             continue
@@ -149,7 +158,7 @@ def expand_traces(request, messages, tools, read, *, capacity=None):
         length = min(upper, 2 * max(1, len(item["text"])))
         while lower < upper:
             trial = _trace_input(request, index, text, length, messages[0]["content"][0]["text"])
-            if trial and trial[2] <= capacity:
+            if trial[2] <= capacity and (not human or text_size(trial[0]["text"]) <= SOURCE_TOKENS):
                 fresh[index], messages, size = trial
                 if size == capacity:
                     return messages
@@ -216,8 +225,7 @@ def fit_retained(projections, snapshot, limit, measure):
 
 
 def rewrite_messages(request, tools, originals, previews, *, trace_capacity=None):
-    window = INPUT_TOKENS if trace_capacity is None else trace_capacity
-    capacity = window - text_size(encode(list(tools)))
+    capacity = (INPUT_TOKENS if trace_capacity is None else trace_capacity) - text_size(encode(list(tools)))
 
     def read(item):
         return originals[item["id"]]["text"]
@@ -246,15 +254,11 @@ def rewrite_messages(request, tools, originals, previews, *, trace_capacity=None
         return _fit(len(text), SOURCE_TOKENS, trial)[0]
 
     items = [bounded(item) for item in request["fresh"]]
-    latest = max((i for i, item in enumerate(items) if item["kind"] == "human_message"
-                  and item["ref"].get("field") != "original_goal" and not originals[item["id"]].get("excerpt")),
-                 key=lambda i: items[i]["event_seq"], default=None)
-    request["fresh"] = items.copy()
+    request["fresh"] = items
     messages = messages_for(request)
-    fits = text_size(encode(messages)) <= capacity
-    if fits:
+    if text_size(encode(messages)) <= capacity:
         messages = expand_traces(request, messages, tools, read, capacity=capacity)
-        if latest is None or not request["fresh"][latest].get("excerpt"):
+        if not any(item["kind"] == "human_message" and item.get("excerpt") for item in items):
             return messages
 
     prompt = messages[0]["content"][0]["text"]
@@ -265,21 +269,24 @@ def rewrite_messages(request, tools, originals, previews, *, trace_capacity=None
         trial = messages_for({**request, "fresh": fresh}, prompt=prompt)
         return fresh, trial, text_size(encode(trial))
 
-    if latest is not None:
-        # A short preview can omit the only changed condition. Keep the bound
-        # message intact if it fits with every source reference.
-        item = items[latest]
-        primary[item["id"]] = {**originals[item["id"]], "excerpt": False}
-        if render(0)[-1] > capacity:
-            if fits:
-                return messages
-            primary.clear()
-    else:
-        base = {**request, "fresh": [item if item["kind"] in STEP_RECORDS else shorten(item, 0) for item in items]}
-        baseline = messages_for(base, prompt=prompt)
-        if text_size(encode(baseline)) <= capacity:
-            expand_traces(base, baseline, tools, read, capacity=capacity)
-            primary = {item["id"]: item for item in base["fresh"] if item["kind"] in STEP_RECORDS}
+    human = (item for item in items if item["kind"] == "human_message"
+             and item.get("ref", {}).get("field") != "original_goal")
+    for item in sorted(human, key=lambda item: item["event_seq"], reverse=True):
+        text = read(item)
+        if len(text.encode("utf-8")) > SOURCE_TOKENS and text_size(text) > SOURCE_TOKENS:
+            break
+        primary[item["id"]] = {**item, "text": text, "excerpt": False}
+        primary[item["id"]].pop("source_characters", None)
+        if render(0)[2] > capacity:
+            del primary[item["id"]]
+            break
+
+    base = {**request, "fresh": [primary.get(item["id"], item) if item["kind"] in EXPANDABLE else shorten(item, 0)
+                                for item in items]}
+    baseline = messages_for(base, prompt=prompt)
+    if text_size(encode(baseline)) <= capacity:
+        expand_traces(base, baseline, tools, read, capacity=capacity)
+        primary = {item["id"]: item for item in base["fresh"] if item["kind"] in EXPANDABLE}
 
     request["fresh"], messages, _ = _fit(max(len(item["text"]) for item in items), capacity, render)
     return messages
@@ -287,7 +294,7 @@ def rewrite_messages(request, tools, originals, previews, *, trace_capacity=None
 
 def prepare(session, goal, previous, items, *, tools=(), name_session=False, step_explanations=(),
             overview_only=False, output_tokens=OUTPUT_TOKENS, read_record=None, trace_capacity=None):
-    """Keep prior publications intact and fit their previews around new observations.
+    """Freeze the previous interpretation and leave unselected events pending.
 
     An oversized individual source is explicitly excerpted, not silently
     summarized. Its exact reference remains available to the read tools.
@@ -300,68 +307,100 @@ def prepare(session, goal, previous, items, *, tools=(), name_session=False, ste
         brief["overview_only"] = True
     if name_session:
         brief["name_session"] = True
-    capacity = INPUT_TOKENS if trace_capacity is None else trace_capacity
     tool_tokens = text_size(encode(list(tools)))
     targets = {ident: item for item in step_explanations
                for ident in item.get("source_ids", [item["source_id"]])}
+    if any(target.get("previous_texts") for target in step_explanations):
+        brief["previous_text_chars"] = 0
     explanation_limit = max(1, (output_tokens - OVERVIEW_OUTPUT_TOKENS) // EXPLANATION_OUTPUT_TOKENS)
+    views = iter(("outline", "reference") if previous and not overview_only else ())
 
-    def build(data):
-        messages = messages_for(data, prompt=prompt)
-        return data, messages, text_size(encode(messages)) + tool_tokens
-
-    def render(fresh):
+    def render(fresh, *, fit=None):
         selected = select_targets(step_explanations, fresh, limit=explanation_limit)
         request = {**brief, "fresh": fresh, "step_explanations": selected}
-        result = build(request)
-        if result[-1] > capacity and any(t.get("previous_texts") for t in selected):
-            request["previous_text_tokens"] = 0
-            result = build(request)
-        if result[-1] > capacity and previous and not overview_only:
-            request["previous_view"] = "reference"
-            result = build(request)
-        return result
+        messages = messages_for(request, prompt=prompt)
+        size = text_size(encode(messages)) + tool_tokens
+        while fit is not None and size > fit and (mode := next(views, None)):
+            reduced = {**request, "previous_view": mode}
+            trial = messages_for(reduced, prompt=prompt)
+            trial_size = text_size(encode(trial)) + tool_tokens
+            if trial_size < size:
+                brief["previous_view"] = mode
+                request, messages, size = reduced, trial, trial_size
+        return request, messages, size
 
-    request, messages, base = render([])
-    if base >= capacity:
-        raise ValueError("Progress instructions and tools fill the input window before adding evidence")
+    # Size each Step from its original before deciding how many Steps to publish.
+    # Keep the queue compact and leave the next complete record for the next batch.
+    room = INPUT_TOKENS if trace_capacity is None else trace_capacity
+    target_size = min(room, INPUT_TOKENS)
+    request, messages, base = render([], fit=room - 256)
+    if room - base < 256:
+        raise ValueError(
+            f"Progress needs an estimated {base} tokens before adding evidence "
+            f"({tool_tokens} for tools). The {room} token limit must leave at least 256 for evidence."
+        )
     consumed = 0
-    last_target = None
+    originals = {}
+    active_trace = None
     total = base
     for item in items:
         target = targets.get(item["id"])
-        # Extra room for a long Step also belongs to its follow-up observations.
-        if total >= INPUT_TOKENS and consumed and (target is None or target is not last_target):
+        same_step = target is not None and target is active_trace
+        if consumed and not same_step and target_size - total < 256:
             break
-        # A queued preview may omit the decisive condition in the middle.
-        # Size full Step records before deciding how many Steps fit together.
-        primary = item.get("kind") in STEP_RECORDS or item.get("kind") == "human_message"
-        if primary and read_record and item.get("excerpt"):
-            body = read_record(item)
-            if body:
-                item = {**item, "text": body, "excerpt": False}
         group = _evidence(item)
-        if not primary:
-            group = [{**part, **_excerpt(part["text"], SOURCE_TOKENS)} for part in group]
-        candidate, rendered, total = render([*request["fresh"], *group])
+        kind = item.get("kind")
+        record = kind in STEP_RECORDS
+        primary = kind in EXPANDABLE
+        if not record:
+            for part in group:
+                part.update(_excerpt(part["text"], SOURCE_TOKENS))
+        if primary and read_record and item.get("excerpt") and item.get("ref", {}).get("field") != "original_goal":
+            text = read_record(item)
+            originals[item["id"]] = text
+            if text and (record or text_size(text) <= SOURCE_TOKENS):
+                group[0].update(text=text, excerpt=False)
+                group[0].pop("source_characters", None)
+        capacity = room if record or same_step or base + 256 >= target_size else target_size
+        fit = capacity if primary and (not consumed or same_step) else None
+        candidate, rendered, total = render([*request["fresh"], *group], fit=fit)
         if target and not any(item["id"] in entry["queue_source_ids"] for entry in candidate["step_explanations"]):
             break
+        if total > capacity and originals.get(item["id"]) and render(group)[2] > room:
+            # A record too large even on its own keeps its reference. Expand it
+            # into the remaining space after admitting the rest of its Step.
+            group = _evidence(item)
+            candidate, rendered, total = render([*request["fresh"], *group])
         if consumed and total > capacity:
             break
         if total > capacity:
             def clipped(length):
-                return [{**part, "text": _clip(part["text"], length, marker="…") if length else "", "excerpt": True,
+                return [{**part, "excerpt": True,
+                         "text": _clip(part["text"], length, marker="…") if record else part["text"][:length],
                          "source_characters": part.get("source_characters", len(part["text"]))}
                         for part in group]
 
             candidate, rendered, total = _fit(max(len(part["text"]) for part in group), capacity,
                                               lambda length: render(clipped(length)))
         request, messages = candidate, rendered
-        last_target = target
+        active_trace = target if primary or same_step else None
         consumed += 1
-    if "previous_text_tokens" in request:
-        # Size old translations once, after admitting the new sources for the Step.
-        count = sum(len(t.get("previous_texts", [])) for t in request["step_explanations"])
-        request, messages, _ = _fit(INPUT_TOKENS // (4 * count), capacity,
-                                    lambda size: build({**request, "previous_text_tokens": size}))
+    if originals or read_record:
+        def read(part):
+            if part["kind"] == "human_message" and read_record and part["id"] not in originals:
+                return read_record(part)
+            return originals.get(part["id"])
+
+        messages = expand_traces(request, messages, tools, read, capacity=room - tool_tokens)
+    request.pop("previous_text_chars", None)
+    previous_lengths = [len(row["text"]) for target in request["step_explanations"]
+                        for row in target.get("previous_texts", []) if row["language"] in target["languages"]]
+    if previous_lengths:
+        def with_previous(length):
+            trial = messages_for({**request, "previous_text_chars": length}, prompt=prompt)
+            return length, trial, text_size(encode(trial)) + tool_tokens
+
+        messages = messages_for(request, prompt=prompt)
+        if text_size(encode(messages)) + tool_tokens > room:
+            request["previous_text_chars"], messages, _ = _fit(max(previous_lengths), room, with_previous)
     return request, messages, consumed

@@ -142,9 +142,9 @@ class CopilotReferenceTests(TestCase):
         prefix = [copilot.text_message("context-goal", "user", "Only use corrected readings."),
                   copilot.text_message("earlier", "user", "Another measurement. " * 4000)]
         checkpoint = {"derived_message_ids": []}
-        error = copilot._add_question(prefix, question, "", pointed, checkpoint,
-                                      {"context_window": 8192, "max_output_tokens": 2048}, [], None)
-        self.assertIsNone(error)
+        prefix.append(copilot._question(question, "", pointed))
+        copilot._initial_capacity({"model": {"context_window": 8192, "max_output_tokens": 2048},
+                                   "messages": prefix, "tools": []}, checkpoint, None, question, "", pointed)
         self.assertTrue(checkpoint["initial_context_refresh"])
         self.assertEqual(set(checkpoint["derived_message_ids"]), {"earlier", "next:selection:0"})
         self.assertEqual(json.loads(prefix[-2]["content"][0]["text"]), original)

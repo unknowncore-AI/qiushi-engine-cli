@@ -43,15 +43,22 @@ def initialize(service, session_id):
             VALUES(:session,'auto')""", {"session": session_id})
 
 
+def settings(service, session_id):
+    rows = service.store.all("""SELECT c.revision,c.enabled,c.updated_at,l.language FROM research_sessions s
+        LEFT JOIN research_step_explanation_config c ON c.session_id=s.id
+        LEFT JOIN research_step_explanation_languages l ON l.session_id=c.session_id
+        WHERE s.id=:session ORDER BY l.language""", {"session": session_id})
+    if not rows:
+        raise KeyError(session_id)
+    first = rows[0]
+    if first["revision"] is None:
+        return {"session_id": session_id, "revision": 0, "enabled": True, "updated_at": None, "languages": ["auto"]}
+    return {"session_id": session_id, "revision": first["revision"], "enabled": bool(first["enabled"]),
+            "updated_at": first["updated_at"], "languages": [row["language"] for row in rows if row["language"] is not None]}
+
+
 def configuration(service, session_id):
-    service.store.require("research_sessions", session_id)
-    row = service.store.one("SELECT session_id,revision,enabled,updated_at FROM research_step_explanation_config WHERE session_id=:session", {"session": session_id})
-    result = row or {"session_id": session_id, "revision": 0, "enabled": True, "updated_at": None}
-    result["enabled"] = bool(result["enabled"])
-    result["languages"] = [row["language"] for row in service.store.all(
-        "SELECT language FROM research_step_explanation_languages WHERE session_id=:session ORDER BY language", {"session": session_id})]
-    if row is None:
-        result["languages"] = ["auto"]
+    result = settings(service, session_id)
     result["active_job_ids"] = [row["id"] for row in service.store.all(
         "SELECT id FROM research_step_explanation_jobs WHERE session_id=:session AND state='running' ORDER BY created_at,id", {"session": session_id})]
     return result
@@ -103,7 +110,7 @@ def pending(service, session_id=None, *, limit=100):
 
 def progress_targets(service, sid, fresh):
     """Select real initial/Step ownership, including later Spirit contributions."""
-    return spectrum_sources.targets(service, sid, fresh, configuration(service, sid))
+    return spectrum_sources.targets(service, sid, fresh, settings(service, sid))
 
 
 def _progress_targets(job):
@@ -111,8 +118,8 @@ def _progress_targets(job):
     return request.get("step_explanations", [])
 
 
-def reconcile_progress_outcomes(service, session_id):
-    """Restore old Summary outcomes that mistook a budget stop for user cancellation."""
+def reconcile_progress_outcomes(service, session_id) -> bool:
+    """Repair misclassified budget stops and report whether we emitted events."""
     rows = service.store.all("""SELECT j.id,j.step_id,j.language,j.source_version,p.run_id
         FROM research_step_explanation_jobs j JOIN research_progress_jobs p ON p.id=j.progress_job_id
         WHERE j.session_id=:session AND j.state='cancelled' AND p.state='failed'""", {"session": session_id})
@@ -120,14 +127,21 @@ def reconcile_progress_outcomes(service, session_id):
         service.db.execute("UPDATE research_step_explanation_jobs SET state='failed' WHERE id=:id", {"id": row["id"]})
         service.store.event(session_id, "step_explanation_finished", {"job_id": row["id"], "run_id": row["run_id"],
             "step_id": row["step_id"], "language": row["language"], "source_version": row["source_version"], "status": "failed"})
+    return bool(rows)
 
 
 def attach_progress(service, job):
     """Attach selected Step records inside the Progress owner's Session transaction."""
-    session = service.store.require("research_sessions", job["session_id"])
-    config = configuration(service, session["id"])
     request = json.loads(job["request"]) if isinstance(job["request"], str) else job["request"]
-    for target in _progress_targets(job):
+    targets = request.get("step_explanations", [])
+    if not targets:
+        return
+    session = service.store.one("""SELECT s.id,s.scope,s.original_goal,s.goal_revision,COALESCE(c.revision,0) AS config_revision
+        FROM research_sessions s LEFT JOIN research_step_explanation_config c ON c.session_id=s.id
+        WHERE s.id=:session""", {"session": job["session_id"]})
+    if session is None:
+        raise KeyError(job["session_id"])
+    for target in targets:
         step_id = target["step_id"]
         if request.get("explanations_only"):
             source = service.store.one(f"""SELECT * FROM research_step_explanation_sources
@@ -159,14 +173,14 @@ def attach_progress(service, job):
                 ident = previous["id"]
                 service.db.execute("""UPDATE research_step_explanation_jobs SET progress_job_id=:progress,
                     state='running',text='',error=NULL,finished_at=NULL,config_revision=:revision WHERE id=:id""",
-                    {"progress": job["id"], "revision": config["revision"], "id": ident})
+                    {"progress": job["id"], "revision": session["config_revision"], "id": ident})
             else:
                 ident = identity("explanation")
                 service.db.execute("""INSERT INTO research_step_explanation_jobs
                     (id,session_id,step_id,language,source_version,config_revision,run_id,progress_job_id,state,created_at)
                     VALUES(:id,:session,:step,:language,:source,:revision,NULL,:progress,'running',:created)""",
                     {"id": ident, "session": session["id"], "step": step_id, "language": language,
-                     "source": source["version"], "revision": config["revision"], "progress": job["id"], "created": now()})
+                     "source": source["version"], "revision": session["config_revision"], "progress": job["id"], "created": now()})
             service.store.event(session["id"], "step_explanation_requested", {"job_id": ident, "run_id": job["run_id"],
                 "step_id": step_id, "language": language, "source_version": source["version"]})
 

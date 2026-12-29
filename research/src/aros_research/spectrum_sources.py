@@ -6,6 +6,7 @@ from .core.store import encode, now
 from .outputs import visible_snapshot
 from .context.meta_trace import output_object, result_text
 from .loop_compat import EVENTS
+from .spirit.boundary import latest_review_sql
 from .storage.sql import json_text
 from . import trace_views
 
@@ -47,13 +48,17 @@ class Ownership:
 
     def complete(self, step_id):
         if step_id not in self.completed:
-            from .spirit.boundary import latest_review_sql
-            after = json_text(self.service.db.dialect, "c.checkpoint", "after_step_id")
+            # Older reviews carry the Step only in the checkpoint.
+            after = json_text(self.service.db.dialect, "context.checkpoint", "after_step_id")
             row = self.service.store.one(f"""SELECT r.status,r.consumed,r.snapshot,c.checkpoint FROM research_runs r
                 LEFT JOIN research_run_contexts c ON c.run_id=r.id
-                WHERE r.session_id=:session AND r.kind='spirit'
-                AND (r.id=({latest_review_sql(":step")}) OR (r.step_id IS NULL AND {after}=:step))
-                ORDER BY CASE WHEN r.step_id IS NULL THEN 1 ELSE 0 END, r.created_at DESC,r.id DESC LIMIT 1""", {"session": self.sid, "step": step_id})
+                WHERE r.session_id=:session AND r.id=COALESCE(({latest_review_sql(':step')}),
+                    (SELECT legacy.id FROM research_runs legacy
+                     JOIN research_run_contexts context ON context.run_id=legacy.id
+                     WHERE legacy.session_id=:session AND legacy.kind='spirit'
+                       AND legacy.step_id IS NULL AND {after}=:step
+                     ORDER BY legacy.created_at DESC,legacy.id DESC LIMIT 1))""",
+                {"session": self.sid, "step": step_id})
             complete = bool(row and row["status"] == "completed" and row["consumed"])
             checkpoint = json.loads(row["checkpoint"] or "{}") if row else {}
             review = checkpoint.get("step_handoff") or {}
@@ -70,7 +75,7 @@ class Ownership:
 
     def step(self, ident):
         if ident not in self.steps:
-            self.steps[ident] = self.service.store.one("""SELECT * FROM research_steps
+            self.steps[ident] = self.service.store.one("""SELECT id,ordinal,status FROM research_steps
                 WHERE session_id=:session AND id=:step""", {"session": self.sid, "step": ident})
         return self.steps[ident]
 
@@ -131,12 +136,6 @@ class Ownership:
         return None
 
 
-def page_states(service, version):
-    return {row["language"]: row for row in service.store.all("""SELECT language,state,progress_job_id
-        FROM research_step_explanation_jobs WHERE source_version=:source ORDER BY created_at,id""",
-        {"source": version})}
-
-
 def targets(service, sid, fresh, config):
     if not config["enabled"]:
         return []
@@ -163,7 +162,9 @@ def targets(service, sid, fresh, config):
         if source and "source_refs" not in payload and (payload.get("step") or {}).get("id") == step_id:
             covered.update(ident for ident in target["source_ids"] if by_id[ident]["kind"] == "meta_trace")
         same = bool(source and selected_ids <= covered)
-        jobs = page_states(service, source["version"]) if same else {}
+        jobs = {row["language"]: row for row in service.store.all("""SELECT language,state,progress_job_id
+            FROM research_step_explanation_jobs WHERE source_version=:source ORDER BY created_at,id""",
+            {"source": source["version"]})} if same else {}
         languages = [language for language in config["languages"] if language not in jobs]
         if not languages:
             languages = [language for language in config["languages"]

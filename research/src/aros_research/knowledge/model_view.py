@@ -1,12 +1,33 @@
 """Reading-sized tool views over unchanged Knowledge records and originals."""
+import base64
+import codecs
 from copy import deepcopy
-import json
 
 from .task_catalog import PAGE_SIZE, SECTIONS as CATALOG_SECTIONS
 
 _RECORD_FIELDS = {"scope", "sha256", "revision", "created_at", "updated_at"}
-_READING_FIELDS = {"scope", "overview_scope", "session_id", "operation_id", "context_key", "generation_version", "run_ids",
+_READING_FIELDS = {"scope", "session_id", "operation_id", "context_key", "generation_version", "run_ids",
                    "source_run_ids", "completed_stages", "total_stages", "previous_scope"}
+
+
+def readable_page(page):
+    if page.get("text") is not None or page.get("next_offset") is None:
+        return page
+    from .parsing import TEXT_MIMES
+    mime = page.get("object", page)["media_type"].partition(";")[0].strip().lower()
+    if ("pointer" not in page and mime not in TEXT_MIMES and
+            not mime.startswith("text/") and not mime.endswith(("+json", "+xml"))):
+        return page
+    data = base64.b64decode(page["data_base64"], validate=True)
+    try:
+        text, length = codecs.utf_8_decode(data, "strict", False)
+    except UnicodeDecodeError:
+        return page
+    if not length:
+        return page
+    result = {**page, "text": text, "next_offset": page["offset"] + length}
+    del result["data_base64"]
+    return result
 
 
 def _pick(value, names):
@@ -38,9 +59,10 @@ def _file(value, working_directory=None):
     return result
 
 
-def without_link_catalog(value):
+def summarize_document_links(value):
+    parser = value.get("parser")
     document = value.get("document")
-    if (value.get("parser", {}).get("format") in {"html", "wikipedia"}
+    if (isinstance(parser, dict) and parser.get("format") in ("html", "wikipedia")
             and isinstance(document, dict) and isinstance(document.get("links"), list)):
         return {**value, "document": {**{name: item for name, item in document.items() if name != "links"},
                                       "retained_link_count": len(document["links"])}}
@@ -49,7 +71,7 @@ def without_link_catalog(value):
 
 def _parsing(value, *, detailed=False, continuation=True, material_ref=None, media_type=None):
     if not continuation:
-        value = without_link_catalog(value)
+        value = summarize_document_links(value)
     result = (_without(value, {"parser"}) if detailed else
               _pick(value, ("status", "title", "coverage", "next_parse_cursor", "next_source", "error", "ocr")))
     # Tools retain a callable cursor; automatic readers leave continuation to
@@ -326,36 +348,13 @@ def _document(value):
     return value
 
 
-MAP_TOKENS = 2048
-
-
-def map_page(positions, items, render, fits):
-    """Stop at the first omitted receipt. A large entry can be read by exact version."""
-    def page(entries):
-        return render(entries, *positions[len(entries)])
-
-    selected = []
-    for item in items:
-        if fits(page([*selected, item])):
-            selected.append(item)
-            continue
-        if selected:
-            break
-        # A long title can also appear in the published identity and file paths.
-        compact = _without(item, {"title", "material_identity", "material_file",
-                                  "representation_file", "overview_file"})
-        if fits(page([compact])):
-            selected.append(compact)
-            continue
-        reference = _pick(item, ("overview_ref", "material_ref", "representation_ref", "scope", "read"))
-        reference["summary_status"] = "reference_only"
-        qualified = {**reference, **_pick(item, ("coverage", "applicability"))}
-        if fits(page([qualified])):
-            selected.append(qualified)
-        elif fits(page([reference])):
-            selected.append(reference)
-        break
-    return page(selected)
+def map_item(item, *, detailed=False, working_directory=None):
+    result = _pick(item, ("title", "summary", "overview_ref", "material_ref", "representation_ref", "summary_status"))
+    if "coverage" in item:
+        result["coverage"] = _coverage(item["coverage"], detailed=detailed, working_directory=working_directory)
+    if "applicability" in item:
+        result["applicability"] = _pick(item["applicability"], ("detail", "request_specific"))
+    return result
 
 
 def result_view(action, value, *, detailed=False, working_directory=None):
@@ -423,32 +422,11 @@ def result_view(action, value, *, detailed=False, working_directory=None):
             result.pop("data_base64", None)
         return result
     if action == "map":
-        items = []
-        for item in value["items"]:
-            result = _pick(item, ("title", "summary", "overview_ref", "material_ref", "representation_ref"))
-            result["coverage"] = _coverage(item["coverage"], detailed=detailed, working_directory=working_directory)
-            result["applicability"] = _pick(item["applicability"], ("detail", "request_specific"))
-            if not detailed and item.get("read"):
-                result["read"] = item["read"]
-            items.append(result)
-
-        def page(entries, cursor, missing):
-            return {"items": entries, "next_cursor": cursor, "unavailable": missing}
-
-        if detailed or "positions" not in value:
-            return page(items, value["next_cursor"], value["unavailable"])
-        from ..context.measurement import text_size
-        from ..source_tools import READ_SOURCE_TOOL, map_handles
-
-        def fits(entry):
-            kind = "session" if value["session_id"] else "visible"
-            wire = map_handles(entry, kind, [READ_SOURCE_TOOL])
-            return text_size(json.dumps(wire, ensure_ascii=False)) <= MAP_TOKENS
-
-        result = map_page(value["positions"], items, page, fits)
-        if items and not result["items"]:
-            raise ValueError("The first Knowledge reference exceeds the page budget. Use detail=detailed.")
-        return result
+        if not detailed and value["items"] and "cursor" in value["items"][0]:
+            from .maps import model_items
+            value = model_items(value)
+        items = [map_item(item, detailed=detailed, working_directory=working_directory) for item in value["items"]]
+        return {"items": items, "next_cursor": value["next_cursor"], "unavailable": value["unavailable"]}
     if action == "search":
         # Providers' result arrays duplicate the already merged search hits.
         return {**_without(value, {"scope"}),

@@ -36,12 +36,13 @@ def working_target(model):
 
 
 def configuration(service, session_id, *, model=None):
-    session = service.store.require("research_sessions", session_id)
-    row = service.store.one("SELECT policy,revision FROM research_context_policies WHERE session_id=:session",
-                            {"session": session_id})
-    return {"session_id": session_id, "revision": row["revision"] if row else 0,
-            "context_policy": json.loads(row["policy"]) if row else working_target(
-                model if model is not None else (json.loads(session["model"]) or {}))}
+    row = service.store.one("""SELECT s.model,p.policy,p.revision FROM research_sessions s
+        LEFT JOIN research_context_policies p ON p.session_id=s.id WHERE s.id=:session""", {"session": session_id})
+    if row is None:
+        raise KeyError(session_id)
+    return {"session_id": session_id, "revision": row["revision"] or 0,
+            "context_policy": json.loads(row["policy"]) if row["revision"] is not None else working_target(
+                model if model is not None else (json.loads(row["model"]) or {}))}
 
 
 def configure(service, session_id, *, context_policy, apply_to_running=False,

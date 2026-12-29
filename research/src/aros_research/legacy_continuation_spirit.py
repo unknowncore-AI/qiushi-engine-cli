@@ -7,12 +7,13 @@ names missing evidence; every source record remains in the frozen export.
 """
 from copy import deepcopy
 
+from aros_research.source_tools import can_read_ref
 from .context.compiler import ContextCompiler, digest as context_digest
 from .core.store import encode
 from .instruction_access import main_tools
 from .legacy_conversation import main_actor
 from .legacy_continuation_loops import loops, step_loop
-from .legacy_continuation_runs import attempts, document, ident, message, stamp
+from .legacy_continuation_runs import attempts, document, ident, instruction_record, message, snapshot_note, stamp
 from .legacy_continuation_source import digest, exact_file
 from .legacy_spirit_checkpoint import checkpoint
 
@@ -28,7 +29,7 @@ def _current_context(material, spec, actor, *, phase="Explore", step_index=None)
     session = {"id": spec["domain"]["session_id"], "mode": material["mode"],
         "original_goal": material["original_goal"], "goal": material["goal"],
         "goal_revision": len(material["goal_versions"]), "steps": [], "conversation": [],
-        "instructions": material["instructions"].get("spirit" if actor == "SessionSpirit" else "core", {}).get("content", ""),
+        "instruction_record": instruction_record(material, actor),
         "spirit_memory": material.get("spirit_memory"), "model": spec["model"], "tools": spec["tools"],
         "working_directory": spec["working_directory"], "budget": {"max_steps": int(material["legacy_metadata"]["max_steps"])}}
     return ContextCompiler().compile(session, actor=actor, phase=phase, step_index=step_index)
@@ -300,8 +301,7 @@ def _one(material, root, source, base_spec, work, key, saved, dialogue, operatio
         domain.update(step_id=ident(source, "step", step), loop_id=step_loop(loops(material, source), step)["id"])
     spec = {**deepcopy(base_spec), "run_id": run_id, "domain": domain}
     spec["tools"] = main_tools(spec.get("tools", []), actor)
-    from .external_tools import external_names
-    spec["external_tools"] = external_names(spec["tools"], main=True)
+    spec["external_tools"] = [t["name"] for t in spec["tools"] if t["name"] in {"active", "session", "ttcs", "knowledge", "extensions"} or can_read_ref(t)]
     phase = {}
     if branch and saved["branch_source"].get("owner") == "core":
         original_step = next(item for item in material["steps"] if item["ordinal"] == step)
@@ -320,7 +320,9 @@ def _one(material, root, source, base_spec, work, key, saved, dialogue, operatio
             if item["role"] in {"system", "developer"}:
                 item["role"] = "user"
                 item["content"].insert(0, {"type": "text", "text": "Historical v08 system record, not current execution instructions:"})
-        messages = current[:2] + native
+        messages = [item for item in current if item["message_id"] in ("context-system", "context-goal")]
+        messages.extend(snapshot_note(context, native))
+        messages.extend(native)
         messages.extend(item for item in current if item["message_id"] == "context-step")
         evidence.extend(translated["evidence"])
     else:

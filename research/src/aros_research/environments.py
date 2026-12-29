@@ -9,7 +9,7 @@ Python and pip diagnostics go to stderr.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -80,35 +80,41 @@ def _preparation_signature(request: Mapping[str, Any]) -> dict:
         signature.pop("backend_id")
     if request.get("preset") == "research-tex":
         signature.pop("base_python", None)
-    if request.get("requirements_files"):
+    files = _strings(request, "requirements_files")
+    if files:
         signature["requirements_files"] = [
             {"path": str(Path(path).resolve()), "sha256": _sha256(Path(path))}
-            for path in _strings(request, "requirements_files")
+            for path in files
         ]
     return signature
 
 
-def _prepared_version(destination: Path, signature: dict) -> dict | None:
-    """Python and TeX publish in opposite order. Both files must be present."""
-    request = destination / "preparation-request.json"
+@contextmanager
+def _preparation_target(destination: Path, signature: dict):
+    saved = destination / "preparation-request.json"
     config = destination / "environment-config.json"
-    if not request.is_file():
-        return None
-    with request.open(encoding="utf-8") as saved:
-        if json.load(saved) != signature:
-            raise ValueError("This destination was prepared with a different request; select a new version and destination")
-        if not config.is_file():
-            return None
-        with config.open(encoding="utf-8") as published:
-            definition = json.load(published)
-            for path, handle in ((request, saved), (config, published)):
-                if not os.path.samefile(path, handle.fileno()):
-                    raise PreparationError("Published environment changed while being read")
-        if not isinstance(definition, dict) or any(
-            definition.get(field) != signature[field] for field in ("id", "version")
-        ):
-            raise PreparationError("Mismatched environment configuration")
-        return definition
+    # Python publishes the config last, TeX the request. Only a complete
+    # immutable pair can be read without acquiring the installer lock.
+    published = saved.is_file() and config.is_file()
+    lock = destination.parent / (destination.name + ".lock")
+    with nullcontext() if published else _installation_lock(lock):
+        if not published and not saved.is_file():
+            yield False, None
+            return
+        definition = None
+        with saved.open(encoding="utf-8") as accepted:
+            if json.load(accepted) != signature:
+                raise ValueError("This destination was prepared with a different request; select a new version and destination")
+            if published or config.is_file():
+                with config.open(encoding="utf-8") as result:
+                    definition = json.load(result)
+                    if not os.path.samefile(saved, accepted.fileno()) or not os.path.samefile(config, result.fileno()):
+                        raise PreparationError("Environment files changed while reading the published version")
+                    if not isinstance(definition, dict) or any(
+                        definition.get(key) != signature[key] for key in ("id", "version")
+                    ):
+                        raise PreparationError("Published environment does not match the prepared version")
+        yield True, definition
 
 
 def _run(
@@ -296,7 +302,6 @@ def _prepare_python(
     destination = Path(_text(request.get("destination"), "destination")).resolve()
     base_python = Path(_text(request.get("base_python"), "base_python")).absolute()
     requirements = _strings(request, "requirements")
-    requirements_files = [Path(path).resolve() for path in _strings(request, "requirements_files")]
     find_links = _strings(request, "find_links")
     cache_dir = None
     if request.get("cache_dir") is not None:
@@ -314,15 +319,10 @@ def _prepare_python(
             Path(_text(shared["lock_path"], "shared_base.lock_path")),
         )
     signature = _preparation_signature(preparation_request or request)
-    existing = _prepared_version(destination, signature)
-    if existing is not None:
-        return existing
     requirement_sources = signature.get("requirements_files", [])
-    with _installation_lock(destination.parent / (destination.name + ".lock")):
-        existing = _prepared_version(destination, signature)
-        if existing is not None:
-            return existing
-        resume = (destination / "preparation-request.json").is_file()
+    with _preparation_target(destination, signature) as (resume, definition):
+        if definition is not None:
+            return definition
         if cache_dir is not None:
             cache_dir = cache_dir.resolve()
             cache_dir.mkdir(parents=True, exist_ok=True)
@@ -339,14 +339,14 @@ def _prepare_python(
         if cache_dir is not None:
             pip.extend(["--cache-dir", str(cache_dir / "pip")])
         if not receipt.get("dependencies_installed", False):
-            if requirements or requirements_files:
+            if requirements or requirement_sources:
                 command = [*pip, "install"]
                 if no_index:
                     command.append("--no-index")
                 for link in find_links:
                     command.extend(["--find-links", link])
-                for path in requirements_files:
-                    command.extend(["--requirement", str(path)])
+                for source in requirement_sources:
+                    command.extend(["--requirement", source["path"]])
                 _run(
                     [*command, "--", *requirements], "dependency installation",
                     env=_pip_environment(python, install=True),

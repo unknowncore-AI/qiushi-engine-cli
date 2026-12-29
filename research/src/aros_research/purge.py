@@ -135,6 +135,7 @@ class ResearchPurge:
     def advance(self, command_id):
         target = self.db.target
         lock = Path(target.local_path).with_suffix(".purges") / ("command-" + quote(command_id, safe=""))
+        # The command remains locked while recording a failure after a domain disconnects.
         with operation_lock(target, lock, "research-purge", command_id) as check:
             row = self.store.one("SELECT * FROM research_purges WHERE command_id=:id", {"id": command_id})
             if row is None:
@@ -158,19 +159,19 @@ class ResearchPurge:
             from .spirit.memory_access import file_lock as spirit_files
             from .long_memory.files import file_lock as memory_files
             from .trace_files import file_lock as trace_files
-            ids = sorted(plan["session_ids"])
-            memory_target = memory_db = None
-            if ids and self.app.has_domain("long_memory"):
-                memory_target = self.app.db_target("long_memory")
+            sessions = sorted(plan["session_ids"])
+            memory = memory_db = None
+            if sessions and self.app.has_domain("long_memory"):
+                memory = self.app.db_target("long_memory")
                 if self.db.dialect == "postgresql":
-                    memory_db = stack.enter_context(closing(connect(memory_target)))
-            # Hold file locks before Loop locks, sharing one session per domain.
-            for sid in ids:
+                    memory_db = stack.enter_context(closing(connect(memory)))
+            # File edits may publish through Loop coordination. Keep their lock order.
+            for sid in sessions:
                 stack.enter_context(trace_files(self.service, sid, database=self.db))
                 stack.enter_context(spirit_files(self.service, sid, database=self.db))
-                if memory_target is not None:
-                    stack.enter_context(memory_files(memory_target, sid, database=memory_db))
-            for sid in ids:
+                if memory is not None:
+                    stack.enter_context(memory_files(memory, sid, database=memory_db))
+            for sid in sessions:
                 stack.enter_context(coordinate(self.service, sid, database=self.db))
             if not progress.get("prepared"):
                 plan = build(self.app, self.service, plan["session_ids"],

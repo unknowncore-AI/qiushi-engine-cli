@@ -5,24 +5,26 @@ from aros_research.spirit.communication import MAIN_ACTORS
 from aros_research.workspace_layout import tool_location
 
 
-def goal_editor(session):
-    """The source of an instruction and the editor of its wording can differ."""
-    source = session["goal_source"]
-    if session["goal_revision"] == 2 and not source.get("source_message_id"):
-        # A fork creates the original goal and, if different, the selected revision.
-        # A message ID from the parent cannot be a source in the child.
-        inherited = session.get("inherited_context") or {}
+def goal_editor(session, source):
+    """Keep the human instruction and the Main's full revision separately addressable."""
+    if not source["source_message_id"] and session.get("inherited_context"):
+        inherited = session["inherited_context"]
         goals = inherited.get("goal_versions")
-        if goals and inherited.get("origin", {}).get("step_id"):
-            selected = goals[-1]
-            if (selected.get("revision") == inherited.get("checkpoint", {}).get("goal_revision")
-                    and selected.get("goal") == session["goal"] != session["original_goal"]):
-                return {**source, **{key: selected[key] for key in ("actor", "source_actor") if key in selected}}
-    if source.get("actor") == "human" and source.get("source_message_id") and session["goal_revision"] > 1:
-        edit = next((m for m in reversed(session["conversation"]) if m["kind"] == "goal_revision"), None)
-        if (edit and edit["actor"] in MAIN_ACTORS and edit["source_message_id"] == source["source_message_id"]
-                and edit["content"] == [{"type": "text", "text": session["goal"]}]):
-            return dict(source, actor=edit["actor"], revision_message_id=edit["id"], source_actor="human")
+        if goals and isinstance(goals[-1], dict):
+            edit = goals[-1]
+            # The earlier fork format stored the parent's revision at the checkpoint.
+            if (edit.get("fork_revision") == session["goal_revision"] or
+                    ("fork_revision" not in edit and session["goal_revision"] == 2
+                     and inherited.get("origin", {}).get("step_id") and edit.get("revision")
+                     and edit["revision"] == inherited.get("checkpoint", {}).get("goal_revision")
+                     and edit.get("goal") == session["goal"] != session["original_goal"])):
+                return {**source, **{key: edit[key] for key in ("actor", "source_actor") if key in edit}}
+    if source["actor"] == "human" and source["source_message_id"]:
+        latest = next((m for m in reversed(session["conversation"]) if m["kind"] == "goal_revision"), None)
+        if (latest and latest["actor"] in MAIN_ACTORS
+                and latest["source_message_id"] == source["source_message_id"]
+                and latest["content"] == [{"type": "text", "text": session["goal"]}]):
+            return {**source, "actor": latest["actor"], "source_actor": "human", "revision_message_id": latest["id"]}
     return source
 
 
@@ -36,19 +38,45 @@ def authored_goal_revision(session, conversation):
                  and row["content"] == [{"type": "text", "text": session["goal"]}]), None)
 
 
-def select_conversation(session, actor, published=None):
+def superseded_goal(row, session):
+    if row.get("kind") != "goal_revision" or row["actor"] not in MAIN_ACTORS:
+        return False
     source = session.get("goal_source") or {}
     current = source.get("revision_message_id") or source.get("source_message_id")
-    rows = []
-    for row in session["conversation"]:
-        if row.get("recipient") not in (None, actor):
-            continue
-        # A superseded, standalone Main rewrite remains in the Session archive.
-        if (row["kind"] == "goal_revision" and row["actor"] in MAIN_ACTORS and row["id"] != current
-                and (row.get("source_message_id") or row.get("source_run_id"))
-                and not row.get("sources") and len(row["content"]) == 1 and row["content"][0].get("type") == "text"):
-            continue
-        rows.append(attributed(row))
+    return (row["id"] != current and bool(row.get("source_run_id") or row.get("source_message_id"))
+            and len(row["content"]) == 1 and row["content"][0].get("type") == "text" and not row.get("sources"))
+
+
+def retrieval_input(conversation):
+    """Supplement the current goal with the latest human input, never a superseded goal."""
+    row = next((item for item in reversed(conversation)
+                if item["actor"] == "human" and item["kind"] != "mode_revision"), None)
+    if not row or row["kind"] == "goal_revision":
+        return ""
+    # The first block of the opening message is the goal. Later blocks carry material references.
+    blocks = row["content"][1:] if row["kind"] == "original_goal" else row["content"]
+    parts = [block["text"] for block in blocks if block.get("text")]
+    # Rendered answers include labels and free text. Labels alone may be ambiguous.
+    prompt = row.get("in_reply_to") or {}
+    selections = prompt.get("selected_options") or {}
+    for question in prompt.get("questions", []):
+        chosen = set(selections.get(question["id"], []))
+        for option in question["options"]:
+            if isinstance(option, dict) and option.get("value", option["label"]) in chosen:
+                if option.get("value") and option["value"] != option["label"]:
+                    parts.append(option["value"])
+                if option.get("description"):
+                    parts.append(option["description"])
+    return "\n".join(parts)
+
+
+def is_conversation_input(session, actor, row):
+    return row.get("recipient") in (None, actor) and not superseded_goal(row, session)
+
+
+def select_conversation(session, actor, published=None):
+    rows = [attributed(row) for row in session["conversation"]
+            if is_conversation_input(session, actor, row)]
     latest = next((row["id"] for row in reversed(rows) if row["actor"] == "human"), None)
     pending = set(session.get("pending_human_message_ids", []))
     through = (published.get("source_cut") or {}).get("through_message", 0) if published else 0
@@ -58,23 +86,23 @@ def select_conversation(session, actor, published=None):
             or row.get("seq", through + 1) > through]
 
 
-def delivered_files(session, actor, conversation, retained, load_outputs):
-    """A selected Step can still own files after its message text entered memory."""
-    steps = {item["step_id"]: item["ordinal"] for item in retained}
-    visible = {row["id"] for row in conversation}
+def delivered_files(session, actor, conversation, history, source):
+    selected = {row["id"] for row in conversation}
+    retained = {item["step_id"]: item["ordinal"] for item in history.checkpoint["retained"]}
     publications = [row for row in session["conversation"]
                     if row["actor"] in MAIN_ACTORS and row.get("recipient") in (None, actor)
-                    and row["kind"] in {"communication", "decision_request", "response", "branch_result"}
-                    and (row["id"] in visible or row.get("step_id") in steps)]
-    if publications and load_outputs:
-        publications = load_outputs(publications)
+                    and row["kind"] in ("communication", "decision_request", "response", "branch_result")
+                    and (row["id"] in selected or row.get("step_id") in retained)]
+    if source and publications:
+        publications = source(publications)
+    result = []
     for row in publications:
-        files = (row.get("outputs") or {}).get("files", [])
+        files = (row.get("outputs") or {}).get("files")
         if not files:
             continue
         entry = {"actor": row["actor"]}
-        if row.get("step_id") in steps:
-            entry["step"] = steps[row["step_id"]]
+        if row.get("step_id") in retained:
+            entry["step"] = retained[row["step_id"]]
         if row.get("active_number"):
             entry["active_number"] = row["active_number"]
         for file in files:
@@ -85,4 +113,5 @@ def delivered_files(session, actor, conversation, retained, load_outputs):
             if file.get("snapshot_id") and file.get("snapshot_path"):
                 entry["snapshot_id"] = file["snapshot_id"]
                 entry.setdefault("snapshot_paths", []).append(file["snapshot_path"])
-        yield entry
+        result.append(entry)
+    return result

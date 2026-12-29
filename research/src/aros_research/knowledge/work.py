@@ -76,8 +76,8 @@ class AcquisitionDiscovery:
 
     def pending(self, knowledge, *, preferred=()):
         """Prefer finite (operation_id, scope) pairs without replacing admitted work."""
-        with self.lock, knowledge.db.session() as db:
-            return self._pending(db, preferred)
+        with self.lock, knowledge.db.session():
+            return self._pending(knowledge.db, preferred)
 
     def release(self, ident):
         with self.lock:
@@ -374,6 +374,8 @@ class KnowledgeDiscovery:
         definitions = sources(db.dialect)
 
         def append(source, rows, excluded):
+            if not rows:
+                return
             for key, scope, _ in _records(knowledge, source, rows, excluded=excluded):
                 if key in seen:
                     continue
@@ -383,12 +385,13 @@ class KnowledgeDiscovery:
                 if key[0] in {"knowledge", "knowledge_trace"} and scope is not None:
                     locations[key] = scope
 
+        # Semantic and maintenance checks can call external services. Return
+        # the connection before checking each bounded batch of candidates.
         if retained:
             with db.session():
-                retained_pages = [(source, self._retained(db, source, retained)) for source in definitions]
-            for source, rows in retained_pages:
+                pages = [(source, self._retained(db, source, retained)) for source in definitions]
+            for source, rows in pages:
                 append(source, rows, active)
-
         reserved = set(active) | set(retained)
         pages = []
         with db.session():

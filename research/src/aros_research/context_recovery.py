@@ -169,19 +169,6 @@ class ContextRecovery:
     def _derived(self, run, snapshot):
         return self._source_context(run, snapshot)[0]
 
-    def _handoff_inputs(self, run):
-        # Handoff can start with answers already in the conversation, before
-        # the first native response. Only this step's arrivals are new.
-        dialect = self.service.db.dialect
-        message = json_text(dialect, "data", "message_id")
-        step = json_text(dialect, "data", "step_id")
-        records = self.service.store.all(f"""SELECT {message} AS id FROM research_events
-            WHERE session_id=:session AND kind='message' AND seq>(
-                SELECT max(seq) FROM research_events WHERE session_id=:session
-                AND kind='step_prepared' AND {step}=:step)""",
-            {"session": run["session_id"], "step": run["step_id"]})
-        return {row["id"] for row in records}
-
     def _source_context(self, run, snapshot, *, observed_inputs=None):
         if self._auxiliary_run(run):
             if run["actor"] in {"Knowledge", "Knowledge/Vision"}:
@@ -220,8 +207,6 @@ class ContextRecovery:
         conversation = self._conversation_sources(run, snapshot, checkpoint)
         delivered, pending_inputs = self._delivered_sources(run, snapshot)
         conversation.update(delivered)
-        # Native order includes live input after the frozen checkpoint. Retain
-        # every representation of the latest human request, not a later notice.
         observed = [conversation[item["message_id"]] for item in snapshot["messages"]
                     if item["message_id"] in conversation]
         humans = [row for row in observed if message_author(row) == "human"]
@@ -239,12 +224,11 @@ class ContextRecovery:
                 protected.add(row["id"])
         else:
             if handoff and len(humans) > 1:
-                arrived = self._handoff_inputs(run)
+                arrived = self._step_inputs(run)
                 protected.update(row["id"] for row in humans if row["id"] in arrived)
         goals = [row for row in observed if row["kind"] == "goal_revision"]
         if goals:
             protected.add(goals[-1]["id"])
-        # A fresh Run can hold the conversation copy without the reply input.
         protected.update(row["message_id"] for row in self.service.store.all(
             """SELECT message_id FROM research_replies WHERE session_id=:session
                 AND state IN ('pending','awaiting','needs_attention')""", {"session": run["session_id"]}))
@@ -254,16 +238,25 @@ class ContextRecovery:
                     or (item["message_id"] in conversation
                         and conversation[item["message_id"]]["id"] not in protected))]
         if handoff and observed_inputs is not None:
-            for key in sources:
-                row = delivered.get(key)
-                if row and message_author(row) == "human" and key == f"{row['id']}:{run['id']}":
-                    observed_inputs.append(key)
+            observed_inputs.extend(mid for mid in sources if mid in delivered
+                and message_author(delivered[mid]) == "human" and mid == f"{delivered[mid]['id']}:{run['id']}")
         retained = []
         if self._memory_run(run):
             from .spirit.memory import recovery_sources
             additional, retained = recovery_sources(snapshot, checkpoint, matches=_same_message)
             sources = list(dict.fromkeys([*sources, *additional]))
         return sources, retained
+
+    def _step_inputs(self, run):
+        dialect = self.service.db.dialect
+        message = json_text(dialect, "data", "message_id")
+        step = json_text(dialect, "data", "step_id")
+        rows = self.service.store.all(f"""SELECT {message} AS id FROM research_events
+            WHERE session_id=:session AND kind='message' AND seq>(
+                SELECT seq FROM research_events WHERE session_id=:session AND kind='step_prepared'
+                AND {step}=:step ORDER BY seq DESC LIMIT 1)""",
+            {"session": run["session_id"], "step": run["step_id"]})
+        return {row["id"] for row in rows}
 
     def _conversation_sources(self, run, snapshot, checkpoint):
         from .context.compiler import conversation_message
@@ -357,8 +350,8 @@ class ContextRecovery:
                     result[identifier] = {key: row[key] for key in ("id", "actor", "kind")}
         return result, pending
 
-    def _submission(self, run, snapshot, *, memory_target_tokens, source_message_ids=None, model=None,
-                    budget=None, observed_inputs=None):
+    def _submission(self, run, snapshot, *, memory_target_tokens, source_message_ids=None, model=None, budget=None,
+                    observed_inputs=None):
         chosen_model, fallbacks = (deepcopy(model), []) if model is not None else route(snapshot)
         validate_model(chosen_model)
         sources, retained = self._source_context(run, snapshot, observed_inputs=observed_inputs)
@@ -422,10 +415,10 @@ class ContextRecovery:
         run, snapshot = candidates[0]
         if snapshot["spec"]["domain"].get("session_id") != session_id:
             raise Conflict("Harness Run belongs to another Session")
-        observations = []
+        observed_inputs = []
         submission = self._submission(run, snapshot, memory_target_tokens=memory_target_tokens,
                                       source_message_ids=source_message_ids, model=model, budget=budget,
-                                      observed_inputs=observations)
+                                      observed_inputs=observed_inputs)
         if _retry_from is not None:
             prior = self._row(_retry_from)
             if prior["run_id"] != run["id"] or prior["session_id"] != session_id or prior["state"] != "needs_capacity":
@@ -447,8 +440,8 @@ class ContextRecovery:
                      "epoch": epoch, "created": now(), "updated": now()})
                 store.remember(command_id, "context_request", request, {"job_id": job_id})
                 event = {"job_id": job_id, "run_id": run["id"]}
-                if observations:
-                    event.update(revision=snapshot["revision"], observed_inputs=observations)
+                if observed_inputs:
+                    event.update(revision=snapshot["revision"], observed_inputs=observed_inputs)
                 store.event(session_id, "context_requested", event)
         return self.get(session_id, job_id)
 
@@ -655,8 +648,8 @@ class ContextRecovery:
             self.service.db.execute("UPDATE research_context_requests SET state=:state,error=NULL,updated_at=:updated WHERE id=:id",
                 {"state": "held" if held else "resumed", "updated": now(), "id": row["id"]})
             self._changed(previous, "held" if held else "resumed", None)
-            if not held and previous["state"] == "resume_pending" and previous["actor"] in ACTORS:
-                from .support_results import report_resumption
-                report_resumption(self.app, self.service, previous, actual["spec"])
         if held:
             self._apply_latest_control(row, row["run_id"], parent=True)
+        elif row["actor"] in ACTORS:
+            from .support_results import report_refresh
+            report_refresh(self.app, self.service, actual, row["actor"], resumed_id=row["id"])

@@ -136,18 +136,21 @@ class OverviewService:
                 "total_sections": stats["total_sections"], "represented_sections": stats["represented_sections"],
                 "source_parsing": manifest["parsing"], **coverage(manifest, sections)}
 
-    def get(self, operation_id, *, scope):
+    def get(self, operation_id, *, scope, defer_ready=False):
         from .control_state import HELD, reading_state
         selected = {name: json_text(self.db.dialect, "request_json", name)
                     for name in ("detail", "material_ref", "representation_ref")}
         selected.update(version=json_int(self.db.dialect, "request_json", "version"),
                         workspace_root=json_text(self.db.dialect, "request_json", "spec", "workspace_root"))
         columns = ",".join(f"{expression} AS {name}" for name, expression in selected.items())
-        row = self.db.execute(f"""SELECT key,scope_json,status,result_json,{columns}
+        result_column = "CASE WHEN status<>'ready' THEN result_json END" if defer_ready else "result_json"
+        row = self.db.execute(f"""SELECT key,scope_json,status,{result_column} AS result_json,{columns}
             FROM knowledge_overviews WHERE key=:key""",
             {"key": identity([normalize_scope(scope), operation_id])}).fetchone()
         if row is None:
             raise KeyError(operation_id)
+        if defer_ready and row["status"] == "ready":
+            return None
         result = json.loads(row["result_json"]) if row["result_json"] else {}
         from .files import MaterialFiles
         files = MaterialFiles(self.universe, self.knowledge.state_path, row["workspace_root"]) if row["workspace_root"] else None

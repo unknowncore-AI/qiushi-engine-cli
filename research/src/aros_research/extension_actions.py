@@ -57,13 +57,13 @@ _schema["properties"]["environment"]["description"] = "catalog/discover/source_s
 
 
 _OPERATION_DETAILS = {
-    "catalog": {"description": "Find installed methods by kind/query, including Skills inside plugins; environment=true selects research environment methods."},
-    "discover": {"description": "List installed packages and research environments; kind/name selects an exact package."},
-    "list_files": {"required": {"kind", "name"}, "description": "List package-relative resources, with offset/limit for further entries."},
-    "read": {"required": {"kind", "name", "path"}, "description": "Read a package guide or resource using kind/name/path. Continue with next_offset and expected_token when supplied. revision selects a saved package version."},
+    "catalog": {"description": "Find installed methods, including skills inside plugins."},
+    "discover": {"description": "List installed packages or select one by kind/name."},
+    "list_files": {"description": "List resources by ref or kind/name. Page with offset/limit."},
+    "read": {"required": {"path"}, "description": "Use the guide's read arguments or supply path and either ref or kind/name. Resume with offset=next_offset and expected_token=token when supplied."},
     "bundled": {"description": "List bundled capabilities and their installed locations."},
     "runtime": {"description": "Read connected extension service state."},
-    "source_search": {"description": "Search available sources with query and optional kind/environment filters; follow cursor for more results."},
+    "source_search": {"description": "Find available packages by query, kind or source_id."},
     "source_inspect": {"description": "Inspect an entry_id or URL and its connection requirements.",
         "properties": {"include_catalogue": {"description": "Read the selected entry's declared module catalogue."}}},
     "source_list": {"description": "List configured extension sources."},
@@ -83,60 +83,59 @@ OPERATIONS = {action: {"fields": fields, **_OPERATION_DETAILS[action]}
               for action, fields in {**ACTION_ARGUMENTS, **_ACTIONS}.items()}
 
 
-# The service registry owns invocations. Only package operations go through
-# the Research HTTP endpoint and its OPERATIONS table.
-_SERVICE_FIELDS = {
-    "servers": {"query", "limit", "cursor", "include_disabled"},
-    "capabilities": {"server", "kind", "query", "limit", "cursor", "refresh"},
+# Package "discover" selects installed revisions. A server's "capabilities"
+# enumerate descriptors, loading their argument schemas only on demand.
+SERVICE_ACTIONS = {
+    "servers": {"query", "cursor", "limit", "include_disabled"},
+    "capabilities": {"server", "query", "kind", "cursor", "limit", "refresh"},
     "describe": {"server", "kind", "key", "refresh"},
     "call": {"server", "method", "params", "include_receipt"},
     "receipt": {"invocation_id"},
     "poll": {"invocation_id"},
     "cancel": {"invocation_id"},
 }
-_SERVICE_OPERATIONS = {action: {"fields": fields} for action, fields in _SERVICE_FIELDS.items()}
+OPERATIONS.update({action: {"fields": fields} for action, fields in SERVICE_ACTIONS.items()})
+EXTENSION_FIELDS = frozenset(_schema["properties"]).union(*SERVICE_ACTIONS.values())
 _SERVICE_HELP = (
-    "Use server_id from servers as server. capabilities lists entries for describe(server, kind, key). "
-    "Use call(server, method, params) with {name, arguments} for tools/call or prompts/get, "
-    "or {uri} for resources/read. Ask for include_receipt to get an invocation_id for receipt, poll or cancel."
+    " Pass server_id from servers as server. capabilities(server) lists kind/key for describe(server,kind,key). "
+    "For call(server,method,params), pass {name,arguments} for tools/call or prompts/get, {uri} for resources/read. "
+    "include_receipt=true returns the invocation_id for receipt, poll or cancel."
 )
 
 
-def with_extensions(capabilities):
-    """Keep the separate MCP tool for older Hosts that delegate all extensions to Research."""
-    native = capabilities["tools"]
+def catalog(native, *, services):
+    """Combine package and service actions only when both sides speak this interface."""
     service = next((tool for tool in native if tool["name"] == "mcp"), None)
-    if not service or not capabilities.get("extension_services"):
+    if not services or not service:
         return [*native, EXTENSIONS_TOOL]
+    source = service["input_schema"]["properties"]
     tool = deepcopy(EXTENSIONS_TOOL)
     tool["description"] = (
-        "Search installed methods with catalog, read the guide with its read arguments. "
-        "Resume read with next_offset as offset and token as expected_token. "
-        "Find packages with bundled or source_search. Use discover for installed revisions "
-        "and kind, name and revision for activate, disable or unregister. " + _SERVICE_HELP
+        "Find installed methods with catalog(query) and packages with discover. "
+        "Use the guide's read arguments. Resume with offset=next_offset and expected_token=token when supplied. "
+        "Use bundled then install_bundle, or source_search then source_inspect and source_install. "
+        "Use kind/name/revision for activate, disable or unregister and expected_revision for replacement." + _SERVICE_HELP
     )
     fields = tool["input_schema"]["properties"]
-    source = service["input_schema"]["properties"]
-    fields["action"]["enum"].extend(_SERVICE_FIELDS)
+    fields["action"]["enum"].extend(SERVICE_ACTIONS)
     fields["kind"]["enum"].extend(source["kind"]["enum"])
-    fields["kind"]["description"] = "Packages use skill, plugin or mcp. Services use tool, resource, resource_template or prompt."
-    for key, definition in source.items():
-        if key not in fields:
-            fields[key] = {k: v for k, v in definition.items() if k != "description"}
+    fields["kind"]["description"] = "Packages use skill, mcp or plugin. Other kinds select server capabilities."
+    for key in ("server", "key", "method", "params", "invocation_id", "include_receipt", "include_disabled"):
+        if key in source:
+            fields[key] = {k: v for k, v in source[key].items() if k != "description"}
     fields["query"]["description"] = "Search catalog, source_search, servers or capabilities."
-    fields["cursor"]["description"] = "Continue with next_cursor and the same filters. Server pages allow up to 100 entries."
-    fields["refresh"]["description"] = "Refresh a package source or server catalog."
+    fields["cursor"]["description"] = "Resume source_search, servers or capabilities with next_cursor and the same filters (limit up to 100)."
+    fields["refresh"]["description"] = "Refresh source_search or a server's cached descriptors."
     return [*(item for item in native if item is not service), tool]
 
 
-def scoped_tool(tool, package_actions):
+def projected_tool(tool, actions=None):
     from .tool_projection import project
-    # For service calls the native registry also checks the descriptor's
-    # read-only declaration against this Run's write scope.
-    if "server" not in tool["input_schema"]["properties"]:
-        return project(tool, OPERATIONS, package_actions)
-    return project(tool, OPERATIONS | _SERVICE_OPERATIONS,
-                   package_actions | _SERVICE_FIELDS.keys(), description=_SERVICE_HELP)
+    result = project(tool, OPERATIONS, actions)
+    fields = result.get("input_schema", {}).get("properties", {})
+    if set(fields.get("action", {}).get("enum", ())).intersection(SERVICE_ACTIONS):
+        result["description"] += _SERVICE_HELP + " tools/call requires a read-only MCP tool in this Run."
+    return result
 
 
 def _runtime_view(value):
@@ -177,13 +176,14 @@ def _installation_location(value, working_directory):
 def handle_extension_call(run, call, gateway):
     spec = run["spec"]
     directory = spec.get("working_directory", ".")
-    declared = next((tool["input_schema"]["properties"] for tool in spec.get("tools", [])
-                     if tool.get("name") == "extensions" and "input_schema" in tool), _schema["properties"])
+    fields = next((tool["input_schema"]["properties"] for tool in spec.get("tools", [])
+                   if tool.get("name") == "extensions" and tool.get("input_schema", {}).get("properties")),
+                  _schema["properties"])
     args = call.get("arguments")
     if (not isinstance(args, dict) or not isinstance(args.get("action"), str)
             or args.get("action") not in _ACTIONS):
         return extensions.handle_extension_call(spec["workspace_root"], call, run_id=spec["run_id"],
-            working_directory=directory, declared_fields=declared)
+            working_directory=directory, declared_fields=fields)
     args = dict(args)
     action = args.pop("action")
     key = f"{spec['run_id']}:{call['tool_call_id']}"
@@ -191,7 +191,7 @@ def handle_extension_call(run, call, gateway):
     try:
         if call.get("name") != "extensions":
             raise PackageError("expected an extensions tool call")
-        args = action_arguments(action, args, _ACTIONS[action], declared)
+        args = action_arguments(action, args, _ACTIONS[action], fields)
         required = _OPERATION_DETAILS.get(action, {}).get("required", set())
         missing = sorted(field for field in required if args.get(field) in (None, ""))
         if missing:
@@ -201,7 +201,7 @@ def handle_extension_call(run, call, gateway):
             raise PackageError(f"extensions {action} requires {', '.join(missing)}{hint}")
         workspace = Path(spec["workspace_root"]).resolve()
         if action in extensions.SOURCE_READ_ACTIONS or action in extensions.SOURCE_WRITE_ACTIONS:
-            value = extensions.invoke_action(extensions.source_action, workspace, {"action": action, **args}, command_id=key,
+            value = extensions.invoke_action(extensions.source_action, workspace, call["arguments"], command_id=key,
                                              gateway=gateway, run_id=spec["run_id"],
                                              tool_call_id=call["tool_call_id"])
             if value is None:

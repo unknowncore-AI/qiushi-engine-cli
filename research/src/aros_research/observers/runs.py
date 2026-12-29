@@ -7,11 +7,11 @@ import json
 from aros_research.core import models
 from aros_research.core.service import TERMINAL
 from aros_research.core.store import encode, identity, now
-from aros_research.external_tools import ExternalTools
 from aros_research.source_tools import file_reader
+from aros_research.external_tools import ExternalTools
 
 ACTORS = {"progress": "Memory/Progress", "copilot": "Copilot"}
-READ_TOOLS = ("read", "list", "grep", "glob", "image", "search")
+READ_TOOLS = ("read", "list", "image", "search", "glob", "grep")
 
 
 def read_tools(service):
@@ -40,10 +40,13 @@ def create(service, session_id, *, role, owner_id, messages, tools=(), model=Non
     """Reserve a frozen native Run in the caller's transaction; advance submits it.
 
     Native tools are discovered before entering the caller's writer transaction.
-    A mirror supplies its own tool selection and the original working directory.
-    Its writable area is independent of the parent.
+    Copilot supplies its own tool selection with the source cwd and messages.
+    Its write area belongs to the side conversation.
     """
-    session = service.store.require("research_sessions", session_id)
+    session = service.store.one("""SELECT scope,workspace_root,working_directory,execution_target
+        FROM research_sessions WHERE id=:session""", {"session": session_id})
+    if session is None:
+        raise KeyError(session_id)
     run_id = identity("run")
     if model is None:
         model, inherited_fallbacks = models.resolve(service, session_id, ACTORS[role])
@@ -65,14 +68,13 @@ def create(service, session_id, *, role, owner_id, messages, tools=(), model=Non
     spec.setdefault("workspace_root", session["workspace_root"])
     spec.setdefault("working_directory", session["working_directory"])
     if source_spec is None:
-        from aros_research.core.execution_target import read
-        target = read(service, session_id)
+        target = json.loads(session["execution_target"])
         if target:
             spec["execution_target"] = target
         spec["tools"] = [*native_tools, *tools]
         spec["external_tools"] = [tool["name"] for tool in tools]
     elif tools:
-        raise ValueError("A mirrored Run retains its source tool definitions")
+        raise ValueError("Specify observer tools once in source_spec")
     if allowed_tools is not None:
         spec["allowed_tools"] = list(allowed_tools)
     if context_policy is not None:
@@ -124,31 +126,28 @@ def advance(service, run_id, handlers):
     if ExternalTools(service.gateway, handlers, state_path=service.db.target).advance(snapshot):
         snapshot = service.gateway.get(run_id)
     recover = getattr(service, "observer_recovery", None)
+    checkpoint_changes = {}
     if recover:
-        snapshot, checkpoint = recover(snapshot, checkpoint)
-    observe(service, row, snapshot, checkpoint=checkpoint)
+        snapshot, recovered = recover(snapshot, checkpoint)
+        checkpoint_changes = {key: value for key, value in recovered.items()
+                              if key not in checkpoint or value != checkpoint[key]}
+        checkpoint = recovered
+    observe(service, row, snapshot, checkpoint_changes=checkpoint_changes)
     return {**outcome(snapshot), "context_recovery": checkpoint.get("context_recovery")}
 
 
-def observe(service, row, snapshot, *, checkpoint=None):
+def observe(service, row, snapshot, *, checkpoint_changes=None):
     """Save the observed native boundary without changing the frozen input."""
     run_id = row["run_id"]
     terminal = snapshot["status"] in TERMINAL
     usage = service.gateway.usage(run_id) if terminal else None
     with service.store.transaction(row["session_id"]):
-        current = service.store.one("SELECT snapshot,checkpoint FROM research_observer_runs WHERE run_id=:run",
-                                    {"run": run_id})
+        fields = "snapshot,checkpoint" if checkpoint_changes else "snapshot"
+        current = service.store.one(f"SELECT {fields} FROM research_observer_runs WHERE run_id=:run", {"run": run_id})
         saved = json.loads(current["snapshot"] or "null")
         if saved and saved["revision"] > snapshot["revision"]:
             return
-        if checkpoint is not None:
-            # Model refresh can commit while the native read is in flight.
-            # Context recovery owns just its two entries.
-            merged = json.loads(current["checkpoint"])
-            for key in ("context_job_id", "context_recovery"):
-                if key in checkpoint:
-                    merged[key] = checkpoint[key]
-            checkpoint = merged
+        checkpoint = encode({**json.loads(current["checkpoint"]), **checkpoint_changes}) if checkpoint_changes else None
         from aros_research.trace_files import enqueue_native
         enqueue_native(service, snapshot, through_event=snapshot.get("last_event_seq"),
                        actor=ACTORS[row["role"]], target_session_id=row["session_id"])
@@ -156,7 +155,7 @@ def observe(service, row, snapshot, *, checkpoint=None):
             checkpoint=COALESCE(:checkpoint,checkpoint),usage=COALESCE(:usage,usage),finished_at=:finished
             WHERE run_id=:run AND status NOT IN ('completed','failed','cancelled')""",
             {"status": snapshot["status"], "snapshot": encode(outcome(snapshot)),
-             "checkpoint": encode(checkpoint) if checkpoint is not None else None, "usage": encode(usage) if usage is not None else None,
+             "checkpoint": checkpoint, "usage": encode(usage) if usage is not None else None,
              "finished": now() if terminal else None, "run": run_id})
         if row["role"] == "copilot" and (not saved or saved["revision"] != snapshot["revision"]):
             service.store.event(row["session_id"], "copilot_updated", {"message_id": row["owner_id"], "run_id": run_id})

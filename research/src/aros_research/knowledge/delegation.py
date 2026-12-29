@@ -2,7 +2,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
-from ..context.contribution import closing_policy
+from ..context.contribution import run_policy
 from ..tool_scope import restricted
 
 
@@ -23,13 +23,6 @@ def worker_tools(tools):
     return [project_tool(tool, actions=[action for action in tool.get("input_schema", {}).get("properties", {})
                 .get("action", {}).get("enum", []) if action not in excluded])
             if tool["name"] == "knowledge" else tool for tool in backend_tools(tools)]
-
-
-def run_policy(parent, model):
-    """Keep the caller's working window and Knowledge's contribution boundary."""
-    from ..core.context_policy import DEFAULT
-    return {"context_policy": deepcopy(parent.get("context_policy", DEFAULT)),
-            "finalization": closing_policy(model)}
 
 
 def messages(research, spec, arguments, key):

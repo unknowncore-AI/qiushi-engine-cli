@@ -21,8 +21,7 @@ from ..worker_command import module_command
 
 def read_document(
     source_path: str | Path | None = None, output_dir: str | Path | None = None, *,
-    source_id: str | None = None, cursor: str | None = None, offset: int = 0,
-    sheet: str | None = None,
+    source_id: str | None = None, cursor: str | None = None, sheet: str | None = None, offset: int = 0,
     limit: int = 65_536, max_source_bytes: int = 64 * 1024**2,
     max_extract_chars: int = 4_000_000, max_extract_units: int = 2000, timeout: float = 60,
 ) -> dict:
@@ -31,8 +30,6 @@ def read_document(
         raise ValueError("provide output_dir and exactly one source_path, source_id or cursor")
     if source_id is not None:
         validate_id(source_id)
-    if sheet is not None and (not isinstance(sheet, str) or not sheet):
-        raise ValueError("sheet must be a nonempty worksheet name")
     for value, lower, upper in ((offset, 0, sys.maxsize), (limit, 4, 1_048_576),
                                (max_source_bytes, 1, 1024**3), (max_extract_chars, 1, 64_000_000),
                                (max_extract_units, 1, 100_000)):
@@ -41,9 +38,11 @@ def read_document(
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be positive and finite")
     output_dir = Path(output_dir).absolute()
+    if sheet is not None and (not isinstance(sheet, str) or not sheet):
+        raise ValueError("sheet must be a nonempty worksheet name")
     request = {"source_path": str(Path(source_path).absolute()) if source_path is not None else None,
-               "source_id": source_id, "output_dir": str(output_dir), "cursor": cursor,
-               "offset": offset, "limit": limit, "sheet": sheet, "max_source_bytes": max_source_bytes,
+               "source_id": source_id, "output_dir": str(output_dir), "cursor": cursor, "sheet": sheet,
+               "offset": offset, "limit": limit, "max_source_bytes": max_source_bytes,
                "max_extract_chars": max_extract_chars, "max_extract_units": max_extract_units,
                "timeout": timeout}
     result = _empty(request)
@@ -140,6 +139,9 @@ def _store_cache(directory, key, source, parsed, staging):
 
 def _read_worker(request):
     result = _empty(request)
+    sheet = request.get("sheet")
+    if sheet is not None and (not isinstance(sheet, str) or not sheet):
+        return _fail(result, "invalid_request", "invalid_sheet_name")
     pinned = None
     if request["cursor"] is not None:
         try:
@@ -157,14 +159,13 @@ def _read_worker(request):
         directory = Path(request["output_dir"]) / ".document-text"
         directory.mkdir(exist_ok=True)
         offset, parse_cursor = request["offset"], None
-        sheet = request.get("sheet")
         max_chars, max_units = request["max_extract_chars"], request["max_extract_units"]
         if pinned is not None:
             metadata, text_path = _load_cache(directory, pinned["representation"], source)
-            selected = metadata["parser"].get("sheet")
-            if sheet is not None and sheet != selected:
+            pinned_sheet = metadata["parser"].get("sheet")
+            if sheet is not None and sheet != pinned_sheet:
                 return _fail(result, "invalid_request", "cursor_sheet_mismatch")
-            sheet = selected
+            sheet = pinned_sheet
             result["parse_reused"] = True
             if offset == metadata["representation"]["size_bytes"] and metadata.get("next_parse_cursor") is not None:
                 # An end-of-window cursor advances with the retained parse limits.

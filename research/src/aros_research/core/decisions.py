@@ -4,6 +4,8 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 
+from aros_research.storage.sql import json_bool, json_text
+
 from . import active_numbers
 
 
@@ -120,42 +122,51 @@ def prompt(decision):
     return fields
 
 
-def _selected_questions(item):
-    context = {"actor": item["actor"], "question": item["question"]}
-    answers = {a["question_id"]: a["selected_options"] for a in json.loads(item["answers"] or "[]") or []}
-    for question in json.loads(item["questions"] or "[]") or []:
-        options = {option_value(o): o for o in question["options"]}
-        chosen = [options[key] for key in answers.get(question["id"], []) if key in options]
-        context.setdefault("questions", []).append({"id": question["id"], "question": question["question"],
-                                                     "selected_options": chosen})
+def _reply_sql(dialect, messages):
+    decision = json_text(dialect, "e.data", "decision_id")
+    reply = json_text(dialect, "e.data", "message_id")
+    return f"""SELECT {reply} AS reply_id,d.id,d.session_id,d.status,d.goal_revision,
+            d.actor,d.question,d.questions,d.answers
+        FROM research_events e JOIN research_decisions d ON d.session_id=e.session_id AND d.id={decision}
+        WHERE e.session_id=:session AND e.seq>:after AND e.kind='decision_resolved' AND {reply} IN ({messages})
+        ORDER BY e.seq"""
+
+
+def reply_decision(service, session_id, message, *, after=0):
+    if message.get("kind") != "decision_reply":
+        return None
+    return service.store.one(_reply_sql(service.db.dialect, ":message") + " LIMIT 1",
+        {"session": session_id, "after": after, "message": message["id"]})
+
+
+def answered_question(service, session_id, message, event_seq):
+    row = reply_decision(service, session_id, message, after=event_seq)
+    return _answer_context(row) if row else None
+
+
+def freeze_answers(service, session_id, messages):
+    replies = {m["id"]: m for m in messages if m["kind"] == "decision_reply" and m["actor"] == "human"}
+    if not replies:
+        return
+    params = {f"reply{i}": mid for i, mid in enumerate(replies)}
+    sql = _reply_sql(service.db.dialect, ",".join(":" + key for key in params))
+    for row in service.store.all(sql, {**params, "session": session_id, "after": 0}):
+        replies[row["reply_id"]]["in_reply_to"] = _answer_context(row)
+
+
+def _answer_context(row):
+    context = {"actor": row["actor"], "question": row["question"]}
+    if row["questions"] and row["answers"]:
+        answers = {a["question_id"]: a["selected_options"] for a in json.loads(row["answers"])}
+        context["questions"] = []
+        for question in json.loads(row["questions"]):
+            options = {option_value(o): o for o in question["options"]}
+            context["questions"].append({"id": question["id"], "question": question["question"],
+                "selected_options": [options[key] for key in answers[question["id"]]]})
     return context
 
 
-def attach_selections(research, rows, *, interval=None):
-    """Only resolved replies inside this source cut identify an actual choice."""
-    replies = {row["id"]: row for row in rows if row["kind"] == "decision_reply" and not row.get("in_reply_to")}
-    if not replies:
-        return
-    from aros_research.storage.sql import json_text
-    reply = json_text(research.db.dialect, "e.data", "message_id")
-    decision = json_text(research.db.dialect, "e.data", "decision_id")
-    if interval is None:
-        row, = replies.values()
-        condition = f"{reply}=:id"
-        params = {"session": row["session_id"], "id": row["id"]}
-    else:
-        condition = "e.seq>:after AND e.seq<=:through"
-        params = interval
-    for item in research.store.all(f"""SELECT {reply} AS reply,d.actor,d.question,d.questions,d.answers
-            FROM research_events e JOIN research_decisions d ON d.session_id=e.session_id AND d.id={decision}
-            WHERE e.session_id=:session AND {condition}
-                AND e.kind='decision_resolved' AND d.status='resolved'""", params):
-        if item["reply"] not in replies:
-            continue
-        replies[item["reply"]]["in_reply_to"] = _selected_questions(item)
-
-
-def annotate(service, sid, messages, *, for_model=False, include_selections=False, for_observer=False):
+def annotate(service, sid, messages, *, for_model=False, include_selections=False):
     """Join replies to their original publication, even on a reply-only page."""
     replies = {row["id"]: row for row in messages if row["kind"] == "decision_reply"}
     if not replies and not any(row["kind"] in {"communication", "decision_request"}
@@ -176,21 +187,16 @@ def annotate(service, sid, messages, *, for_model=False, include_selections=Fals
             matched[did] = replies[mid]
             if questions.get(did) in numbers:
                 replies[mid]["active_number"] = numbers[questions[did]]
-    if (for_model or include_selections or for_observer) and matched:
+    if (for_model or include_selections) and matched:
         from .service import decoded
         params = {f"question{i}": key for i, key in enumerate(matched)}
         identifiers = ",".join(":" + key for key in params)
         params["session"] = sid
         fields = "question,options,questions,answers" if for_model else "status,answers"
-        if for_observer:
-            fields = "actor,question,questions,answers,status"
         for row in service.store.all(f"""SELECT id,{fields} FROM research_decisions
                 WHERE session_id=:session AND id IN ({identifiers})""", params):
             message = matched[row["id"]]
-            if for_observer:
-                if row["status"] == "resolved":
-                    message["in_reply_to"] = _selected_questions(row)
-            elif for_model:
+            if for_model:
                 message["in_reply_to"] = prompt(decoded(row, "options", "questions", "answers"))
             elif message["actor"] == "human" and row["status"] == "resolved" and row["answers"]:
                 answers = json.loads(row["answers"])
@@ -238,22 +244,6 @@ def records(service, rows):
     return result
 
 
-def resolved_decision(service, session_id, *, reply=None, decision=None):
-    """Resolve the two references from the recorded answer, never from matching text."""
-    from aros_research.storage.sql import json_text
-    message_id = json_text(service.db.dialect, "e.data", "message_id")
-    key = "d.id" if decision else message_id
-    row = service.store.one(f"""SELECT d.id,d.goal_revision,d.resolved_at,{message_id} AS reply_id
-        FROM research_decisions d LEFT JOIN research_events e
-          ON e.session_id=d.session_id AND e.kind='decision_resolved'
-          AND {json_text(service.db.dialect, 'e.data', 'decision_id')}=d.id
-        WHERE d.session_id=:session AND d.status='resolved' AND {key}=:id""",
-        {"session": session_id, "id": decision or reply})
-    if not row:
-        raise ValueError("The decision is pending or is not a resolved decision in this Session")
-    return row
-
-
 def resolve_reference(service, sid, ref):
     if type(ref) is not int and not (isinstance(ref, str) and ref.isdecimal()):
         return ref
@@ -274,7 +264,6 @@ def read(service, decision_id):
 def require_inquiry(service, run, tool_call_id, inquiry_id):
     """Keep the published question. Only the new call can wait for its answer."""
     from aros_research.spirit.communication import tool_result
-    from aros_research.storage.sql import json_bool, json_text
 
     sid = run["session_id"]
     inquiry_id = resolve_reference(service, sid, inquiry_id)

@@ -8,59 +8,96 @@ from . import context, models, sources
 from .tools import RESEARCH_READ
 
 
-def missing_pages(service, session_id, steps, *, manual=False):
-    """Group failed pages by the job that still owns the source and language."""
+def _missing(service, session_id, steps, *, explicit=False):
     config = step_explanations.configuration(service, session_id)
-    missing = {}
-    for step in dict.fromkeys(steps):
-        current = spectrum_sources.latest(service, session_id, step)
-        if current is None:
+    pages = {}
+    for step in steps:
+        source = spectrum_sources.latest(service, session_id, step)
+        if not source:
             continue
-        for language, page in spectrum_sources.page_states(service, current["version"]).items():
-            if page["state"] != "failed" or not page["progress_job_id"]:
+        latest = {row["language"]: row for row in service.store.all("""SELECT language,state,progress_job_id
+            FROM research_step_explanation_jobs WHERE source_version=:source ORDER BY created_at,id""",
+            {"source": source["version"]})}
+        for language, page in latest.items():
+            if not explicit and (not config["enabled"] or language not in config["languages"]):
                 continue
-            if manual or (config["enabled"] and language in config["languages"]):
-                missing.setdefault(page["progress_job_id"], {})[step, language] = current["version"]
-    return missing
+            if page["state"] == "failed" and (owner := page["progress_job_id"]):
+                pages.setdefault(owner, {})[step, language] = source["version"]
+    return pages
 
 
-def retry_targets(request, missing):
+def retry_targets(service, job, request, *, missing=None):
+    targets = request.get("step_explanations", [])
+    if missing is None:
+        steps = [target["step_id"] for target in targets]
+        missing = _missing(service, job["session_id"], steps, explicit=request.get("explanations_only"))
+    failed = missing.get(job["id"], {})
     result = []
-    for target in request.get("step_explanations", []):
+    for target in targets:
         step = target["step_id"]
-        languages = [lang for lang in target["languages"] if (step, lang) in missing]
+        languages = [language for language in target["languages"] if (step, language) in failed]
         if languages:
-            result.append({**target, "languages": languages, "source_version": missing[step, languages[0]]})
+            result.append({**target, "languages": languages, "source_version": failed[step, languages[0]]})
     return result
 
 
-def repair(service, session_id, queued):
+def pending_repair(service, session_id, queued):
     attempted = [item for item in queued if item.get("attempted")]
     if not attempted:
         return None
-    ownership = spectrum_sources.Ownership(service, session_id)
-    steps = [location[0] for item in attempted if (location := ownership.locate(item))]
     pending = {item["id"] for item in attempted}
-    for owner, missing in missing_pages(service, session_id, steps).items():
+    ownership = spectrum_sources.Ownership(service, session_id)
+    steps = dict.fromkeys(location[0] for item in attempted if (location := ownership.locate(item)))
+    missing = _missing(service, session_id, steps)
+    for owner in missing:
         job = service.store.require("research_progress_jobs", owner)
         request = json.loads(job["request"])
         if job["state"] != "published" and not request.get("explanations_only"):
             continue
-        pages = [page for page in retry_targets(request, missing)
-                 if pending.intersection(page.get("source_ids", [page["source_id"]]))]
-        if pages:
-            ids = {ident for page in pages for ident in page.get("source_ids", [page["source_id"]])}
-            return {**job, "repair": {"session_id": session_id, "previous": None, "goal": request["goal"],
-                "fresh": [item for item in request["fresh"] if item["id"] in ids],
-                "step_explanations": pages, "explanations_only": True, "retry_of": owner}}
+        targets = retry_targets(service, job, request, missing=missing)
+        targets = [item for item in targets if pending.intersection(item.get("source_ids", [item["source_id"]]))]
+        if targets:
+            return {**job, "missing_pages": targets}
+    return None
 
 
-def _target(service, session_id, step_id, language, command_id, *, retry_wait=False):
+def page_request(job):
+    request = json.loads(job["request"])
+    targets = job["missing_pages"]
+    ids = {key for target in targets for key in target.get("source_ids", [target["source_id"]])}
+    return {"session_id": job["session_id"], "goal": request["goal"], "previous": None,
+            "fresh": [item for item in request["fresh"] if item["id"] in ids],
+            "step_explanations": targets, "explanations_only": True, "retry_of": job["id"]}
+
+
+def settle_pages(service, state, request, failed):
+    if state["pending_sources"] == "[]":
+        return
+    settled = set()
+    for target in request["step_explanations"]:
+        if target["source_id"] in failed:
+            continue
+        if service.store.one("""SELECT 1 FROM research_step_explanation_jobs j
+                JOIN research_progress_jobs p ON p.id=j.progress_job_id
+                WHERE j.source_version=:source AND j.session_id=:session
+                AND j.state='failed' AND p.state='published' AND p.landscape IS NOT NULL LIMIT 1""",
+                {"source": target["source_version"], "session": state["session_id"]}):
+            settled.update(target.get("source_ids", [target["source_id"]]))
+    if settled:
+        pending = json.loads(state["pending_sources"])
+        remaining = [item for item in pending if not item.get("attempted") or item["id"] not in settled]
+        if len(remaining) != len(pending):
+            service.db.execute("""UPDATE research_progress_state SET pending_sources=:sources,
+                pending_since=:since WHERE session_id=:session""", {"session": state["session_id"],
+                "sources": encode(remaining), "since": state["pending_since"] if remaining else None})
+
+
+def _target(service, session_id, step_id, language, command_id):
     request = {"session_id": session_id, "step_id": step_id, "language": language}
     replay = service.store.replay(command_id, "spectrum.refresh", request)
     if replay is not None:
         return replay
-    service.store.require("research_sessions", session_id)
+    session = service.store.require("research_sessions", session_id)
     from aros_research.purge import ensure_not_purging
     ensure_not_purging(service, "session", session_id)
     if step_id is not None:
@@ -73,18 +110,8 @@ def _target(service, session_id, step_id, language, command_id, *, retry_wait=Fa
         ORDER BY created_at DESC,id DESC LIMIT 1""",
         {"session": session_id, "source": source["version"], "language": language})
     if active:
-        if retry_wait and active["progress_job_id"]:
-            job = service.store.one("""SELECT p.id,p.run_id,p.session_id,o.snapshot,o.checkpoint
-                FROM research_progress_jobs p JOIN research_observer_runs o ON o.run_id=p.run_id
-                WHERE p.id=:id AND p.state='running' AND o.status='waiting'""", {"id": active["progress_job_id"]})
-            if job:
-                # Valid sibling pages remain running until the correction is published.
-                rewrite = json.loads(job["checkpoint"]).get("summary_rewrite")
-                page = {"step_id": step_id, "language": language}
-                outcome = json.loads(job["snapshot"])
-                if (outcome.get("waiting_reason") in models.MODEL_WAITS
-                        and (rewrite is None or page in rewrite["targets"])):
-                    return {"job": job, "outcome": outcome, "receipt": ("spectrum.refresh", request, active["id"])}
+        models.retry_page(service, session, active["progress_job_id"],
+                          {"step_id": step_id, "language": language}, command_id)
         service.store.remember(command_id, "spectrum.refresh", request, active["id"])
         return active["id"]
     service.db.execute("""INSERT INTO research_progress_state(session_id)
@@ -154,17 +181,10 @@ def refresh(service, session_id, step_id, *, language="auto", command_id):
     language = step_explanations._language(language)
     step_id = None if step_id == "initial" else step_id
     with service.store.transaction(session_id, command_id=command_id):
-        target = _target(service, session_id, step_id, language, command_id, retry_wait=True)
+        target = _target(service, session_id, step_id, language, command_id)
         if isinstance(target, str):
             return step_explanations.get(service, target)
-    if isinstance(target, dict):
-        models.recover(service, **target, command_id=command_id, start=False)
-        operation, request, _ = target["receipt"]
-        retry = service.store.replay(command_id, operation, request)
-        if retry is None:
-            raise NotReady("The Step Summary or its model selection changed; retry the refresh")
-        return step_explanations.get(service, retry)
-    source, state = target
+        source, state = target
     from aros_research.observers import runs
     native_tools = runs.read_tools(service)
     model, fallbacks, selection = models.select(service, session_id)

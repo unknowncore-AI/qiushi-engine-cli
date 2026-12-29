@@ -4,37 +4,41 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 
-from aros_research.core.decisions import resolved_decision
 from aros_research.human_identity import message_author
 from aros_research.loop_compat import LOOP_STARTED_KINDS, metadata, start_fields
 from .communication import MAIN_ACTORS, tool_result
 
 
-def current_loop_instruction(service, session, *, message=None, decision=None):
-    """Use the original human instruction for starting or stopping work in this Loop."""
+def require_loop_instruction(service, session, *, message=None, decision=None):
+    """A previous Loop or superseded goal cannot authorize starting or stopping work."""
+    from aros_research.core.decisions import reply_decision
+    from aros_research.goal_access import require_resolved_decision
     from aros_research.storage.sql import json_text
+
     if message and message["kind"] == "goal_revision":
         raise ValueError("Cite the original human instruction rather than a derived goal record")
-    if message and message["kind"] == "decision_reply" and not decision:
-        decision = resolved_decision(service, session["id"], reply=message["id"])
-    # A late answer cannot apply an earlier Loop's question to new work.
-    key, identifier, kind = (("message_id", message["id"], "message") if decision is None else
-                             ("decision_id", decision["id"], "decision_requested"))
-    position = service.store.one(f"""SELECT seq FROM research_events WHERE session_id=:session
-        AND kind=:kind AND {json_text(service.db.dialect, 'data', key)}=:id ORDER BY seq LIMIT 1""",
-        {"session": session["id"], "kind": kind, "id": identifier})
-    goal = service.store.one("""SELECT g.source_message_id FROM research_goals g
+    goal = service.store.one("""SELECT g.source_message_id AS id,m.kind FROM research_goals g
         LEFT JOIN research_messages m ON m.id=g.source_message_id
         WHERE g.session_id=:session AND (m.actor IS NULL OR m.actor!='SessionSpirit')
         ORDER BY g.revision DESC LIMIT 1""", {"session": session["id"]})
     # One explicit instruction may revise the goal and request work. Its exact
     # recorded goal source remains valid without another round of confirmation.
-    reply_id = message["id"] if message else decision["reply_id"]
-    same_goal_source = bool(reply_id and goal and goal["source_message_id"] == reply_id)
-    if decision and not same_goal_source:
-        from aros_research.goal_access import decision_matches_goal
-        if not decision_matches_goal(service, session["id"], decision["goal_revision"], session["goal_revision"]):
-            raise ValueError("The human decision is stale after a goal change")
+    if message:
+        same_goal_source = bool(goal and goal["id"] == message["id"])
+    else:
+        source = reply_decision(service, session["id"], goal) if goal else None
+        same_goal_source = bool(source and source["id"] == decision["id"])
+    if message and message["kind"] != "decision_reply":
+        key, identifier, kind = "message_id", message["id"], "message"
+    else:
+        if message and decision is None:
+            decision = reply_decision(service, session["id"], message)
+        require_resolved_decision(service, session["id"], decision,
+                                  None if same_goal_source else session["goal_revision"])
+        key, identifier, kind = "decision_id", decision["id"], "decision_requested"
+    position = service.store.one(f"""SELECT seq FROM research_events WHERE session_id=:session
+        AND kind=:kind AND {json_text(service.db.dialect, 'data', key)}=:id ORDER BY seq LIMIT 1""",
+        {"session": session["id"], "kind": kind, "id": identifier})
     boundary = service.store.one(f"""SELECT COALESCE(MAX(seq),0) AS seq FROM research_events
         WHERE session_id=:session AND (
             (kind='goal_revised' AND :same_goal_source=0
@@ -46,7 +50,7 @@ def current_loop_instruction(service, session, *, message=None, decision=None):
                 AND {json_text(service.db.dialect, 'data', 'status')}='stop'
                 AND (CAST(:message AS TEXT) IS NULL OR COALESCE({json_text(service.db.dialect, 'data', 'source_message_id')},'')!=:message)))""",
         {"session": session["id"], "loop": session["current_loop"], "same_goal_source": int(same_goal_source),
-         "message": reply_id})
+         "message": message["id"] if message else None})
     if position is None or position["seq"] <= boundary["seq"]:
         raise ValueError("This instruction precedes the current goal or Agent Loop boundary; discuss the next goal and plan and use a fresh human reply or decision")
 
@@ -87,6 +91,7 @@ def _configure(service, session_id, arguments, *, actor, run_id, tool_call_id):
     from aros_research.core.budget import update_budget
     from aros_research.core.models import ACTORS, configure
     from aros_research.goal_access import human_source
+    from aros_research.instruction_access import check_action_fields
 
     if actor not in MAIN_ACTORS:
         raise ValueError("Only a Session Main can apply a human configuration request")
@@ -112,6 +117,7 @@ def _configure(service, session_id, arguments, *, actor, run_id, tool_call_id):
     with service.store.transaction(session_id, command_id=command):
         source = service.store.replay(command, "session_configuration_source", request)
         if source is None:
+            check_action_fields(service, arguments)
             current = service.store.require("research_sessions", session_id)
             message_id = human_source(service, session_id, arguments, goal_revision=current["goal_revision"])
             source = {"source_message_id": message_id, "decision_id": arguments.get("decision_id")}
@@ -141,7 +147,9 @@ def _active_loop_arguments(arguments, active):
         raise ValueError("Use update_budget to change an existing Agent Loop limit")
 
 
-def _check_agreed_delivery_start(service, session_id, arguments):
+def _check_start(service, session_id, arguments):
+    from aros_research.instruction_access import check_action_fields
+    check_action_fields(service, arguments)
     if arguments.get("action") != "start_loop" or arguments.get("stage") != "delivery":
         return
     if service.store.one("""SELECT id FROM research_loops
@@ -152,7 +160,7 @@ def _check_agreed_delivery_start(service, session_id, arguments):
     if agreed_delivery_of_active_research(service, session_id):
         raise ValueError(
             "A delivery is already recorded with the active research Loop. "
-            "Its completion handoff will schedule that delivery once.")
+            "Use its completion handoff to determine whether a separate delivery remains due.")
 
 
 def _start_question(session):
@@ -212,9 +220,16 @@ def _input_start_source(service, run, tool_call_id):
     return None
 
 
-def handle_session(service, session_id, arguments, *, actor, run_id, tool_call_id):
+def handle_session(service, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None):
+    from aros_research.instruction_access import session_action
+
     arguments = metadata(arguments)
-    if arguments.get("action") in {"start_loop", "continue_research"}:
+    action = session_action(arguments)
+    if action == "wait_for":
+        from .awaiting import handle_wait
+        return handle_wait(service, session_id, arguments, actor=actor, run_id=run_id,
+                           tool_call_id=tool_call_id, snapshot=snapshot)
+    if action in {"start_loop", "continue_research"}:
         from aros_research.loop_work import coordinate, refresh
         with coordinate(service, session_id):
             run = service.store.require("research_runs", run_id)
@@ -229,26 +244,19 @@ def handle_session(service, session_id, arguments, *, actor, run_id, tool_call_i
 
 
 def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_id):
-    from aros_research.instruction_access import SESSION_OPERATIONS
+    from aros_research.instruction_access import check_action_fields
 
+    action = arguments.get("action")
     run = service.store.require("research_runs", run_id)
     if run["session_id"] != session_id or run["actor"] != actor:
         raise ValueError("Use the actual Run actor and Session")
     if "decision_id" in arguments:
         from aros_research.core.decisions import resolve_reference
         arguments = {**arguments, "decision_id": resolve_reference(service, session_id, arguments["decision_id"])}
-    action = arguments.get("action")
-    operation = SESSION_OPERATIONS.get(action, {})
-    required = set(operation.get("required", ()))
-    missing = required - arguments.keys()
-    if missing:
-        raise ValueError(f"session {action} requires {', '.join(sorted(required))}; "
-                         f"missing: {', '.join(sorted(missing))}. " + operation["description"])
+    if action in {"read", "methods", "read_instructions"}:
+        check_action_fields(service, arguments)
     if action in {"configure_models", "update_budget"}:
         return _configure(service, session_id, arguments, actor=actor, run_id=run_id, tool_call_id=tool_call_id)
-    if action == "wait_for":
-        from .awaiting import handle_wait
-        return handle_wait(service, session_id, arguments, actor=actor, run_id=run_id, tool_call_id=tool_call_id)
     if action == "revise_mode":
         from aros_research.core.modes import tool
         return tool(service, session_id, arguments, actor=actor, run_id=run_id, tool_call_id=tool_call_id)
@@ -260,11 +268,11 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
         return align(service, session_id, arguments, actor=actor, run_id=run_id, tool_call_id=tool_call_id)
     if action in {"methods", "set_methods", "read_instructions", "revise_instructions"}:
         from aros_research.instruction_access import tool
-        if action in {"set_methods", "revise_instructions"}:
-            spec = json.loads(run["spec"])
-            if not any(action in item["input_schema"]["properties"]["action"]["enum"]
-                       for item in spec["tools"] if item["name"] == "session"):
-                raise ValueError("Session guidance is read-only for this Run")
+        # A retained Run keeps the actions its own schema offered.
+        if action in {"set_methods", "revise_instructions"} and not any(
+                action in entry["input_schema"]["properties"]["action"]["enum"]
+                for entry in json.loads(run["spec"])["tools"] if entry["name"] == "session"):
+            raise ValueError("Session instructions are read-only for this Run")
         return tool(service, session_id, arguments, actor=actor, run_id=run_id, tool_call_id=tool_call_id)
     if action == "read":
         from .session_read import read
@@ -279,27 +287,29 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
     if actor not in MAIN_ACTORS or not independent:
         raise ValueError("Only an independent Main dialogue may start or continue a Loop; a Core Step cannot start another Loop")
     from aros_research.core.loops import start_options
+    from aros_research.core.store import CommandConflict
     arguments = start_fields(arguments)
-    options = start_options(arguments.get("agent"), arguments.get("phase"), arguments.get("delivery", False))
+    options = start_options(arguments.get("agent"), arguments.get("phase"), arguments.get("delivery", False),
+                            stage=arguments.get("stage"), mode=arguments.get("mode"),
+                            max_steps=arguments.get("loop_max_steps"))
     source_message = arguments.get("source_message_id")
     decision_id = arguments.get("decision_id")
     if not source_message and not decision_id:
         source_message = _input_start_source(service, run, tool_call_id)
     message = decision = None
     if source_message:
+        from aros_research.core.decisions import reply_decision
         message = service.store.require("research_messages", source_message)
         if message["session_id"] != session_id or message_author(message) != "human":
             raise ValueError("The cited instruction must be a human message in this Session")
-        if message["kind"] == "decision_reply":
-            decision = resolved_decision(service, session_id, reply=source_message)
+        decision = reply_decision(service, session_id, message)
         if decision_id and (not decision or decision["id"] != decision_id):
             raise ValueError("source_message_id and decision_id must identify the same human reply")
         authorization = f"human-message:{source_message}"
     elif decision_id:
-        decision = resolved_decision(service, session_id, decision=decision_id)
         authorization = f"human-decision:{decision_id}"
     else:
-        _check_agreed_delivery_start(service, session_id, arguments)
+        _check_start(service, session_id, arguments)
         active = service.store.one("SELECT id,stage FROM research_loops WHERE session_id=:session AND status='active'",
                                    {"session": session_id})
         if action == "continue_research" and active:
@@ -311,8 +321,6 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
         return {"status": "waiting_for_human", "decision": decision}
     command = f"research-control:{session_id}:{authorization}"
     request = {"action": action, "mode": arguments.get("mode"), "authorization": authorization}
-    if arguments.get("stage") is not None:
-        request["stage"] = arguments["stage"]
     request.update(options)
     if "loop_max_steps" in arguments:
         request["loop_max_steps"] = arguments["loop_max_steps"]
@@ -321,35 +329,51 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
                     ("command", f"{command}:retry")]):
         try:
             saved = service.store.replay(command, "session_action", request)
-            if not saved and decision and decision["reply_id"]:
-                other = f"human-decision:{decision['id']}" if message else f"human-message:{decision['reply_id']}"
+            if not saved and (decision or decision_id):
+                if decision:
+                    other = f"human-decision:{decision['id']}"
+                else:
+                    from aros_research.goal_access import human_source
+                    source_message = human_source(service, session_id, {"decision_id": decision_id})
+                    other = f"human-message:{source_message}"
                 saved = service.store.replay(f"research-control:{session_id}:{other}", "session_action",
                                              {**request, "authorization": other})
-        except ValueError:
-            _check_agreed_delivery_start(service, session_id, arguments)
-            raise
+        except CommandConflict as exc:
+            _check_start(service, session_id, arguments)
+            raise ValueError(
+                "This human instruction was already used for a different operation or different Loop settings. "
+                "The accepted action stands and no additional action was taken. "
+                "Use the original arguments to retrieve its receipt.") from exc
         if saved:
             return _loop_result(service, tool_call_id, saved)
-        _check_agreed_delivery_start(service, session_id, arguments)
+        _check_start(service, session_id, arguments)
         service.lifecycle.ensure_active("session", session_id)
         current = service.store.require("research_sessions", session_id)
         if current["cancelled"]:
             raise ValueError("Cancelled research requires an explicit new Agent Loop through the human control interface")
-        current_loop_instruction(service, current, message=message, decision=decision)
+        if not message:
+            decision = service.store.require("research_decisions", decision_id)
+        require_loop_instruction(service, current, message=message, decision=decision)
         active = service.store.one("SELECT id,stage FROM research_loops WHERE session_id=:session AND status='active'", {"session": session_id})
         if action == "continue_research" and active:
             _active_loop_arguments(arguments, active)
         if current["paused"]:
-            # An earlier message must not overrule a later explicit pause.
-            last_pause = service.store.one("SELECT created_at FROM research_events WHERE session_id=:session AND kind='pause' ORDER BY seq DESC LIMIT 1", {"session": session_id})
-            basis_time = message["created_at"] if source_message else decision["resolved_at"]
-            if last_pause and basis_time <= last_pause["created_at"]:
+            from aros_research.storage.sql import json_text
+            # A question can predate a pause. Order the human reply itself against the pause.
+            after_pause = service.store.one(f"""SELECT seq FROM research_events
+                WHERE session_id=:session AND kind='message'
+                  AND seq>COALESCE((SELECT MAX(seq) FROM research_events
+                      WHERE session_id=:session AND kind='pause'),0)
+                  AND {json_text(service.db.dialect, 'data', 'message_id')}=:source LIMIT 1""",
+                {"session": session_id, "source": source_message})
+            if not after_pause:
                 raise ValueError("A newer human pause supersedes this earlier instruction")
-            service.resume(session_id, command_id=f"{command}:resume", include_snapshot=False)
+            if action == "continue_research" and active:
+                service.resume(session_id, command_id=f"{command}:resume", include_snapshot=False)
         if action == "start_loop" or not active:
             limits = {"max_steps": arguments["loop_max_steps"]} if "loop_max_steps" in arguments else {}
             state = service.start_loop(session_id, mode=arguments.get("mode"), command_id=f"{command}:start",
-                                        stage=arguments.get("stage"), caller_run_id=run_id, **options,
+                                        caller_run_id=run_id, **options,
                                         include_snapshot=False, **limits)
             loop_id = state["current_loop"]
         else:

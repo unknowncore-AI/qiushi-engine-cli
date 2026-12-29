@@ -108,7 +108,7 @@ class KnowledgeDocumentFiles:
     def advance(self, *, after="", through=None, limit=128, write_limit=8, now=None, new_files=None):
         capabilities = None
         if callable(getattr(self.gateway, "file_page", None)):
-            capabilities = self.gateway.capabilities()
+            capabilities = self.gateway.capabilities(include_tools=False)
             if self.knowledge.workspace_root is None:
                 self.knowledge.workspace_root = capabilities["workspace_root"]
         root = str(self.knowledge._workspace_root())

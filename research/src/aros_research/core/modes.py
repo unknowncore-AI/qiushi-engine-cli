@@ -94,9 +94,12 @@ def tool(service, session_id, arguments, *, actor, run_id, tool_call_id):
     from aros_research.spirit.communication import MAIN_ACTORS, tool_result
     if actor not in MAIN_ACTORS:
         raise ValueError("Only a Session Main can apply a human mode selection")
+    from aros_research.instruction_access import check_action_fields
+    command = f"mode-tool:{run_id}:{tool_call_id}"
+    check_action_fields(service, arguments, command_id=command)
     source = human_source(service, session_id, arguments)
     result = revise(service, session_id, mode=arguments["mode"],
         expected_revision=arguments["expected_revision"], reason=arguments["reason"],
         source={"kind": "human_message", "message_id": source, "run_id": run_id, "actor": actor},
-        command_id=f"mode-tool:{run_id}:{tool_call_id}")
+        command_id=command)
     return {"status": "completed", "result": tool_result(tool_call_id, result)}

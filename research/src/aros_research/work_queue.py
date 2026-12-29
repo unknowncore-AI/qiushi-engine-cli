@@ -13,12 +13,11 @@ class WorkQueue:
             heapify(queue)
 
     def _group(self, key):
-        lane = "discover" if key[0] == "discover" else self.lane(key)
-        return lane, self.scopes[key], key in self.demanded
+        return self.lane(key), self.scopes[key], key in self.demanded
 
     def heads(self, available):
         return [queue[0][2] for (lane, _, _), queue in self.queues.items()
-                if lane == "discover" or available[lane] > 0]
+                if available[lane] > 0]
 
     def remove(self, key):
         group = self._group(key)

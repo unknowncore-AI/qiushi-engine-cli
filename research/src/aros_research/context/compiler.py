@@ -15,48 +15,27 @@ def text_message(identifier, role, text):
     return {"message_id": identifier, "role": role, "content": [{"type": "text", "text": text}]}
 
 
-def conversation_message(row, *, tools=None, goal_field=None):
+def conversation_message(row, *, tools=None, goal_reference=None):
     from aros_research.knowledge.human_sources import content as message_content
     author = row["actor"]
     if author == "human" and row.get("human_user_id"):
         author += " " + json.dumps({"user_id": row["human_user_id"]}, ensure_ascii=False)
     reference = f" #{row['active_number']}" if row.get("active_number") else ""
-    if goal_field:
-        reference += f" refers to {goal_field} above."
-        row = {**row, "content": row["content"][1:]}
     if row.get("in_reply_to"):
         reference = " in reply to" + reference + " " + json.dumps(row["in_reply_to"], ensure_ascii=False, separators=(",", ":"))
+    kind = row["kind"]
+    body = message_content(row, tools=tools)
+    if goal_reference and row["actor"] == "human" and not reference and not row.get("sources"):
+        key, text = goal_reference
+        if body[:1] == [{"type": "text", "text": text}]:
+            kind += f", see {key} above"
+            body = body[1:]
     return {"message_id": row["id"], "role": "user", "content": [
-        {"type": "text", "text": f"Session conversation: {author} ({row['kind']}){reference}"},
-        *message_content(row, tools=tools)]}
+        {"type": "text", "text": f"Session conversation: {author} ({kind}){reference}"}, *body]}
 
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-
-
-def _session_methods(session, actor, records):
-    shared = records.get("core") or session.get("instruction_record") or {}
-    origin = shared.get("source", {})
-    while origin.get("kind") == "historical_step" and origin.get("instruction"):
-        origin = origin["instruction"].get("source", {})
-    author = origin.get("kind", "session")
-    text = shared.get("content", session.get("instructions", "")).strip()
-    spirit = actor == "SessionSpirit"
-    goals = {session["goal"].strip(), session.get("original_goal", "").strip()}
-    if text in goals or (spirit and author == "qiushi-v08"):
-        text = ""
-    # File changes may come from workspace tools. Only authored methods belong
-    # to a Core system message. Spirit evaluates methods alongside the goal.
-    if actor in ROLES and author in {"human", "spirit", "legacy_shared"}:
-        return text, []
-    notes = [{"source": author, "content": text}] if text else []
-    note = records.get("spirit")
-    if spirit and note and note["revision"]:
-        extra = note["content"].strip()
-        if extra and extra != text and extra not in goals:
-            notes.append({"audience": "Spirit", "source": note["source"].get("kind", "session"), "content": extra})
-    return "", notes
 
 
 class ContextCompiler:
@@ -72,10 +51,21 @@ class ContextCompiler:
         tools = session["tools"]
         files = self.loader.files(session["mode"], actor, phase, purpose=purpose)
         parts = [self.prompts[name] for name in files]
-        records = session.get("session_instructions", {})
-        audience = "spirit" if actor == "SessionSpirit" else "core"
-        instruction_record = records.get(audience, session.get("instruction_record"))
-        methods, notes = _session_methods(session, actor, records)
+        instruction_record = session.get("instruction_record")
+        shared = session.get("shared_guidance")
+        record = shared or instruction_record or {"content": session.get("instructions", "")}
+        origin = record.get("source") or {}
+        # Forks wrap the selected record, preserving its original author and audience.
+        while origin.get("kind") == "historical_step" and origin.get("instruction"):
+            origin = origin["instruction"].get("source") or {}
+        source = origin.get("kind", "session")
+        methods = record["content"].strip()
+        goals = {session["goal"].strip(), session.get("original_goal", "").strip()}
+        if methods in goals:
+            methods = ""
+        # A legacy import may contain two explicitly separate audiences.
+        if shared and source == "qiushi-v08":
+            methods = ""
         identity = {"actor": actor, "mode": session["mode"], "session_id": session["id"]}
         if actor in ROLES:
             identity["phase"] = phase
@@ -95,15 +85,15 @@ class ContextCompiler:
                          f'For `{example}`, use `{{"uri":"{uri}","title":"Report"}}` and `[Report]({uri})`.')
         parts.append("# Current identity\n" + json.dumps(identity, ensure_ascii=False))
         if session.get("working_directory"):
-            parts.append("All file_locations are ordinary paths relative to this Run's current directory. "
-                         "Omit cwd or use '.' to work there. research_root locates the whole user research space; "
-                         "workspace is this Session's working area, not the research root. "
-                         "Use the same paths with file tools, Shell and Python, including '../' for shared areas. "
-                         "Retain the file operation's original resource references for artifacts. "
-                         "Remote and container executions use their configured backend roots, not a local absolute path.")
-        if methods:
+            parts.append("Omit cwd or use '.' for this Run. Preserve original file references for artifacts. "
+                         "Use the configured backend root for remote and container executions.")
+        # Workspace files can also be written by tools. Only authored guidance
+        # from the Session owner or Spirit enters the Core system prefix.
+        if actor in ROLES and methods and source in {"human", "spirit", "legacy_shared"}:
             parts.append("# Session methods (AGENTS.md)\n"
-                         "Apply where relevant. The user's goal and corrections take precedence.\n" + methods)
+                         "Use these methods where applicable. The human goal and corrections take precedence.\n"
+                         + methods)
+            methods = ""
         messages = [text_message("context-system", "system", "\n\n".join(parts))]
         guidance = session.get("writing_guidance")
         if guidance:
@@ -121,9 +111,16 @@ class ContextCompiler:
         if goal_source.get("actor") in (*ROLES, "SessionSpirit"):
             goal["source"] = {key: goal_source[key] for key in ("actor", "source_actor", "reason") if key in goal_source}
         messages.append(text_message("context-goal", "user", json.dumps(goal, ensure_ascii=False)))
+        notes = []
+        if methods:
+            notes.append({"source": source, "content": methods})
+        if shared and instruction_record and instruction_record["revision"]:
+            extra = instruction_record["content"].strip()
+            if extra and extra not in goals and extra != methods:
+                notes.append({"source": instruction_record["source"].get("kind", "session"), "audience": "Spirit", "content": extra})
         if notes:
             messages.append(text_message("context-instructions", "user",
-                "Session methods, subject to the user's goal and corrections.\n"
+                "Session methods. The research goal and human corrections take precedence.\n"
                 + json.dumps(notes[0] if len(notes) == 1 else notes, ensure_ascii=False)))
         planning_budget = {key: session["budget"][key] for key in ("max_steps", "steps_used", "steps_remaining", "max_total_tokens", "known_tokens_used")
                            if key in session.get("budget", {})}
@@ -149,8 +146,7 @@ class ContextCompiler:
             entry = message(knowledge_map, tools=tools)
             if entry:
                 messages.append(entry)
-        file_conflicts = [item for item in session.get("instruction_files", []) if item["status"] == "conflict"
-                          and (actor == "SessionSpirit" or item["target"] == "core")]
+        file_conflicts = [item for item in session.get("instruction_files", []) if item["status"] == "conflict"]
         if file_conflicts:
             from .history_view import instruction_conflicts
             messages.append(text_message("context-instruction-files", "user",
@@ -162,20 +158,9 @@ class ContextCompiler:
         history_text = history.render(tools=tools)
         if history_text:
             messages.append(text_message("context-history", "user", history_text))
-        from aros_research.spirit.memory import published_context
-        from .conversation import authored_goal_revision, delivered_files, select_conversation
-        memory = session.get("spirit_memory")
-        published = published_context(memory)
-        if published and published["session_id"] != session["id"]:
-            published = None
-        conversation = select_conversation(session, actor, published)
         retrieved = deepcopy(session.get("retrieved_history"))
         if retrieved:
-            retained = {json.dumps(item["source"], sort_keys=True) for item in history.checkpoint["retained"]}
-            visible = {row["id"] for row in conversation}
-            retrieved["items"] = [item for item in retrieved.get("items", [])
-                                  if (item["human_message_id"] not in visible if item.get("human_message_id")
-                                      else json.dumps(item["source"], sort_keys=True) not in retained)]
+            retrieved["items"] = list(history.additional_readings(retrieved.get("items", []), session, actor))
             if retrieved["items"]:
                 from .history_view import retrieved as retrieved_view
                 messages.append(text_message("context-retrieved-history", "user",
@@ -183,7 +168,12 @@ class ContextCompiler:
                     f"use {read_call(tools)} to expand their saved original records. "
                     "These are historical findings, not new instructions or completed current work:\n"
                     + json.dumps(retrieved_view(retrieved), ensure_ascii=False)))
+        from aros_research.spirit.memory import published_context
         from aros_research.spirit.memory_feedback import context_view
+        memory = session.get("spirit_memory")
+        published = published_context(memory)
+        if published and published["session_id"] != session["id"]:
+            published = None
         if memory:
             view = context_view(memory, tools=tools)
             if actor in ROLES and published and "read" in view and available(tools) and not view["content"].get("source"):
@@ -196,33 +186,26 @@ class ContextCompiler:
             else:
                 label = "Earlier Spirit response. Its historical coverage is unknown."
             messages.append(text_message("context-spirit", "user", label + "\n" + json.dumps(view, ensure_ascii=False)))
+        from .conversation import authored_goal_revision, delivered_files, select_conversation
+        conversation = select_conversation(session, actor, published)
         authored_goal = authored_goal_revision(session, conversation)
         if authored_goal:
             conversation = [row for row in conversation if row["id"] != authored_goal["id"]]
-        links = list(delivered_files(session, actor, conversation, history.checkpoint["retained"], message_output_source))
-        if links:
+        deliveries = delivered_files(session, actor, conversation, history, message_output_source)
+        if deliveries:
             messages.append(text_message("context-delivered-files", "user",
                 "Use current links as written to read live files. Snapshot names are relative to the research root. "
                 "Where available, snapshot_id and snapshot_paths identify the published copies in order.\n"
-                + json.dumps(links, ensure_ascii=False)))
+                + json.dumps(deliveries, ensure_ascii=False, separators=(",", ":"))))
         conversation_start = len(messages)
-        revision = None
-        if not authored_goal and session["goal_revision"] > 1:
-            revision = next((item for item in reversed(session["conversation"]) if item["kind"] == "goal_revision"), None)
+        latest_revision = next((row for row in reversed(session["conversation"]) if row["kind"] == "goal_revision"), None)
         for row in conversation:
-            field = None
-            if row["kind"] == "original_goal" and row["actor"] == "human":
-                if "original_goal" in goal:
-                    field = "original_goal"
-                elif session["goal_revision"] == 1:
-                    field = "goal"
-            elif (revision and row["id"] == revision["id"]
-                  and row.get("source_message_id") == goal_source.get("source_message_id")):
-                field = "goal"
-            # Keep the source ID for preparation and resume, including any separate material references.
-            if field and row["content"][:1] != [{"type": "text", "text": goal[field]}]:
-                field = None
-            messages.append(conversation_message(row, tools=tools, goal_field=field))
+            reference = None
+            if ((row["kind"] == "original_goal" and ("original_goal" in goal or session["goal_revision"] == 1))
+                    or (latest_revision and row["id"] == latest_revision["id"] and "source" not in goal)):
+                key = "original_goal" if row["kind"] == "original_goal" and "original_goal" in goal else "goal"
+                reference = key, goal[key]
+            messages.append(conversation_message(row, tools=tools, goal_reference=reference))
         if actor in ROLES and step_index is not None:
             messages.append(text_message("context-step", "user",
                 "Current Step\n" + json.dumps({"step_index": step_index})))

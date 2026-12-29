@@ -6,6 +6,7 @@ from pathlib import PurePosixPath
 from aros_research.workspace_layout import model_location
 from ._runs import TERMINAL, digest, encode, transaction
 from .branches import configurations, dependencies
+from .run_projection import contribution_blocks
 
 
 def layout(directory, parent, write_scope):
@@ -80,9 +81,8 @@ def observe(gateway, snapshot):
     spec = snapshot["spec"]
     directory = spec["working_directory"] + "/runs/run-" + digest(spec["run_id"])[:12]
     result = snapshot.get("result") or {}
-    content = result.get("content") or [block for message in snapshot.get("messages", [])
-        if message["role"] == "assistant" for block in message.get("content", [])]
-    if not content and not result.get("assets") and not snapshot.get("error"):
+    content = list(contribution_blocks(snapshot))
+    if not content and not result and not snapshot.get("error"):
         return
     gateway.ensure_directory(directory)
     body = "\n\n".join(block["text"] for block in content if block.get("type") == "text")

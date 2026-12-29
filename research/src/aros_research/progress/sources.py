@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from aros_research.context.meta_trace import is_meta_trace, output_object, result_source, result_text
 from aros_research.context.native_source import _continuation_snapshots, reference
+from aros_research.core.decisions import answered_question
 from aros_research.human_identity import message_author
 from aros_research.outputs import authored
 from aros_research.spirit.observations import project
@@ -20,12 +21,26 @@ from aros_research.loop_compat import EVENTS, metadata
 
 TEXT_LIMIT = 3200
 STEP_RECORDS = frozenset({"meta_trace", "spirit_record"})
+EXPANDABLE = STEP_RECORDS | {"human_message"}
 EVENT_LIMIT = 256
 NATIVE_LIMIT = 6
 MAIN_KINDS = frozenset({"core", "spirit", "dialogue"})
 WRITES = frozenset({"write", "write_file", "edit", "edit_file"})
 RESEARCH_CONTROLS = frozenset({"start_loop", "continue_research", "revise_goal", "revise_mode"})
 EXCERPT = "\n[Excerpt; expand the original source reference for full text.]"
+
+
+def goal_record(row, data):
+    return {**{key: data[key] for key in ("actor", "source_actor") if key in data},
+            "goal": row["goal"], "reason": row["reason"]}
+
+
+def message_record(service, session_id, row, event_seq):
+    content = json.loads(row["content"])
+    question = answered_question(service, session_id, row, event_seq)
+    if question is None:
+        return content
+    return {"actor": message_author(row), "content": content, "in_reply_to": question}
 
 
 def _render(value):
@@ -69,7 +84,7 @@ def _clip(value, limit=TEXT_LIMIT, *, marker=EXCERPT):
 
 
 def queue_item(item):
-    if item["kind"] not in STEP_RECORDS | {"human_message"} or len(item["text"]) <= TEXT_LIMIT:
+    if item["kind"] not in EXPANDABLE or len(item["text"]) <= TEXT_LIMIT:
         return item
     return {**item, "text": _clip(item["text"]), "excerpt": True}
 
@@ -97,63 +112,21 @@ def trace_text(service, session_id, ref, *, frozen=None):
     return _render(step["meta_trace"])
 
 
-def message_record(service, row):
-    """Keep the chosen option, even when different answers share a label."""
-    content = json.loads(row["content"])
-    if row["kind"] != "decision_reply":
-        return content
-    from aros_research.core.decisions import attach_selections
-    attach_selections(service, [row])
-    return {"actor": message_author(row), "content": content,
-            **({"in_reply_to": row["in_reply_to"]} if row.get("in_reply_to") else {})}
-
-
-def human_excerpt(item, width):
-    text = item["text"]
-    if len(text) <= width:
-        return item
-    return {**item, "text": _clip(text, width, marker="…") if width else "", "excerpt": True,
-            "source_characters": item.get("source_characters", len(text))}
-
-
-def human_updates(service, session_id, fresh, sources=()):
-    """Restore human events from storage under the numbers issued to this Run."""
-    cited = {row["event_seq"]: row["id"] for row in sources if isinstance(row, dict)
-             and type(row.get("event_seq")) is int and isinstance(row.get("id"), str)}
-    records = {row["event_seq"]: row for row in fresh if isinstance(row, dict)
-               and row.get("kind") == "human_message" and type(row.get("event_seq")) is int}
-    reader = _Sources(service, session_id, {})
-    updates = []
-    for seq, saved in records.items():
-        item = reader.human_event(seq)
-        if not item or item["ref"].get("field") == "original_goal":
-            continue
-        if seq in cited:
-            item["id"] = cited[seq]
-            del item["ref"]
-            if saved.get("excerpt") and isinstance(saved.get("text"), str):
-                item = human_excerpt(item, len(saved["text"]))
-        updates.append(item)
-    return updates
-
-
 def record_text(service, session_id, item):
-    ref = item["ref"]
-    if item["kind"] == "human_message" and ref.get("kind") == "research_message":
-        source = _Sources(service, session_id, {}).human_event(item["event_seq"])
-        if source and source["ref"]["message_id"] == ref["message_id"] and ref.get("session_id") == session_id:
-            return source["text"]
-        return None
+    ref = item.get("ref", {})
     if item["kind"] == "meta_trace":
         return trace_text(service, session_id, ref)
-    if item["kind"] != "spirit_record" or ref.get("kind") not in {"native_observation", "run_result"}:
+    if item["kind"] == "human_message":
+        if ref.get("kind") != "research_message" or not ref.get("message_id"):
+            return None
+    elif item["kind"] != "spirit_record" or ref.get("kind") not in {"native_observation", "run_result"}:
         return None
     saved = {**ref, "id": item["id"], "event_seq": item["event_seq"]}
     try:
         record, = read_frozen(service, session_id, [saved])
     except KeyError:
         return None
-    if record["kind"] == "spirit_record":
+    if record["kind"] == item["kind"]:
         return record["text"]
 
 
@@ -165,6 +138,56 @@ def _text(blocks):
 def _observer(value):
     parts = str(value or "").lower().replace("/", "_").replace("-", "_").split("_")
     return bool({"progress", "copilot", "observer"}.intersection(parts))
+
+
+def human_excerpt(item, width):
+    text = item["text"]
+    if len(text) <= width:
+        return item
+    return {**item, "text": _clip(text, width, marker="…") if width else "", "excerpt": True,
+            "source_characters": item.get("source_characters", len(text))}
+
+
+def human_updates(service, session_id, fresh, sources=()):
+    candidates = [item for item in fresh if isinstance(item, dict) and item.get("kind") == "human_message"
+                  and type(item.get("event_seq")) is int and isinstance(item.get("id"), str)
+                  and isinstance(item.get("text"), str) and item["text"]]
+    if not candidates:
+        return []
+    params = {f"seq{i}": item["event_seq"] for i, item in enumerate(candidates)}
+    keys = ",".join(":" + key for key in params)
+    message_id = json_text(service.db.dialect, "e.data", "message_id")
+    rows = service.store.all(f"""SELECT e.seq,m.id,m.actor,m.kind,m.recipient,m.source_run_id,m.content
+        FROM research_events e
+        JOIN research_messages m ON m.session_id=e.session_id AND m.id={message_id}
+        WHERE e.session_id=:session AND e.kind='message' AND e.seq IN ({keys})""",
+        {"session": session_id, **params})
+    reader = _Sources(service, session_id, {})
+    originals = {row["seq"]: (row["id"], _render(text)) for row in rows
+                 if (text := reader.human_text(row, row["seq"]))}
+    cited = {row["event_seq"]: row["id"] for row in sources if isinstance(row, dict)
+             and type(row.get("event_seq")) is int and isinstance(row.get("id"), str)}
+    retained = []
+    for item in candidates:
+        seq = item["event_seq"]
+        message_id, original = originals.get(seq, (None, None))
+        text = item["text"]
+        ref = item.get("ref") or {}
+        if not original or ref.get("message_id", message_id) != message_id:
+            continue
+        preview = _clip(original)
+        if text in (original, preview) or item.get("excerpt") and (
+                preview.startswith(text) or text == _clip(original, len(text))):
+            if seq in cited:
+                item = {**item, "id": cited[seq]}
+            elif ref.get("message_id") == message_id and text != original:
+                # An older queue has no short address to expand after the handoff.
+                item = {**item, "text": original}
+                item.pop("excerpt", None)
+                item.pop("source_characters", None)
+            retained.append(item)
+            del originals[seq]
+    return retained
 
 
 def _result_content(value):
@@ -312,33 +335,15 @@ class _Sources:
         return {"id": ident, "event_seq": event["seq"], "kind": "spirit_record",
                 "text": record, "excerpt": False, "ref": ref}
 
-    def human_event(self, seq):
-        event = self.one("SELECT seq,data FROM research_events WHERE session_id=:session AND seq=:seq AND kind='message'",
-                         seq=seq)
-        if event:
-            return self.human_message(event, json.loads(event["data"]), full=True)
-
-    def human_message(self, event, data, *, full=False):
-        row = self.one("SELECT * FROM research_messages WHERE id=:id AND session_id=:session",
-                       id=data.get("message_id"))
-        if not row or message_author(row) != "human" or _observer(row.get("recipient")) or _observer(row["kind"]):
+    def human_text(self, row, event_seq):
+        if message_author(row) != "human" or _observer(row.get("recipient")) or _observer(row["kind"]):
             return None
         if row.get("source_run_id") and not self.main(self.run(row["source_run_id"])):
             return None
-        content = message_record(self.service, row)
-        text = _text(content) if isinstance(content, list) else content
-        sources = json.loads(row["sources"]) if row.get("sources") else []
-        if not text and not sources and not content:
-            return None
-        item = self.item(event, "human_message", f"e{event['seq']}",
-            text or {"content_types": [block.get("type") for block in content], "sources": sources},
-            {"kind": "research_message", "session_id": self.session_id, "message_id": row["id"],
-             **({"field": "original_goal"} if row["kind"] == "original_goal" else {})})
-        if full and text:
-            item.update(text=_render(text), excerpt=False)
-        return item
+        content = message_record(self.service, self.session_id, row, event_seq)
+        return content if isinstance(content, dict) else _text(content)
 
-    def select(self, event, *, previews=None):
+    def select(self, event, *, previews=None, message_ref=None):
         data, kind = metadata(event["data"]), EVENTS.get(event["kind"], event["kind"])
         if kind in {"spirit_completion_reviewed", "loop_started"}:
             # Keep the recorded outcome ahead of potentially long reasons or
@@ -350,9 +355,27 @@ class _Sources:
                 {"kind": "research_event", "session_id": self.session_id, "event_seq": event["seq"],
                  **{key: data[key] for key in ("step_id", "run_id") if key in data}})
         if kind == "message":
-            return self.human_message(event, data)
+            row = self.one("SELECT * FROM research_messages WHERE id=:id AND session_id=:session",
+                           id=data.get("message_id"))
+            if not row or (text := self.human_text(row, event["seq"])) is None:
+                return None
+            if not text:
+                content = json.loads(row["content"])
+                sources = json.loads(row["sources"]) if row.get("sources") else []
+                if not sources and not content:
+                    return None
+                text = {"content_types": [block.get("type") for block in content], "sources": sources}
+            ref = {"kind": "research_message", "session_id": self.session_id, "message_id": row["id"]}
+            if row["kind"] == "original_goal":
+                ref["field"] = "original_goal"
+            if message_ref and message_ref.get("message_id"):
+                if (message_ref.get("session_id", self.session_id) != self.session_id
+                        or message_ref["message_id"] != row["id"]):
+                    raise KeyError(row["id"])
+                return {"id": f"e{event['seq']}", "event_seq": event["seq"], "kind": "human_message",
+                        "text": _render(text), "excerpt": False, "ref": ref}
+            return self.item(event, "human_message", f"e{event['seq']}", text, ref)
         if kind == "goal_revised":
-            from aros_research.goal_access import goal_record
             row = self.one("SELECT * FROM research_goals WHERE session_id=:session AND revision=:revision",
                            revision=data.get("revision"))
             if row:
@@ -374,12 +397,14 @@ class _Sources:
             if native:
                 ref.update(snapshot_id=native["id"], revision=native["revision"])
             return self.item(event, "meta_trace", f"e{event['seq']}", json.loads(row["meta_trace"]), ref)
+        if kind == "run_observed" and not self.include_native:
+            return None
         if kind in {"run_observed", "run_consumed"}:
             run = self.run(data.get("run_id"))
             if not self.main(run):
                 return None
             if kind == "run_observed":
-                return self.native(event, run) if self.include_native else None
+                return self.native(event, run)
             self.native_cursor.pop(run["id"], None)
             if run["kind"] != "spirit" or run["status"] != "completed":
                 return None
@@ -532,8 +557,7 @@ def read_frozen(service, session_id, refs, *, step=None, previews=None):
     from aros_research.context.native_source import read_source
 
     reader = _Sources(service, session_id, {})
-    caller = {"scope": json.loads(service.store.require("research_sessions", session_id)["scope"]),
-              "domain": {"session_id": session_id}}
+    caller = None
     items = []
     for saved in refs:
         ref = {key: value for key, value in saved.items() if key not in {"id", "event_seq"}}
@@ -552,6 +576,9 @@ def read_frozen(service, session_id, refs, *, step=None, previews=None):
         if ref.get("kind") == "research_event":
             ref["event_seq"] = saved["event_seq"]
         if ref.get("kind") == "native_observation":
+            if caller is None:
+                scope = reader.one("SELECT scope FROM research_sessions WHERE id=:session")
+                caller = {"scope": json.loads(scope["scope"]), "domain": {"session_id": session_id}}
             pages, offset = [], 0
             while offset is not None:
                 page = read_source(service, reference(ref), caller=caller, offset=offset, limit=1_048_576,
@@ -571,13 +598,6 @@ def read_frozen(service, session_id, refs, *, step=None, previews=None):
                 if actions:
                     text = {"text": text, "actions": actions}
                 item = reader.item(event, "authored_changes", saved["id"], text, ref)
-        elif ref.get("kind") == "research_message":
-            if (event["kind"] != "message" or ref.get("session_id") != session_id
-                    or event["data"].get("message_id") != ref.get("message_id")):
-                raise KeyError(saved["id"])
-            item = reader.human_message(event, event["data"], full=True)
-            if not item or item["id"] != saved["id"]:
-                raise KeyError(saved["id"])
         elif ref.get("kind") == "run_result":
             run = reader.run(ref["run_id"])
             if not reader.main(run) or run["kind"] != "spirit":
@@ -587,7 +607,8 @@ def read_frozen(service, session_id, refs, *, step=None, previews=None):
                 raise KeyError(saved["id"])
             item = reader.frozen_spirit(event, saved["id"], result_text(snapshot), ref)
         else:
-            item = reader.select(event, previews=previews)
+            item = reader.select(event, previews=previews,
+                                 message_ref=ref if ref.get("kind") == "research_message" else None)
             if item is None or item["id"] != saved["id"]:
                 raise KeyError(saved["id"])
             item["ref"] = ref

@@ -7,7 +7,7 @@ from aros_research.core.run_identity import registered, same_owner
 from aros_research.core.store import encode
 from aros_research.database import connect
 from aros_research.spirit.observations import project
-from aros_research.storage.sql import json_int, json_text
+from aros_research.storage.sql import json_text
 
 
 KIND = "native_observation"
@@ -16,6 +16,12 @@ FIELDS = ("run_id", "revision", "message_id", "snapshot_id", "continuation_job_i
 
 def reference(source):
     return {"kind": KIND, **{key: source[key] for key in FIELDS if key in source}}
+
+
+def bind_content_refs(message, origin):
+    for block in message.get("content", []):
+        if block.get("type") == "source_reference":
+            block["native_ref"] = reference({**origin, **block["native_ref"]})
 
 
 def inherited_steps(service, context):
@@ -46,48 +52,54 @@ def inherited_steps(service, context):
     return [(session_id, step, cuts[session_id]) for session_id, step in records if session_id in cuts]
 
 
-def _prior_copilot_owner(service, session_id, source_run, caller):
-    """Match an earlier answer through the stored questions and thread root."""
-    thread = json_text(service.db.dialect, "r.checkpoint", "thread_id")
-    answers = service.store.all(f"""SELECT r.run_id,r.owner_id,root.id AS thread_id
-        FROM research_observer_runs r
-        JOIN research_observer_copilot_messages a ON a.id=r.owner_id AND a.run_id=r.run_id
-            AND a.session_id=r.session_id AND a.actor='copilot'
-        JOIN research_observer_copilot_messages q ON q.id=a.question_id AND q.session_id=r.session_id
-            AND q.actor='human' AND COALESCE(q.human_user_id,'')=COALESCE(a.human_user_id,'')
-        JOIN research_observer_copilot_messages root ON root.id={thread} AND root.session_id=r.session_id
+def _observer_owner(service, session_id, caller, run_id):
+    if caller.get("run_id") == run_id:
+        return caller if registered(service, session_id, caller) else None
+    dialect = service.db.dialect
+    rows = service.store.all(f"""SELECT r.run_id, m.seq, m.human_user_id,
+        {json_text(dialect, 'r.checkpoint', 'thread_id')} AS thread_id,
+        {json_text(dialect, 'r.spec', 'scope')} AS scope, {json_text(dialect, 'r.spec', 'domain')} AS domain
+        FROM research_observer_runs r JOIN research_observer_copilot_messages m
+        ON m.session_id=r.session_id AND m.id=r.owner_id AND m.run_id=r.run_id
+        JOIN research_observer_copilot_messages q ON q.id=m.question_id AND q.session_id=r.session_id
+            AND q.actor='human' AND COALESCE(q.human_user_id,'')=COALESCE(m.human_user_id,'')
+        JOIN research_observer_copilot_messages root
+            ON root.id={json_text(dialect, 'r.checkpoint', 'thread_id')} AND root.session_id=r.session_id
             AND root.actor='human' AND COALESCE(root.human_user_id,'')=COALESCE(q.human_user_id,'')
-        WHERE r.session_id=:session AND r.role='copilot' AND r.run_id IN (:source,:reader)
-        ORDER BY q.seq""", {"source": source_run, "reader": caller["run_id"], "session": session_id})
-    if (len(answers) != 2 or answers[0]["run_id"] != source_run
-            or answers[0]["thread_id"] != answers[1]["thread_id"]
-            or answers[1]["owner_id"] != caller["domain"].get("id")):
+        WHERE r.session_id=:session AND r.role='copilot' AND m.actor='copilot'
+        AND r.run_id IN (:source,:caller) ORDER BY q.seq""",
+        {"session": session_id, "source": run_id, "caller": caller.get("run_id")})
+    if len(rows) != 2:
         return None
-    # The archived snapshot must belong to that answer under the reader's scope.
-    return {"scope": caller["scope"], "domain": {"kind": "observer", "id": answers[0]["owner_id"],
-                                                   "session_id": session_id}}
+    source, current = rows
+    if (source["run_id"] != run_id or not source["thread_id"] or source["thread_id"] != current["thread_id"]
+            or (source["human_user_id"] or "") != (current["human_user_id"] or "")):
+        return None
+    owner = {"scope": json.loads(current["scope"]), "domain": json.loads(current["domain"])}
+    if not same_owner(caller, owner):
+        return None
+    return {"scope": json.loads(source["scope"]), "domain": json.loads(source["domain"])}
 
 
 def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_id=None, through=None, observer=None):
     if observer:
-        # Observer continuations have no entry in Main's context requests.
-        owners = {job_id}
+        owners = [job_id]
     else:
-        query = "SELECT id FROM research_context_requests WHERE session_id=:session AND run_id=:run"
-        params = {"session": session_id, "run": run_id}
-        if through is not None:
-            query += " AND created_at<=:cut"
-            params["cut"] = through
+        values = {"session": session_id, "run": run_id, "cut": through}
+        condition = ""
         if job_id is not None:
-            query += " AND id=:job"
-            params["job"] = job_id
+            condition = "AND id=:job"
+            values["job"] = job_id
         elif revision is not None:
-            # Older requests without a cursor still need the saved snapshot check below.
-            cursor = json_int(service.db.dialect, "job", "source_cursor", "revision")
-            query += f" AND COALESCE({cursor},:revision)=:revision"
-            params["revision"] = revision
-        owners = {row["id"] for row in service.store.all(query, params)}
-    if not owners or (job_id is not None and job_id not in owners):
+            saved = json_text(service.db.dialect, "job", "source_cursor", "revision")
+            if service.db.dialect == "postgresql":
+                saved = rf"CASE WHEN strpos(job, '\u0000') = 0 THEN {saved} END"
+            condition = f"AND COALESCE({saved},:revision)=:revision"
+            values["revision"] = str(revision)
+        owners = [row["id"] for row in service.store.all(f"""SELECT id FROM research_context_requests
+            WHERE session_id=:session AND run_id=:run AND (CAST(:cut AS TEXT) IS NULL OR created_at<=:cut)
+            {condition}""", values)]
+    if not owners:
         return []
     # ResearchApplication uses sibling domain targets with the same storage
     # owner. Do not instantiate ContinuationService: reads must not migrate it.
@@ -100,10 +112,9 @@ def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_i
                    if db.dialect == "sqlite" else db.execute("SELECT to_regclass('continuation_jobs')").fetchone()[0])
         if not present:
             return []
-        selected = [job_id] if job_id is not None else sorted(owners)
         result = []
-        for offset in range(0, len(selected), 200):
-            values = {f"job{i}": value for i, value in enumerate(selected[offset:offset + 200])}
+        for offset in range(0, len(owners), 200):
+            values = {f"job{i}": value for i, value in enumerate(owners[offset:offset + 200])}
             names = ",".join(":" + key for key in values)
             for row in db.execute(f"SELECT job_id,record,rowid FROM continuation_jobs "
                                   f"WHERE run_id=:run AND job_id IN ({names})", {**values, "run": run_id}):
@@ -132,7 +143,7 @@ def snapshots(service, run, session_id, *, through=None):
         if row["revision"] not in saved:
             saved[row["revision"]] = ({"snapshot_id": row["id"]}, json.loads(row["snapshot"]))
     if through is None and run["revision"] not in saved and run["snapshot"]:
-        latest = json.loads(run["snapshot"])
+        latest = run["snapshot"] if isinstance(run["snapshot"], dict) else json.loads(run["snapshot"])
         saved.setdefault(latest["revision"], ({}, latest))
     return [saved[revision] for revision in sorted(saved)]
 
@@ -167,39 +178,43 @@ def _organizer_source(service, ref, caller):
 def _media(ref, spec, message):
     index = ref.get("content_index")
     if type(index) is not int or not 0 <= index < len(message.get("content", [])):
-        raise ValueError("Select a saved media block with content_index")
+        raise ValueError("Select one saved media block with content_index")
     block = message["content"][index]
-    if block.get("type") != "image":
-        source = block.get("source") or {}
-        mime = source.get("media_type") or ""
-        uri = source.get("uri") or ""
-        if not (block.get("type") in ("audio", "file") and mime.startswith(("audio/", "video/"))
-                and uri.startswith(f"data:{mime};base64,")):
-            raise ValueError("Select an image or an inline audio or video recording")
+    kind = block.get("type")
+    if kind != "image":
+        source = block.get("source", {})
+        mime = source.get("media_type", "")
+        if (kind not in {"audio", "file"} or not mime.startswith(("audio/", "video/"))
+                or not source.get("uri", "").startswith(f"data:{mime};base64,")):
+            raise ValueError("Select a saved image or an inline audio or video recording")
     return {"ref": deepcopy(ref), "working_directory": spec.get("working_directory", "."),
             "content": [deepcopy(block)]}
 
 
-def _page(ref, spec, message, offset, limit, query):
-    text = encode(message)
-    page = {"ref": deepcopy(ref), "media_type": "application/json", "offset_unit": "characters",
-            "working_directory": spec.get("working_directory", "."), "total_characters": len(text)}
-    return text_page(text, page, offset, limit, query)
+def match_start(offset, match, width, limit):
+    # Leave room for a sign, label or condition immediately before the match.
+    return max(offset, match - max(0, limit - width) // 2)
 
 
-def text_page(text, page, offset, limit, query):
-    """Select a character range and keep offsets relative to the saved original."""
+def text_page(text, offset, limit, query=None):
+    result = {"total_characters": len(text)}
     if query is not None:
         if not isinstance(query, str) or not query:
-            raise ValueError("Use a nonempty literal query on a text page")
+            raise ValueError("source query must be a nonempty string")
         match = text.find(query, offset)
         if match < 0:
-            return {**page, "match_offset": None, "offset": offset, "next_offset": None, "text": ""}
-        page["match_offset"] = match
-        margin = max(0, limit - len(query)) // 2
-        offset = max(offset, match - margin)
-    end = offset + limit
-    return {**page, "text": text[offset:end], "offset": offset, "next_offset": end if end < len(text) else None}
+            return {**result, "match_offset": None, "text": "", "offset": offset, "next_offset": None}
+        result["match_offset"] = match
+        offset = match_start(offset, match, len(query), limit)
+    end = min(len(text), offset + limit)
+    return {**result, "text": text[offset:end], "offset": offset,
+            "next_offset": end if end < len(text) else None}
+
+
+def _page(ref, spec, message, offset, limit, query):
+    return {"ref": deepcopy(ref), "media_type": "application/json",
+            "working_directory": spec.get("working_directory", "."),
+            "offset_unit": "characters", **text_page(encode(message), offset, limit, query)}
 
 
 def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, include_runtime=True, query=None):
@@ -212,9 +227,7 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
     one explicitly selected saved media block.
     """
     if not isinstance(ref, dict):
-        raise ValueError("Supply the complete observation reference")
-    if query is not None and (not isinstance(query, str) or not query or original):
-        raise ValueError("Use a nonempty literal query on a text page")
+        raise ValueError("Copy the complete saved observation object into ref")
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 1048576:
         raise ValueError("Use a nonnegative character offset and a read size from 1 to 1048576")
     if ref.get("kind") == KIND and "source_index" in ref:
@@ -247,14 +260,11 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
         raise missing
     observer = None
     if run is None:
-        if (caller["domain"].get("kind") != "observer" or not caller.get("run_id")
-                or "continuation_job_id" not in ref or not registered(service, session_id, caller)):
+        if caller["domain"].get("kind") != "observer" or "continuation_job_id" not in ref:
             raise missing
-        observer = caller
-        if caller["run_id"] != ref["run_id"]:
-            observer = _prior_copilot_owner(service, session_id, ref["run_id"], caller)
-            if not observer:
-                raise missing
+        observer = _observer_owner(service, session_id, caller, ref["run_id"])
+        if not observer:
+            raise missing
         run = {"session_id": session_id}
     current = json.loads(service.store.require("research_sessions", session_id)["scope"])
     scope = caller["scope"]
@@ -318,9 +328,7 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
         return _media(resolved, spec, messages[0])
     message = project({"run_id": ref["run_id"], "revision": ref["revision"], "messages": messages},
                       include_runtime=include_runtime)["messages"][0]
-    for block in message.get("content", []):
-        if block.get("type") == "source_reference":
-            block["native_ref"].update(kind=KIND, **origin)
+    bind_content_refs(message, origin)
     if "content_index" in ref:
         index = ref["content_index"]
         if type(index) is not int or not 0 <= index < len(message.get("content", [])):

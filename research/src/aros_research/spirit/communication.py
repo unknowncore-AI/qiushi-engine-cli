@@ -46,14 +46,14 @@ MODEL_SCHEMA = {"type": "object", "required": ["base_url", "model"], "additional
         "temperature": {"type": "number"}, "max_output_tokens": {"type": "integer", "minimum": 1},
         "request_timeout_ms": {"type": "integer", "minimum": 1},
         "context_window": {"type": "integer", "minimum": 1},
-        "capabilities": {"type": "object", "description": "Optional declared ModelCapabilities: tool_use, input_modalities, max_output_tokens (supported ceiling), reasoning, reasoning_disable and native reasoning_efforts. Omitted values mean unknown. Actual request controls stay in extra_body."},
+        "capabilities": {"type": "object", "description": "Declared tool_use, input_modalities, max_output_tokens ceiling, reasoning, reasoning_disable and reasoning_efforts. Omitted means unknown. Controls go in extra_body."},
         "extra_body": {"type": "object"}, "provider_options": {"type": "object"},
     }}
 
 ACTIVE_TOOL = {
     "name": "active",
     "description": (
-        "communication publishes an answer or finding and returns published_message_id immediately. "
+        "communication publishes message only and returns published_message_id. Use options or questions only with inquiry or decision. "
         "inquiry displays a question and returns immediately. Continue work that does not depend on the answer. "
         "decision waits for a necessary human answer, including inside a Core Step, without ending the Step. "
         "Explain what depends on it. Reuse answers already given."

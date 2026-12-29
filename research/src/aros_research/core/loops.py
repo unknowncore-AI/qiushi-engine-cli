@@ -1,7 +1,7 @@
 """Loop creation and stage context within the Session's existing authority."""
 import json
 
-from aros_research.context.meta_trace import PHASES, ROLES
+from aros_research.context.meta_trace import MODES, PHASES, ROLES
 from .store import identity, now
 from aros_research.loop_compat import LOOP_STARTED_KINDS, metadata, start_fields
 
@@ -10,33 +10,29 @@ def _agreed_delivery_sql(dialect, *, legacy=False):
     from aros_research.storage.sql import json_bool, json_text
     event_loop = json_text(dialect, "e.data", "loop_id")
     delivery = json_bool(dialect, "e.data", "delivery")
-    # Only the presence of an older delivery commitment matters, never its wording.
-    task = json_text(dialect, "e.data", "delivery_task")
-    # Older handoffs had no explicit disposition. Preserve their original scheduling rule.
-    if legacy:
-        unchanged = """AND NOT EXISTS(SELECT 1 FROM research_goals g
-            LEFT JOIN research_messages author ON author.id=g.source_message_id
-            WHERE g.session_id=owner.id AND g.revision>c.goal_revision AND g.revision<=owner.goal_revision
-                AND (author.actor IS NULL OR author.actor!='SessionSpirit'))"""
-    else:
-        unchanged = ""
-    return f"""EXISTS(SELECT 1 FROM research_events e
+    delivery_task = json_text(dialect, "e.data", "delivery_task")
+    recorded = f"""EXISTS(SELECT 1 FROM research_events e
         WHERE e.session_id=owner.id AND e.kind IN {LOOP_STARTED_KINDS} AND {event_loop}=c.id
-        AND c.stage='research' AND ({delivery} OR {task} IS NOT NULL)
-        {unchanged})"""
+        AND c.stage='research' AND ({delivery} OR {delivery_task} IS NOT NULL))"""
+    if not legacy:
+        return recorded
+    return f"""({recorded} AND NOT EXISTS(SELECT 1 FROM research_goals g
+        LEFT JOIN research_messages author ON author.id=g.source_message_id
+        WHERE g.session_id=owner.id AND g.revision>c.goal_revision AND g.revision<=owner.goal_revision
+            AND (author.actor IS NULL OR author.actor!='SessionSpirit')))"""
 
 
-def _delivery_due_sql(dialect):
+def _pending_delivery_sql(dialect):
     from aros_research.storage.sql import json_text
-    state = json_text(dialect, "review.result", "delivery")
-    return f"COALESCE({state}='pending', {_agreed_delivery_sql(dialect, legacy=True)})"
+    decision = json_text(dialect, "review.result", "delivery")
+    return f"COALESCE({decision}='pending', {_agreed_delivery_sql(dialect, legacy=True)})"
 
 
 def _completed_loop(dialect, *, columns=None):
     from aros_research.storage.sql import json_int, json_text
     from aros_research.spirit.boundary import current_step_sql, latest_review_sql, outcome_id_sql
     columns = columns or f"""c.id AS loop_id,t.id AS step_id,r.id AS run_id,review.result,
-        {_delivery_due_sql(dialect)} AS delivery"""
+        {_pending_delivery_sql(dialect)} AS delivery"""
     return f"""SELECT {columns}
         FROM research_sessions owner JOIN research_loops c ON c.id=owner.current_loop
         JOIN research_steps t ON {current_step_sql('owner')} AND t.status='committed'
@@ -78,7 +74,8 @@ def alignment_pending_sql(dialect):
 def completed_handoff(service, session_id, *, research_only=False):
     """Derive the next responsibility from the saved review, without scheduling it."""
     query = _completed_research if research_only else _completed_loop
-    row = service.store.one(query(service.db.dialect) + " AND owner.id=:session", {"session": session_id})
+    row = service.store.one(query(service.db.dialect) +
+        " AND owner.id=:session", {"session": session_id})
     if row is None:
         return None
     return {"source_loop_id": row["loop_id"], "step_id": row["step_id"], "run_id": row["run_id"],
@@ -110,7 +107,7 @@ def _handoff_ready_sql(dialect):
     next_stage = json_text(dialect, "review.result", "next_loop", "stage")
     human_seq = json_int(dialect, "review.result", "human_seq")
     return f"""owner.paused=0 AND owner.cancelled=0
-        AND ({next_stage} IS NOT NULL OR {_delivery_due_sql(dialect)})
+        AND ({next_stage} IS NOT NULL OR {_pending_delivery_sql(dialect)})
         AND NOT EXISTS(SELECT 1 FROM research_commands done WHERE done.id='delivery-handoff:' || c.id)
         AND NOT EXISTS(SELECT 1 FROM research_commands done WHERE done.id='loop-handoff:' || c.id)
         AND NOT EXISTS(SELECT 1 FROM research_decisions d WHERE d.session_id=owner.id AND d.status='pending')
@@ -134,10 +131,6 @@ def pending_handoff_sessions_sql(dialect):
             AND {_handoff_ready_sql(dialect)} AND {_has_budget_sql(dialect)}"""
 
 
-def handoff_pending_sql(dialect):
-    return f"({handoff_status_sql(dialect)}='pending')"
-
-
 def handoff_status_sql(dialect):
     """A saved next stage may still need more steps or tokens."""
     state = f"CASE WHEN {_has_budget_sql(dialect)} THEN 'pending' ELSE 'budget_exhausted' END"
@@ -149,12 +142,26 @@ def valid_route(agent, phase):
     return (agent is None and phase is None) or (agent in ROLES and phase in PHASES)
 
 
-def start_options(agent, phase, delivery):
+def check_start_stage(stage, delivery):
+    if stage not in ("research", "delivery"):
+        raise ValueError("Agent Loop stage must be research or delivery")
+    if delivery and stage != "research":
+        raise ValueError("Only a research Loop can schedule a delivery")
+
+
+def start_options(agent, phase, delivery, *, stage=None, mode=None, max_steps=None):
+    if mode is not None and mode not in MODES:
+        raise ValueError("Unknown research mode")
+    if max_steps is not None and (type(max_steps) is not int or max_steps < 1):
+        raise ValueError("The Loop Step limit must be a positive integer")
     if not valid_route(agent, phase):
         raise ValueError("Select a Core agent and phase together")
     if type(delivery) is not bool:
         raise ValueError("delivery must be a boolean")
     options = {"agent": agent, "phase": phase} if agent is not None else {}
+    if stage is not None:
+        check_start_stage(stage, delivery)
+        options["stage"] = stage
     if delivery:
         options["delivery"] = True
     return options
@@ -207,18 +214,32 @@ def context(service, session):
     result["budget"] = {"max_steps": loop["max_steps"], "steps_used": used,
         "steps_remaining": None if loop["max_steps"] is None else max(0, loop["max_steps"] - used)}
     event = _start_record(service, session["id"], loop["id"])
-    if event.get("delivery") and loop["status"] == "active" and loop["stage"] == "research":
+    if event.get("delivery") and loop.get("stage") == "research" and loop["status"] == "active":
         result["delivery"] = True
     if event.get("handoff"):
         result["handoff"] = event["handoff"]
     return result
 
 
+def _human_input_after_handoff(service, session_id, run_id):
+    """A dialogue reply does not revise the plan frozen by the Step handoff."""
+    from aros_research.storage.sql import json_text
+    message = json_text(service.db.dialect, "e.data", "message_id")
+    run = json_text(service.db.dialect, "data", "run_id")
+    return service.store.one(f"""SELECT m.id FROM research_events e
+        JOIN research_messages m ON m.id={message} AND m.session_id=e.session_id
+        WHERE e.session_id=:session AND e.kind IN ('message','decision_resolved')
+            AND m.kind IN ('communication','decision_reply') AND (m.recipient IS NULL OR m.recipient='SessionSpirit')
+            AND m.actor='human' AND e.seq>(SELECT seq FROM research_events WHERE session_id=:session
+                AND kind='spirit_completion_reviewed' AND {run}=:run ORDER BY seq DESC LIMIT 1)
+        LIMIT 1""", {"session": session_id, "run": run_id}) is not None
+
+
 def continue_handoff(service, session_id):
     """Schedule the saved plan after result and human-reply consumption, once."""
     from aros_research.loop_work import coordinate, can_start, refresh
-    from aros_research.spirit.boundary import observed_human_seq
-    query = f"SELECT s.current_loop FROM research_sessions s WHERE s.id=:session AND {handoff_pending_sql(service.db.dialect)}"
+    query = f"""SELECT s.current_loop FROM research_sessions s
+        WHERE s.id=:session AND {handoff_status_sql(service.db.dialect)}='pending'"""
     if not service.store.one(query, {"session": session_id}):
         return
     with coordinate(service, session_id):
@@ -228,8 +249,8 @@ def continue_handoff(service, session_id):
                                       {"session": session_id})
         if completed is None:
             return
-        outcome = json.loads(completed["result"])
-        plan = outcome.get("next_loop")
+        review = json.loads(completed["result"])
+        plan = review.get("next_loop")
         command = ("loop-handoff:" if plan else "delivery-handoff:") + current["current_loop"]
         with service.store.transaction(session_id, command_id=command):
             selected = service.store.one(query, {"session": session_id})
@@ -237,7 +258,7 @@ def continue_handoff(service, session_id):
                 return
             if not can_start(service, session_id):
                 return
-            if observed_human_seq(service, session_id, completed["run_id"], outcome) is None:
+            if review.get("routing") and _human_input_after_handoff(service, session_id, completed["run_id"]):
                 service.db.execute("UPDATE research_loops SET status='active' WHERE id=:loop",
                                    {"loop": completed["loop_id"]})
                 return
@@ -267,13 +288,15 @@ def model_view(loop, actor):
 def instructions(loop, actor="SessionSpirit", *, mode=None):
     if actor != "SessionSpirit":
         if mode == "discovery" and loop.get("stage") == "research" and loop.get("delivery"):
-            return "Delivery is scheduled separately. Resolve the research question and preserve what the deliverable needs."
+            return ("Delivery is scheduled separately. Follow any later human changes to that plan. "
+                    "Resolve the research question and preserve what the deliverable needs.")
         return ("Advance the current research goal using the latest human corrections. "
                 "Choose the approach that best addresses the open question. "
                 "Prior suggestions can change with new findings.")
     if loop.get("stage") == "delivery":
         return ("This Agent Loop serves Synthesis & Delivery. Develop the requested result from the research. "
                 "Judge completion by what the person can actually use.")
-    return ("Guide this Agent Loop by the current goal and latest human input. "
-            "With agreed_delivery, check what still needs delivery before ending research. "
-            "Use the latest human instructions to reassess outstanding commitments.")
+    if loop.get("delivery"):
+        return ("The original plan included a separate deliverable. "
+                "Reassess what remains due against the current goal, human corrections and work already supplied.")
+    return "Guide this Agent Loop by the current goal and latest human input."

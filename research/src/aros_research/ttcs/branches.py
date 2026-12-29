@@ -124,16 +124,21 @@ def input_sources(request, branch_id):
 def retained_inputs(db, task_id, request, branch_id):
     ancestors = input_sources(request, branch_id)
     messages = {}
-    for row in db.execute("SELECT message,branch_id FROM ttcs_inputs WHERE task_id=:task ORDER BY seq",
+    feedback = None
+    for row in db.execute("SELECT message,branch_id,command_id FROM ttcs_inputs WHERE task_id=:task ORDER BY seq",
                           {"task": task_id}):
         if row["branch_id"] is None or row["branch_id"] in ancestors:
             message = json.loads(row["message"])
             messages[message["message_id"]] = message
-    return list(messages.values())
+            if row["branch_id"] == branch_id and message["message_id"].startswith("scaling-feedback:"):
+                match json.loads(row["command_id"]):
+                    case ["extend", _, _]:
+                        feedback = message["content"]
+    return list(messages.values()), feedback
 
 
-def goal_blocks(request, branch):
-    if not branch.get("goal"):
+def goal_blocks(request, branch, feedback):
+    if not branch.get("goal") or feedback == [{"type": "text", "text": branch["goal"]}]:
         return [{"type": "text", "text": request["goal"]}]
     return [{"type": "text", "text": "Original delegated task:\n" + request["goal"]},
             {"type": "text", "text": "This contribution's task:\n" + branch["goal"]}]

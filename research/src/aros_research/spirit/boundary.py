@@ -12,22 +12,22 @@ MAX_PROTOCOL_CORRECTIONS = 2
 
 # Only the current Loop's latest Step can precede the next admission. Imported
 # older Steps remain history rather than generating a backlog of model work.
-LATEST_STEP = """SELECT t.id,t.ordinal,t.role,t.phase,t.loop_id,t.meta_trace FROM research_steps t JOIN research_sessions s
-    ON s.id=t.session_id AND s.current_loop=t.loop_id
+LATEST_STEP = """SELECT t.id,t.ordinal,t.role,t.phase,t.loop_id,t.meta_trace,c.status AS loop_status
+    FROM research_steps t JOIN research_sessions s ON s.id=t.session_id AND s.current_loop=t.loop_id
+    JOIN research_loops c ON c.id=t.loop_id
     WHERE t.session_id=:session AND t.status='committed'
     ORDER BY t.ordinal DESC LIMIT 1"""
 
 
-def current_step_sql(session, step="t"):
-    # The newest Step can still be in progress. Select it before filtering
-    # on status so that a previous review cannot restart the Loop.
-    return f"""{step}.session_id={session}.id AND {step}.loop_id={session}.current_loop
-        AND {step}.ordinal=(SELECT MAX(recent.ordinal) FROM research_steps recent
-            WHERE recent.session_id={session}.id AND recent.loop_id={session}.current_loop)"""
+def current_step_sql(owner):
+    # Find the last Step before testing its status. A newer, uncommitted
+    # Step still prevents an earlier review from starting another Loop.
+    return f"""t.session_id={owner}.id AND t.loop_id={owner}.current_loop
+        AND t.ordinal=(SELECT MAX(latest.ordinal) FROM research_steps latest
+            WHERE latest.session_id={owner}.id AND latest.loop_id={owner}.current_loop)"""
 
 
-UNPREPARED = f"""EXISTS(SELECT 1 FROM research_steps t WHERE {current_step_sql('s')}
-    AND t.status='committed'
+UNPREPARED = f"""EXISTS(SELECT 1 FROM research_steps t WHERE {current_step_sql('s')} AND t.status='committed'
     AND NOT EXISTS(SELECT 1 FROM research_runs r WHERE r.step_id=t.id AND r.kind='spirit'))"""
 
 
@@ -35,13 +35,14 @@ def _terminal(step):
     return relay_state(json.loads(step["meta_trace"])) == "End"
 
 
-def latest_review_sql(step):
-    # A retry supersedes its parent even if their timestamps tie or the clock moves back.
-    return f"""SELECT leaf.id FROM research_runs leaf
-        LEFT JOIN research_runs child ON child.step_id=leaf.step_id
-            AND child.kind='spirit' AND child.parent_run_id=leaf.id
-        WHERE leaf.step_id={step} AND leaf.kind='spirit' AND child.id IS NULL
-        ORDER BY leaf.created_at DESC,leaf.id DESC LIMIT 1"""
+def latest_review_sql(step_id):
+    # A retry replaces its parent even if the clock moved back. Break ties
+    # between unrelated records in older stores as before.
+    return f"""SELECT candidate.id FROM research_runs candidate
+        LEFT JOIN research_runs successor ON successor.step_id=candidate.step_id
+            AND successor.kind='spirit' AND successor.parent_run_id=candidate.id
+        WHERE candidate.step_id={step_id} AND candidate.kind='spirit' AND successor.id IS NULL
+        ORDER BY candidate.created_at DESC,candidate.id DESC LIMIT 1"""
 
 
 def _latest_run(service, step):
@@ -95,15 +96,14 @@ def _blocked_work(service, run):
             for item in work["support"] if item.get("blocked")]
 
 
-def _retry_requested(service, run):
+def _retry_requested(service, run, step):
     outcome = _outcome(service, run["id"])
     if not outcome:
         return False
     if outcome["status"] in {"reassess", "protocol_correction"}:
         return True
-    if outcome["status"] == "complete":
-        return service.store.one("SELECT id FROM research_loops WHERE id=:loop AND status='active'",
-                                 {"loop": outcome["loop_id"]}) is not None
+    if outcome["status"] == "complete" and outcome.get("routing"):
+        return step["loop_status"] == "active"
     if outcome["status"] == "waiting_for_work":
         from aros_research.loop_work import can_review, refresh
         refresh(service, run["session_id"])
@@ -127,10 +127,8 @@ def awaiting_retry_sql(dialect, run_id):
 
 
 def attention_sql(service):
-    """Compact result receipts, never full native snapshots, drive status queries."""
-    return f"""EXISTS(SELECT 1 FROM research_steps t JOIN research_runs r ON r.step_id=t.id AND r.kind='spirit'
-        WHERE {current_step_sql('s')} AND r.id=({latest_review_sql('t.id')})
-        AND {awaiting_retry_sql(service.db.dialect, 'r.id')})"""
+    return f"""EXISTS(SELECT 1 FROM research_steps t JOIN research_runs r ON r.id=({latest_review_sql('t.id')})
+        WHERE {current_step_sql('s')} AND {awaiting_retry_sql(service.db.dialect, 'r.id')})"""
 
 
 def needs_attention(service, session_id):
@@ -166,60 +164,63 @@ def defer_decision(service, run, decision):
         _save_outcome(service, run, review, "waiting_for_human", decision_id=decision["id"])
 
 
-def observed_human_seq(service, session_id, run_id, review, snapshot=None):
-    from aros_research.continuation import same_message
+def _observed_history(service, run, messages):
     from aros_research.storage.sql import json_text
+    from .continuity import organized_inputs
+
+    if not any(item.get("message_id", "").startswith("continuation-memory-") for item in messages):
+        return set()
+    source = json_text(service.db.dialect, "data", "run_id")
+    rows = service.store.all(f"""SELECT data FROM research_events
+        WHERE session_id=:session AND kind='context_requested' AND {source}=:run""",
+        {"session": run["session_id"], "run": run["id"]})
+    receipts = {item["job_id"]: item for row in rows if (item := json.loads(row["data"])).get("observed_inputs")}
+    return organized_inputs(service, run["id"], messages, observations=receipts) if receipts else set()
+
+
+def _observed_human_seq(service, run, review):
+    from aros_research.continuation import same_message
 
     through = review.get("human_seq", 0)
-    humans = service.store.all("""SELECT m.id,m.kind,m.seq,m.recipient,o.payload
-        FROM research_messages m LEFT JOIN research_outbox o
-        ON o.run_id=:run AND o.operation='input' AND o.command_id=:prefix || m.id
+    humans = service.store.all("""SELECT m.id,m.kind,m.seq,m.recipient,o.payload FROM research_messages m
+        LEFT JOIN research_outbox o ON o.run_id=:run AND o.operation='input' AND o.command_id=:prefix || m.id
         WHERE m.session_id=:session AND m.actor='human' AND m.seq>:after ORDER BY m.seq""",
-        {"session": session_id, "after": through, "run": run_id, "prefix": f"input:{run_id}:"})
-    if not any(human["recipient"] in (None, "SessionSpirit") for human in humans):
+        {"session": run["session_id"], "after": through, "run": run["id"], "prefix": f"input:{run['id']}:"})
+    if not humans:
         return through
     for human in humans:
         if human["recipient"] not in (None, "SessionSpirit"):
             break
         through = human["seq"]
-    if snapshot is None:
-        row = service.store.one("SELECT snapshot FROM research_runs WHERE id=:id", {"id": run_id})
-        snapshot = json.loads(row["snapshot"] or "{}")
-    messages = snapshot.get("messages", [])
+    messages = run["snapshot"].get("messages", [])
     final = next((i for i in range(len(messages) - 1, -1, -1)
                   if messages[i].get("role") == "assistant" and not messages[i].get("tool_calls")), 0)
     observed = messages[:final]
-    visible = {m["message_id"]: m for m in observed if m.get("role") == "user"}
+    visible = {item["message_id"]: item for item in observed if item.get("role") == "user"}
     missing = []
     for human in humans:
         if human["recipient"] not in (None, "SessionSpirit"):
             continue
-        live = visible.get(f"{human['id']}:{run_id}")
-        if live is not None:
+        live = visible.get(f"{human['id']}:{run['id']}")
+        if live:
             if not human["payload"] or not same_message(live, json.loads(human["payload"])):
                 return None
         elif human["id"] not in visible:
             missing.append(human)
-    if missing and any(key.startswith("continuation-memory-") for key in visible):
-        from .continuity import organized_inputs
-        run = json_text(service.db.dialect, "data", "run_id")
-        rows = service.store.all(f"""SELECT data FROM research_events
-            WHERE session_id=:session AND kind='context_requested' AND {run}=:run""",
-            {"session": session_id, "run": run_id})
-        records = {r["job_id"]: r for row in rows if (r := json.loads(row["data"])).get("observed_inputs")}
-        if records:
-            prior = organized_inputs(service, run_id, observed, observations=records)
-            missing = [m for m in missing if f"{m['id']}:{run_id}" not in prior]
+    if missing:
+        history = _observed_history(service, run, observed)
+        missing = [human for human in missing if f"{human['id']}:{run['id']}" not in history]
     if not missing:
         return through
     if any(human["kind"] != "decision_reply" for human in missing):
         return None
+    from aros_research.storage.sql import json_text
     message_id = json_text(service.db.dialect, "e.data", "message_id")
     decision_id = json_text(service.db.dialect, "e.data", "decision_id")
     decisions = service.store.all(f"""SELECT {message_id} AS message_id,d.tool_call_id FROM research_events e
         JOIN research_decisions d ON d.id={decision_id}
         WHERE e.session_id=:session AND e.kind='decision_resolved'
-        AND d.run_id=:run AND d.status='resolved'""", {"session": session_id, "run": run_id})
+        AND d.run_id=:run AND d.status='resolved'""", {"session": run["session_id"], "run": run["id"]})
     calls = {item["tool_call_id"] for item in observed if item.get("role") == "tool" and item.get("tool_call_id")}
     answered = {decision["message_id"] for decision in decisions if decision["tool_call_id"] in calls}
     return through if all(human["id"] in answered for human in missing) else None
@@ -269,15 +270,16 @@ def _handoff_error(review, record):
             or not isinstance(next_loop.get("mode"), str) or next_loop["mode"] not in MODES):
         return ("An End handoff.next_loop requires stage=research|delivery and a supported mode. "
                 "If choosing the first Core, supply both agent and phase.")
-    if decision == "complete" and (review.get("stage") == "research" or "delivery_goal_revision" in review):
-        state = handoff.get("delivery")
-        if state is not None and state not in ("pending", "fulfilled", "withdrawn"):
-            return "Set handoff.delivery to pending, fulfilled or withdrawn."
-        if (next_loop or {}).get("stage") == "delivery":
-            if state in ("fulfilled", "withdrawn"):
-                return "Only an outstanding delivery can start a delivery Loop."
-        elif state is None and review["goal_revision"] != review.get("delivery_goal_revision", review["goal_revision"]):
-            return "The goal changed. Specify whether the agreed delivery is pending, fulfilled or withdrawn in handoff.delivery."
+    delivery = handoff.get("delivery")
+    starts_delivery = next_loop is not None and next_loop["stage"] == "delivery"
+    if (starts_delivery and delivery in ("fulfilled", "withdrawn")
+            and (review.get("stage") == "research" or "delivery_goal_revision" in review)):
+        return "The next delivery Loop requires outstanding delivery. This work is fulfilled or withdrawn."
+    if decision == "complete" and "delivery_goal_revision" in review:
+        if delivery is not None and delivery not in ("pending", "fulfilled", "withdrawn"):
+            return "Use handoff.delivery=pending|fulfilled|withdrawn for the agreed deliverable."
+        if not starts_delivery and delivery is None and review["delivery_goal_revision"] != review["goal_revision"]:
+            return "The goal changed. Reassess the agreed deliverable and set handoff.delivery=pending|fulfilled|withdrawn."
     return None
 
 
@@ -313,7 +315,7 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
     elif session["goal_revision"] != review["goal_revision"]:
         return save("reassess",
                              reason="The goal changed during the handoff; read the current working goal")
-    elif (observed_seq := observed_human_seq(service, run["session_id"], run["id"], review, run["snapshot"])) is None:
+    elif (observed_seq := _observed_human_seq(service, run, review)) is None:
         return save("reassess",
                              reason="A human input was not observed before the handoff")
     handoff = record.get("handoff") or {}
@@ -333,16 +335,14 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
                               or not isinstance(reason, str) or not reason.strip()):
             error = "Terminal review requires Spirit-Response, completion=complete|continue and completion_reason"
     if error is None and decision == "stop":
-        from aros_research.goal_access import human_source
-        from .control import current_loop_instruction
-        source = record.get("source_message_id")
+        from aros_research.goal_access import human_message
+        from .control import require_loop_instruction
         try:
-            if not isinstance(source, str):
-                raise ValueError("Missing stop instruction")
-            human_source(service, session["id"], {"source_message_id": source})
-            current_loop_instruction(service, session, message=service.store.require("research_messages", source))
+            source = human_message(service, run["session_id"], record.get("source_message_id"))
+            require_loop_instruction(service, session, message=source)
         except (KeyError, ValueError):
-            error = "Cite the original human stop instruction for this Loop and goal in source_message_id."
+            error = ("A human-requested stop must cite the original source_message_id for this Loop "
+                     "and the current goal. Earlier instructions and system notices cannot end this work.")
     if error is None and decision in {"complete", "stop"}:
         blocked = _blocked_work(service, run)
         if blocked:
@@ -365,30 +365,26 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
             return save("waiting_for_work", work=work)
     role = handoff["agent"] if review.get("routing") and decision == "continue" else "Agent1"
     phase = handoff["phase"] if review.get("routing") and decision == "continue" else "Explore"
-    delivery = None
+    result = {"completion_reason": reason} if reason else {}
     if review.get("routing"):
         from aros_research.core.loops import agreed_delivery_of_active_research
         from .publication import publish_handoff
+        if decision == "complete" and "delivery_goal_revision" in review:
+            result["delivery"] = handoff.get("delivery") or "pending"
+        if next_loop is not None:
+            result["next_loop"] = {key: next_loop[key] for key in ("stage", "mode", "agent", "phase")
+                                   if next_loop.get(key) is not None}
+        if "delivery" in result or next_loop is not None:
+            result["human_seq"] = observed_seq
         final = decision == "stop"
-        if decision == "complete":
-            if "delivery_goal_revision" in review:
-                delivery = handoff.get("delivery") or "pending"
-            if next_loop is None:
-                final = (delivery != "pending" if delivery else
-                         not agreed_delivery_of_active_research(service, run["session_id"], legacy=True))
+        if decision == "complete" and next_loop is None:
+            final = (result["delivery"] != "pending" if "delivery" in result else
+                     not agreed_delivery_of_active_research(service, run["session_id"], legacy=True))
         publish_handoff(service, run, record, final=final)
     service.db.execute("UPDATE research_loops SET status=:status,next_role=:role,next_phase=:phase WHERE id=:id",
         {"status": "active" if decision == "continue" else "completed",
          "role": role if decision == "continue" else latest["role"],
          "phase": phase if decision == "continue" else latest["phase"], "id": review["loop_id"]})
-    result = {"completion_reason": reason} if reason else {}
-    if review.get("routing") and next_loop is not None:
-        result["next_loop"] = {key: next_loop[key] for key in ("stage", "mode", "agent", "phase")
-                               if next_loop.get(key) is not None}
-    if delivery:
-        result["delivery"] = delivery
-    if delivery or next_loop is not None:
-        result["human_seq"] = observed_seq
     if decision == "continue":
         result.update(next_role=role, next_phase=phase)
     if loop["stage"]:
@@ -432,41 +428,47 @@ def _reconsume_handoff(service, previous):
     return True
 
 
-def waiting(service, session_id):
+def pending_initiators(service, session_id):
+    """Runs that must finish or enter a wait before the first Step can start."""
     from aros_research.loop_compat import LOOP_STARTED_KINDS
+    from aros_research.storage.sql import json_text
+    pending = """r.session_id=:session AND r.consumed=0 AND NOT EXISTS(
+        SELECT 1 FROM research_waits w WHERE w.run_id=r.id AND w.status='waiting')"""
+    initiators = service.store.all(f"""WITH RECURSIVE initiating(id) AS (
+        SELECT {json_text(service.db.dialect, 'e.data', 'initiator_run_id')} FROM research_sessions s
+            JOIN research_events e ON e.session_id=s.id AND e.kind IN {LOOP_STARTED_KINDS}
+            AND {json_text(service.db.dialect, 'e.data', 'loop_id')}=s.current_loop
+            WHERE s.id=:session AND {json_text(service.db.dialect, 'e.data', 'initiator_run_id')} IS NOT NULL
+        UNION ALL
+        SELECT {json_text(service.db.dialect, 'e.data', 'run_id')} FROM research_events e
+            JOIN initiating p ON {json_text(service.db.dialect, 'e.data', 'source_run_id')}=p.id
+            WHERE e.session_id=:session AND e.kind IN
+                ('spirit_response_continuation_requested','dialogue_response_continuation_requested'))
+        SELECT r.id FROM initiating p LEFT JOIN research_runs r ON r.id=p.id AND {pending}""",
+        {"session": session_id})
+    if initiators:
+        return [row["id"] for row in initiators if row["id"]]
+    # A Loop started directly can still follow an initial Spirit conversation.
+    purpose = json_text(service.db.dialect, "c.checkpoint", "purpose")
+    rows = service.store.all(f"""SELECT r.id FROM research_runs r
+        JOIN research_run_contexts c ON c.run_id=r.id
+        WHERE {pending} AND r.kind='spirit' AND r.step_id IS NULL AND {purpose}='initial_dialogue'
+            AND NOT EXISTS(SELECT 1 FROM research_steps t WHERE t.session_id=r.session_id)""",
+        {"session": session_id})
+    return [row["id"] for row in rows]
+
+
+def waiting(service, session_id):
     step = service.store.one(LATEST_STEP, {"session": session_id})
     if not step:
-        from aros_research.storage.sql import json_text
-        purpose = json_text(service.db.dialect, "c.checkpoint", "purpose")
-        initiation = service.store.one(f"""WITH RECURSIVE initiating(id) AS (
-            SELECT {json_text(service.db.dialect, 'e.data', 'initiator_run_id')} FROM research_sessions s
-                JOIN research_events e ON e.session_id=s.id AND e.kind IN {LOOP_STARTED_KINDS}
-                AND {json_text(service.db.dialect, 'e.data', 'loop_id')}=s.current_loop
-                WHERE s.id=:session AND {json_text(service.db.dialect, 'e.data', 'initiator_run_id')} IS NOT NULL
-            UNION ALL
-            SELECT {json_text(service.db.dialect, 'e.data', 'run_id')} FROM research_events e
-                JOIN initiating p ON {json_text(service.db.dialect, 'e.data', 'source_run_id')}=p.id
-                WHERE e.session_id=:session AND e.kind IN
-                    ('spirit_response_continuation_requested','dialogue_response_continuation_requested'))
-            SELECT EXISTS(SELECT 1 FROM initiating) AS present,
-                EXISTS(SELECT 1 FROM initiating p JOIN research_runs r ON r.id=p.id
-                    WHERE r.session_id=:session AND r.consumed=0
-                    AND NOT EXISTS(SELECT 1 FROM research_waits w WHERE w.run_id=r.id AND w.status='waiting')
-                ) AS pending""", {"session": session_id})
-        if initiation["present"]:
-            return bool(initiation["pending"])
-        return service.store.one(f"""SELECT r.id FROM research_runs r
-            JOIN research_run_contexts c ON c.run_id=r.id
-            WHERE r.session_id=:session AND r.kind='spirit' AND r.step_id IS NULL
-                AND r.consumed=0 AND {purpose}='initial_dialogue'
-                AND NOT EXISTS(SELECT 1 FROM research_steps t WHERE t.session_id=r.session_id)
-                AND NOT EXISTS(SELECT 1 FROM research_waits w WHERE w.run_id=r.id AND w.status='waiting')
-            LIMIT 1""", {"session": session_id}) is not None
+        return bool(pending_initiators(service, session_id))
     run = _latest_run(service, step)
     if run and (_review(service, run["id"]) or _terminal(step)):
         result = _outcome(service, run["id"])
+        if result and result["status"] == "complete" and result.get("routing") and step["loop_status"] == "active":
+            return True
         if not run["consumed"] or (result and result["status"] in {
-                "complete", "needs_attention", "waiting_for_human", "reassess", "protocol_correction", "waiting_for_work"}):
+                "needs_attention", "waiting_for_human", "reassess", "protocol_correction", "waiting_for_work"}):
             return True
     return run is None or (not run["consumed"] and not service.store.one(
         "SELECT id FROM research_waits WHERE run_id=:run AND status='waiting' LIMIT 1", {"run": run["id"]}))
@@ -510,7 +512,7 @@ def _handoff_in_progress(service, session_id):
 
 def prepare(service, session_id):
     from aros_research.loop_work import coordinate
-    from aros_research.core.dispatch import prepare_run
+    from aros_research.core.dispatch import prepare_run, StepInput
     with coordinate(service, session_id):
         session = service.store.require("research_sessions", session_id)
         if session["paused"] or session["cancelled"] or service._pending_decisions(session_id):
@@ -519,7 +521,7 @@ def prepare(service, session_id):
         if not step:
             return
         previous = _latest_run(service, step)
-        if previous and not _retry_requested(service, previous):
+        if previous and not _retry_requested(service, previous, step):
             return
         if _handoff_in_progress(service, session_id):
             return
@@ -554,10 +556,10 @@ def prepare(service, session_id):
             AND (recipient IS NULL OR recipient='SessionSpirit') ORDER BY seq DESC LIMIT 1""", {"session": session_id})
         checkpoint["step_handoff"] = {"step_id": step["id"], "loop_id": step["loop_id"], "routing": True,
             "goal_revision": session["goal_revision"], "human_seq": human["seq"] if human else 0}
+        if checkpoint["loop"].get("delivery"):
+            checkpoint["step_handoff"]["delivery_goal_revision"] = checkpoint["loop"]["goal_revision"]
         if stage:
             checkpoint["step_handoff"]["stage"] = stage
-        if (checkpoint.get("loop") or {}).get("delivery"):
-            checkpoint["step_handoff"]["delivery_goal_revision"] = checkpoint["loop"]["goal_revision"]
         if previous:
             from .observations import model_messages
             from aros_research.context.native_source import reference
@@ -614,6 +616,7 @@ def prepare(service, session_id):
             messages.extend(withdrawn_inputs(service, {previous["id"]}))
         checkpoint["messages"] = deepcopy(messages)
         checkpoint["content_sha256"] = digest(messages)
+    request = None if previous else StepInput(checkpoint, prepared_source)
     with coordinate(service, session_id), service.store.transaction(session_id):
         from aros_research.loop_work import check
         check(service, session_id)
@@ -628,9 +631,9 @@ def prepare(service, session_id):
         session = service.context_state(session_id)
         if _dialogue_source(service, session, "SessionSpirit", "spirit", previous["id"] if previous else None) != prepared_source:
             return
-        run = prepare_run(service, session, actor="SessionSpirit", kind="spirit", messages=messages, step=step,
-                          parent=previous["id"] if previous else None, step_handoff=True,
-                          initial_job_deliveries=initial_jobs)
-        service.store.save_run_context(run["id"], checkpoint)
+        run = prepare_run(service, session, actor="SessionSpirit", kind="spirit", step=step, step_handoff=True,
+                          parent=previous["id"] if previous else None, messages=messages if previous else None,
+                          initial_job_deliveries=initial_jobs, step_input=request)
+        service.store.save_run_context(run["id"], checkpoint, serialized=request.serialized if request else None)
         service.store.event(session_id, "spirit_boundary_prepared", {"step_id": step["id"], "run_id": run["id"]})
         return run

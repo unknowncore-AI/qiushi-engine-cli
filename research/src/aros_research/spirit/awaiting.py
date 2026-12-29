@@ -48,6 +48,16 @@ def _condition(value):
     return value
 
 
+def _loop(service, session_id):
+    session = service.store.require("research_sessions", session_id)
+    if session["cancelled"]:
+        return "cancelled"
+    if session["paused"]:
+        return "paused"
+    row = service.store.one("SELECT status FROM research_loops WHERE id=:id", {"id": session["current_loop"]})
+    return row["status"] if row else "idle"
+
+
 def _step(service, session_id, step):
     column = "ordinal" if type(step) is int else "id"
     row = service.store.one(f"SELECT id,ordinal,status FROM research_steps WHERE session_id=:session AND {column}=:step",
@@ -57,69 +67,72 @@ def _step(service, session_id, step):
     return row
 
 
-def _settled(step):
-    return step is not None and step["status"] in {"committed", "cancelled", "needs_attention"}
+def _unfinished(step):
+    return step is None or step["status"] not in {"committed", "cancelled", "needs_attention"}
 
 
-def _route_owners(service, session_id):
-    """Which Runs must make progress before this Session can advance?"""
-    from .boundary import _latest_run, _outcome
+def _handoff_dependencies(service, session_id):
+    from ..loop_work import running_agents
+    from .boundary import _latest_run, _outcome, pending_initiators
 
-    latest = service.store.one("""SELECT t.id,t.status,t.run_id,t.loop_id FROM research_steps t
-        JOIN research_sessions s ON s.id=t.session_id AND s.current_loop=t.loop_id
-        JOIN research_loops l ON l.id=t.loop_id
-        WHERE s.id=:sid AND l.status='active' ORDER BY t.ordinal DESC LIMIT 1""", {"sid": session_id})
-    if latest is None:
-        return
-    if not _settled(latest):
-        if latest["run_id"]:
-            yield latest["run_id"]
-    elif latest["status"] == "committed":
-        review = _latest_run(service, latest)
-        if review and not review["consumed"]:
-            yield review["id"]
-        elif review and (_outcome(service, review["id"]) or {}).get("status") == "waiting_for_work":
-            from ..loop_work import running_agents
-            for agent in running_agents(service, session_id, latest["loop_id"]):
-                yield agent["id"]
+    step = service.store.one("""SELECT t.id,t.loop_id,t.status,t.run_id
+        FROM research_sessions s JOIN research_loops l ON l.id=s.current_loop AND l.status='active'
+        LEFT JOIN research_steps t ON t.session_id=s.id AND t.loop_id=l.id
+        WHERE s.id=:session ORDER BY t.ordinal DESC LIMIT 1""", {"session": session_id})
+    if not step:
+        return ()
+    if step["id"] is None:
+        return pending_initiators(service, session_id)
+    if _unfinished(step):
+        return (step["run_id"],)
+    review = _latest_run(service, step) if step["status"] == "committed" else None
+    if not review:
+        return ()
+    if not review["consumed"]:
+        return (review["id"],)
+    # End can be reconsidered only after the Loop's own outstanding work returns.
+    if (_outcome(service, review["id"]) or {}).get("status") == "waiting_for_work":
+        return [item["id"] for item in running_agents(service, session_id, step["loop_id"])]
+    return ()
 
 
-def _closes_cycle(service, run, condition):
-    """Follow active dependencies only. A Step number belongs to the Session that selected it."""
-    frontier, seen, routed = set(), set(), set()
-
-    def add(sid, target):
-        frontier.update(target.get("run_ids", ()))
-        if sid not in routed and (target.get("loop_status") == "completed" or
-                ("step_id" in target and not _settled(_step(service, sid, target["step_id"])))):
-            routed.add(sid)
-            frontier.update(_route_owners(service, sid))
-
-    add(run["session_id"], condition)
-    while frontier:
-        if run["id"] in frontier:
+def _circular_wait(service, run, condition):
+    """Run IDs can cross Sessions. Step ordinals and handoffs are local to each waiter."""
+    selected = ("SELECT jsonb_array_elements_text(CAST(:runs AS jsonb))" if service.db.dialect == "postgresql"
+                else "SELECT value FROM json_each(:runs)")
+    pending = [(run["session_id"], condition)]
+    visited, handoffs = set(), set()
+    while pending:
+        dependencies = set()
+        for session_id, current in pending:
+            dependencies.update(current.get("run_ids", ()))
+            if session_id not in handoffs and (current.get("loop_status") == "completed" or
+                    ("step_id" in current and _unfinished(_step(service, session_id, current["step_id"])))):
+                dependencies.update(_handoff_dependencies(service, session_id))
+                handoffs.add(session_id)
+        if run["id"] in dependencies:
             return True
-        keys = encode(sorted(frontier))
-        seen.update(frontier)
-        frontier.clear()
-        ids = ("SELECT value FROM json_each(:ids)" if service.db.dialect == "sqlite"
-               else "SELECT jsonb_array_elements_text(CAST(:ids AS jsonb))")
-        edges = service.store.all(f"""SELECT r.session_id,b.run_id,w.condition
-            FROM research_runs r
-            LEFT JOIN research_branches b ON b.source_run_id=r.id AND b.status!='merged' AND b.owns_pause=1
+        dependencies -= visited
+        if not dependencies:
+            break
+        visited.update(dependencies)
+        # An explicit branch can hold a Main even when the Main has no wait_for call.
+        rows = service.store.all(f"""SELECT r.session_id,w.condition,b.run_id AS branch FROM research_runs r
             LEFT JOIN research_waits w ON w.run_id=r.id AND w.status='waiting'
-            WHERE r.id IN ({ids}) AND r.consumed=0 AND r.status NOT IN ('failed','cancelled','completed')""",
-            {"ids": keys})
-        for edge in edges:
-            if edge["run_id"]:
-                frontier.add(edge["run_id"])
-            if edge["condition"]:
-                add(edge["session_id"], json.loads(edge["condition"]))
-        frontier.difference_update(seen)
+            LEFT JOIN research_branches b ON b.source_run_id=r.id AND b.owns_pause=1 AND b.status!='merged'
+            WHERE r.id IN ({selected})
+                AND r.consumed=0 AND r.status NOT IN ('completed','cancelled','failed')""",
+            {"runs": encode(list(dependencies))})
+        pending = []
+        for row in rows:
+            if row["condition"]:
+                pending.append((row["session_id"], json.loads(row["condition"])))
+            if row["branch"]:
+                pending.append((row["session_id"], {"run_ids": [row["branch"]]}))
     return False
 
 
-def _support_tasks(service, session_id, identifiers, closing):
+def _support_tasks(service, session_id, identifiers, budget_waits):
     from aros_research.loop_work import coordinate
     from aros_research.storage.sql import json_text
 
@@ -136,7 +149,7 @@ def _support_tasks(service, session_id, identifiers, closing):
             return {}
         if service.support_work is None:
             raise ValueError("Registered task observations are unavailable")
-        state = service.support_work(service, session_id, None, task_ids=list(works), closing=closing)
+        state = service.support_work(service, session_id, None, task_ids=list(works), budget_waits=budget_waits)
         pending = {item["id"]: item for item in state["pending"]}
         completed = {}
         status = json_text(service.db.dialect, "result", "status")
@@ -160,36 +173,40 @@ def _support_tasks(service, session_id, identifiers, closing):
         return observed
 
 
-def _observe(service, session_id, condition, run, closing, session):
-    observed = {"time": time.time(), "loop_status": session["loop_status"]}
+def _observe(service, session_id, condition, run, budget_waits, scope):
+    observed = {"time": time.time(), "loop_status": _loop(service, session_id)}
     satisfied = observed["time"] >= condition.get("not_before", 0)
     if "loop_status" in condition:
         satisfied &= observed["loop_status"] == condition["loop_status"]
     dependency = run
     if run["kind"] == "branch":
-        # Parallel replies can observe the Main. Only an explicit pause holds it.
-        dependency = service.store.one("""SELECT source.id,source.kind FROM research_branches b
-            JOIN research_runs source ON source.id=b.source_run_id
-            WHERE b.run_id=:run AND b.status!='merged' AND b.owns_pause=1""", {"run": run["id"]}) or run
-    from .boundary import _review
-    handoff = _review(service, dependency["id"]) if dependency["kind"] == "spirit" else None
-    owns_route = dependency["kind"] == "core" or bool(handoff and handoff.get("routing"))
+        # A corrected branch keeps its source Main. Parallel replies hold no pause.
+        dependency = service.store.one("""SELECT r.id,r.kind FROM research_branches b
+            JOIN research_runs r ON r.id=b.source_run_id
+            WHERE b.run_id=:run AND b.owns_pause=1 AND b.status!='merged'""", {"run": run["id"]}) or run
+    owns_route = dependency["kind"] == "core"
+    if dependency["kind"] == "spirit" and ("step_id" in condition or "loop_status" in condition):
+        from .boundary import _review
+        handoff = _review(service, dependency["id"])
+        owns_route = bool(handoff and handoff.get("routing"))
     if (owns_route and "loop_status" in condition
             and observed["loop_status"] != condition["loop_status"]):
         raise ValueError("Finish this research handoff before waiting for the Loop to advance")
     if "step_id" in condition:
         step = _step(service, session_id, condition["step_id"])
         observed["step"] = step
-        finished = _settled(step)
+        finished = not _unfinished(step)
         if not finished and owns_route:
             raise ValueError("Finish this research handoff before waiting for this or a later Step")
         satisfied &= finished
-    if condition.get("loop_status") == "idle" and (session["current_loop"] is not None
-            or ("step" in observed and not _settled(observed["step"]))):
+    # The current Loop is retained after completion. A future Step also needs a Loop.
+    if condition.get("loop_status") == "idle" and (
+            run["current_loop"] is not None or ("step" in observed and _unfinished(observed["step"]))):
         observed["blocked"] = [{"run_id": run["id"], "waiting_reason": "external_tools",
-            "error": {"code": "unreachable_condition",
-                      "message": "Idle means no Loop exists. Wait for completed or select a Step or Run."}}]
-    support = _support_tasks(service, session_id, condition["task_ids"], closing) if "task_ids" in condition else {}
+            "error": {"code": "unreachable_condition", "message":
+                "Loop status idle means no Loop has started. Use completed for the end of a Loop "
+                "or wait for the specific Step or Run."}}]
+    support = _support_tasks(service, session_id, condition["task_ids"], budget_waits) if "task_ids" in condition else {}
     for key in ("run_ids", "task_ids"):
         if key not in condition:
             continue
@@ -210,7 +227,7 @@ def _observe(service, session_id, condition, run, closing, session):
                         or (error.status == 404 and error.error.get("code") == "not_found")):
                     raise ValueError(f"Use an existing {key} identifier: {identifier}. {error}") from error
                 raise
-            if origin is None or (not same_scope(origin["spec"]["scope"], session["scope"])
+            if origin is None or (not same_scope(origin["spec"]["scope"], scope)
                     and not registered(service, session_id, origin["spec"])):
                 raise ValueError("Wait for work in this research scope")
             if key == "run_ids" and identifier in {run["id"], dependency["id"]}:
@@ -220,12 +237,12 @@ def _observe(service, session_id, condition, run, closing, session):
             observed[key].append({"id": identifier, "status": item["status"]})
             if key == "run_ids":
                 from ..support_results import model_blocker
-                blocker = model_blocker(item, closing=closing)
+                blocker = model_blocker(item, budget_waits=budget_waits)
                 if blocker is not None:
                     observed.setdefault("blocked", []).append(blocker)
                 elif (item["status"] == "waiting" and item.get("waiting_reason") == "external_tools"
                       and service.support_work is not None):
-                    nested = service.support_work(service, session_id, None, run_snapshots=[item], closing=closing)
+                    nested = service.support_work(service, session_id, None, run_snapshots=[item], budget_waits=budget_waits)
                     if nested.get("blocked"):
                         observed.setdefault("blocked", []).extend(nested["blocked"])
             satisfied &= item["status"] in (RUN_TERMINAL if key == "run_ids" else TASK_TERMINAL)
@@ -254,6 +271,8 @@ def _human_inputs(service, run, tool_call_id, after, native):
         WHERE m.session_id=:session AND m.actor='human' AND m.kind!='mode_revision'
         AND (m.recipient IS NULL OR m.recipient=:actor)
         AND (o.command_id IS NOT NULL{unread}) ORDER BY m.seq""", params)
+    if not humans:
+        return []
     from .continuity import organized_inputs
     visible = {message["message_id"] for message in native[:call_index] if message.get("role") == "user"}
     visible |= organized_inputs(service, run["id"], native[:call_index])
@@ -283,14 +302,24 @@ def _pending_notice(service, run_id, condition):
     return any(row["task_id"] in tasks or json.loads(row["result"])["run_id"] in runs for row in rows)
 
 
-def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id):
+def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None):
     from .communication import MAIN_ACTORS, tool_result
     condition = _condition(arguments.get("condition"))
-    run = service.store.require("research_runs", run_id)
+    # A worker may have read this revision before it acquired the tool call.
+    known = snapshot["revision"] if snapshot and snapshot["spec"]["run_id"] == run_id else None
+    run = service.store.one("""SELECT r.id,r.session_id,r.actor,r.kind,r.revision,s.scope,s.current_loop,
+        CASE WHEN r.revision=:known THEN NULL ELSE r.snapshot END AS snapshot
+        FROM research_runs r JOIN research_sessions s ON s.id=r.session_id
+        WHERE r.id=:run""", {"run": run_id, "known": known})
+    if run is None:
+        raise KeyError(run_id)
     if actor not in MAIN_ACTORS or run["session_id"] != session_id or run["actor"] != actor:
         raise ValueError("Use the current Main and Session")
     identifier = f"wait:{run_id}:{tool_call_id}"
     saved = service.store.one("SELECT * FROM research_waits WHERE id=:id", {"id": identifier})
+    if not saved and "action" in arguments:
+        from aros_research.instruction_access import check_action_fields
+        check_action_fields(service, arguments)
     if saved and saved["condition"] != encode(condition):
         raise ValueError("The tool call already names different wait conditions")
     if saved and saved["result"]:
@@ -299,24 +328,22 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id):
         """SELECT COALESCE(MAX(seq),0) FROM research_messages WHERE session_id=:session AND actor='human'
         AND kind!='mode_revision' AND (recipient IS NULL OR recipient=:actor)""", {"session": session_id, "actor": actor}).fetchone()[0]
     after = saved["human_seq"] if saved else initial_human_seq
-    native = json.loads(run["snapshot"] or "{}").get("messages", [])
-    closing = {}
+    if known is None or run["revision"] != known:
+        snapshot = json.loads(run["snapshot"] or "{}")
+    native = snapshot.get("messages", [])
+    budget_waits = set()
     owner = None
-    session = service.store.one("""SELECT s.current_loop,s.scope,
-        CASE WHEN s.cancelled=1 THEN 'cancelled' WHEN s.paused=1 THEN 'paused'
-             ELSE COALESCE(l.status,'idle') END AS loop_status
-        FROM research_sessions s LEFT JOIN research_loops l ON l.id=s.current_loop
-        WHERE s.id=:sid""", {"sid": session_id})
     if _human_inputs(service, run, tool_call_id, after, native):
-        observed = {"time": time.time(), "loop_status": session["loop_status"]}
         satisfied = False
+        observed = {"time": time.time(), "loop_status": _loop(service, session_id)}
     else:
-        session["scope"] = json.loads(session["scope"])
-        satisfied, observed = _observe(service, session_id, condition, run, closing, session)
-        # Serialize only new dependency edges in the same workspace, after gateway I/O.
-        if saved is None and not satisfied and ("run_ids" in condition or "step_id" in condition
-                                                or condition.get("loop_status") == "completed"):
-            owner = ("research_waits", encode([session["scope"]["user_id"], session["scope"]["workspace_id"]]))
+        scope = json.loads(run["scope"])
+        satisfied, observed = _observe(service, session_id, condition, run, budget_waits, scope)
+        # Concurrent registrations in different Sessions must see one another.
+        # Polling existing waits and observing the gateway need no shared lock.
+        if not saved and not satisfied and ("run_ids" in condition or "step_id" in condition
+                                           or condition.get("loop_status") == "completed"):
+            owner = ("research_waits", encode([scope["user_id"], scope["workspace_id"]]))
     with service.store.transaction(session_id, owner=owner):
         saved = service.store.one("SELECT * FROM research_waits WHERE id=:id", {"id": identifier})
         if saved and saved["condition"] != encode(condition):
@@ -339,15 +366,16 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id):
         if (status is None and observed["loop_status"] in {"completed", "cancelled", "budget_exhausted"}
                 and observed["loop_status"] != saved["initial_loop_status"]):
             status = "research_stopped"
-        if status is None and _closes_cycle(service, run, condition):
+        if status is None and _circular_wait(service, run, condition):
             status = "dependency_blocked"
             observed["blocked"] = [{"run_id": run_id, "waiting_reason": "external_tools",
                 "error": {"code": "circular_wait", "message":
-                          "Selected work needs this Run to advance. Continue the current work or hand it off."}}]
+                    "This wait depends on work that needs this Run to proceed. "
+                    "Continue your part or finish the handoff before waiting for that work."}}]
         if status is None:
-            if closing:
-                from ..support_results import record_closing_wait
-                record_closing_wait(service, session_id, run_id, run["revision"], closing)
+            if budget_waits:
+                from ..support_results import record_budget_wait
+                record_budget_wait(service, session_id, run_id, run["revision"], budget_waits)
             return {"status": "waiting_for_condition", "wait_id": identifier}
         result = {"status": status, "condition": condition, "observed": observed}
         if status == "human_input":

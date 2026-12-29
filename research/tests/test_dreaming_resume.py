@@ -28,7 +28,7 @@ class DreamingResumeTests(TestCase):
                 VALUES (:key,'run',:request,'ready','{}')""",
                 dict(key=selection, request=json.dumps(dict(source_message_ids=["raw"]))))
         owner = DreamingService(path, None, None).recovery
-        self.assertEqual(owner._recover_selection(owner._row("job")), selection)
+        self.assertEqual(owner._restore_selection(owner._row("job")), selection)
         saved = owner._row("job")["record"]
         self.assertEqual((saved["continuation_id"], saved["selected"]), (selection, ["raw"]))
         self.assertEqual(owner.continuation.pending_ids(), [selection])

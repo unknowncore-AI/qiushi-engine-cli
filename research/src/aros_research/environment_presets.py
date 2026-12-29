@@ -13,7 +13,7 @@ from zipfile import BadZipFile, ZipFile
 from .environment_download import download as _download
 from .environments import (
     PreparationError, _REQUEST_FIELDS, _installation_lock, _preparation_signature,
-    _prepare_python, _prepared_version, _run, _strings, _text, _write_json,
+    _preparation_target, _prepare_python, _run, _strings, _text, _write_json,
 )
 from .toolchain_environments import prepare_toolchain
 
@@ -212,13 +212,9 @@ def prepare_preset(request: Mapping[str, Any]) -> dict:
         python_request["requirements"] = [*SCIENCE_REQUIREMENTS, *_strings(request, "requirements")]
         return _prepare_python(python_request, preparation_request=request)
     signature = _preparation_signature(request)
-    existing = _prepared_version(destination, signature)
-    if existing is not None:
-        return existing
-    with _installation_lock(destination.parent / (destination.name + ".lock")):
-        existing = _prepared_version(destination, signature)
-        if existing is not None:
-            return existing
+    with _preparation_target(destination, signature) as (_, definition):
+        if definition is not None:
+            return definition
         if destination.exists():
             raise FileExistsError(f"The environment destination already exists without a completed preset: {destination}")
         definition = _prepare_tex(request)

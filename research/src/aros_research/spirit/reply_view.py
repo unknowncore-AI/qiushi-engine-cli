@@ -32,6 +32,8 @@ def _reply(session, row):
         reply["waiting_reason"] = "context_" + row["context_state"]
     elif row["run_status"] in {"waiting", "paused"} and row["run_waiting_reason"]:
         reply["waiting_reason"] = row["run_waiting_reason"]
+        if row["run_status"] == "waiting" and row["run_error_code"] and reply["waiting_reason"] in {"budget", "budget_group"}:
+            reply["error_code"] = row["run_error_code"]
     else:
         reply["waiting_reason"] = plan_wait
     return {key: value for key, value in reply.items()
@@ -77,5 +79,6 @@ def message(session, item):
     if item["actor"] == "human":
         error = json.loads(row["run_error"]) if row["run_error"] else None
         row["run_error"] = error.get("message") if error else None
+        row["run_error_code"] = error.get("code") if error else None
         item["reply"] = _reply(session, row) if row["state"] is not None else None
     return item

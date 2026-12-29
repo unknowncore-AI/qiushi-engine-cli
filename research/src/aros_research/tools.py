@@ -6,19 +6,20 @@ from copy import deepcopy
 import json
 from pathlib import Path
 
+from aros_research.source_tools import external_names
 from .external_tools import ExternalTools
 from .knowledge.citation_tools import ACTIONS as CITATION_ACTIONS, PROPERTIES as CITATION_PROPERTIES
 from .knowledge.reference_tools import PROPERTIES as REFERENCE_PROPERTIES
 from .knowledge.coverage_access import ACTIONS as COVERAGE_ACTIONS
 from .knowledge.inquiries import PROPERTIES as INQUIRY_PROPERTIES
-from .knowledge.model_view import PAGE_SIZE as KNOWLEDGE_PAGE_SIZE, result_view as knowledge_result_view
+from .knowledge.model_view import PAGE_SIZE as KNOWLEDGE_PAGE_SIZE, readable_page, result_view as knowledge_result_view
 from .knowledge.library_tools import ACTIONS as LIBRARY_ACTIONS, PROPERTIES as LIBRARY_PROPERTIES
 from .knowledge.collection_tools import ACTIONS as COLLECTION_ACTIONS, PROPERTIES as COLLECTION_PROPERTIES
 from .knowledge.overview_access import PROPERTIES as OVERVIEW_PROPERTIES
 from .knowledge.synthesis_access import PROPERTIES as SYNTHESIS_PROPERTIES
 from .knowledge.operations import project_tool as project_knowledge_tool
 from .knowledge.task_tools import ACTIONS as KNOWLEDGE_TASK_ACTIONS
-from .ttcs.results import RUN_READ_PROPERTIES
+from .ttcs.results import READ_DESCRIPTIONS, RUN_READ_PROPERTIES
 
 
 TTCS_CONTENT = {
@@ -27,41 +28,45 @@ TTCS_CONTENT = {
         "text": {"type": "string"}, "source": {"type": "object"},
         "provider": {"type": "string"}, "data": {},
     }},
-    "description": 'Native content blocks: text uses {"type":"text","text":"..."}; image/audio/file use source asset references; native uses provider and data.',
+    "description": 'Use {"text":"..."} for text, source for image/audio/file, or provider and data for native blocks.',
 }
 
 
 TTCS_TOOL = {
     "name": "ttcs",
-    "description": "Delegate specific questions to Generator, Verifier or Reviewer branches. Use distinct goals, depends_on for work that needs earlier results, or replicas for independent alternatives. Tell branches which findings would change your next action and need an early report. Only a separate branch report confirms early feedback. Large context_files are split for research and synthesis. Submit returns a task reference. Continue independent work while results arrive. Status shows progress, blockers and known usage. Wait for the contributions and assets. A branch finding or repeated tool observation can return early with terminal=false. The work continues. Act on the update or wait again. To inspect a trace_ref, read with task_id, run_id, revision and event_cursor. Select snapshot (messages and result), observations (tools and usage) or spec, and follow next_offset.",
+    "description": (
+        "Delegate research. Submit a shared goal with optional roles and replicas per role (default one Generator). "
+        "Request decisive findings early. Reuse the returned task_id for all later actions. "
+        + " ".join(READ_DESCRIPTIONS.values())
+    ),
     "input_schema": {
         "type": "object", "properties": {
             "action": {"type": "string", "enum": ["submit", "continue", "status", "wait", "input", "pause", "resume", "cancel", "read"]},
             "goal": {"type": "string", "minLength": 1,
-                     "description": "Required for submit: the shared goal of the delegated task, including when branches have individual goals."},
+                     "description": "Required on submit even when branches have individual goals."},
             "task_id": {"type": "string"},
             "roles": {"type": "array", "items": {"type": "string", "enum": ["Generator", "Verifier", "Reviewer"]}},
             "branches": {"type": "array", "items": {"type": "object", "properties": {
                 "branch_id": {"type": "string"}, "role": {"type": "string", "enum": ["Generator", "Verifier", "Reviewer"]},
                 "goal": {"type": "string"}, "depends_on": {"type": "array", "items": {"type": "string"}}},
                 "required": ["branch_id", "role"], "additionalProperties": False},
-                "description": "Distinct contributions toward the top-level goal, with optional dependencies. For continue, add new branch IDs referencing retained earlier contributions."},
-            "branch_id": {"type": "string", "description": "Omit to address the whole task. Input follows the selected branch and its unfinished dependents, including integration. Controls select one branch."},
+                "description": "Named branches replace roles and replicas. List prerequisite IDs in depends_on. Use new IDs for continue."},
+            "branch_id": {"type": "string", "description": "Omit for the whole task. Controls target one branch. Input also reaches its unfinished dependents, including integration."},
             "replicas": {"type": "integer", "minimum": 1},
-            "text": {"type": "string", "description": "For continue: the follow-up question or correction. Without branches, continue with the task's retained role profile. context, context_files and materials append versioned evidence to the new contributions without rewriting prior Runs."},
-            "context": {**TTCS_CONTENT, "description": "Inline content blocks. Put file paths in context_files."},
-            "source_id": {"type": "string", "description": "For read: use the frozen source_id from a supplied reference, materials.sources in status or result.materials.sources in wait."},
+            "text": {"type": "string", "description": "Required for input (correct ongoing work) and continue without branches (reuse prior roles). New evidence applies only to new work."},
+            "context": {**TTCS_CONTENT, "description": "Inline blocks. Use context_files for paths."},
+            "source_id": {"type": "string", "description": "Frozen material from a supplied source reference."},
             **RUN_READ_PROPERTIES,
             "block": {"type": "integer", "minimum": 0},
             "offset": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 65536},
-            "original": {"type": "boolean", "description": "For read: return captured file bytes as base64 instead of a native parsed block. Offsets are bytes for original files, characters for parsed text."},
+            "original": {"type": "boolean", "description": "Read original bytes as base64. Offsets count bytes for originals, characters for parsed text."},
             "context_files": {"type": "array", "items": {"type": "string"},
-                              "description": "Source files relative to the current working directory, including ../ paths to shared research areas. Reading and preparation run in the background."},
+                              "description": "Paths relative to cwd, including ../ for shared files. Large inputs are split and synthesized in the background."},
             "materials": {"type": "array", "items": {"type": "object", "properties": {
                 "ref": {"type": "object"}, "content": TTCS_CONTENT},
                 "required": ["ref", "content"], "additionalProperties": False},
-                "description": "Supply acquired sources as exact references and native content. To share a retained TTCS result, include its ttcs_run or ttcs_material reference in ref. A reference in prose alone does not grant access."},
+                "description": "Pair content with its exact ref. To share TTCS work, supply the ttcs_run or ttcs_material object in ref. Prose alone grants no access."},
         }, "required": ["action"],
     },
 }
@@ -140,7 +145,7 @@ KNOWLEDGE_TOOL = {
                     "or long_memory_raw, preserve kind and every owner-provided source/version field instead of converting to a Universe ref."},
             "cursor": {"type": "string"},
             "pointer": {"type": "string", "description": "For read of a JSON Universe object: select an exact field using JSON Pointer, e.g. /step/meta_trace. offset and limit then page the selected field's UTF-8 bytes. Omit for the original file."},
-            "original": {"type": "boolean", "description": "For native_observation, return the saved image or inline recording at ref.content_index. Text reads support literal query and character offsets."},
+            "original": {"type": "boolean", "description": "For native_observation read, return the saved image or inline audio/video selected by ref.content_index. Default reads return source references. Offsets and limits apply only to text."},
             "direction": {"type": "string", "enum": ["out", "in", "both"],
                           "description": "For related: out follows this object's relations; in finds objects derived from or referring to this exact version."},
             "predicate": {"type": "string", "description": "For related: select this relationship type."},
@@ -172,8 +177,8 @@ class ResearchTools:
         self.on_run_observed = on_run_observed
 
     def handlers(self):
-        handlers = {"ttcs": self.ttcs, "extensions": self.extensions,
-                    "read": self.read_source, "read_source": self.read_source}
+        handlers = {"ttcs": self.ttcs, "extensions": self.extensions, "read": self.read_source,
+                    "read_source": self.read_source}
         if self.universe_executable:
             handlers["knowledge"] = self.knowledge
         return handlers
@@ -254,7 +259,6 @@ class ResearchTools:
         return delegated_selection(self.research, "ttcs", task_id, actor)
 
     def _knowledge_profile(self, spec):
-        from .external_tools import external_names
         from .knowledge.delegation import worker_tools
         defaults = self.research.tool_catalog() if self.research.tool_catalog else spec.get("tools", [])
         tools = self._child_tools({**spec, "tools": spec.get("tools") or defaults})
@@ -270,20 +274,10 @@ class ResearchTools:
         if call["arguments"]["action"] in {"submit", "continue"} and domain.get("session_id"):
             with coordinate(self.research, domain["session_id"]):
                 admit_run(self.research, run["spec"])
-                return self._wait_result(self._ttcs, run, call)
-        return self._wait_result(self._ttcs, run, call)
+                return self._ttcs(run, call)
+        return self._ttcs(run, call)
 
-    def _wait_result(self, handler, run, call):
-        closing = {}
-        result = handler(run, call, closing)
-        if result is None and closing:
-            from .support_results import record_closing_wait
-            spec = run["spec"]
-            record_closing_wait(self.research, spec["domain"].get("session_id"), spec["run_id"],
-                                run.get("revision"), closing)
-        return result
-
-    def _ttcs(self, run, call, closing):
+    def _ttcs(self, run, call):
         from .ttcs import BranchSpec, TTCSService
         from .ttcs.results import collection_ready, has_run_reader, material_view, status_view
         from .support_results import model_result, publish_ttcs
@@ -330,6 +324,7 @@ class ResearchTools:
             write_scope = {"roots": [directory]}
             native = self._child_tools({**spec, "write_scope": write_scope}, scaling=True)
             external = [tool["name"] for tool in native if tool["name"] in spec.get("external_tools", [])]
+            from .context.contribution import working_policy
             from .ttcs.branches import submission_branches
             branches = self._branches(spec, submission_branches(service.path, spec, args), native)
             integrator = None
@@ -344,7 +339,7 @@ class ResearchTools:
                                   context=args.get("context", []),
                                   context_files=args.get("context_files", []),
                                   materials=args.get("materials", []),
-                                  integrator=integrator,
+                                  integrator=integrator, context_policy=working_policy(spec),
                                   scaling_directory=directory, write_scope=write_scope,
                                   execution_target=deepcopy(spec.get("execution_target")),
                                   parent={name: spec["domain"][name] for name in ("session_id", "loop_id", "step_id")
@@ -415,7 +410,7 @@ class ResearchTools:
                 task, collection = service.poll(task_id, "research-support")
             else:
                 raise ValueError("Unknown TTCS action")
-        blocked = []
+        blocked, budget_waits = [], set()
         for branch in task["runs"]:
             if not branch.get("run_id") or branch["status"] == "pending":
                 continue
@@ -427,7 +422,7 @@ class ResearchTools:
             ExternalTools(self.gateway, self.handlers(),
                 state_path=self.storage.target(self.data_dir / "research.sqlite")).advance(child, observations=failures)
             from .support_results import model_blocker
-            blocker = model_blocker(child, closing=closing)
+            blocker = model_blocker(child, budget_waits=budget_waits)
             if blocker is not None:
                 blocked.append(blocker)
             else:
@@ -447,7 +442,8 @@ class ResearchTools:
                 knowledge = KnowledgeService(universe,
                     state_path=self.storage.target(self.data_dir / "knowledge.sqlite", "knowledge"), gateway=self.gateway)
                 try:
-                    blocked.extend(model_blockers(knowledge, child, research=self.research, calls=nested_calls, closing=closing))
+                    blocked.extend(model_blockers(knowledge, child, research=self.research, calls=nested_calls,
+                                                  budget_waits=budget_waits))
                 finally:
                     knowledge.close()
         if not polling and collection_ready(task):
@@ -459,7 +455,8 @@ class ResearchTools:
         elif action == "wait" and not blocked:
             from .support_results import wait_notice
             notice = wait_notice(self.research, spec, "ttcs", task_id,
-                                 snapshot=run, scaling=task if readable else None)
+                                 snapshot=run, scaling=task if readable else None,
+                                 revision=run.get("revision"), budget_waits=budget_waits)
             return tool_result(call, notice) if notice else None
         return reply(task, blocked)
 
@@ -472,7 +469,8 @@ class ResearchTools:
 
     def _knowledge_call(self, run, call):
         from .tool_scope import check
-        check(run["spec"], "knowledge", call["arguments"], research=self.research)
+        check(run["spec"], "knowledge", call["arguments"], research=self.research,
+              tool_call_id=call.get("tool_call_id"))
         domain = run["spec"]["domain"]
         action = call["arguments"]["action"]
         if action in {"investigate", "interpret", "continue", "overview", "synthesize"} and domain.get("session_id"):
@@ -481,10 +479,10 @@ class ResearchTools:
             with coordinate(self.research, domain["session_id"]):
                 if action in {"investigate", "interpret", "continue"}:
                     admit_run(self.research, run["spec"])
-                return self._wait_result(self._knowledge, run, call)
+                return self._knowledge(run, call)
         from .knowledge.documents import DocumentConflict
         try:
-            return self._wait_result(self._knowledge, run, call)
+            return self._knowledge(run, call)
         except DocumentConflict as error:
             from .workspace_layout import model_location
             current = error.details["document_conflict"]["current"]
@@ -497,30 +495,44 @@ class ResearchTools:
                 "next": "Read the current version and working file, then save the merged document in text, "
                     f"current_ref as base_ref and the observed file contents as {field}."}, error=True)
 
-    def _knowledge(self, run, call, closing=None):
+    def _operation_blockers(self, service, run, key, kind):
+        from .knowledge.dependencies import operation_blockers
+        from .support_results import record_budget_wait
+        spec, waits = run["spec"], set()
+        blocked = operation_blockers(service, spec["scope"], key, kind, research=self.research, budget_waits=waits)
+        if not blocked and waits and run.get("revision") is not None:
+            record_budget_wait(self.research, spec["domain"].get("session_id"), spec["run_id"], run["revision"], waits)
+        return blocked
+
+    def _knowledge(self, run, call):
         from .knowledge import KnowledgeService, UniverseClient, UniverseError
         args, spec = call["arguments"], run["spec"]
         action = args["action"]
         native_content = []
-        if action == "map":
-            if args.get("kind", "visible") not in ("session", "visible"):
-                raise ValueError("Choose a session or visible Knowledge map")
-            if args.get("kind") == "session" and not spec["domain"].get("session_id"):
-                raise ValueError("A Session map needs a Session. Choose visible for the current library.")
         page_limit = args.get("limit", KNOWLEDGE_PAGE_SIZE)
         if type(page_limit) is not int or page_limit < 1:
             raise ValueError("limit must be a positive integer")
         page_limit = min(page_limit, KNOWLEDGE_PAGE_SIZE)
+        if action == "map":
+            if args.get("kind", "visible") not in {"visible", "session"}:
+                raise ValueError("Choose a session or visible Knowledge map")
+            if args.get("kind") == "session" and not spec["domain"].get("session_id"):
+                field = "kind" if call.get("name", "knowledge") == "knowledge" else "ref.map_kind"
+                raise ValueError(f"This Run has no Session. Use {field}='visible' to read the visible collection.")
         if action in {"read", "entries", "related"} and not isinstance(args.get("ref"), dict):
             raise ValueError(f"knowledge {action} requires a ref object selecting one exact source. "
                 "For read, use ref=material_ref for the original or ref=representation_ref for parsed text. "
                 "The material_ref/representation_ref pair belongs to overview and does not select a source for this action.")
+        if action == "read" and "query" in args and (
+                args["ref"].get("kind") != "native_observation" or args.get("original") or args["query"] is None):
+            raise ValueError("Use query with a native_observation text reference.")
         key = f"{spec['run_id']}:{call['tool_call_id']}"
-        from .source_tools import SESSION_SOURCES
+        # Native observations and both memory stores belong to the research Session.
         universe = None
-        if action != "read" or args["ref"].get("kind") not in SESSION_SOURCES:
+        if action != "read" or args["ref"].get("kind") not in {
+                "native_observation", "session_spirit_memory", "long_memory_raw"}:
             if not self.universe_executable:
-                raise ValueError("Knowledge is unavailable. Use a retained Session observation or memory ref.")
+                raise ValueError("This service can read saved observations and memory, but Knowledge is unavailable")
             universe = UniverseClient(self.data_dir / "universe", executable=self.universe_executable,
                                       scope=spec["scope"], storage=self.storage)
         if action == "providers":
@@ -530,8 +542,6 @@ class ResearchTools:
             limit = min(args.get("limit", 8192), 32768)
             if args.get("pointer") is not None and args["ref"].get("kind"):
                 raise ValueError("pointer selects fields of a JSON Universe object; native source readers use their own references")
-            if "query" in args and args["ref"].get("kind") != "native_observation":
-                raise ValueError("A read query requires a native observation ref")
             if args["ref"].get("kind") == "native_observation":
                 from .context.native_source import read_source
                 value = read_source(self.research, args["ref"], caller=spec,
@@ -553,6 +563,7 @@ class ResearchTools:
                 value = read_source(self.data_dir, self.gateway, args["ref"], scope=spec["scope"],
                                     offset=args.get("offset", 0), limit=limit, storage=self.storage,
                                     research=self.research, caller=spec)
+                value = readable_page(value)
             else:
                 service = KnowledgeService(universe, state_path=self.storage.target(self.data_dir / "knowledge.sqlite", "knowledge"),
                                            gateway=self.gateway)
@@ -561,6 +572,7 @@ class ResearchTools:
                     value = read_source(service, self.research, args["ref"], scope=spec["scope"],
                                         session_id=spec.get("domain", {}).get("session_id"),
                                         offset=args.get("offset", 0), limit=limit, pointer=args.get("pointer"))
+                    value = readable_page(value)
                     if value["object"].get("kind") in {"note", "topic"}:
                         if location := service.documents().saved_from(self.research, spec, value["object"]):
                             value["saved_from"] = location
@@ -575,6 +587,8 @@ class ResearchTools:
                                      direction=args.get("direction", "out"), predicate=args.get("predicate"),
                                      through=args.get("through"), target_history=args.get("target_history", False))
         elif action == "history":
+            if not isinstance(args.get("object_id"), str) or not args["object_id"].strip():
+                raise ValueError("knowledge history requires object_id. Use the object's ID from its ref.")
             service = KnowledgeService(universe, state_path=self.storage.target(self.data_dir / "knowledge.sqlite", "knowledge"),
                                        gateway=self.gateway)
             try:
@@ -596,6 +610,8 @@ class ResearchTools:
                     def reference_scope(ref):
                         return source_scope(service, spec["scope"], session_id, ref) or spec["scope"]
                     reference_options["reference_scope"] = reference_scope
+                from .knowledge.operations import validate_edit
+                validate_edit(service, args, scope=spec["scope"], command_id=key)
                 if action in CITATION_ACTIONS:
                     from .knowledge.citation_tools import handle
                     value = handle(service, args, scope=spec["scope"], **reference_options)
@@ -610,13 +626,17 @@ class ResearchTools:
                     from .knowledge.collection_tools import handle
                     value = handle(service, {**args, "limit": page_limit}, scope=spec["scope"], command_id=key)
                 elif action == "save":
-                    missing = {"kind", "title", "text"} - args.keys()
+                    from .knowledge.operations import OPERATIONS
+                    operation = OPERATIONS[action]
+                    missing = set(operation["required"]) - args.keys()
                     if missing:
                         raise ValueError(f"knowledge save requires kind, title and complete text; missing: {', '.join(sorted(missing))}. "
                             "Put the new Markdown document in text. expected_file_text (legacy working_text) is only "
                             "the existing file used to resolve a conflict. Revisions also supply base_ref.")
                     service.workspace_root = spec["workspace_root"]
-                    saving = {name: args[name] for name in ("kind", "title", "text", "base_ref", "sources", "relations", "metadata", "profile", "citations", "working_text") if name in args}
+                    documents = service.documents(**reference_options)
+                    saving = {name: args[name] for name in operation["fields"]
+                              if name in args and name not in {"path", "expected_file_text", "detail"}}
                     if "expected_file_text" in args:
                         if "working_text" in args and args["working_text"] != args["expected_file_text"]:
                             raise ValueError("expected_file_text and legacy working_text specify different existing file contents")
@@ -628,19 +648,21 @@ class ResearchTools:
                                      else spec.get("working_directory", "."))
                         saving["path"] = source_path(args["path"], spec["workspace_root"],
                             directory, gateway=self.gateway).relative_to(Path(spec["workspace_root"]).resolve()).as_posix()
-                    value = service.documents(**reference_options).save_from_run(self.research, spec, command_id=key, **saving)
+                    value = documents.save_from_run(self.research, spec, command_id=key, **saving)
                 elif action == "entries":
                     read_scope = reference_options["reference_scope"](args["ref"]) if reference_options else spec["scope"]
                     value = service.collection_entries(args["ref"], scope=read_scope, path=args.get("path", ""),
                                                        cursor=args.get("cursor"), limit=args.get("limit", 50))
                 elif action in KNOWLEDGE_TASK_ACTIONS:
                     from .knowledge.task_tools import handle
-                    value = handle(service, self.research, spec, call, closing=closing)
+                    budget_waits = set()
+                    value = handle(service, self.research, spec, call, budget_waits=budget_waits)
                     if value is None:
                         if action == "wait":
                             from .support_results import wait_notice
                             notice = wait_notice(self.research, spec, "knowledge", args["task_id"],
-                                                 snapshot=run)
+                                                 snapshot=run,
+                                                 revision=run.get("revision"), budget_waits=budget_waits)
                             if notice:
                                 return tool_result(call, notice)
                         return None
@@ -661,27 +683,28 @@ class ResearchTools:
                     except KeyError:
                         value = prepare(service, self.research, spec, args, key, self._model)
                     if not ready(value):
-                        from .knowledge.dependencies import operation_blockers
-                        blocked = operation_blockers(service, spec["scope"], key, "overview", research=self.research, closing=closing)
+                        blocked = self._operation_blockers(service, run, key, "overview")
                         if not blocked:
                             return None
                         value = {**value, "blocked": blocked}
                 elif action == "map":
                     from .knowledge.maps import read
+                    session_id = spec["domain"]["session_id"] if args.get("kind") == "session" else None
                     service.workspace_root = spec["workspace_root"]
-                    value = read(service, scope=spec["scope"],
-                        session_id=spec["domain"].get("session_id") if args.get("kind") == "session" else None,
-                        cursor=args.get("cursor"), limit=page_limit,
-                        item_cursors=args.get("detail") != "detailed")
+                    value = read(service, scope=spec["scope"], session_id=session_id,
+                        cursor=args.get("cursor"), limit=page_limit, model_page=args.get("detail") != "detailed")
                 elif action == "synthesize":
                     from .knowledge.synthesis_access import prepare, ready
                     try:
                         value = service.get_synthesis(key, scope=spec["scope"])
                     except KeyError:
+                        from .knowledge.operations import OPERATIONS
+                        missing = [field for field in OPERATIONS[action]["required"] if field not in args]
+                        if missing:
+                            raise ValueError(f"knowledge synthesize requires {', '.join(missing)}") from None
                         value = prepare(service, self.research, spec, args, key, self._model)
                     if not ready(value):
-                        from .knowledge.dependencies import operation_blockers
-                        blocked = operation_blockers(service, spec["scope"], key, "synthesis", research=self.research, closing=closing)
+                        blocked = self._operation_blockers(service, run, key, "synthesis")
                         if not blocked:
                             return None
                         value = {**value, "blocked": blocked}
@@ -813,13 +836,15 @@ class ResearchTools:
                         self._observe(value["snapshot"], actor)
                     if value["status"] not in {"completed", "failed", "cancelled"}:
                         from .knowledge.dependencies import model_blockers
-                        blocked = model_blockers(service, value["snapshot"], research=self.research, closing=closing)
+                        budget_waits = set()
+                        blocked = model_blockers(service, value["snapshot"], research=self.research, budget_waits=budget_waits)
                         if args.get("background") or blocked:
                             return tool_result(call, {**{name: value[name] for name in ("task_id", "run_id", "status", "result_ref")},
                                 **({"blocked": blocked} if blocked else {})})
                         from .support_results import wait_notice
                         notice = wait_notice(self.research, spec, "knowledge", key,
-                                             snapshot=run)
+                                             snapshot=run,
+                                             revision=run.get("revision"), budget_waits=budget_waits)
                         return tool_result(call, notice) if notice else None
                     from .support_results import publish_knowledge
                     value = publish_knowledge(self.research, value)
@@ -829,7 +854,8 @@ class ResearchTools:
             raise ValueError("Unknown Knowledge action")
         try:
             from .knowledge.session_sources import record_result
-            receipt = value
+            record_result(self.storage.target(self.data_dir / "knowledge.sqlite", "knowledge"), spec, call, value,
+                          universe=universe)
             if action == "read":
                 if args["ref"].get("kind") == "long_memory_raw":
                     from .long_memory.model_view import reference
@@ -840,14 +866,11 @@ class ResearchTools:
             value = for_model(value, spec)
             failed = (action in {"search", "gap_search", "acquire", "ingest", "investigate", "interpret", "overview", "synthesize"}
                       and value.get("status") in {"failed", "not_configured", "unavailable"})
-            projected = knowledge_result_view(action, value, detailed=args.get("detail") == "detailed",
-                                              working_directory=spec.get("working_directory", "."))
-            if action == "map":
-                # The unshown tail has not been read by this session.
-                receipt = {"items": receipt["items"][:len(projected["items"])]}
-            record_result(self.storage.target(self.data_dir / "knowledge.sqlite", "knowledge"), spec, call, receipt,
-                          universe=universe)
-            result = tool_result(call, projected, error=failed)
+            view = knowledge_result_view(action, value, detailed=args.get("detail") == "detailed",
+                                         working_directory=spec.get("working_directory", "."))
+            if action == "save" and value["text"] != args["text"]:
+                view["next"] = "The saved text includes other edits. Read object.ref for the merged version."
+            result = tool_result(call, view, error=failed)
             result["content"].extend(native_content)
             return result
         except (ValueError, KeyError, UniverseError) as error:

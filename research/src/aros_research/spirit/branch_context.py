@@ -2,7 +2,7 @@
 import json
 
 from aros_research.context.compiler import native_observations
-from aros_research.context.native_source import reference, snapshots
+from aros_research.context.native_source import bind_content_refs, reference, snapshots
 from aros_research.core.store import encode
 from aros_research.source_tools import available, name as reader_name
 from .observations import project
@@ -23,13 +23,13 @@ def observations(service, run, branch, prefix):
     saved = service.store.one("SELECT checkpoint FROM research_run_contexts WHERE run_id=:run", {"run": run["id"]})
     corrections = json.loads(saved["checkpoint"]).get("response_recovery", []) if saved else []
     if not snapshot.get("context_version") and not corrections:
-        return result if branch["owns_pause"] else _delivery(service, result, run, branch, {})
+        return _delivery(service, result, run, branch, {}), {}
 
     # Reuse saved native cuts, not the organizer's interpretation of tool results.
     owners = [service.store.require("research_runs", attempt["run_id"]) for attempt in corrections]
-    owners.append({**run, "snapshot": encode(snapshot)})
-    sources = [(owner, origin, source) for owner in owners
-               for origin, source in snapshots(service, owner, run["session_id"])]
+    owners.append(run)
+    sources = ((owner, origin, source) for owner in owners
+               for origin, source in snapshots(service, owner, run["session_id"]))
     messages, refs = [], {}
     for owner, origin, source in sources:
         projected = project({"run_id": owner["id"], "revision": source["revision"],
@@ -39,16 +39,36 @@ def observations(service, run, branch, prefix):
             if mid in refs:
                 continue
             refs[mid] = reference({**origin, "run_id": owner["id"], "revision": source["revision"], "message_id": mid})
-            for block in message.get("content", []):
-                if block.get("type") == "source_reference":
-                    block["native_ref"].update(origin)
             messages.append(message)
     result["messages"] = messages
-    return result if branch["owns_pause"] else _delivery(service, result, run, branch, refs)
+    return _delivery(service, result, run, branch, refs), refs
+
+
+def source_view(service, branch, observations, refs):
+    from aros_research.support_results import delivered_waits
+
+    if branch["owns_pause"]:
+        return observations
+    received = delivered_waits(service, branch["session_id"], observations).get(branch["source_run_id"])
+    if not received:
+        return observations
+    messages = []
+    for message in observations["messages"]:
+        mid = message["message_id"]
+        if mid in received:
+            ref = refs.get(mid) or reference({**observations["native_ref"], "message_id": mid})
+            message = {**message, **received[mid], "selection": "reference_only", "read_ref": ref, "content": []}
+        messages.append(message)
+    return {**observations, "messages": messages}
 
 
 def _delivery(service, result, run, branch, refs):
     """Project only the return path. Native snapshots and the public answer stay complete."""
+    for message in result["messages"]:
+        bind_content_refs(message, refs.get(message["message_id"], {}))
+    if branch["owns_pause"]:
+        return result
+
     # A reused branch can receive several questions. Only omit human inputs
     # already queued for the Main. Keep their association with this answer.
     delivered = service.store.all("""SELECT q.input_id,q.message_id FROM research_replies q

@@ -4,6 +4,16 @@ from aros_research.run_projection import spec_control_projection, snapshot_contr
 from aros_research.storage.sql import json_bool, json_int, json_text
 
 
+def contribution_blocks(snapshot):
+    content = (snapshot.get("result") or {}).get("content")
+    if content or (content is not None and snapshot.get("status") == "completed"):
+        yield from content
+        return
+    for message in snapshot.get("messages", []):
+        if message.get("role") == "assistant":
+            yield from message.get("content", [])
+
+
 def snapshot_projection(snapshot):
     if snapshot is None:
         return None
@@ -14,9 +24,7 @@ def snapshot_projection(snapshot):
     result = snapshot.get("result") or {}
     return {**snapshot_control_projection(snapshot),
             "pending_tool_calls": json.dumps(calls, ensure_ascii=True, separators=(",", ":")),
-            "has_content": bool(result.get("content") or any(
-                message.get("role") == "assistant" and message.get("content")
-                for message in snapshot.get("messages", []))),
+            "has_content": any(contribution_blocks(snapshot)),
             "has_assets": bool(result.get("assets")),
             "result_usage": result.get("usage", {})}
 

@@ -23,6 +23,17 @@ def source_refs(request):
     return refs
 
 
+def previous_view(old, names):
+    if not old:
+        return old
+    previous = {key: deepcopy(value) for key, value in old.items()
+                if key not in {"memory", "display_revision", "sources"}}
+    for phase in previous["phases"]:
+        for item in phase["items"]:
+            item["source_ids"] = [names[ident] for ident in item["source_ids"]]
+    return previous
+
+
 def model_view(request):
     """Use one citation vocabulary for previous and newly selected evidence."""
     index = document.source_index(source_refs(request), request["previous"])
@@ -30,15 +41,19 @@ def model_view(request):
     names = {source["id"]: short for short, source in table.items()}
     step_ordinals = {names[ident]: target["ordinal"] for target in request.get("step_explanations", [])
                      for ident in target.get("source_ids", [target["source_id"]])}
-    previous = deepcopy(request["previous"])
-    stored_memory = previous.pop("memory", None) if previous else None
-    if previous:
-        previous.pop("display_revision", None)
-    if previous:
-        for phase in previous["phases"]:
-            for item in phase["items"]:
-                item["source_ids"] = [names[ident] for ident in item["source_ids"]]
-        previous.pop("sources", None)
+    old = request["previous"]
+    mode = request.get("previous_view")
+    stored_memory = old.get("memory") if old else None
+    if mode:
+        previous = {"read": {"action": "source", "source_id": "previous"}}
+        if mode == "outline" and "focus" in old and "next" in old:
+            previous.update(summary=old["summary"], focus=old["focus"], next=old["next"],
+                            phases=[{key: phase[key] for key in ("id", "kind", "status")} for phase in old["phases"]])
+        elif stored_memory:
+            previous["memory_read"] = {"action": "memory"}
+            stored_memory = None
+    else:
+        previous = previous_view(old, names)
     fresh = [{**{key: value for key, value in item.items() if key not in {"ref", "queue_source_id"}}, "id": names[item["id"]]}
              for item in request["fresh"]]
     authored = {}
@@ -72,9 +87,9 @@ def model_view(request):
                 item["text"] = json.dumps(record, ensure_ascii=False)
             except (TypeError, ValueError):
                 pass  # An excerpt still points to its unchanged complete record.
-    remembered = memory.rename_sources(memory.preview(stored_memory), names)
+    remembered = memory.preview(stored_memory, names)
     visible_ids = {item["id"] for item in fresh}
-    if previous:
+    if previous and not mode:
         visible_ids.update(ref for phase in previous["phases"] for item in phase["items"] for ref in item["source_ids"])
     visible_ids.update(memory.source_ids(remembered))
     view = {"session_id": request["session_id"], "goal": request["goal"],

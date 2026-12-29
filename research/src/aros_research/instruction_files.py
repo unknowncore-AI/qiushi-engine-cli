@@ -57,9 +57,8 @@ def _relocate(service, session_id, target, saved, filename, check):
     if saved is None or saved["path"] == filename:
         return
     session = service.store.require("research_sessions", session_id)
-    # Before paths were recorded, registered guidance lived beside the briefing.
-    old_name = "Session.md" if target == "core" else "Spirit.md"
-    source = saved["path"] or session["working_directory"].rstrip("/") + "/briefing/" + old_name
+    legacy = "Session.md" if target == "core" else "Spirit.md"
+    source = saved["path"] or session["working_directory"].rstrip("/") + "/briefing/" + legacy
     source_text = _read(service, source)
     if source_text is not None:
         service.gateway.ensure_directory(filename.rsplit("/", 1)[0])
@@ -87,8 +86,8 @@ def _relocate(service, session_id, target, saved, filename, check):
 
 
 def restore_paths(service, session_id, checkpoint, source_root, target_root):
-    """Only register checkpoint-owned paths. Detect a new note after Step admission."""
-    note = None
+    """Register checkpoint files and return any restored separate note that needs reconciliation."""
+    spirit_path = None
     with service.store.transaction(session_id):
         for record in checkpoint.get("instruction_files", []):
             if record["target"] not in FILENAMES:
@@ -98,15 +97,17 @@ def restore_paths(service, session_id, checkpoint, source_root, target_root):
                 continue
             restored = str(PurePosixPath(target_root) / original.relative_to(source_root))
             if record["target"] == "spirit":
-                note = restored
+                spirit_path = restored
             # Fork instructions have their own revision sequence. Rev0 keeps a
             # differing restored edit distinct from the selected checkpoint.
             service.db.execute("""INSERT INTO research_instruction_files(session_id,target,revision,path)
                 VALUES(:session,:target,0,:path) ON CONFLICT(session_id,target) DO NOTHING""",
                 {"session": session_id, "target": record["target"], "path": restored})
-    selected = checkpoint.get("session_instructions", {}).get("spirit")
-    if note and selected and selected["revision"] == 0 and callable(getattr(service.gateway, "read_text", None)):
-        return _read(service, note) not in (None, "", selected["content"])
+
+    spirit = checkpoint.get("session_instructions", {}).get("spirit")
+    if spirit_path and spirit and not spirit["revision"] and callable(getattr(service.gateway, "read_text", None)):
+        text = _read(service, spirit_path)
+        return bool(text and text != spirit["content"])
     return False
 
 
@@ -166,9 +167,10 @@ def _sync(service, session_id, target, resolution, expected_revision, expected_f
     if resolution is not None and text != expected_file_content:
         return {**result, "status": "conflict", "file_content": text,
                 "version_content": current["content"], "base_revision": base["revision"] if base else None}
-    # The legacy shared default is not a second, Spirit-only instruction.
-    implicit_note = target == "spirit" and current["revision"] == 0
-    if text == current["content"] or text is None and (implicit_note or not current["content"]):
+    # Revision zero inherits the shared text. Only a distinct Spirit edit
+    # needs a second document. Keep previously registered copies intact.
+    inherited = target == "spirit" and current["revision"] == 0
+    if text == current["content"] or text is None and (inherited or not current["content"]):
         if publish and text == "" and current["revision"] == 0:
             from .trace_native import remove_legacy
             remove_legacy(service.gateway, {"path": filename, "sha256": sha256(b"").hexdigest()},

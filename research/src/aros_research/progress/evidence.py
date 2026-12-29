@@ -20,7 +20,7 @@ def preserve(service, session_id, items):
                     not value.get("snapshot_id") and not value.get("continuation_job_id")):
                 key = run_id, revision
                 if key not in saved:
-                    saved[key] = service.store.archive_run_revision(session_id, run_id, revision)
+                    saved[key] = service.store.preserve_native_snapshot(session_id, run_id, revision)
                 value["snapshot_id"] = saved[key]
             for item in value.values():
                 visit(item)

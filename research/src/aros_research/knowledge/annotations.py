@@ -28,6 +28,10 @@ def _view(record, text):
             **({"anchor": annotation["anchor"]} if "anchor" in annotation else {})}
 
 
+def publication_id(scope, command_id):
+    return "knowledge-annotation:" + identity([normalize_scope(scope), command_id])
+
+
 class KnowledgeAnnotations:
     def __init__(self, knowledge, *, reference_scope=None):
         self.universe = knowledge.universe
@@ -79,8 +83,8 @@ class KnowledgeAnnotations:
             anchor = _anchor(anchor)
         metadata = dict(base["object"]["metadata"]) if base else {}
         metadata["annotation"] = {"source_ref": source_ref, **({"anchor": anchor} if anchor else {})}
-        publication_id = "knowledge-annotation:" + identity([scope, command_id])
-        receipt = self.universe.publication_receipt(publication_id, scope=scope)
+        publication = publication_id(scope, command_id)
+        receipt = self.universe.publication_receipt(publication, scope=scope)
         if receipt is not None:
             saved = self.read(receipt["ref"], scope=scope)
             predecessor_matches = (receipt["revision"] == 1 if base is None else
@@ -90,7 +94,7 @@ class KnowledgeAnnotations:
                     or saved["text"] != text):
                 raise UniverseConflict("conflict", "This annotation command already contains a different edit")
             return saved
-        record = self.universe.publish(command_id=publication_id, scope=scope, kind="annotation",
+        record = self.universe.publish(command_id=publication, scope=scope, kind="annotation",
             title=title, text=text, media_type="text/markdown; charset=utf-8", metadata=metadata,
             sources=[source_ref], relations=[{"predicate": "annotates", "target": source_ref}],
             object_id=base_ref["object_id"] if base_ref is not None else None,

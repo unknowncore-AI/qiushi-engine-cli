@@ -15,7 +15,8 @@ from aros_research.client import HarnessError
 from aros_research.storage.locks import operation_lock
 from aros_research.storage.sql import json_text
 from aros_research.trace_content import observed_tool_result
-from .run_projection import cancelled_projection, control_projection, observations_projection, pending_projection, rejected_projection, snapshot_projection
+from .run_projection import (cancelled_projection, contribution_blocks, control_projection,
+                             observations_projection, pending_projection, rejected_projection, snapshot_projection)
 
 
 def encode(value: Any) -> str:
@@ -393,6 +394,20 @@ class RunBindings:
                 AND ordinal<=:through AND operation!='trace_export'""", {**values, "through": cancel["ordinal"]})
         return True
 
+    def _receipts(self, run_id: str, after: int) -> tuple[int, list[dict]]:
+        read = (getattr(self.gateway, "iter_receipt_events", None)
+                or getattr(self.gateway, "iter_events", None) or self.gateway.events)
+        through = after
+        receipts = []
+        for event in read(run_id, after):
+            if event["run_id"] != run_id:
+                raise ValueError("Harness returned events for a different Run")
+            through = max(through, event["seq"])
+            if event["kind"] in ("tool_completed", "usage_recorded"):
+                receipts.append(event)
+        receipts.sort(key=lambda event: event["seq"])
+        return through, receipts
+
     def refresh(self, owner: str, *, on_snapshot=None, observation_key=None) -> dict[str, dict]:
         self.flush(owner)
         unchanged_waits = {}
@@ -422,15 +437,14 @@ class RunBindings:
                 on_snapshot(row["branch_id"], snapshot)
             after = row["cursor"]
             while True:
-                events = self.gateway.events(row["run_id"], after)
+                through, receipts = self._receipts(row["run_id"], after)
+                latest = receipts[-1]["seq"] if receipts else 0
                 with transaction(self.path, write=True, owner=("auxiliary-run", row["run_id"])) as db:
-                    current = db.execute("SELECT cursor,observations FROM auxiliary_runs WHERE run_id=:run_id",
-                                         {"run_id": row["run_id"]}).fetchone()
-                    observations = json.loads(current["observations"])
+                    current = db.execute("""SELECT cursor,CASE WHEN cursor<:latest THEN observations END AS observations
+                        FROM auxiliary_runs WHERE run_id=:run_id""", {"run_id": row["run_id"], "latest": latest}).fetchone()
                     cursor = current["cursor"]
-                    for event in sorted(events, key=lambda item: item["seq"]):
-                        if event["run_id"] != row["run_id"]:
-                            raise ValueError("Harness returned events for a different Run")
+                    observations = json.loads(current["observations"]) if latest > cursor else None
+                    for event in receipts:
                         if event["seq"] <= cursor:
                             continue
                         data = event["data"]
@@ -442,13 +456,17 @@ class RunBindings:
                             key = str(data.get("attempt_id", data.get("turn_id", event["seq"])))
                             observations["usage"][key] = data.get("usage", {})
                         cursor = event["seq"]
+                    cursor = max(cursor, through)
                     observed = {key: snapshot.get(key) for key in
                                 ("revision", "last_event_seq", "stream_after_seq", "status", "waiting_reason")}
                     observed["observer"] = observer
                     self._snapshot(db, row["run_id"], snapshot,
                                    observed=observed if cursor >= snapshot["last_event_seq"] else None)
-                    if cursor != current["cursor"]:
+                    if observations is not None:
                         self._observations(db, row["run_id"], observations, cursor=cursor)
+                    elif cursor != current["cursor"]:
+                        db.execute("UPDATE auxiliary_runs SET cursor=:cursor WHERE run_id=:run",
+                                   {"cursor": cursor, "run": row["run_id"]})
                 if cursor >= snapshot["last_event_seq"] or cursor <= after:
                     break
                 after = cursor
@@ -503,10 +521,6 @@ def project_run(row: dict) -> dict:
     rejected = not snapshot and observations.get("rejected_before_create")
     uncreated = cancelled or rejected
     result = snapshot.get("result") or {}
-    content = result.get("content", [])
-    if not content:
-        content = [block for message in snapshot.get("messages", [])
-                   if message["role"] == "assistant" for block in message.get("content", [])]
     tools = list(observations["tools"].values())
     assets = list(result.get("assets", []))
     for tool in tools:
@@ -521,7 +535,7 @@ def project_run(row: dict) -> dict:
             **({"planned_run_id": row["run_id"], "native_created": False} if uncreated else {}),
             "revision": snapshot.get("revision", 0), "event_cursor": row["cursor"],
             "events_complete": bool(uncreated) or bool(snapshot) and row["cursor"] >= snapshot["last_event_seq"],
-            "content": content, "assets": assets, "tool_results": tools,
+            "content": list(contribution_blocks(snapshot)), "assets": assets, "tool_results": tools,
             "usage": usage, "messages": snapshot.get("messages", []),
             "error": {"code": "cancelled_before_create", **cancelled} if cancelled else rejected["error"] if rejected else error,
             "waiting_reason": snapshot.get("waiting_reason"),

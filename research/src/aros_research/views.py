@@ -111,14 +111,17 @@ def conversation(service, session_id, *, before=None, after=None, limit=80, mess
     items = outputs.messages(service, items)
     from .spirit.publication_view import messages as published_messages
     items = published_messages(service, items, include_selections=include_selections)
-    if include_work and response_step_id is None:
+    if include_work:
         from .work_views import messages as message_work
         items = message_work(service, session_id, items)
     if not ascending:
         items.reverse()
-    return {"items": items, "has_more": more,
+    page = {"items": items, "has_more": more,
             "next_before": items[0]["seq"] if items else before,
             "next_after": items[-1]["seq"] if items else after}
+    if publication_run_id is not None:
+        page["publication_run_id"] = publication_run_id
+    return page
 
 
 def conversation_outline(service, session_id, *, before=None, limit=80):

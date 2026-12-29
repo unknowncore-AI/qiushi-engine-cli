@@ -8,6 +8,7 @@ from pathlib import Path
 
 from aros_research.context.capacity import input_limit, output_limit, output_reserve
 from aros_research.context.compiler import text_message
+from aros_research.context.history_selection import visible_publication
 from aros_research.continuation import ContinuationService
 from aros_research.core import allowance, models
 from aros_research.core.context_policy import working_target
@@ -16,7 +17,7 @@ from aros_research.core.service import decoded
 from aros_research.core.store import encode, identity, now
 from aros_research.human_identity import attributed
 from aros_research.outputs import capture_matches
-from aros_research.storage.sql import json_bool
+from aros_research.storage.sql import json_bool, json_int
 from aros_research.support_parent import SPIRIT_MEMORY_ACTORS
 from aros_research.ttcs import Conflict, NotReady
 from .observations import SCHEMA as OBSERVATIONS_SCHEMA, model_asset, model_messages, project
@@ -62,16 +63,20 @@ def _previous_content(previous):
     return value
 
 
+def _goal_authors(event):
+    return {key: event[key] for key in ("actor", "source_actor") if event.get(key)}
+
+
 def _goal_content(goals):
     # Intervening revisions remain in the frozen sources, outside the active goals.
-    from aros_research.goal_access import goal_record
     active = goals if len(goals) < 3 else (goals[0], goals[-1])
-    return [goal_record(goal, goal) for goal in active]
+    return [{key: goal[key] for key in ("goal", "reason", "actor", "source_actor") if key in goal} for goal in active]
 
 
 def _core_memory_content(memory):
     if memory is None:
         return None
+    memory = visible_publication(memory)
     value = {key: deepcopy(memory[key]) for key in ("dense", "sparse") if key in memory}
     if isinstance(memory.get("ref"), dict):
         value["read_ref"] = {key: memory["ref"][key] for key in ("origin", "object_id", "version_id")
@@ -171,12 +176,13 @@ class SpiritMemory:
             from aros_research.core.instructions import read
             row["record"] = read(service, row["session_id"], target=data["target"], revision=data["revision"])
         elif kind in {"decision_requested", "decision_resolved", "decision_withdrawn"}:
-            decision = decoded(service.store.one("""SELECT d.*, m.actor AS answer_actor
-                FROM research_decisions d LEFT JOIN research_messages m ON m.id=:reply
-                  AND m.session_id=d.session_id AND m.kind='decision_reply'
-                WHERE d.id=:decision""", {"decision": data["decision_id"],
-                   "reply": data.get("message_id") if kind == "decision_resolved" else None}),
-                "options", "questions", "answers")
+            decision = service.store.one("""SELECT d.*,m.actor AS answer_actor FROM research_decisions d
+                LEFT JOIN research_messages m ON m.session_id=d.session_id AND m.id=:reply AND m.kind='decision_reply'
+                WHERE d.session_id=:session AND d.id=:decision""", {"session": row["session_id"],
+                    "decision": data["decision_id"], "reply": data.get("message_id") if kind == "decision_resolved" else None})
+            if decision is None:
+                raise KeyError(data["decision_id"])
+            decision = decoded(decision, "options", "questions", "answers")
             if kind == "decision_requested":
                 decision.update(status="pending", answer=None, answers=None, resolved_at=None)
                 if data.get("inquiry"):
@@ -320,18 +326,17 @@ class SpiritMemory:
                 self._without_conversation_copy(message, item, copy, read_ref)
                 item["read_ref"] = refs[message["message_id"]]
             value["record"] = {"new_native_messages": projected}
-        elif kind == "goal_revised":
-            from aros_research.goal_access import goal_record
-            value["record"] = goal_record(original, record["data"])
         else:
-            fields = {"instructions_revised": ("target", "content", "reason"),
+            fields = {"goal_revised": ("goal", "reason"), "instructions_revised": ("target", "content", "reason"),
                       "decision_requested": ("question", "options", "questions", "status", "answer", "answers"),
                       "decision_resolved": ("question", "options", "questions", "status", "answer", "answers"),
                       "decision_withdrawn": ("question", "options", "questions", "status", "withdrawal_reason"),
                       "mode_revised": ("mode", "previous_mode")}[kind]
             body = record["data"] if kind == "mode_revised" else original
             value["record"] = {key: deepcopy(body[key]) for key in fields if key in body}
-            if kind.startswith("decision_"):
+            if kind == "goal_revised":
+                value["record"].update(_goal_authors(record["data"]))
+            elif kind.startswith("decision_"):
                 if original.get("actor"):
                     value["record"]["question_actor"] = original["actor"]
                 if original.get("answer_actor"):
@@ -355,11 +360,18 @@ class SpiritMemory:
     def _goals(self, session_id, through):
         changed = self.service.store.one("""SELECT data FROM research_events WHERE session_id=:session
             AND seq<=:through AND kind='goal_revised' ORDER BY seq DESC LIMIT 1""", {"session": session_id, "through": through})
-        event = json.loads(changed["data"]) if changed else {"revision": 1}
-        goals = self.service.store.all("SELECT * FROM research_goals WHERE session_id=:session AND revision<=:revision ORDER BY revision",
-                                       {"session": session_id, "revision": event["revision"]})
-        if goals and goals[-1]["revision"] == event["revision"]:
-            goals[-1].update({key: event[key] for key in ("actor", "source_actor") if key in event})
+        change = json.loads(changed["data"]) if changed else {}
+        goals = self.service.store.all(f"""SELECT * FROM research_goals
+            WHERE session_id=:session AND revision<=COALESCE(:revision,
+                (SELECT {json_int(self.service.db.dialect, 'data', 'revision')}-1 FROM research_events
+                 WHERE session_id=:session AND kind='goal_revised' ORDER BY seq LIMIT 1), revision)
+            ORDER BY revision""", {"session": session_id, "revision": change.get("revision")})
+        if not change:
+            for goal in goals:
+                if goal["reason"] == "Retained v08 human goal":
+                    goal["reason"] = "Retained v08 goal"
+        elif goals and goals[-1]["revision"] == change["revision"]:
+            goals[-1].update(_goal_authors(change))
         return goals
 
     def _measure(self, value):

@@ -8,11 +8,10 @@ from .. import source_tools
 KNOWLEDGE_REQUEST_TOOL = {
     "name": "knowledge",
     "description": (
-        "Delegate discovery, reading and comparison of information, data or files. Send request to wait for "
-        "a contribution, or add background=true to continue independent work and receive it when ready. "
-        "For an existing assignment give action and task_id. Use status for progress, wait when you need the "
-        "result now, input to correct ongoing work, pause, resume or cancel to control it, and continue to "
-        "follow up on a saved result. Use the returned read handles to open exact sources."
+        "Delegate information retrieval, reading or comparison with request. Add background=true to "
+        "continue independent work. For existing work supply action and task_id. Use status for progress, "
+        "wait for results, input to correct, pause/resume/cancel to control, continue for follow-up. "
+        "A notice with terminal=false leaves work running. Open saved results and sources with the returned read handle."
     ),
     "input_schema": {
         "type": "object",

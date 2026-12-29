@@ -50,7 +50,7 @@ class PendingResearch:
         items = self.requested_work()
         if not items:
             return ScopedWork([], {})
-        with self.app.service() as service:
+        with self.app.service(sql_only=True) as service:
             return self._research(service, items)
 
     @staticmethod
@@ -89,13 +89,13 @@ class PendingResearch:
             return self._research(service, (("control", ident) for ident in sessions))
 
     def purges(self):
-        with self.app.service() as service:
+        with self.app.service(sql_only=True) as service:
             return self._research(service, (("purge", row["command_id"]) for row in service.store.all(
                 "SELECT command_id FROM research_purges WHERE status='pending' ORDER BY created_at,command_id")))
 
     def groups(self):
         from .group_commands import GroupCommands
-        with self.app.service() as service:
+        with self.app.service(sql_only=True) as service:
             return self._research(service, (("group_control", ident) for ident in GroupCommands(service).pending_controls()))
 
     def spirit_memory(self):
@@ -133,7 +133,7 @@ class PendingResearch:
         items = list(pending(self.app))
         if not items:
             return ScopedWork([], {})
-        with self.app.service() as service:
+        with self.app.service(sql_only=True) as service:
             return self._research(service, items)
 
     def run_statistics(self):
@@ -172,7 +172,7 @@ class PendingResearch:
         from .context_recovery import ContextRecovery
         if not self.app.universe_executable:
             return ScopedWork([], {})
-        with self.app.service() as service:
+        with self.app.service(sql_only=True) as service:
             return self._research(service, (("context", ident) for ident in ContextRecovery(self.app, service).pending_ids()))
 
     def capture(self):

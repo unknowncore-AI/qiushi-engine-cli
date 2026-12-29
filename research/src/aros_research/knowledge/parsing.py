@@ -108,7 +108,7 @@ def descriptor(path: Path, filename: str, media_type: str, limits: AcquisitionLi
     details = {"format": format, "implementation": {"html": "6", "pdf": "3", "xlsx": "3"}.get(format, PARSER_VERSION),
                "package": package, "package_version": version, "media_type": media_type,
                "max_chars": limits.max_chars, "max_units": limits.max_units, "source_ranges": 1}
-    if sheet is not None:
+    if format == "xlsx" and sheet is not None:
         details["sheet"] = sheet
     if format == "epub":
         details["implementation"] = "epub-1"
@@ -451,11 +451,11 @@ def _parse_file(path: Path, parser: dict, limits: AcquisitionLimits, *, text_sta
             return view.result(parser, title=document.core_properties.title or None,
                                note="Document paragraphs and tables; embedded images are retained in the original")
         if format == "xlsx":
-            from ._xlsx import MissingSheet, parse
+            from ._xlsx import SheetNotFound, parse
             try:
                 return parse(path, parser, view, cache_dir)
-            except MissingSheet as error:
-                return {"status": "invalid_request", "text": "", "parser": parser,
+            except SheetNotFound as error:
+                return {"status": "invalid_request", "parser": parser,
                         "error": {"code": "sheet_not_found", "message": str(error)}}
         if format == "pptx":
             from pptx import Presentation

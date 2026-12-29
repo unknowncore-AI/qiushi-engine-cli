@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 class ExtensionControlIdentityTests(unittest.TestCase):
     def test_package_and_service_discovery_follow_host_and_run_capabilities(self):
-        from aros_research.extension_actions import with_extensions
+        from aros_research.extension_actions import catalog as extension_catalog
         from aros_research.tool_scope import catalog
 
         service = {"name": "mcp", "input_schema": {"properties": {
@@ -20,11 +20,11 @@ class ExtensionControlIdentityTests(unittest.TestCase):
             "method": {"enum": ["tools/call"]}, "params": {"type": "object"},
         }}}
         host = {"tools": [service]}
-        legacy = with_extensions(host)
+        legacy = extension_catalog(host["tools"], services=host.get("extension_services", False))
         self.assertEqual([tool["name"] for tool in legacy], ["mcp", "extensions"])
         old = legacy[1]["input_schema"]["properties"]
         host["extension_services"] = True
-        combined, = with_extensions(host)
+        combined, = extension_catalog(host["tools"], services=host.get("extension_services", False))
         scoped, = catalog({"write_scope": {"roots": ["contribution"]}}, [combined])
         fields = scoped["input_schema"]["properties"]
         actions = fields["action"]["enum"]

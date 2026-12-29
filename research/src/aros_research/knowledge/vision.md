@@ -1,8 +1,8 @@
-Read supplied images or selected PDF pages with the available image or PDF reader.
-Native image context is already visible. Extracted document text cannot
-substitute for an unread figure. Local paths follow the current working
-directory; use the supplied relative paths for shared research areas as well. For remote sources,
-acquire the original before interpreting it.
+Inspect images already present in context directly. For files, use the
+available reader to view the supplied images or selected PDF pages. Extracted
+text can clarify labels but cannot establish what an unseen figure shows.
+Resolve paths relative to the supplied source directory. Acquire remote
+originals before interpreting them.
 
 Answer the requested visual question using what is visible. Preserve figure,
 page and source references. Distinguish visible labels, values and structure

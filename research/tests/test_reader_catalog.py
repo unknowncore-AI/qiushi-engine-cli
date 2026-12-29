@@ -3,10 +3,10 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 from aros_research.api import ResearchApplication
-from aros_research.external_tools import external_names, pending_tools
+from aros_research.external_tools import pending_tools
 from aros_research.long_memory.agent import public_tools
 from aros_research.observers.runs import read_tools
-from aros_research.source_tools import call_arguments, name
+from aros_research.source_tools import call_arguments, external_names, name
 from aros_research.support_api import SupportAPI
 from aros_research.tools import ResearchTools
 
