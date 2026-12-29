@@ -7,7 +7,6 @@ use serde_json::{json, Value};
 
 #[cfg(test)]
 mod tests;
-pub(crate) mod reading;
 
 const DEFAULT_READ_BYTES: u64 = 8 * 1024;
 const MAX_READ_BYTES: u64 = 32 * 1024;
@@ -256,6 +255,29 @@ fn optional_string<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>> {
 }
 
 
+pub(crate) fn glob_pattern() -> Value {
+    json!({"type":"string","description":"File pattern relative to path. *.cpp matches at any depth, src/**/*.cpp only under src. Use / between directories."})
+}
+
+pub(crate) fn search_offset() -> Value {
+    json!({"type":"integer","minimum":0,"maximum":1000,
+           "description":"Use next_offset with the same query on unchanged files. Counts matches within max_results."})
+}
+
+pub(crate) fn glob_spec() -> ToolSpec {
+    ToolSpec {
+        name: "glob".into(),
+        description: "Find files by path pattern without reading contents. path defaults to the current directory. Narrow path or pattern if incomplete.".into(),
+        input_schema: json!({"type":"object","properties":{
+            "pattern":glob_pattern(),"path":{"type":"string","default":"."},
+            "offset":search_offset(),
+            "respect_ignore":{"type":"boolean","default":true},
+            "include_hidden":{"type":"boolean","default":false},
+            "max_results":{"type":"integer","minimum":1,"default":200,"maximum":1000}
+        },"required":["pattern"],"additionalProperties":false}),
+    }
+}
+
 pub(crate) fn search_spec() -> aros_protocol::ToolSpec {
     aros_protocol::ToolSpec {
         name: "search".into(),
@@ -271,29 +293,6 @@ pub(crate) fn search_spec() -> aros_protocol::ToolSpec {
     }
 }
 
-pub(crate) fn grep_spec() -> ToolSpec {
-    let mut tool = search_spec();
-    tool.name = "grep".into();
-    tool.description = "Find matching lines by literal or regex. Read clipped lines by path and byte_offset. Continue at next_offset or narrow the search if incomplete.".into();
-    let fields = &mut tool.input_schema["properties"];
-    fields["glob"]["description"] = json!("Relative to path. *.py matches at any depth, src/**/*.py only below src.");
-    fields["offset"] = json!({"type":"integer","minimum":0,"maximum":1000,
-        "description":"Resume with next_offset on unchanged files within the same max_results."});
-    fields["max_results"]["maximum"] = json!(1000);
-    tool
-}
-
-pub(crate) fn glob_spec() -> ToolSpec {
-    let mut tool = grep_spec();
-    tool.name = "glob".into();
-    tool.description = "List files by pattern without reading file contents. Continue at next_offset or narrow path or pattern if incomplete.".into();
-    let fields = tool.input_schema["properties"].as_object_mut().unwrap();
-    let pattern = fields.remove("glob").unwrap();
-    fields.insert("pattern".into(), pattern);
-    for key in ["regex", "case_sensitive", "max_line_bytes"] { fields.remove(key); }
-    tool
-}
-
 struct CancelSearch(std::sync::Arc<std::sync::atomic::AtomicBool>);
 impl Drop for CancelSearch {
     fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::Release); }
@@ -301,56 +300,44 @@ impl Drop for CancelSearch {
 
 pub(crate) async fn search(
     harness: &crate::Harness, id: &str, call: &ToolCall,
-    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>, limit: usize,
 ) -> Result<ToolResult> {
     use std::sync::atomic::Ordering;
+    let workspace = harness.inner.executor.workspace().clone();
+    let _cancel = CancelSearch(cancelled.clone());
+    let signal = cancelled.clone();
+    let stopped = move || signal.load(Ordering::Acquire);
+    let invalid = |e: serde_json::Error| HarnessError::InvalidRequest(e.to_string());
     let mut args = call.arguments.clone();
-    let names = call.name == "glob";
     let legacy = call.name == "search";
-    let offset = if legacy { 0 } else {
-        let offset = optional_u64(&args, "offset", 0)?;
-        if offset > 1000 {
-            return Err(HarnessError::InvalidRequest("offset must be between 0 and 1000".into()));
+    let offset = if legacy {
+        0
+    } else {
+        let n = optional_u64(&args, "offset", 0)?;
+        if n > 1000 {
+            return Err(HarnessError::InvalidRequest("offset exceeds the search limit of 1000".into()));
         }
         if let Some(fields) = args.as_object_mut() {
             fields.remove("offset");
-            if names {
-                if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(),
-                    "pattern" | "path" | "include_hidden" | "respect_ignore" | "max_results"))
-                {
-                    return Err(HarnessError::InvalidRequest(format!("glob does not accept {key}")));
-                }
-            }
         }
-        offset as usize
+        n as usize
     };
-    let request: aros_protocol::WorkspaceSearchRequest = serde_json::from_value(args)
-        .map_err(|e| HarnessError::InvalidRequest(e.to_string()))?;
-    let path = request.path.clone();
-    let workspace=harness.inner.executor.workspace().clone();
-    let _cancel=CancelSearch(cancelled.clone());
-    let signal=cancelled.clone();
-    let mut task = tokio::task::spawn_blocking(move || {
-        let stop = || signal.load(Ordering::Acquire);
-        if names {
-            let query = aros_protocol::FileFindRequest {
-                path: request.path, query: request.pattern, case_sensitive: true,
-                include_hidden: request.include_hidden, respect_ignore: request.respect_ignore,
-                max_results: request.max_results,
-            };
-            workspace.glob_with_cancel(&query, stop).map(|mut result| {
-                let next = search_page(&mut result.entries, offset)?;
-                search_output(&result, next)
-            })
-        } else if legacy {
-            workspace.search_with_cancel(&request, stop).map(serde_json::to_value)
-        } else {
-            workspace.grep_with_cancel(&request, stop).map(|mut result| {
-                let next = search_page(&mut result.matches, offset)?;
-                search_output(&result, next)
-            })
-        }
-    });
+    let mut task = if call.name == "glob" {
+        let request = serde_json::from_value(args).map_err(invalid)?;
+        tokio::task::spawn_blocking(move || {
+            workspace.glob_with_cancel(&request, stopped)
+                .map(|found| search_page(json!(found), "entries", offset, false, limit))
+        })
+    } else {
+        let request = serde_json::from_value(args).map_err(invalid)?;
+        tokio::task::spawn_blocking(move || {
+            if legacy {
+                workspace.search_with_cancel(&request, stopped)
+            } else {
+                workspace.grep_with_cancel(&request, stopped)
+            }.map(|found| search_page(json!(found), "matches", offset, legacy, limit))
+        })
+    };
     let result = tokio::select! {
         result = &mut task => result,
         stopped = harness.wait_for_tool_stop(id) => {
@@ -359,33 +346,63 @@ pub(crate) async fn search(
             task.await
         }
     };
-    let value = match result.map_err(|e| HarnessError::Execution(e.to_string()))? {
-        Ok(value) => value?,
-        Err(error) => return Ok(filesystem_failure(call, &path, error)),
-    };
-    Ok(tool_value(call, value))
-}
-
-/// Keep scan limits distinct from the page of results shown to the model.
-/// A long first match must still advance the offset.
-fn search_page<T: serde::Serialize>(rows: &mut Vec<T>, offset: usize) -> serde_json::Result<Option<usize>> {
-    rows.drain(..offset.min(rows.len()));
-    let mut bytes = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        serde_json::to_writer(&mut bytes, row)?;
-        if i > 0 && bytes.len() + i > MAX_READ_BYTES as usize {
-            rows.truncate(i);
-            return Ok(Some(offset + i));
+    match result.map_err(|e| HarnessError::Execution(e.to_string()))? {
+        Ok(page) => Ok(tool_value(call, page?)),
+        Err(error) => {
+            let path = call.arguments["path"].as_str().unwrap_or(".");
+            Ok(filesystem_failure(call, path, error))
         }
     }
-    Ok(None)
 }
 
-fn search_output(result: &impl serde::Serialize, next: Option<usize>) -> serde_json::Result<Value> {
-    let mut value = serde_json::to_value(result)?;
-    if let Some(offset) = next {
-        value["truncated"] = json!(true);
-        value["next_offset"] = json!(offset);
+fn search_page(mut result: Value, key: &str, offset: usize, legacy: bool, limit: usize) -> Result<Value> {
+    let Value::Array(rows) = result[key].take() else {
+        return Err(HarnessError::Execution("Missing search results".into()));
+    };
+    let total = rows.len();
+    if offset > total {
+        return Err(HarnessError::InvalidRequest("offset exceeds current matches. Restart the search.".into()));
     }
-    Ok(value)
+    // Keep the first failure visible even if many inaccessible paths would
+    // otherwise exhaust the page before a single match could be shown.
+    if let Some(issues) = result["issues"].as_array_mut() {
+        let count = issues.len();
+        if count > 1 && serde_json::to_vec(issues)?.len() > limit / 2 {
+            issues.truncate(1);
+            result["omitted_issues"] = json!(count - 1);
+        }
+    }
+    let mut room = limit.saturating_sub(serde_json::to_vec(&result)?.len() + 32);
+    let mut page = Vec::new();
+    for mut row in rows.into_iter().skip(offset) {
+        let size = serde_json::to_vec(&row)?.len() + 1;
+        if size > room {
+            if page.is_empty() {
+                if let Some(Value::String(text)) = row.get_mut("text") {
+                    let mut encoded = serde_json::to_vec(text)?.len();
+                    let available = room.saturating_sub(size - encoded);
+                    while encoded > available && !text.is_empty() {
+                        let mut end = text.len() * available / encoded;
+                        while !text.is_char_boundary(end) { end -= 1; }
+                        text.truncate(end);
+                        encoded = serde_json::to_vec(text)?.len();
+                    }
+                    row["text_truncated"] = json!(true);
+                }
+                page.push(row);
+            }
+            break;
+        }
+        room -= size;
+        page.push(row);
+    }
+    let next = offset + page.len();
+    if next < total {
+        result["truncated"] = json!(true);
+        if !legacy {
+            result["next_offset"] = json!(next);
+        }
+    }
+    result[key] = Value::Array(page);
+    Ok(result)
 }

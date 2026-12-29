@@ -1,30 +1,39 @@
 use super::*;
 
 #[test]
-fn worksheet_selection_stays_with_the_document_reader() {
-    let read = reading::spec();
-    let fields = &read.input_schema["properties"];
-    let call = |args| ToolCall { name: "read".into(), arguments: args, ..Default::default() };
-    let mut workbook = call(json!({"path":"lab.XLSX","sheet":"Trial Δ"}));
-    reading::prepare(&mut workbook, fields).unwrap();
-    assert_eq!(workbook.name, "files");
-    assert_eq!(workbook.arguments, json!({"action":"read_document","path":"lab.XLSX","sheet":"Trial Δ"}));
-    for invalid in [json!({"path":"data.txt","sheet":"Results"}), json!({"path":"a.xlsx","sheet":2})] {
-        assert!(reading::prepare(&mut call(invalid), fields).is_err());
+fn search_pages_distinguish_display_limits_from_walk_failures() {
+    let indexed = json!({
+        "entries": (0..24).map(|i| json!({"path":format!("{}-{i}.txt","数据".repeat(7))})).collect::<Vec<_>>(),
+        "truncated":false, "incomplete":true, "files_examined":24,
+        "issues":[{"path":"blocked","code":"walk_error"}]
+    });
+    let mut seen = Vec::new();
+    loop {
+        let page = search_page(indexed.clone(), "entries", seen.len(), false, 512).unwrap();
+        assert!(page.to_string().len() <= 512);
+        assert_eq!(page["issues"], indexed["issues"]);
+        assert_eq!(page["incomplete"], true);
+        seen.extend_from_slice(page["entries"].as_array().unwrap());
+        let Some(offset) = page["next_offset"].as_u64() else {
+            assert_eq!(page["truncated"], false);
+            break;
+        };
+        assert_eq!(offset as usize, seen.len());
+        assert_eq!(page["truncated"], true);
     }
-}
+    assert_eq!(seen, *indexed["entries"].as_array().unwrap());
+    assert!(search_page(indexed, "entries", 25, false, 512).is_err());
 
-#[test]
-fn search_pages_advance_over_long_hits_without_dropping_the_next_row() {
-    let source = vec!["α".repeat(MAX_READ_BYTES as usize), "z".into(), "y".into()];
-    let mut first = source.clone();
-    assert_eq!(search_page(&mut first, 0).unwrap(), Some(1));
-    assert_eq!(first, source[..1]);
-    let mut next = source.clone();
-    assert_eq!(search_page(&mut next, 1).unwrap(), None);
-    assert_eq!(next, source[1..]);
-    assert_eq!(search_page(&mut next, 3).unwrap(), None);
-    assert!(next.is_empty());
+    let text = "测\t\u{1}\\\"".repeat(500);
+    let row = json!({"path":"lab.txt","line_number":2,"byte_offset":1,"text":text,"text_truncated":false});
+    let result = json!({"matches":[row,row],"truncated":false, "incomplete":false,"issues":[]});
+    let page = search_page(result, "matches", 0, true, 512).unwrap();
+    assert!(page.to_string().len() <= 512);
+    let preview = page["matches"][0]["text"].as_str().unwrap();
+    assert!(!preview.is_empty() && text.starts_with(preview));
+    assert_eq!(page["matches"][0]["text_truncated"], true);
+    assert_eq!(page["truncated"], true);
+    assert!(page.get("next_offset").is_none());
 }
 
 #[test]
@@ -85,7 +94,7 @@ fn filesystem_tool_with_busy_control_reads(action: &str) {
                 search(&harness, "search-busy-store", &ToolCall {
                     tool_call_id: "search-busy-store".into(), name: "search".into(),
                     arguments: json!({"path":"evidence.txt", "pattern":"needle"}), ..Default::default()
-                }, stopped).await
+                }, stopped, 8192).await
             } else {
                 crate::file_ops::invoke_async(&harness, "search-busy-store", &ToolCall {
                     tool_call_id: "read-busy-store".into(), name: "files".into(),
@@ -116,7 +125,7 @@ fn filesystem_tool_with_busy_control_reads(action: &str) {
 #[test]
 fn control_stop_cancels_search_queued_behind_other_blocking_work() {
     for control in ["pause", "cancel", "domain_pause", "domain_cancel", "shutdown"] {
-        for action in ["search", "find", "grep", "glob"] {
+        for action in ["search", "find", "glob", "grep"] {
             queued_search_stops(control, action);
         }
     }
@@ -157,7 +166,8 @@ fn queued_search_stops(control: &str, action: &str) {
     ready_worker.recv().unwrap();
 
     let find = action == "find";
-    let search_name = action.to_owned();
+    let path_search = find || action == "glob";
+    let action = action.to_owned();
     let result = runtime.block_on(async {
         let searched = tokio::spawn(async move {
             let stopped = harness.inner.store.tool_stop_signal("stopping").unwrap();
@@ -168,9 +178,10 @@ fn queued_search_stops(control: &str, action: &str) {
                 }, stopped).await
             } else {
                 search(&harness, "stopping", &ToolCall {
-                    tool_call_id: "search-stopping".into(), name: search_name,
-                    arguments: json!({"path":"evidence.txt", "pattern":"needle"}), ..Default::default()
-                }, stopped).await
+                    tool_call_id: "search-stopping".into(),
+                    arguments: json!({"path":"evidence.txt", "pattern":if action == "glob" { "*.txt" } else { "needle" }}),
+                    name: action, ..Default::default()
+                }, stopped, 8192).await
             }
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -197,7 +208,7 @@ fn queued_search_stops(control: &str, action: &str) {
     let ContentBlock::Text { text } = &result.content[0] else { panic!("text result expected") };
     let page: Value = serde_json::from_str(text).unwrap();
     assert_eq!(page["incomplete"], true, "{control} did not reach the queued search");
-    assert_eq!(page[if find || action == "glob" { "entries" } else { "matches" }], json!([]));
+    assert_eq!(page[if path_search { "entries" } else { "matches" }], json!([]));
     assert!(page["issues"].as_array().unwrap().iter().any(|issue| issue["kind"] == "cancelled"));
 }
 
@@ -217,16 +228,12 @@ async fn file_tool_errors_are_actionable_without_failing_other_calls_or_the_run(
     executor.workspace().write("study/figure.PDF", b"\0\xff", None).unwrap();
     executor.workspace().write("figure.PDF", b"outside the Run directory", None).unwrap();
     let harness = Harness::open(temporary.path().join("harness.sqlite"), executor.clone()).unwrap();
-    // Frozen Runs can still offer search and document actions on files.
-    let mut tools = crate::tools::default_tools();
-    tools.retain(|tool| !matches!(tool.name.as_str(), "files" | "glob" | "grep"));
-    tools.extend([search_spec(), crate::file_ops::spec()]);
     harness.submit_run(RunSpec {
         run_id: "discovery-errors".into(),
         workspace_root: executor.workspace().root().to_string_lossy().into_owned(),
         working_directory: "study".into(),
         scope: Scope { user_id: "researcher".into(), workspace_id: "research".into(), ..Default::default() },
-        tools,
+        tools: crate::tools::default_tools(),
         model: ModelConfig { model: "not-called".into(), base_url: "http://127.0.0.1:1".into(), ..Default::default() },
         ..Default::default()
     }).unwrap();
@@ -236,7 +243,9 @@ async fn file_tool_errors_are_actionable_without_failing_other_calls_or_the_run(
     let mut message = Message::text("discovery-calls", MessageRole::Assistant, "");
     message.tool_calls = [
         ("missing-list", "list", json!({"path":"missing"})),
-        ("missing-search", "search", json!({"path":"missing", "pattern":"needle"})),
+        ("missing-grep", "grep", json!({"path":"missing", "pattern":"needle"})),
+        ("missing-glob", "glob", json!({"path":"missing", "pattern":"*"})),
+        ("invalid-glob", "glob", json!({"pattern":"["})),
         ("missing-find", "files", json!({"action":"find", "path":"missing", "query":"evidence"})),
         ("invalid-document", "files", json!({"action":"read_document", "path":"evidence.txt", "start_page":1})),
         ("invalid-move", "files", json!({"action":"move", "source_id":"missing", "destination":"moved.txt"})),
@@ -249,7 +258,7 @@ async fn file_tool_errors_are_actionable_without_failing_other_calls_or_the_run(
         ("delete-text", "edit", json!({"path":"note.txt","old":"draft ","new":""})),
         ("replace-text", "edit", json!({"path":"note.txt","old":"text","new":"final"})),
         ("existing-list", "list", json!({"path":"."})),
-        ("bounded-search", "search", json!({"path":"evidence.txt", "pattern":"needle", "max_results":1})),
+        ("bounded-search", "grep", json!({"path":"evidence.txt", "pattern":"needle", "max_results":1})),
         ("cwd-find", "files", json!({"action":"find", "query":"figure.pdf"})),
         ("uri-find", "files", json!({"action":"find", "path":"workspace:///study", "query":"figure.pdf"})),
         ("bounded-find", "files", json!({"action":"find", "query":"evidence", "max_results":1})),
@@ -270,7 +279,7 @@ async fn file_tool_errors_are_actionable_without_failing_other_calls_or_the_run(
             let result: ToolResult = serde_json::from_value(event.data["result"].clone()).unwrap();
             (result.tool_call_id.clone(), result)
         }).collect();
-    assert_eq!(completed.len(), 18);
+    assert_eq!(completed.len(), 20);
     let value = |result: &ToolResult| {
         let ContentBlock::Text { text } = &result.content[0] else { panic!("text result expected") };
         serde_json::from_str::<Value>(text).unwrap()
@@ -294,7 +303,7 @@ async fn file_tool_errors_are_actionable_without_failing_other_calls_or_the_run(
         assert!(error.starts_with("invalid request:"), "{error}");
         assert!(!error.contains("persisted data"));
     }
-    for (id, operation) in [("missing-list", "list"), ("missing-search", "search"), ("missing-find", "files")] {
+    for (id, operation) in [("missing-list", "list"), ("missing-grep", "grep"), ("missing-glob", "glob"), ("missing-find", "files")] {
         let result = &completed[id];
         assert!(result.is_error);
         let page = value(result);
@@ -305,6 +314,8 @@ async fn file_tool_errors_are_actionable_without_failing_other_calls_or_the_run(
         assert!(page["next_action"].as_str().unwrap().contains("parent directory"));
         assert!(!page.to_string().contains(executor.workspace().root().to_str().unwrap()));
     }
+    assert!(completed["invalid-glob"].is_error);
+    assert_eq!(value(&completed["invalid-glob"])["code"], "invalid_input");
     assert!(!completed["existing-list"].is_error);
     let bounded = &completed["bounded-search"];
     assert!(!bounded.is_error);
@@ -551,4 +562,32 @@ fn read_file_accepts_limit_alias_and_explains_unknown_sizing_parameters() {
         let error = invoke(&executor, executor.workspace(), &call).unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
     }
+}
+
+#[test]
+fn worksheet_selection_stays_with_the_document_reader() {
+    let read = crate::reading::spec();
+    let call = |args| ToolCall { name: "read".into(), arguments: args, ..Default::default() };
+    let workbook = call(json!({"path":"lab.XLSX","sheet":"Trial Δ"}));
+    let workbook = crate::reading::resolve(&workbook, &read.input_schema).unwrap();
+    assert_eq!(workbook.name, "files");
+    assert_eq!(workbook.arguments, json!({"action":"read_document","path":"lab.XLSX","sheet":"Trial Δ"}));
+    for invalid in [json!({"path":"data.txt","sheet":"Results"}), json!({"path":"a.xlsx","sheet":2})] {
+        assert!(crate::reading::resolve(&call(invalid), &read.input_schema).is_err());
+    }
+}
+
+#[test]
+fn search_pages_advance_over_long_hits_without_dropping_the_next_row() {
+    let source = vec!["α".repeat(MAX_READ_BYTES as usize), "z".into(), "y".into()];
+    let page = |offset| search_page(json!({"matches":source}), "matches", offset, false, MAX_READ_BYTES as usize).unwrap();
+    let first = page(0);
+    assert_eq!(first["next_offset"], 1);
+    assert_eq!(first["matches"], json!(&source[..1]));
+    let next = page(1);
+    assert!(next.get("next_offset").is_none());
+    assert_eq!(next["matches"], json!(&source[1..]));
+    let end = page(3);
+    assert!(end.get("next_offset").is_none());
+    assert_eq!(end["matches"], json!([]));
 }

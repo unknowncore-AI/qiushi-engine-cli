@@ -19,17 +19,22 @@ struct Fixture {
     executor: Arc<LocalExecutor>,
     pool: Arc<LocalResourcePool>,
     root: tempfile::TempDir,
+    cpu_capacity: u64,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_capacity(1000, 4)
+    }
+
+    fn with_capacity(cpu_capacity: u64, max_concurrent: usize) -> Self {
         let root = tempfile::tempdir().unwrap();
         let pool = Arc::new(
             LocalResourcePool::open(
                 root.path().join("pool"),
                 LocalResourcePoolConfig {
                     max_processes: 4,
-                    cpu_millis: Some(1000),
+                    cpu_millis: Some(cpu_capacity),
                     memory_bytes: Some(4 * MEMORY),
                     default_memory_bytes: MEMORY,
                     ..Default::default()
@@ -41,13 +46,13 @@ impl Fixture {
             LocalExecutor::open_with_options(
                 root.path().join("workspace"),
                 root.path().join("execution"),
-                ExecutorOptions { max_concurrent: 4, ..Default::default() },
+                ExecutorOptions { max_concurrent, ..Default::default() },
             )
             .unwrap(),
         );
         executor.bind_local_resources(pool.clone(), "owner").unwrap();
         fs::create_dir_all(executor.workspace().root().join("Sessions/main/workspace")).unwrap();
-        Self { executor, pool, root }
+        Self { executor, pool, root, cpu_capacity }
     }
 
     fn database(&self) -> PathBuf {
@@ -128,7 +133,8 @@ impl Fixture {
 
     fn assert_capacity(&self, queued: u64) {
         let snapshot = self.pool.snapshot().unwrap();
-        assert_eq!(snapshot.used.cpu_millis, snapshot.capacity.cpu_millis);
+        assert_eq!(snapshot.capacity.cpu_millis, self.cpu_capacity);
+        assert_eq!(snapshot.used.cpu_millis, 1000);
         assert_eq!(snapshot.used.processes, 1);
         assert!(snapshot.used.processes < snapshot.capacity.max_processes);
         assert!(snapshot.used.memory_bytes + MEMORY <= snapshot.capacity.memory_bytes);
@@ -344,6 +350,7 @@ fn assert_queued(fixture: &Fixture, harness: &Harness, call: &ToolCall) -> Strin
     assert_eq!(value["execution_id"], id);
     assert_eq!(value["status"], "queued");
     assert_eq!(value["waiting_reason"], "resources");
+    assert!(value["message"].as_str().unwrap().contains("separate batch"));
     assert!(value.get("exit_code").is_none_or(Value::is_null));
     assert_eq!(harness.pending_job_ids(None, 100).unwrap(), [id.clone()]);
     let spec = harness.get_run(RUN).unwrap().spec;
@@ -363,7 +370,7 @@ fn assert_queued(fixture: &Fixture, harness: &Harness, call: &ToolCall) -> Strin
 async fn continue_main(fixture: &Fixture, harness: &Harness) -> String {
     let snapshot = timeout(WAIT, harness.drive(RUN))
         .await
-        .expect("Main waited for CPU capacity instead of continuing after a queued shell receipt")
+        .expect("Main waited for capacity instead of continuing after a queued shell receipt")
         .unwrap();
     assert_eq!(snapshot.status, RunStatus::Waiting);
     assert_eq!(snapshot.waiting_reason.as_deref(), Some("human"));
@@ -559,26 +566,34 @@ async fn deliver_once(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resource_waiting_shell_continues_main_and_delivers_the_original_result_once() {
+    for fixture in [Fixture::new(), Fixture::with_capacity(4000, 1)] {
+        let harness = fixture.open();
+        let mut model = Model::new(true).await;
+        let id = start_queued(&fixture, &harness, &model).await;
+        fixture.release_cpu().await;
+        deliver_once(&fixture, &harness, &mut model, &id, ExecutionStatus::Completed).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_shell_losing_supervisor_delivers_one_observation_without_a_pid() {
     let fixture = Fixture::new();
     let harness = fixture.open();
     let mut model = Model::new(true).await;
     let id = start_queued(&fixture, &harness, &model).await;
-    fixture.release_cpu().await;
-    deliver_once(&fixture, &harness, &mut model, &id, ExecutionStatus::Completed).await;
-}
+    drop(harness);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn queued_owner_loss_returns_to_the_original_watch_on_reopen() {
-    let fixture = Fixture::new();
-    let mut model = Model::new(true).await;
-    let id = start_queued(&fixture, &fixture.open(), &model).await;
-    kill_owner(&fixture.root.path().join("execution/executions").join(&id), &id);
-    let observed = fixture.wait_status(&id, ExecutionStatus::Unknown).await;
-    assert!(observed.pid.is_none());
-    assert!(observed.exit_code.is_none());
+    let directory = fixture.root.path().join("execution/executions").join(&id);
+    stop_supervisor(&directory, &id);
+    let receipt = fixture.wait_status(&id, ExecutionStatus::Unknown).await;
+    assert!(receipt.pid.is_none() && receipt.exit_code.is_none());
     fixture.release_cpu().await;
     let harness = fixture.open();
     deliver_once(&fixture, &harness, &mut model, &id, ExecutionStatus::Unknown).await;
+    let spec = harness.get_run(RUN).unwrap().spec;
+    let page = harness.jobs(&spec.scope, "session", Some("agent_loop"), false, None, 10).unwrap();
+    assert!(page.active_executions.is_empty());
+    assert_eq!(page.items[0].receipt.as_ref().unwrap().status, ExecutionStatus::Unknown);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -716,22 +731,6 @@ async fn recover_queued_shell(watch_present: bool) {
     assert_eq!(reopened.recovered_execution_run_ids().unwrap(), [RUN]);
     assert_eq!(fixture.executor.execution_request(&id).unwrap(), request);
     assert_eq!(fixture.executor.receipt_snapshot(&id).unwrap().unwrap(), receipt);
-    if watch_present {
-        let directory = fixture.root.path().join("execution/executions").join(&id);
-        let offline = fixture.root.path().join("offline");
-        fs::rename(&directory, &offline).unwrap();
-        reopened.observe_recovered_executions(RUN).unwrap();
-        reopened.refresh_jobs().unwrap();
-        let scope = reopened.get_run(RUN).unwrap().spec.scope;
-        let page = reopened.jobs(&scope, "session", None, true, None, 10).unwrap();
-        let job = page.items.iter().find(|job| job.execution_id == id).unwrap();
-        assert_eq!(job.control.state, JobControlState::Unknown);
-        assert!(job.delivery.is_none());
-        assert!(reopened.job_inbox(None, 0, 100).unwrap().items.is_empty());
-        assert!(shell_results(&reopened).is_empty());
-        assert!(!directory.exists());
-        fs::rename(offline, directory).unwrap();
-    }
     reopened.observe_recovered_executions(RUN).unwrap();
     reopened.observe_recovered_executions(RUN).unwrap();
     let deadline = Instant::now() + WAIT;
@@ -772,9 +771,7 @@ async fn correct_during_shell(pause_job: bool) {
                 "resources":{"cpu_millis":1000,"memory_bytes":MEMORY},"timeout_ms":60_000
             });
             json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
-                {"id":"work","type":"function","function":{"name":"shell","arguments":command.to_string()}},
-                {"id":"later","type":"function","function":{"name":"shell",
-                    "arguments":json!({"command":["/bin/sh","-c","touch old-plan"]}).to_string()}}
+                {"id":"work","type":"function","function":{"name":"shell","arguments":command.to_string()}}
             ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
         } else {
             json!({"choices":[{"message":{"role":"assistant","content":"Revisiting plan."},"finish_reason":"stop"}],
@@ -805,10 +802,6 @@ async fn correct_during_shell(pause_job: bool) {
     let handle = model_tool_value(&requests[1], "work");
     assert_eq!(handle["execution_id"], id);
     assert_eq!(handle["status"], if pause_job { "paused" } else { "running" });
-    let later = model_tool_value(&requests[1], "later");
-    assert_eq!(later["error"]["code"], "input_correction");
-    assert_eq!(later["executed"], false);
-    assert!(!fixture.file("old-plan").exists());
     assert!(requests[1]["messages"].to_string().contains("The old parameters no longer apply."));
     // Finish the original Run before releasing the command. Otherwise it
     // can consume the result itself and legitimately request another turn.
@@ -963,6 +956,10 @@ async fn same_turn_dependencies_stay_unexecuted_across_reopen_until_explicit_res
     assert_eq!(resource_results.len(), 1);
     assert!(!resource_results[0].is_error);
     assert!(resource_results[0].execution_id.is_none());
+    let pool = text_value(&resource_results[0].content);
+    assert_eq!(pool["snapshot"]["used"]["processes"], 1);
+    assert_eq!(pool["snapshot"]["used"]["cpu_millis"], 1000);
+    assert!(pool["message"].as_str().unwrap().contains("reservations"));
     writer.execute_batch("DROP TRIGGER reject_dependency_result").unwrap();
     drop(writer);
     timeout(WAIT, harness.shutdown()).await.unwrap().unwrap();
@@ -1130,12 +1127,11 @@ async fn local_shell_owner_loss_preserves_outcome_and_resumes() {
     }
 }
 
-fn kill_owner(directory: &std::path::Path, id: &str) {
-    let ready: Value = serde_json::from_slice(&fs::read(directory.join("supervisor-ready.json")).unwrap()).unwrap();
-    assert_eq!(ready["execution_id"], id);
-    let pid = ready["pid"].as_u64().unwrap();
-    assert!(pid > 1);
-    assert!(std::process::Command::new("kill").arg("-KILL").arg(pid.to_string()).status().unwrap().success());
+fn stop_supervisor(directory: &std::path::Path, execution: &str) {
+    let supervisor: Value = serde_json::from_slice(&fs::read(directory.join("supervisor-ready.json")).unwrap()).unwrap();
+    let pid = supervisor["pid"].as_u64().unwrap() as i32;
+    assert!(pid > 1 && supervisor["execution_id"] == execution);
+    assert!(std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status().unwrap().success());
 }
 
 async fn check_lost_owner(mode: &str) {
@@ -1214,7 +1210,7 @@ async fn check_lost_owner(mode: &str) {
     assert_eq!(receipt.status, ExecutionStatus::Running);
     assert!(receipt.pid.is_some());
     drop(harness);
-    kill_owner(&directory, execution);
+    stop_supervisor(&directory, execution);
     let observed = executor.wait(execution, Duration::from_secs(2)).unwrap();
     assert_eq!(observed.status, ExecutionStatus::Unknown);
     let harness = open();

@@ -183,14 +183,15 @@ impl Scheduler {
         self.lane(&scope.user_id)?.acquire(&scope.workspace_id, kind, session).await
     }
 
-    pub async fn acquire_for_run(&self, scope: &Scope, domain: &DomainRef, run_id: &str) -> Result<lane::Permit> {
+    pub async fn acquire_for_run(&self, scope: &Scope, domain: &DomainRef, run_id: &str,
+                                 queued: Option<&OnceLock<&'static str>>) -> Result<lane::Permit> {
         let class = if is_ttcs(domain) {
             lane::Class::Ttcs
         } else {
             lane::Class::Domain(domain.kind)
         };
         self.lane(&scope.user_id)?
-            .acquire_for_run(&scope.workspace_id, class, domain.session_id.as_deref(), Some(run_id))
+            .acquire_for_run(&scope.workspace_id, class, domain.session_id.as_deref(), Some(run_id), queued)
             .await
     }
 }
@@ -216,26 +217,46 @@ mod tests {
         }).unwrap();
         let scope = Scope::default();
         let branch = DomainRef { session_id: Some("one".into()), ..ttcs() };
-        let first = scheduler.acquire_for_run(&scope, &branch, "first").await.unwrap();
-        let mut second = Box::pin(scheduler.acquire_for_run(&scope, &branch, "second"));
-        let mut third = Box::pin(scheduler.acquire_for_run(&scope, &branch, "third"));
+        let first = scheduler.acquire_for_run(&scope, &branch, "first", None).await.unwrap();
+        let cause = OnceLock::new();
+        let mut second = Box::pin(scheduler.acquire_for_run(&scope, &branch, "second", Some(&cause)));
+        let mut third = Box::pin(scheduler.acquire_for_run(&scope, &branch, "third", None));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(cause.get(), Some(&"session_ttcs"));
         assert!(third.as_mut().poll(&mut cx).is_pending());
         let other = DomainRef { session_id: Some("two".into()), ..ttcs() };
-        let mut independent = Box::pin(scheduler.acquire_for_run(&scope, &other, "other"));
+        let mut independent = Box::pin(scheduler.acquire_for_run(&scope, &other, "other", None));
         let Poll::Ready(Ok(_other)) = independent.as_mut().poll(&mut cx) else {
             panic!("another Session must not queue behind a saturated one");
         };
         let mut lab = scope.clone();
         lab.workspace_id = "lab".into();
-        let mut separate = Box::pin(scheduler.acquire_for_run(&lab, &branch, "lab"));
+        let mut separate = Box::pin(scheduler.acquire_for_run(&lab, &branch, "lab", None));
         assert!(matches!(separate.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
         scheduler.set_user_limit(&scope.user_id, 8).unwrap();
         drop(second);
         assert!(third.as_mut().poll(&mut cx).is_pending());
         drop(first);
         assert!(matches!(third.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
+
+    #[tokio::test]
+    async fn account_queue_keeps_its_initial_source_when_the_limit_changes() {
+        let scheduler = Scheduler::new(HarnessOptions {
+            concurrent_models: 2, concurrent_models_per_user: 1, ..Default::default()
+        }).unwrap();
+        let scope = Scope::default();
+        let main = DomainRef { kind: DomainKind::ResearchStep, ..Default::default() };
+        let mut cx = Context::from_waker(Waker::noop());
+        let _active = scheduler.acquire_for_run(&scope, &main, "first", None).await.unwrap();
+        let cause = OnceLock::new();
+        let mut second = Box::pin(scheduler.acquire_for_run(&scope, &main, "second", Some(&cause)));
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(cause.get(), Some(&"account"));
+        scheduler.set_user_limit(&scope.user_id, 2).unwrap();
+        assert!(matches!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+        assert_eq!(cause.get(), Some(&"account"));
     }
 
     #[test]
@@ -247,17 +268,17 @@ mod tests {
         for session in ["a", "b"] {
             let branch = DomainRef { session_id: Some(session.into()), ..ttcs() };
             for run in ["one", "two", "three"] {
-                let mut call = Box::pin(scheduler.acquire_for_run(&scope, &branch, run));
+                let mut call = Box::pin(scheduler.acquire_for_run(&scope, &branch, run, None));
                 let Poll::Ready(Ok(permit)) = call.as_mut().poll(&mut cx) else {
                     panic!("Session {session} should admit {run}");
                 };
                 running.push(permit);
             }
-            let mut fourth = Box::pin(scheduler.acquire_for_run(&scope, &branch, "four"));
+            let mut fourth = Box::pin(scheduler.acquire_for_run(&scope, &branch, "four", None));
             assert!(fourth.as_mut().poll(&mut cx).is_pending());
         }
         let main = DomainRef { kind: DomainKind::ResearchStep, ..Default::default() };
-        let mut call = Box::pin(scheduler.acquire_for_run(&scope, &main, "main"));
+        let mut call = Box::pin(scheduler.acquire_for_run(&scope, &main, "main", None));
         assert!(matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
     }
 
@@ -269,10 +290,12 @@ mod tests {
         let scope = Scope::default();
         let branch = ttcs();
         let spirit = DomainRef { kind: DomainKind::Spirit, ..Default::default() };
-        let mut waiting = Box::pin(scheduler.acquire_for_run(&scope, &branch, "branch"));
-        let mut main = Box::pin(scheduler.acquire_for_run(&scope, &spirit, "main"));
+        let cause = OnceLock::new();
+        let mut waiting = Box::pin(scheduler.acquire_for_run(&scope, &branch, "branch", Some(&cause)));
+        let mut main = Box::pin(scheduler.acquire_for_run(&scope, &spirit, "main", None));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(cause.get(), Some(&"pool"));
         assert!(main.as_mut().poll(&mut cx).is_pending());
         shared.add_permits(1);
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
@@ -281,7 +304,7 @@ mod tests {
         };
         assert_eq!(shared.available_permits(), 0);
         // Further Main requests cannot keep passing the same queued branch.
-        let mut next = Box::pin(scheduler.acquire_for_run(&scope, &spirit, "next"));
+        let mut next = Box::pin(scheduler.acquire_for_run(&scope, &spirit, "next", None));
         assert!(next.as_mut().poll(&mut cx).is_pending());
         drop(active);
         assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));

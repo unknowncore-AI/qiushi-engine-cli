@@ -1,7 +1,6 @@
 //! Resolve an observed unknown outcome on its original tool ledger entry.
 //! This records evidence supplied by the caller; it never dispatches a tool or
 //! manufactures an execution/MCP receipt.
-use crate::mcp_tools::is_mcp;
 use crate::store::{emit, queries};
 use crate::{existing_command, record_command, validate_id, Harness, HarnessError, Result};
 use aros_protocol::*;
@@ -314,6 +313,8 @@ impl Harness {
         }
     }
 }
+
+use crate::mcp_tools::is_mcp;
 
 #[cfg(test)]
 mod tests;

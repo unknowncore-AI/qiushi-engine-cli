@@ -14,12 +14,21 @@ pub enum HarnessError {
     McpNotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("conflict: Job control {command_id} remains pending. {reason}")]
+    JobControlPending {
+        command_id: String,
+        execution_id: String,
+        reason: String,
+    },
     #[error("Harness is draining")]
     Draining,
     #[error("configuration incomplete: {0}")]
     Configuration(String),
     #[error("configuration incomplete: model connection {0:?} has no configured key")]
     MissingModelKey(String),
+    #[cfg(feature = "licensing")]
+    #[error("{0}")]
+    License(#[from] aros_licensing::Error),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("provider request failed: {0}")]
@@ -63,7 +72,7 @@ impl From<aros_execution::ExecutionError> for HarnessError {
                 Self::InvalidRequest(message)
             }
             ExecutionError::ExecutionConflict(_)
-            | ExecutionError::ExecutionDirectoryUnavailable
+            | ExecutionError::Disconnected(_)
             | ExecutionError::FileOperationConflict(_)
             | ExecutionError::VersionConflict { .. }
             | ExecutionError::Unsupervised(_) => Self::Conflict(message),
@@ -74,6 +83,8 @@ impl From<aros_execution::ExecutionError> for HarnessError {
 
 impl HarnessError {
     pub(crate) fn info(&self) -> ErrorInfo {
+        #[cfg(feature = "licensing")]
+        if let Self::License(error) = self { return error.info(); }
         if let Self::Model {
             code,
             message,

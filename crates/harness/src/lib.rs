@@ -17,6 +17,7 @@ mod error;
 mod execution_output;
 mod file_ops;
 mod file_tools;
+mod reading;
 mod finalization;
 mod git_tools;
 mod import;
@@ -24,6 +25,9 @@ mod job_inbox;
 mod job_observations;
 mod job_tools;
 mod jobs;
+#[cfg_attr(not(feature = "licensing"), rustfmt::skip)]
+#[cfg(feature = "licensing")]
+mod licensing;
 mod mcp_tools;
 mod model;
 mod model_attempts;
@@ -100,6 +104,8 @@ struct Inner {
     connections: Arc<connections::Connections>,
     mcp: Arc<aros_mcp::McpRegistry>,
     environment_preparer: OnceLock<Arc<EnvironmentPreparer>>,
+    #[cfg(feature = "licensing")]
+    license: OnceLock<aros_licensing::License>,
 }
 
 impl Harness {
@@ -209,6 +215,8 @@ impl Harness {
                 connections,
                 mcp,
                 environment_preparer: OnceLock::new(),
+                #[cfg(feature = "licensing")]
+                license: OnceLock::new(),
             }),
         };
         embeddings::recover(&harness)?;

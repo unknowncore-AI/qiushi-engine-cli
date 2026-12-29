@@ -2,11 +2,11 @@
 use super::{directory_queries, entry};
 use crate::{Harness, HarnessError, Result};
 use aros_protocol::{RunEvent, RunEventKind, RunHistoryPage};
-use aros_storage::{params, OptionalExtension, Sql};
+use aros_storage::{params, Connection, OptionalExtension, Row, Sql};
 
 // Each kind seeks through the existing events_by_kind index. Limiting each
 // branch before merging avoids walking older work or a long model_delta tail.
-const KINDS: &[RunEventKind] = &[
+const HISTORY_KINDS: &[RunEventKind] = &[
     RunEventKind::StatusChanged, RunEventKind::InputReceived,
     RunEventKind::TurnStarted, RunEventKind::MessageAdded,
     RunEventKind::ToolStarted, RunEventKind::ToolCompleted,
@@ -17,21 +17,74 @@ const KINDS: &[RunEventKind] = &[
     RunEventKind::ExecutionAdmitted, RunEventKind::ModelUpdateRequested,
 ];
 
-fn candidates(postgres: bool) -> String {
-    let (run, before, count, kind) = if postgres {
-        ("$1", "$2", "$3", "index_data::jsonb->>'kind'")
+const WORK_KINDS: &[RunEventKind] = &[
+    RunEventKind::Created, RunEventKind::StatusChanged, RunEventKind::TurnStarted,
+    RunEventKind::MessageAdded, RunEventKind::UsageRecorded, RunEventKind::Completed, RunEventKind::Failed,
+];
+
+enum Page {
+    History,
+    Forward(&'static [RunEventKind]),
+}
+
+fn candidates(postgres: bool, page: Page) -> String {
+    let (run, cursor, count, through, kind) = if postgres {
+        ("$1", "$2", "$3", "$4", "index_data::jsonb->>'kind'")
     } else {
-        ("?1", "?2", "?3", "json_extract(event,'$.kind')")
+        ("?1", "?2", "?3", "?4", "json_extract(event,'$.kind')")
     };
-    let branches = KINDS.iter().map(|value| format!(
-        "SELECT seq FROM (SELECT seq FROM events WHERE run_id={run} AND {kind}='{}' AND seq<{before} ORDER BY seq DESC LIMIT {count}) k",
+    let (kinds, range, order) = match page {
+        Page::History => (HISTORY_KINDS, format!("seq<{cursor}"), "DESC"),
+        Page::Forward(kinds) => (kinds, format!("seq>{cursor} AND seq<{through}"), "ASC"),
+    };
+    let mut branches = kinds.iter().map(|value| format!(
+        "SELECT seq FROM (SELECT seq FROM events WHERE run_id={run} AND {kind}='{}' AND {range} ORDER BY seq {order} LIMIT {count}) k",
         value.as_str(),
     )).collect::<Vec<_>>().join(" UNION ALL ");
-    let bytes = if postgres { "octet_length(e.event)" } else { "length(CAST(e.event AS BLOB))" };
-    format!("SELECT page.seq,{bytes} FROM (SELECT seq FROM ({branches}) kinds ORDER BY seq DESC LIMIT {count}) page JOIN events e ON e.run_id={run} AND e.seq=page.seq ORDER BY page.seq DESC")
+    if matches!(page, Page::Forward(_)) {
+        branches.push_str(&format!(" UNION ALL SELECT seq FROM events WHERE run_id={run} AND seq={through} AND seq>{cursor}"));
+    }
+    let (bytes, join) = if postgres {
+        ("octet_length(e.event)", "JOIN")
+    } else {
+        ("length(CAST(e.event AS BLOB))", "CROSS JOIN")
+    };
+    format!("SELECT page.seq,{bytes} FROM (SELECT seq FROM ({branches}) kinds ORDER BY seq {order} LIMIT {count}) page {join} events e ON e.run_id={run} AND e.seq=page.seq ORDER BY page.seq {order}")
+}
+
+fn read_page(db: &Connection, id: &str, sizes: &[Row], limit: usize, max_bytes: usize) -> Result<Vec<RunEvent>> {
+    let mut sequences = Vec::new();
+    let mut bytes = 0_u64;
+    for row in sizes.iter().take(limit) {
+        let size: u64 = row.get(1)?;
+        if !sequences.is_empty() && bytes.saturating_add(size) > max_bytes as u64 { break; }
+        sequences.push(row.get::<_, u64>(0)?);
+        bytes = bytes.saturating_add(size);
+    }
+    if sequences.is_empty() { return Ok(Vec::new()); }
+    let keys = sequences.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    let sqlite = format!("SELECT event FROM events WHERE run_id=?1 AND seq IN ({keys}) ORDER BY seq");
+    let postgres = format!("SELECT event FROM events WHERE run_id=$1 AND seq IN ({keys}) ORDER BY seq");
+    let rows = db.query(Sql::new("history page payloads", &sqlite, &postgres), [id])?;
+    rows.into_iter().map(|row| Ok(serde_json::from_str(&row.get::<_, String>(0)?)?)).collect()
 }
 
 impl Harness {
+    pub fn read_work_events(&self, id: &str, after: u64, through: u64, limit: usize, max_bytes: usize) -> Result<Vec<RunEvent>> {
+        self.read_selected_events(id, after, through, limit, max_bytes, WORK_KINDS)
+    }
+
+    pub fn read_receipt_events(&self, id: &str, after: u64, through: u64, limit: usize, max_bytes: usize) -> Result<Vec<RunEvent>> {
+        self.read_selected_events(id, after, through, limit, max_bytes, &[RunEventKind::ToolCompleted, RunEventKind::UsageRecorded])
+    }
+
+    fn read_selected_events(&self, id: &str, after: u64, through: u64, limit: usize, max_bytes: usize, kinds: &'static [RunEventKind]) -> Result<Vec<RunEvent>> {
+        let db = self.inner.store.reader()?;
+        let sizes = db.query(Sql::new("selected event candidates", &candidates(false, Page::Forward(kinds)), &candidates(true, Page::Forward(kinds))),
+            params![id, after, limit.min(10_000) as i64, through])?;
+        read_page(&db, id, &sizes, limit, max_bytes)
+    }
+
     /// Newest page first; complete events within a page remain chronological.
     /// One snapshot binds directory metadata, event sizes and payloads together.
     pub fn read_history(&self, id: &str, before_seq: Option<u64>, limit: u32) -> Result<RunHistoryPage> {
@@ -56,27 +109,10 @@ impl Harness {
             body.map(|value| serde_json::from_str(&value)).transpose()?.flatten()
         } else { None };
         let before = before_seq.unwrap_or(u64::MAX).min(run.last_event_seq.saturating_add(1));
-        let sizes = db.query(Sql::new("recent history candidates", &candidates(false), &candidates(true)),
+        let sizes = db.query(Sql::new("recent history candidates", &candidates(false, Page::History), &candidates(true, Page::History)),
             params![id, before, i64::from(limit) + 1])?;
-        let mut sequences = Vec::new();
-        let mut bytes = 0_u64;
-        for row in &sizes {
-            let size: u64 = row.get(1)?;
-            if sequences.len() == limit as usize || (!sequences.is_empty() && bytes.saturating_add(size) > 1024 * 1024) { break; }
-            sequences.push(row.get::<_, u64>(0)?);
-            bytes = bytes.saturating_add(size);
-        }
-        let next_before_seq = (sequences.len() < sizes.len()).then(|| *sequences.last().expect("nonempty history page"));
-        let mut events = Vec::<RunEvent>::with_capacity(sequences.len());
-        if !sequences.is_empty() {
-            // Sequences came from the database, not from user-provided SQL.
-            let keys = sequences.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-            let sqlite = format!("SELECT event FROM events WHERE run_id=?1 AND seq IN ({keys}) ORDER BY seq");
-            let postgres = format!("SELECT event FROM events WHERE run_id=$1 AND seq IN ({keys}) ORDER BY seq");
-            for row in db.query(Sql::new("history page payloads", &sqlite, &postgres), [id])? {
-                events.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
-            }
-        }
+        let events = read_page(&db, id, &sizes, limit as usize, 1024 * 1024)?;
+        let next_before_seq = (events.len() < sizes.len()).then(|| events[0].seq);
         let leading_turn = if let Some(first) = events.first().filter(|e| e.kind != RunEventKind::TurnStarted) {
             db.query_row(Sql::new("history leading turn",
                 "SELECT event FROM events WHERE run_id=?1 AND json_extract(event,'$.kind')='turn_started' AND seq<?2 ORDER BY seq DESC LIMIT 1",

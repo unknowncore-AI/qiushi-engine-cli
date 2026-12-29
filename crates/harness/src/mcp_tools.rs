@@ -25,18 +25,18 @@ pub(crate) fn error(error: aros_mcp::McpError) -> HarnessError {
         other => HarnessError::Execution(other.to_string()),
     }
 }
-// Translate only the service operations. In particular, extensions.discover
-// selects installed packages and must never contact a server.
+/// Package discovery stays with Research. Only service operations enter the
+/// native registry, including when recovering a stored extension invocation.
 pub(crate) fn service_action(call: &ToolCall) -> Option<&str> {
     if call.name != "extensions" {
         return None;
     }
-    match call.arguments["action"].as_str()? {
-        "capabilities" => Some("discover"),
-        "call" => Some("request"),
-        action @ ("servers" | "describe" | "receipt" | "poll" | "cancel") => Some(action),
-        _ => None,
-    }
+    Some(match call.arguments.get("action")?.as_str()? {
+        "capabilities" => "discover",
+        "call" => "request",
+        action @ ("servers" | "describe" | "receipt" | "poll" | "cancel") => action,
+        _ => return None,
+    })
 }
 
 pub(crate) fn is_mcp(call: &ToolCall) -> bool {
@@ -186,8 +186,8 @@ impl Harness {
                 || receipt.status == "queued"
                 || (receipt.status == "task" && receipt.error.is_none())),
             Err(aros_mcp::McpError::NotFound(_))
-                if matches!(service_action(call), Some("discover" | "describe"))
-                    || (call.name == "mcp" && matches!(call.arguments["action"].as_str(), Some("discover" | "describe"))) =>
+                if (call.name == "mcp" && matches!(call.arguments["action"].as_str(), Some("discover" | "describe")))
+                    || matches!(service_action(call), Some("discover" | "describe")) =>
             {
                 let server = required_string(&call.arguments, "server")?;
                 Ok(self.mcp_oauth_status(server)?.state == "authorized")
@@ -257,9 +257,11 @@ impl Harness {
     pub fn mcp_receipts(&self, server: Option<&str>, limit: usize) -> Result<Vec<McpReceipt>> {
         self.inner.mcp.receipts(server, limit).map_err(error)
     }
+    #[cfg(not(feature = "licensing"))]
     pub async fn request_mcp(&self, server: &str, request: McpRequest) -> Result<McpReceipt> {
         self.inner.mcp.request(server, request).await.map_err(error)
     }
+    #[cfg(not(feature = "licensing"))]
     pub async fn poll_mcp(&self, id: &str) -> Result<McpReceipt> {
         let receipt = self.inner.mcp.poll(id).await.map_err(error)?;
         let committed = receipt.clone();
@@ -273,6 +275,8 @@ impl Harness {
         Ok(receipt)
     }
     pub async fn input_mcp(&self, id: &str, input: McpTaskInput) -> Result<McpReceipt> {
+        #[cfg(feature = "licensing")]
+        self.check_license_start()?;
         let receipt = self
             .inner
             .mcp
@@ -370,7 +374,11 @@ impl Harness {
                     if !compact && call.arguments["action"] == "describe" {
                         return Err(HarnessError::InvalidRequest("describe is not declared by this Run's MCP catalog".into()));
                     }
-                    let selection = catalog::Request::parse(if compact { call.arguments.clone() } else {
+                    let selection = catalog::Request::parse(if compact {
+                        let mut arguments = call.arguments.clone();
+                        arguments["action"] = json!(action);
+                        arguments
+                    } else {
                         json!({"action":"discover","server":required_string(&call.arguments,"server")?})
                     })?;
                     let server = selection.server();
@@ -415,7 +423,7 @@ impl Harness {
                 }
                 "receipt" | "poll" | "cancel" => {
                     let receipt_id = required_string(&call.arguments, "invocation_id")?;
-                    let receipt = match action {
+                    let receipt = match call.arguments["action"].as_str().unwrap() {
                         "receipt" => self.mcp_receipt(receipt_id)?,
                         "poll" => self.poll_mcp(receipt_id).await?,
                         _ => self.cancel_mcp(receipt_id).await?,
@@ -474,7 +482,23 @@ impl Harness {
             run_id: Some(id.into()),
             tool_call_id: Some(call.tool_call_id.clone()),
         };
-        let mut receipt = self.request_mcp(&server, request).await?;
+        let mut receipt = match self.request_mcp(&server, request).await {
+            Ok(receipt) => receipt,
+            #[cfg(feature = "licensing")]
+            Err(HarnessError::License(error)) => {
+                let receipt = self.inner.mcp.receipt(&invocation_id).ok();
+                if let Some(receipt) = receipt.as_ref().filter(|r| aros_mcp::terminal(r)) {
+                    return Ok(ToolProgress::Finished(aros_mcp::tool_result(receipt, &call.tool_call_id).map_err(crate::mcp_tools::error)?));
+                }
+                let uncertain = receipt.as_ref().is_some_and(|r| matches!(r.status.as_str(), "dispatching" | "unknown"));
+                if uncertain {
+                    let call = call.clone();
+                    self.blocking_run(id, move |h, id| h.mark_tool_uncertain(id, &call)).await?;
+                }
+                return Ok(ToolProgress::Suspended { reason: if uncertain { "uncertain_tool" } else { "license" }, error: Some(error.info()), evidence: json!({"mcp":receipt}) });
+            }
+            Err(error) => return Err(error),
+        };
         let state_changed = self.inner.store.state_notify_for(id)?;
         let mut next_poll = tokio::time::Instant::now() + Duration::from_millis(250);
         loop {
@@ -501,6 +525,21 @@ impl Harness {
             if matches!(status, RunStatus::Cancelling | RunStatus::Cancelled) {
                 let _ = self.inner.mcp.cancel(&invocation_id).await;
                 return Ok(ToolProgress::Waiting);
+            }
+            #[cfg(feature = "licensing")]
+            if self.license_drain_expired() {
+                receipt = self.poll_mcp(&invocation_id).await?;
+                if aros_mcp::terminal(&receipt) { continue; }
+                let uncertain = matches!(receipt.status.as_str(), "unknown" | "dispatching");
+                if uncertain {
+                    let call = call.clone();
+                    self.blocking_run(id, move |h, id| h.mark_tool_uncertain(id, &call)).await?;
+                }
+                return Ok(ToolProgress::Suspended {
+                    reason: if uncertain { "uncertain_tool" } else { "license" },
+                    error: receipt.error.clone().or_else(|| Some(self.license_error())),
+                    evidence: json!({"mcp":receipt}),
+                });
             }
             let reason = if matches!(receipt.status.as_str(), "unknown" | "dispatching") {
                 Some("uncertain_tool")

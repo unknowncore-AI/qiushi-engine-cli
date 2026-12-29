@@ -86,7 +86,9 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
         "SELECT r.run_id FROM runs r LEFT JOIN run_directory d ON d.run_id=r.run_id WHERE d.run_id IS NULL"), [])?;
     for row in missing {
         let id: String = row.get(0)?;
-        let body = super::messages::initial(db, &id)?;
+        let body: String = db.query_row(Sql::new("Run title source",
+            "SELECT body FROM run_contexts WHERE run_id=?1 AND kind='initial'",
+            "SELECT body FROM run_contexts WHERE run_id=$1 AND kind='initial'"), [&id], |r| r.get(0))?;
         let mut title = stored_title(&body)?;
         if title.is_none() {
             let mut query = db.prepare(Sql::new("Run user message titles",

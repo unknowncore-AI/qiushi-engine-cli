@@ -185,14 +185,22 @@ pub const CONTEXT_BOUNDARY: Sql<'static> = Sql::new(
 
 pub const CONTEXT_OBSERVED_USAGE: Sql<'static> = Sql::new(
     "context_observed_usage",
-    r#"SELECT u.input_tokens,u.output_tokens,COALESCE(a.request,(SELECT origin.request FROM model_attempts origin WHERE origin.attempt_id=a.request_source AND origin.turn_id=a.turn_id)) FROM model_attempts a
+    r#"SELECT u.input_tokens,u.output_tokens,m.request_text_bytes,
+                 CASE WHEN m.request_text_bytes IS NULL THEN COALESCE(a.request,(SELECT origin.request FROM model_attempts origin WHERE origin.attempt_id=a.request_source AND origin.turn_id=a.turn_id)) END FROM model_attempts a
                  JOIN turns t ON t.turn_id=a.turn_id
                  JOIN attempt_usage u ON u.attempt_id=a.attempt_id
                  JOIN attempt_models m ON m.attempt_id=a.attempt_id
                  WHERE t.run_id=?1 AND t.ordinal>?2 AND a.status='completed'
                    AND u.input_tokens IS NOT NULL AND m.config=?3
                  ORDER BY t.ordinal DESC,a.rowid DESC LIMIT 1"#,
-    r#"SELECT u.input_tokens,u.output_tokens,COALESCE(a.request,(SELECT origin.request FROM model_attempts origin WHERE origin.attempt_id=a.request_source AND origin.turn_id=a.turn_id)) FROM model_attempts a JOIN turns t ON t.turn_id=a.turn_id JOIN attempt_usage u ON u.attempt_id=a.attempt_id JOIN attempt_models m ON m.attempt_id=a.attempt_id WHERE t.run_id=$1 AND t.ordinal>$2 AND a.status='completed' AND u.input_tokens IS NOT NULL AND m.config=$3 ORDER BY t.ordinal DESC,a.row_order DESC LIMIT 1"#,
+    r#"SELECT u.input_tokens,u.output_tokens,m.request_text_bytes,
+                 CASE WHEN m.request_text_bytes IS NULL THEN COALESCE(a.request,(SELECT origin.request FROM model_attempts origin WHERE origin.attempt_id=a.request_source AND origin.turn_id=a.turn_id)) END FROM model_attempts a
+                 JOIN turns t ON t.turn_id=a.turn_id
+                 JOIN attempt_usage u ON u.attempt_id=a.attempt_id
+                 JOIN attempt_models m ON m.attempt_id=a.attempt_id
+                 WHERE t.run_id=$1 AND t.ordinal>$2 AND a.status='completed'
+                   AND u.input_tokens IS NOT NULL AND m.config=$3
+                 ORDER BY t.ordinal DESC,a.row_order DESC LIMIT 1"#,
 );
 
 pub const INITIAL_CONTEXT_REFRESH: Sql<'static> = Sql::new(
@@ -449,6 +457,23 @@ pub const JOB_BACKFILL: Sql<'static> = Sql::new(
     INSERT INTO job_watches(execution_id,run_id,tool_call_id) SELECT execution_id,run_id,tool_call_id FROM tool_calls WHERE index_data::jsonb->>'name'='job' AND index_data::jsonb#>>'{arguments,action}' IN ('start','environment_prepare') AND execution_id IS NOT NULL ON CONFLICT DO NOTHING;"#,
 );
 
+pub const HAS_JOB_AWAITING_RESULT: Sql<'static> = Sql::new(
+    "has job observation column", "",
+    "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+        AND table_name='job_watches' AND column_name='awaiting_result')",
+);
+
+// Add the column after import and legacy backfill. A constant false default
+// leaves completed history untouched. Only outstanding watches need an update.
+pub const INDEX_JOB_OBSERVATIONS: Sql<'static> = Sql::new(
+    "index outstanding jobs", "",
+    r#"ALTER TABLE job_watches ADD COLUMN awaiting_result BOOLEAN NOT NULL DEFAULT FALSE;
+       ALTER TABLE job_watches ALTER COLUMN awaiting_result SET DEFAULT TRUE;
+       UPDATE job_watches w SET awaiting_result=TRUE
+           WHERE NOT EXISTS (SELECT 1 FROM job_results r WHERE r.execution_id=w.execution_id);
+       CREATE INDEX job_watches_awaiting_result ON job_watches(execution_id) WHERE awaiting_result;"#,
+);
+
 pub const INSERT_JOB_WATCH: Sql<'static> = Sql::new(
     "insert_job_watch",
     r#"INSERT OR IGNORE INTO job_watches VALUES(?1,?2,?3)"#,
@@ -470,7 +495,11 @@ pub const INSERT_JOB_RESULT: Sql<'static> = Sql::new(
 pub const UPDATE_JOB_SEQUENCE: Sql<'static> = Sql::new(
     "update_job_sequence",
     r#"UPDATE job_results SET payload=?1,index_data=?3 WHERE sequence=?2"#,
-    r#"UPDATE job_results SET payload=$1,index_data=$3 WHERE sequence=$2"#,
+    r#"WITH published AS (
+           UPDATE job_results SET payload=$1,index_data=$3 WHERE sequence=$2 RETURNING execution_id
+       )
+       UPDATE job_watches w SET awaiting_result=FALSE FROM published
+       WHERE w.execution_id=published.execution_id"#,
 );
 
 pub const JOB_INBOX: Sql<'static> = Sql::new(
@@ -566,16 +595,16 @@ pub const EVENTS: Sql<'static> = Sql::new(
     r#"SELECT event FROM events WHERE run_id=$1 AND seq>$2 ORDER BY seq LIMIT $3"#,
 );
 
-pub const EVENT_SIZES: Sql<'static> = Sql::new(
-    "event_page_sizes",
-    r#"SELECT seq,length(CAST(event AS BLOB)) FROM events WHERE run_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3"#,
-    r#"SELECT seq,octet_length(event) FROM events WHERE run_id=$1 AND seq>$2 ORDER BY seq LIMIT $3"#,
-);
-
-pub const EVENT_RANGE: Sql<'static> = Sql::new(
-    "event_page_range",
-    r#"SELECT event FROM events WHERE run_id=?1 AND seq>?2 AND seq<=?3 ORDER BY seq"#,
-    r#"SELECT event FROM events WHERE run_id=$1 AND seq>$2 AND seq<=$3 ORDER BY seq"#,
+pub const BOUNDED_EVENTS: Sql<'static> = Sql::new(
+    "bounded_events",
+    EVENTS.sqlite,
+    r#"SELECT event FROM (
+         SELECT seq, event, row_number() OVER page AS ordinal,
+                sum(octet_length(event)) OVER page AS bytes
+         FROM events WHERE run_id=$1 AND seq>$2
+         WINDOW page AS (ORDER BY seq ROWS UNBOUNDED PRECEDING)
+         ORDER BY seq LIMIT $3
+       ) batch WHERE ordinal=1 OR bytes<=$4 ORDER BY seq"#,
 );
 
 pub const INPUT_BY_ID: Sql<'static> = Sql::new(
@@ -650,14 +679,6 @@ pub const REQUEST_TURN: Sql<'static> = Sql::new(
     r#"UPDATE turns SET status='requesting' WHERE turn_id=$1"#,
 );
 
-pub const INSERT_ATTEMPT_FROM_TURN: Sql<'static> = Sql::new(
-    "insert_attempt_from_turn",
-    r#"INSERT INTO model_attempts(attempt_id,turn_id,status,started_at,request)
-       SELECT ?1,turn_id,'requesting',?3,request FROM turns WHERE turn_id=?2"#,
-    r#"INSERT INTO model_attempts(attempt_id,turn_id,status,started_at,request)
-       SELECT $1,turn_id,'requesting',$3,request FROM turns WHERE turn_id=$2"#,
-);
-
 // Only reuse an immutable body from this Turn. Never point at another
 // reference or at turns.request, which can change on reroute and completion.
 pub const INSERT_RETRY: Sql<'static> = Sql::new(
@@ -678,10 +699,24 @@ pub const INSERT_ATTEMPT: Sql<'static> = Sql::new(
     r#"INSERT INTO model_attempts(attempt_id,turn_id,status,started_at,request) VALUES($1,$2,'requesting',$3,$4)"#,
 );
 
+pub const INSERT_FIRST_ATTEMPT: Sql<'static> = Sql::new(
+    "insert_first_attempt",
+    "INSERT INTO model_attempts(attempt_id,turn_id,status,started_at,request)
+     SELECT ?1,turn_id,'requesting',?3,request FROM turns WHERE turn_id=?2",
+    "INSERT INTO model_attempts(attempt_id,turn_id,status,started_at,request)
+     SELECT $1,turn_id,'requesting',$3,request FROM turns WHERE turn_id=$2",
+);
+
 pub const INSERT_ATTEMPT_MODEL: Sql<'static> = Sql::new(
     "insert_attempt_model",
     r#"INSERT INTO attempt_models(attempt_id,config) VALUES (?1,?2)"#,
     r#"INSERT INTO attempt_models(attempt_id,config) VALUES($1,$2)"#,
+);
+
+pub const INSERT_TURN_MODEL: Sql<'static> = Sql::new(
+    "insert_turn_model",
+    "INSERT INTO attempt_models(attempt_id,config,request_text_bytes) VALUES (?1,?2,?3)",
+    "INSERT INTO attempt_models(attempt_id,config,request_text_bytes) VALUES ($1,$2,$3)",
 );
 
 pub const INSERT_ATTEMPT_USAGE: Sql<'static> = Sql::new(
@@ -878,12 +913,8 @@ pub const MCP_PENDING_CALL: Sql<'static> = Sql::new(
 
 pub const MCP_LIVE_CALLS: Sql<'static> = Sql::new(
     "mcp_live_calls",
-    r#"SELECT tool_call_id FROM tool_calls WHERE run_id=?1 AND status!='completed' AND (
-        json_extract(call,'$.name')='mcp' OR substr(json_extract(call,'$.name'),1,4)='mcp_'
-        OR (json_extract(call,'$.name')='extensions' AND json_extract(call,'$.arguments.action')='call'))"#,
-    r#"SELECT tool_call_id FROM tool_calls WHERE run_id=$1 AND status!='completed' AND (
-        index_data::jsonb->>'name'='mcp' OR left(index_data::jsonb->>'name',4)='mcp_'
-        OR (index_data::jsonb->>'name'='extensions' AND index_data::jsonb#>>'{arguments,action}'='call'))"#,
+    r#"SELECT tool_call_id FROM tool_calls WHERE run_id=?1 AND status!='completed' AND (json_extract(call,'$.name')='mcp' OR json_extract(call,'$.name') LIKE 'mcp_%' OR (json_extract(call,'$.name')='extensions' AND json_extract(call,'$.arguments.action')='call'))"#,
+    r#"SELECT tool_call_id FROM tool_calls WHERE run_id=$1 AND status!='completed' AND (index_data::jsonb->>'name'='mcp' OR index_data::jsonb->>'name' LIKE 'mcp_%' OR (index_data::jsonb->>'name'='extensions' AND index_data::jsonb#>>'{arguments,action}'='call'))"#,
 );
 
 pub const ROUTE_ATTEMPTS: Sql<'static> = Sql::new(
@@ -906,9 +937,7 @@ pub const INSERT_EVENT: Sql<'static> = Sql::new(
 
 pub const BASE_SCHEMA: Sql<'static> = Sql::new(
     "base_schema",
-    r#"PRAGMA foreign_keys=ON;
-             PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS harness_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    r#"CREATE TABLE IF NOT EXISTS harness_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              INSERT OR IGNORE INTO harness_meta VALUES ('schema_version', '1');
              CREATE TABLE IF NOT EXISTS runs (
                run_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL
@@ -945,7 +974,8 @@ CREATE TABLE IF NOT EXISTS run_messages(run_id TEXT NOT NULL REFERENCES runs(run
                response TEXT, error TEXT, request TEXT, request_source TEXT
              );
              CREATE TABLE IF NOT EXISTS attempt_models (
-               attempt_id TEXT PRIMARY KEY REFERENCES model_attempts(attempt_id), config TEXT NOT NULL
+               attempt_id TEXT PRIMARY KEY REFERENCES model_attempts(attempt_id), config TEXT NOT NULL,
+               request_text_bytes INTEGER
              );
              CREATE TABLE IF NOT EXISTS tool_calls (
                tool_call_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id),
@@ -984,7 +1014,7 @@ CREATE TABLE IF NOT EXISTS turns(turn_id TEXT PRIMARY KEY,run_id TEXT NOT NULL R
 CREATE TABLE IF NOT EXISTS model_operations(operation_key TEXT PRIMARY KEY,request TEXT NOT NULL,budget_group_id TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS model_operations_budget ON model_operations(budget_group_id);
 CREATE TABLE IF NOT EXISTS model_attempts(attempt_id TEXT PRIMARY KEY,turn_id TEXT REFERENCES turns(turn_id),operation_key TEXT REFERENCES model_operations(operation_key),status TEXT NOT NULL,started_at TEXT NOT NULL,finished_at TEXT,response TEXT,error TEXT,request TEXT,request_source TEXT,row_order BIGSERIAL NOT NULL UNIQUE);
-CREATE TABLE IF NOT EXISTS attempt_models(attempt_id TEXT PRIMARY KEY REFERENCES model_attempts(attempt_id),config TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS attempt_models(attempt_id TEXT PRIMARY KEY REFERENCES model_attempts(attempt_id),config TEXT NOT NULL,request_text_bytes BIGINT);
 CREATE TABLE IF NOT EXISTS tool_calls(tool_call_id TEXT PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs(run_id),turn_id TEXT NOT NULL REFERENCES turns(turn_id),position BIGINT NOT NULL,call TEXT NOT NULL,execution_id TEXT,status TEXT NOT NULL,result TEXT,row_order BIGSERIAL NOT NULL UNIQUE);
 CREATE INDEX IF NOT EXISTS model_attempts_by_turn ON model_attempts(turn_id,row_order);
 CREATE INDEX IF NOT EXISTS tools_by_run ON tool_calls(run_id,turn_id,position);
@@ -1067,28 +1097,27 @@ pub const DISPATCH_TOOLS: Sql<'static> = Sql::new(
 
 pub const DISPATCH_TOOL_STATE: Sql<'static> = Sql::new(
     "dispatch_tool_state",
-    r#"SELECT status, execution_id IS NULL AND EXISTS(
-          SELECT 1 FROM inputs WHERE run_id=?1 AND applied=0 LIMIT 1 OFFSET 1)
-       FROM tool_calls WHERE run_id=?1 AND tool_call_id=?2"#,
-    r#"SELECT status, execution_id IS NULL AND EXISTS(
-          SELECT 1 FROM inputs WHERE run_id=$1 AND applied=0 LIMIT 1 OFFSET 1)
-       FROM tool_calls WHERE run_id=$1 AND tool_call_id=$2"#,
+    r#"SELECT status FROM tool_calls WHERE run_id=?1 AND tool_call_id=?2"#,
+    r#"SELECT status FROM tool_calls WHERE run_id=$1 AND tool_call_id=$2"#,
 );
 
-// Recovery can put a previously started call back in pending. Only the
-// current response's events can contain its original admission.
-pub const TOOL_ALREADY_STARTED: Sql<'static> = Sql::new(
-    "tool_already_started",
-    r#"SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND seq>COALESCE(
-          (SELECT seq FROM events WHERE run_id=?1 AND json_extract(event,'$.kind')='message_added'
-           AND json_extract(event,'$.data.turn_id')=?2 ORDER BY seq DESC LIMIT 1),0)
-       AND json_extract(event,'$.kind')='tool_started'
-       AND json_extract(event,'$.data.tool_call.tool_call_id')=?3)"#,
-    r#"SELECT EXISTS(SELECT 1 FROM events WHERE run_id=$1 AND seq>COALESCE(
-          (SELECT seq FROM events WHERE run_id=$1 AND index_data::jsonb->>'kind'='message_added'
-           AND index_data::jsonb#>>'{data,turn_id}'=$2 ORDER BY seq DESC LIMIT 1),0)
-       AND index_data::jsonb->>'kind'='tool_started'
-       AND event::json#>>'{data,tool_call,tool_call_id}'=$3)"#,
+pub const UNSTARTED_CANDIDATES: Sql<'static> = Sql::new(
+    "unstarted_candidates",
+    r#"SELECT turn_id,call FROM tool_calls WHERE run_id=?1 AND status='pending' AND execution_id IS NULL ORDER BY position"#,
+    r#"SELECT turn_id,call FROM tool_calls WHERE run_id=$1 AND status='pending' AND execution_id IS NULL ORDER BY position"#,
+);
+
+// Search only the tail after this turn's assistant message, even on long streaming Runs.
+pub const STARTED_TOOLS_IN_TURN: Sql<'static> = Sql::new(
+    "started_tools_in_turn",
+    r#"SELECT event FROM events WHERE run_id=?1 AND seq>COALESCE(
+        (SELECT seq FROM events WHERE run_id=?1 AND json_extract(event,'$.kind')='message_added'
+         AND json_extract(event,'$.data.turn_id')=?2 ORDER BY seq DESC LIMIT 1),0)
+        AND json_extract(event,'$.kind')='tool_started' AND json_extract(event,'$.data.turn_id')=?2"#,
+    r#"SELECT event FROM events WHERE run_id=$1 AND seq>COALESCE(
+        (SELECT seq FROM events WHERE run_id=$1 AND index_data::jsonb->>'kind'='message_added'
+         AND index_data::jsonb#>>'{data,turn_id}'=$2 ORDER BY seq DESC LIMIT 1),0)
+        AND index_data::jsonb->>'kind'='tool_started' AND index_data::jsonb#>>'{data,turn_id}'=$2"#,
 );
 
 pub const START_TOOL: Sql<'static> = Sql::new(

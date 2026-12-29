@@ -24,11 +24,13 @@ impl Harness {
             ));
         }
         let Some(run) = request.run_id.clone() else {
+            #[cfg(feature = "licensing")]
             if executor
                 .receipt_snapshot(&request.execution_id)
                 .map_err(execution)?
                 .is_none()
             {
+                self.check_license_start()?;
             }
             return match terminal {
                 Some(size) => executor.prepare_terminal(TerminalRequest {
@@ -44,7 +46,9 @@ impl Harness {
                 .receipt_snapshot(&request.execution_id)
                 .map_err(execution)?
                 .is_some();
+            #[cfg(feature = "licensing")]
             if !accepted {
+                self.check_license_start()?;
             }
             let external = if !accepted && state.status == RunStatus::Waiting {
                 match request.tool_call_id.as_deref() {

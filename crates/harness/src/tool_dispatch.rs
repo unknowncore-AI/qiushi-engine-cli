@@ -29,22 +29,15 @@ fn read_capacity() -> &'static Semaphore {
 }
 
 fn light_read(context: &super::ToolContext, call: &ToolCall) -> bool {
-    if crate::file_tools::reading::external(call, &context.tools, &context.external_tools)
-        || !context.tools.iter().any(|tool| tool.name == call.name)
-        || context.allowed_tools.as_ref().is_some_and(|names| !names.contains(&call.name))
-    {
+    let (_, deferred) = context.reader_route(call);
+    if deferred {
         return false;
     }
     match super::builtin_name(&call.name) {
-        "list_files" | "glob" | "grep" | "search" => call.arguments.get("ref").is_none(),
-        "read_file" => {
-            call.arguments.get("ref").is_none()
-                && call.arguments.get("pages").is_none()
-                && call.arguments["path"].as_str().is_some_and(|path| {
-                    call.arguments["format"].as_str()
-                        .unwrap_or_else(|| crate::file_tools::reading::path_format(path)) == "text"
-                })
-        }
+        "list_files" | "glob" | "grep" | "search" => true,
+        "read_file" => call.arguments["path"].as_str().is_some_and(|path| {
+            call.arguments["format"].as_str().unwrap_or_else(|| crate::reading::detect(path)) == "text"
+        }),
         "files" => call.arguments["action"].as_str() == Some("find"),
         "job" => {
             matches!(
@@ -153,15 +146,51 @@ fn path_key(path: PathBuf) -> PathBuf {
     path
 }
 
-fn file_claim(resolved: PathBuf, direct: bool, write: bool, shell_roots: Option<&[PathBuf]>) -> Claim {
-    // A scoped process can still read the whole workspace.
-    let key = path_key(resolved);
-    let resource = if !write && direct && shell_roots.is_some_and(|roots| !roots.iter().any(|root| overlaps(root, &key))) {
+fn file_claims(
+    path: &Path,
+    write: bool,
+    shell_roots: Option<&[PathBuf]>,
+    ignore_root: Option<&Path>,
+) -> Vec<Claim> {
+    let (selected, direct) = canonical_prefix(path);
+    let mut files = Vec::new();
+    if let Some(root) = ignore_root {
+        for parent in selected.ancestors().skip(1).take_while(|p| p.starts_with(root)) {
+            files.extend(aros_execution::Workspace::SEARCH_IGNORE_FILES.map(|name| Claim {
+                resource: search_rule(parent, name, shell_roots),
+                write: false,
+            }));
+        }
+    }
+    let resource = if !write && direct {
+        direct_read(selected, shell_roots)
+    } else {
+        Resource::File(path_key(selected))
+    };
+    files.push(Claim { resource, write });
+    files
+}
+
+fn direct_read(path: PathBuf, shell_roots: Option<&[PathBuf]>) -> Resource {
+    let key = path_key(path);
+    if shell_roots.is_some_and(|roots| !roots.iter().any(|root| overlaps(root, &key))) {
         Resource::ReadOutsideScope(key)
     } else {
         Resource::File(key)
-    };
-    Claim { resource, write }
+    }
+}
+
+fn search_rule(parent: &Path, name: &str, shell_roots: Option<&[PathBuf]>) -> Resource {
+    let mut path = parent.to_path_buf();
+    for component in Path::new(name) {
+        path.push(component);
+        match path.symlink_metadata() {
+            Ok(meta) if !meta.is_symlink() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            _ => return Resource::File(claim_path(&parent.join(name))),
+        }
+    }
+    direct_read(parent.join(name), shell_roots)
 }
 
 fn claims(
@@ -205,32 +234,17 @@ fn claims(
         return Ok(broad());
     };
     let args = &call.arguments;
-    let name = super::builtin_name(&call.name);
-    let reads_rules = (matches!(name, "glob" | "grep" | "search") || (name == "files" && action == Some("find")))
-        && args["respect_ignore"] != false;
+    let search = matches!(call.name.as_str(), "glob" | "grep" | "search")
+        || call.name == "files" && args["action"] == "find";
+    let ignore_root = (search && args["respect_ignore"] != false).then_some(root);
     let file = |key: &str, write: bool| {
         let path = args.get(key).and_then(Value::as_str).unwrap_or(".");
         let Ok(path) = workspace.research_relative_path(path) else {
             return broad();
         };
-        let (selected, direct) = canonical_prefix(&root.join(path));
-        let mut claims = Vec::new();
-        if reads_rules {
-            // The selected tree covers its own rules. The walk also reads
-            // these exact names above it, including rules yet to be created.
-            for parent in selected.ancestors().skip(1).take_while(|dir| dir.starts_with(root)) {
-                for name in aros_execution::Workspace::SEARCH_IGNORE_FILES {
-                    let rule = parent.join(name);
-                    let resolved = canonical_prefix(&rule).0;
-                    let unaliased = resolved == rule;
-                    claims.push(file_claim(resolved, unaliased, false, shell_roots));
-                }
-            }
-        }
-        claims.push(file_claim(selected, direct, write, shell_roots));
-        claims
+        file_claims(&root.join(path), write, shell_roots, ignore_root)
     };
-    Ok(match name {
+    Ok(match super::builtin_name(&call.name) {
         "read_file" | "read_image" | "list_files" | "glob" | "grep" | "search" => file("path", false),
         "write_file" | "edit_file" => file("path", true),
         "git" => vec![Claim {
@@ -253,8 +267,7 @@ fn claims(
         }
         "job" if action == Some("software") && args["query"].as_str().is_some_and(|q| !q.trim().is_empty()) => {
             let catalog = root.join(aros_execution::LocalExecutor::SOFTWARE_CATALOG);
-            let (resolved, direct) = canonical_prefix(&catalog);
-            vec![file_claim(resolved, direct, false, shell_roots)]
+            file_claims(&catalog, false, shell_roots, None)
         }
         "job" => args["execution_id"]
             .as_str()
@@ -292,6 +305,73 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn read_capacity_follows_builtin_routing() {
+        let mut context = super::super::ToolContext {
+            tools: vec![], allowed_tools: None,
+            external_tools: vec!["read".into(), "grep".into()],
+            working_directory: ".".into(), write_scope: None, execution_target: None,
+        };
+        let read = |name: &str, args: Value| ToolCall {
+            name: name.into(), arguments: args, ..Default::default()
+        };
+        let file = read("read", json!({"path":"a.txt"}));
+        assert!(!light_read(&context, &file));
+        assert!(!light_read(&context, &read("grep", json!({"pattern":"a"}))));
+        context.tools.push(ToolSpec {
+            name: "read".into(),
+            input_schema: json!({"properties":{"pages":{}, "format":{"enum":["text","pdf"]}, "ref":{}}}),
+            ..Default::default()
+        });
+        assert!(light_read(&context, &file));
+        assert!(!light_read(&context, &read("read", json!({"path":"a.pdf"}))));
+        assert!(!light_read(&context, &read("read", json!({"ref":{}}))));
+        assert!(light_read(&context, &read("files", json!({"action":"find","path":".","query":"abc"}))));
+        assert!(!light_read(&context, &read("files", json!({"action":"delete","path":"a.txt"}))));
+        for action in ["help", "software", "backends", "resources", "status", "output", "collect"] {
+            assert!(light_read(&context, &read("job", json!({"action":action,"execution_id":"e1"}))), "{action}");
+        }
+        assert!(light_read(&context, &read("job", json!({"action":"environments"}))));
+        assert!(!light_read(&context, &read("job", json!({"action":"environments","refresh":true}))));
+        for action in ["start", "wait", "cancel", "extend", "environment_prepare"] {
+            assert!(!light_read(&context, &read("job", json!({"action":action,"execution_id":"e1"}))), "{action}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_and_cyclic_symlinks_resolve_to_future_target_claims() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("exp/sub")).unwrap();
+        symlink("data.csv", root.join("exp/alias.csv")).unwrap();
+        symlink("../out/new.dat", root.join("exp/sub/rel_link")).unwrap();
+        symlink("../real_dir", root.join("exp/dir_link")).unwrap();
+        std::fs::create_dir_all(root.join("other/sub")).unwrap();
+        symlink("../other/sub", root.join("exp/dir")).unwrap();
+        symlink("dir/../new.txt", root.join("exp/nested")).unwrap();
+        assert_eq!(claim_path(&root.join("exp/nested")), root.join("other/new.txt"));
+        symlink("loop_b", root.join("exp/loop_a")).unwrap();
+        symlink("loop_a", root.join("exp/loop_b")).unwrap();
+
+        assert_eq!(
+            claim_path(&root.join("exp/alias.csv")),
+            claim_path(&root.join("exp/data.csv"))
+        );
+        assert_eq!(
+            claim_path(&root.join("exp/sub/rel_link")),
+            claim_path(&root.join("exp/out/new.dat"))
+        );
+        assert_eq!(
+            claim_path(&root.join("exp/dir_link/nested/item.txt")),
+            claim_path(&root.join("real_dir/nested/item.txt"))
+        );
+        // Cyclic symlinks terminate cleanly at the hop bound without panicking.
+        let cyclic = claim_path(&root.join("exp/loop_a"));
+        assert!(cyclic.ends_with("loop_a") || cyclic.ends_with("loop_b"));
+    }
+
+    #[test]
     fn file_admission_coordinates_only_the_affected_paths() {
         let temp = tempfile::tempdir().unwrap();
         let executor = Arc::new(aros_execution::LocalExecutor::open(
@@ -310,6 +390,14 @@ mod tests {
         assert!(conflicts(&a, &moved));
         assert!(conflicts(&moved, &claim("read_file", json!({"path":"results/a.txt"}))));
         assert!(!conflicts(&b, &moved));
+        let glob = claim("glob", json!({"path":"simulation", "pattern":"**/*.txt"}));
+        let grep = claim("grep", json!({"path":"simulation", "pattern":"data"}));
+        assert!(!conflicts(&glob, &grep));
+        for search in [glob, grep] {
+            assert!(conflicts(&search, &a));
+            assert!(conflicts(&search, &moved));
+            assert!(!conflicts(&search, &claim("write_file", json!({"path":"elsewhere/note"}))));
+        }
         assert!(conflicts(&a, &claim("files", json!({"action":"delete","path":"simulation"}))));
         assert!(!conflicts(
             &claim("files", json!({"action":"read_pdf","path":"paper.pdf"})),
@@ -343,35 +431,47 @@ mod tests {
     }
 
     #[test]
-    fn searches_order_ancestor_rules_without_blocking_unrelated_writes() {
+    fn search_orders_ancestor_ignore_changes_without_blocking_other_writers() {
         let temp = tempfile::tempdir().unwrap();
         let executor = Arc::new(aros_execution::LocalExecutor::open(
             temp.path().join("research"), temp.path().join("state"),
         ).unwrap());
-        let root = executor.workspace().root().to_owned();
-        std::fs::create_dir_all(root.join("study/data")).unwrap();
-        let harness = Harness::open(temp.path().join("harness.sqlite"), executor).unwrap();
-        let roots = [path_key(root.join("out"))];
-        let claim = |name: &str, arguments: Value| claims(&harness, "unused", "study/data", &ToolCall {
+        let workspace = executor.workspace();
+        workspace.write("study/src/data.cpp", b"Jacobian", None).unwrap();
+        let out = workspace.ensure_directory("out").unwrap();
+        let roots = [path_key(out)];
+        let harness = Harness::open(temp.path().join("harness.sqlite"), executor.clone()).unwrap();
+        let claim = |name: &str, arguments: Value| claims(&harness, "unused", "study", &ToolCall {
             name: name.into(), arguments, ..Default::default()
         }, Some(&roots)).unwrap();
+        let shell = claim("shell", json!({"command":["compute"]}));
+        let write = |path| claim("write", json!({"path": path}));
+        let rule = write(".gitignore");
+        let search = claim("glob", json!({"path":"src","pattern":"*.cpp"}));
         let conflicts = |a: &[Claim], b: &[Claim]| a.iter().any(|a| b.iter().any(|b| a.conflicts(b)));
-        let shell = claim("shell", json!({"command":["run"]}));
-        let unrelated = claim("write", json!({"path":"../other/.ignore"}));
-        for (name, mut args) in [
-            ("grep", json!({"pattern":"line"})), ("glob", json!({"pattern":"*.txt"})),
-            ("search", json!({"pattern":"line"})), ("files", json!({"action":"find","query":"txt"})),
-        ] {
-            let search = claim(name, args.clone());
-            args["respect_ignore"] = json!(false);
-            let raw = claim(name, args);
-            for path in ["../../.ignore", "../.gitignore", "../.git/info/exclude"] {
-                let rule = claim("write", json!({"path":path}));
-                assert!(conflicts(&rule, &search), "{name} missed {path}");
-                assert!(!conflicts(&rule, &raw), "{name} ignored respect_ignore=false");
-            }
-            assert!(!conflicts(&unrelated, &search));
-            assert!(!conflicts(&shell, &search));
+        let query = aros_execution::WorkspaceGlobRequest {
+            path:"study/src".into(), pattern:"*.cpp".into(), ..Default::default()
+        };
+        assert_eq!(workspace.glob_with_cancel(&query, || false).unwrap().entries.len(), 1);
+        workspace.write("study/.gitignore", b"*.cpp\n", None).unwrap();
+        assert!(workspace.glob_with_cancel(&query, || false).unwrap().entries.is_empty());
+        assert!(conflicts(&rule, &search));
+        assert!(conflicts(&search, &write("../.ignore")));
+        assert!(conflicts(&search, &write(".git/info/exclude")));
+        assert!(!conflicts(&search, &write("other/.gitignore")));
+        assert!(!conflicts(&search, &shell));
+        let grep = claim("grep", json!({"path":"src","pattern":"Jacobian"}));
+        assert!(conflicts(&grep, &rule));
+        assert!(!conflicts(&grep, &shell));
+        let all = claim("glob", json!({"path":"src","pattern":"*.cpp","respect_ignore":false}));
+        assert!(!conflicts(&rule, &all));
+        #[cfg(unix)]
+        {
+            workspace.write("out/selection", b"*.log", None).unwrap();
+            std::os::unix::fs::symlink("../out/selection", workspace.root().join("study/.ignore")).unwrap();
+            let find = claim("files", json!({"action":"find","path":"src","query":"data"}));
+            assert!(conflicts(&find, &shell));
+            assert!(conflicts(&find, &write("../out/selection")));
         }
     }
 
@@ -393,10 +493,7 @@ mod tests {
 
         let roots = [path_key(out.clone()), path_key(other)];
         let shell = Claim { resource: Resource::Shell, write: true };
-        let claim = |path: &Path, write| {
-            let (resolved, direct) = canonical_prefix(path);
-            file_claim(resolved, direct, write, Some(&roots))
-        };
+        let claim = |path: &Path, write| file_claims(path, write, Some(&roots), None).pop().unwrap();
         let read = claim(&input, false);
         assert!(!shell.conflicts(&read));
         assert!(!read.conflicts(&shell));
@@ -467,14 +564,9 @@ fn load(harness: &Harness, id: &str) -> Result<Vec<Entry>> {
 fn unfinished_shell_dependency(
     harness: &Harness,
     id: &str,
-    current_claims: &[Claim],
     turn: &str,
     position: i64,
 ) -> Result<Option<String>> {
-    let shell = Claim { resource: Resource::Shell, write: true };
-    if position == 0 || !current_claims.iter().any(|claim| shell.conflicts(claim)) {
-        return Ok(None);
-    }
     let rows = {
         let connection = harness.inner.store.reader()?;
         let mut statement = connection.prepare(aros_storage::Sql::new(
@@ -512,32 +604,20 @@ fn admit(harness: &Harness, id: &str, call: &ToolCall, turn: &str, position: i64
         if snapshot.status != RunStatus::Running || harness.inner.shutting_down.load(Ordering::Acquire) {
             return Ok(Admission::Skipped);
         }
-        let state: Option<(String, bool)> = transaction.query_row(
+        let status: Option<String> = transaction.query_row(
             crate::store::queries::DISPATCH_TOOL_STATE, params![id, call.tool_call_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         ).optional()?;
-        let Some((status, possible_correction)) = state else { return Ok(Admission::Skipped); };
-        match status.as_str() {
-            "running" => return Ok(Admission::Admitted),
-            "pending" => {},
+        match status.as_deref() {
+            Some("running") => return Ok(Admission::Admitted),
+            Some("pending") => {},
             _ => return Ok(Admission::Skipped),
         }
+        #[cfg(feature = "licensing")]
+        if !harness.license_admission(transaction, snapshot)? { return Ok(Admission::Skipped); }
         if snapshot.finalization.as_ref().is_some_and(|state| state.stage == RunFinalizationStage::Finalizing) {
             if !with_context { return Ok(Admission::NeedsContext); }
             super::commit_result(transaction, snapshot, call, &crate::finalization::closed_tool(call))?;
-            return Ok(Admission::Skipped);
-        }
-        if possible_correction && super::pending_correction(transaction, id)?
-            && !transaction.query_row(crate::store::queries::TOOL_ALREADY_STARTED,
-                params![id, turn, call.tool_call_id], |row| row.get::<_, bool>(0))?
-        {
-            if !with_context { return Ok(Admission::NeedsContext); }
-            let mut result = super::tool_value(call, json!({
-                "executed":false,"error":{"code":"input_correction",
-                    "message":"Review the new human input before deciding whether to run this action."}
-            }));
-            result.is_error = true;
-            super::commit_result(transaction, snapshot, call, &result)?;
             return Ok(Admission::Skipped);
         }
         if let Some(execution_id) = dependency {
@@ -648,18 +728,71 @@ fn settle(harness: &Harness, id: &str, entries: &[Entry]) -> Result<Option<bool>
     harness.settle_tool_wait(id).map(Some)
 }
 
+fn dispatch_error(context: &super::ToolContext, call: &ToolCall) -> Option<ToolResult> {
+    let offered = |name: &str| context.tools.iter().any(|tool| tool.name == name);
+    let allowed = |name: &str| {
+        context.allowed_tools.as_ref().is_none_or(|names| names.iter().any(|tool| tool == name))
+    };
+    if !offered(&call.name) {
+        let message = if (call.name == "bash" || call.arguments.get("command").is_some())
+            && offered("shell")
+            && allowed("shell")
+            && !context.external_tools.iter().any(|tool| tool == "shell")
+        {
+            r#"tool was not offered for this Run. For commands use shell with {"command":["executable","argument"]}, one argument per entry."#
+        } else {
+            "tool was not offered for this Run"
+        };
+        return Some(tool_error(call, message));
+    }
+    if !allowed(&call.name) {
+        return Some(tool_error(
+            call,
+            &format!("tool {} is not allowed for this Run (allowed_tools)", call.name),
+        ));
+    }
+    None
+}
+
+async fn refresh_claims(
+    harness: &Harness,
+    id: &str,
+    entries: &mut [Entry],
+    directory: String,
+    shell_roots: Option<std::sync::Arc<[PathBuf]>>,
+) -> Result<()> {
+    let pending = entries.iter().enumerate()
+        .filter(|(_, entry)| matches!(entry.state, State::Queued | State::Suspended(_)))
+        .map(|(index, entry)| (index, entry.call.clone())).collect::<Vec<_>>();
+    let refreshed = harness.blocking_run(id, move |harness, id| {
+        pending.into_iter().map(|(index, call)| {
+            Ok((index, claims(harness, id, &directory, &call, shell_roots.as_deref())?))
+        }).collect::<Result<Vec<_>>>()
+    }).await?;
+    for (index, claims) in refreshed {
+        entries[index].claims = claims;
+    }
+    Ok(())
+}
+
 pub(super) async fn process(harness: &Harness, id: &str) -> Result<bool> {
     let mut entries = harness.blocking_run(id, load).await?;
     if entries.is_empty() {
         return harness.blocking_run(id, Harness::settle_tool_wait).await;
     }
-    let context = harness.blocking_run(id, Harness::tool_context).await?;
+    let context = std::sync::Arc::new(harness.blocking_run(id, Harness::tool_context).await?);
     let directory = crate::scope_paths::directory(&context.working_directory)?;
     let shell_roots = context.write_scope.as_ref().map(|scope| {
         let root = harness.inner.executor.workspace().root();
         scope.roots.iter().map(|path| path_key(root.join(path))).collect::<std::sync::Arc<[_]>>()
     });
     let mut workers = JoinSet::new();
+    let reads: Vec<_> = entries.iter().map(|e| light_read(&context, &e.call)).collect();
+    let shell = Claim { resource: Resource::Shell, write: true };
+    let shell_possible = entries.iter().enumerate().any(|(i, entry)| {
+        entry.turn != entries[0].turn || entry.position != i as i64 || entry.call.name == "shell"
+    });
+    let read_only = !shell_possible && reads.iter().all(|read| *read);
     let mut fatal = None;
     loop {
         let stopped = if fatal.is_some() {
@@ -690,43 +823,38 @@ pub(super) async fn process(harness: &Harness, id: &str) -> Result<bool> {
             }
         }
         if !stopped && fatal.is_none() {
-            let pending = entries.iter().enumerate()
-                .filter(|(_, entry)| matches!(entry.state, State::Queued | State::Suspended(_)))
-                .map(|(index, entry)| (index, entry.call.clone())).collect::<Vec<_>>();
-            let directory = directory.clone();
-            let shell_roots = shell_roots.clone();
-            match harness.blocking_run(id, move |harness, id| {
-                pending.into_iter().map(|(index, call)| {
-                    Ok((index, claims(harness, id, &directory, &call, shell_roots.as_deref())?))
-                }).collect::<Result<Vec<_>>>()
-            }).await {
-                Ok(claims) => {
-                    for (index, claims) in claims { entries[index].claims = claims; }
-                }
-                Err(error) => { fatal = Some(error); }
-            }
-        }
-        if !stopped && fatal.is_none() {
-            let mut ordinary = entries
-                .iter()
-                .filter(|e| matches!(e.state, State::Active(None)))
-                .count();
-            let mut waiting = entries
-                .iter()
-                .filter(|e| matches!(e.state, State::Active(_)) && e.long_wait)
-                .count();
+            let mut ordinary = entries.iter().filter(|e| matches!(e.state, State::Active(None))).count();
+            let mut waiting = entries.iter().filter(|e| e.long_wait && matches!(e.state, State::Active(_))).count();
+            let mut prepared = 0;
             for index in 0..entries.len() {
                 if !matches!(entries[index].state, State::Queued) {
                     continue;
                 }
-                let is_light_read = light_read(&context, &entries[index].call);
-                if !is_light_read && ordinary >= BASE_IN_FLIGHT {
+                let spare_reads = read_capacity().available_permits();
+                if ordinary >= BASE_IN_FLIGHT && (!reads[index] || spare_reads == 0) {
+                    if spare_reads == 0 {
+                        break;
+                    }
                     continue;
                 }
                 if entries[index].long_wait && waiting >= MAX_LONG_WAITERS {
                     continue;
                 }
-                if entries[..index].iter().any(|earlier| {
+                if !read_only && index >= prepared {
+                    let slots = BASE_IN_FLIGHT.saturating_sub(ordinary).saturating_add(spare_reads);
+                    if slots == 0 {
+                        break;
+                    }
+                    let end = (index + slots).min(entries.len());
+                    if let Err(error) = refresh_claims(
+                        harness, id, &mut entries[prepared..end], directory.clone(), shell_roots.clone(),
+                    ).await {
+                        fatal = Some(error);
+                        break;
+                    }
+                    prepared = end;
+                }
+                if !read_only && entries[..index].iter().any(|earlier| {
                     unresolved(&earlier.state)
                         && earlier
                             .claims
@@ -735,7 +863,7 @@ pub(super) async fn process(harness: &Harness, id: &str) -> Result<bool> {
                 }) {
                     continue;
                 }
-                let extra = if is_light_read {
+                let extra = if reads[index] {
                     match read_capacity().try_acquire() {
                         Ok(permit) => Some(permit),
                         Err(_) if ordinary < BASE_IN_FLIGHT => None,
@@ -747,10 +875,15 @@ pub(super) async fn process(harness: &Harness, id: &str) -> Result<bool> {
                 let call = entries[index].call.clone();
                 let turn = entries[index].turn.clone();
                 let position = entries[index].position;
-                let current_claims = entries[index].claims.clone();
+                let check_shell = shell_possible && position > 0
+                    && entries[index].claims.iter().any(|claim| shell.conflicts(claim));
                 let admission = harness
                     .blocking_run(id, move |harness, id| {
-                        let dependency = unfinished_shell_dependency(harness, id, &current_claims, &turn, position)?;
+                        let dependency = if check_shell {
+                            unfinished_shell_dependency(harness, id, &turn, position)?
+                        } else {
+                            None
+                        };
                         let admitted = admit(harness, id, &call, &turn, position, dependency.as_deref())?;
                         Ok((admitted, call))
                     })
@@ -776,31 +909,19 @@ pub(super) async fn process(harness: &Harness, id: &str) -> Result<bool> {
                     entries[index].state = State::Done;
                     continue;
                 }
-                let offered = context.tools.iter().any(|tool| tool.name == call.name);
-                // Execution permissions use exact advertised names without
-                // changing schemas, native history or builtin alias handling.
-                // This precedes every builtin/MCP call and external handoff.
-                let allowed = context.allowed_tools.as_ref()
-                    .is_none_or(|names| names.contains(&call.name));
+                let rejection = dispatch_error(&context, &call);
+                let context = context.clone();
                 let owner = harness.clone();
                 let run_id = id.to_owned();
                 ordinary += usize::from(extra.is_none());
                 waiting += usize::from(entries[index].long_wait);
                 entries[index].state = State::Active(extra);
                 workers.spawn(async move {
-                    let progress = if !offered {
-                        Ok(ToolProgress::Finished(tool_error(
-                            &call,
-                            "tool was not offered for this Run",
-                        )))
-                    } else if !allowed {
-                        Ok(ToolProgress::Finished(tool_error(
-                            &call,
-                            &format!("tool {} is not allowed for this Run (allowed_tools)", call.name),
-                        )))
+                    let progress = if let Some(result) = rejection {
+                        Ok(ToolProgress::Finished(result))
                     } else {
                         owner
-                            .invoke_tool(&run_id, &call)
+                            .invoke_with_context(&run_id, &call, &context)
                             .await
                             .or_else(|error| match error {
                                 HarnessError::Database(_) | HarnessError::Json(_) | HarnessError::LockPoisoned => Err(error),

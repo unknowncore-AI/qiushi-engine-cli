@@ -1,5 +1,6 @@
 //! Bind prepared native requests to their original Run revision before any
 //! physical model call. A changed boundary is prepared again without a charge.
+use super::AdmittedAttempt;
 use crate::{
     budgets, domain_control,
     store::{emit, now},
@@ -7,15 +8,14 @@ use crate::{
 };
 use aros_protocol::*;
 use aros_storage::params;
-use serde_json::json;
-#[cfg(test)]
-use serde_json::Value;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 impl Harness {
     #[cfg(test)]
     pub(crate) fn begin_attempt(&self, id: &str, revision: u64, pending: Option<String>, request: &Value, model: &ModelConfig) -> Result<Option<(String, String)>> {
-        self.begin_attempt_prepared(id, revision, pending, &serde_json::to_string(request)?, model, &[], &budgets::RequestForecast::default())
+        self.begin_attempt_prepared(id, revision, pending, request, model, &[], &budgets::RequestForecast::default())
+            .map(|attempt| attempt.map(|accepted| accepted.identity))
     }
 
     pub(crate) fn begin_attempt_prepared(
@@ -23,11 +23,15 @@ impl Harness {
         id: &str,
         revision: u64,
         pending: Option<String>,
-        request_body: &str,
+        request: &Value,
         model: &ModelConfig,
         prepared: &[crate::store::messages::PreparedMessage],
         forecast: &budgets::RequestForecast,
-    ) -> Result<Option<(String, String)>> {
+    ) -> Result<Option<AdmittedAttempt>> {
+        // The request is already prepared. Encoding it has no mutable ledger
+        // dependency; admission still checks control and shared budget below.
+        let request_body = serde_json::to_string(request)?;
+        let text_bytes = crate::context_pressure::text_bytes(request, request_body.len() as u64);
         self.inner.store.mutate_state(id,|transaction,snapshot| {
             domain_control::enforce(transaction,snapshot)?;
             if matches!(snapshot.status,RunStatus::Paused|RunStatus::Cancelling|RunStatus::Cancelled) {return Ok(None);}
@@ -36,6 +40,8 @@ impl Harness {
             {
                 return Ok(None);
             }
+            #[cfg(feature = "licensing")]
+            if !self.license_admission(transaction, snapshot)? { return Ok(None); }
             if pending.is_none() && transaction.query_row(crate::store::queries::HAS_INPUTS, [id], |row| row.get::<_,bool>(0))? {
                 return Ok(None);
             }
@@ -105,22 +111,22 @@ impl Harness {
             } else { transaction.execute(crate::store::queries::REQUEST_TURN,[&turn_id])?; }
             crate::store::messages::upsert(transaction, id, prepared)?;
             let attempt_id=Uuid::new_v4().to_string();
-            // The first PostgreSQL attempt can read the body just inserted in this
-            // transaction. On retry, the selected provider may require another body.
             if exists {
                 transaction.execute(crate::store::queries::INSERT_RETRY, params![attempt_id, turn_id, now(), request_body])?;
             } else if transaction.is_postgres() {
-                transaction.execute(crate::store::queries::INSERT_ATTEMPT_FROM_TURN, params![attempt_id, turn_id, now()])?;
+                // Only the new Turn has the exact wire body. A retry may use a different route.
+                transaction.execute(crate::store::queries::INSERT_FIRST_ATTEMPT, params![attempt_id, turn_id, now()])?;
             } else {
                 transaction.execute(crate::store::queries::INSERT_ATTEMPT, params![attempt_id, turn_id, now(), request_body])?;
             }
-            transaction.execute(crate::store::queries::INSERT_ATTEMPT_MODEL,params![attempt_id,serde_json::to_string(model)?])?;
+            transaction.execute(crate::store::queries::INSERT_TURN_MODEL,
+                params![attempt_id,serde_json::to_string(model)?,text_bytes])?;
             snapshot.waiting_reason = None;
             transaction.execute(crate::store::queries::INSERT_ATTEMPT_USAGE,params![attempt_id,id])?;
             let allocated = budgets::retain_reservation(transaction, snapshot, model, &attempt_id, forecast, group_limit)?;
             emit(transaction,snapshot,RunEventKind::TurnStarted,json!({"turn_id":turn_id,"attempt_id":attempt_id,"turn_count":snapshot.turn_count,"model":model,"finalization":snapshot.finalization,
                 "budget_forecast":{"request_tokens":forecast.request_tokens,"input_only":forecast.input_only,"remaining_closing_tokens":forecast.remaining_closing_tokens,"allocated_closing_tokens":allocated}}))?;
-            Ok(Some((turn_id,attempt_id)))
+            Ok(Some(AdmittedAttempt { identity: (turn_id, attempt_id), body: request_body }))
         })
     }
 }
@@ -137,32 +143,79 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn admission_reads_the_replaced_context_and_keeps_the_spirit_branch_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = Arc::new(
+            LocalExecutor::open(root.path().join("workspace"), root.path().join("execution")).unwrap(),
+        );
+        let harness = Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap();
+        for kind in [DomainKind::ResearchStep, DomainKind::Spirit] {
+            let id = kind.as_str();
+            let mut initial = Message::text("initial", MessageRole::User, "Original input");
+            if kind == DomainKind::Spirit {
+                initial.provider_extensions.insert("aros".into(), json!({"observation":"dialogue_branch"}));
+            }
+            harness.submit_run(RunSpec {
+                run_id: id.into(),
+                scope: Scope { user_id: "owner".into(), workspace_id: "research".into(), ..Default::default() },
+                domain: DomainRef { kind, id: id.into(), ..Default::default() },
+                model: ModelConfig { base_url: "http://127.0.0.1:9/v1".into(), model: "fixture".into(), ..Default::default() },
+                messages: vec![initial.clone()],
+                finalization: Some(RunFinalizationPolicy {
+                    last_work_instructions: "Finish the work.".into(),
+                    final_response_instructions: "Return the answer.".into(),
+                    ..Default::default()
+                }),
+                workspace_root: executor.workspace().root().to_string_lossy().into(),
+                ..Default::default()
+            }).unwrap();
+            let paused = harness.pause(id).unwrap();
+            let current = vec![
+                Message::text("system", MessageRole::System, "Use selected context."),
+                Message::text("current", MessageRole::User, "New input"),
+            ];
+            let replaced = harness.update_context_command(id, ContextUpdateRequest {
+                command_id: format!("select-{id}"), expected_revision: Some(paused.revision),
+                source_ref: "selection".into(), messages: current.clone(), ..Default::default()
+            }).unwrap();
+            let mut input = harness.inner.store.model_input(id).unwrap();
+            assert_eq!(input.revision, replaced.revision);
+            assert_eq!(input.messages, current);
+            assert_eq!(input.spec.messages.is_empty(), kind != DomainKind::Spirit);
+            assert_eq!(crate::runtime_observation::advise_long_context(&mut input, 250_000, false),
+                kind == DomainKind::ResearchStep);
+            let snapshot = harness.get_run(id).unwrap();
+            assert_eq!(snapshot.spec.messages, [initial]);
+            assert_eq!(snapshot.messages, current);
+        }
+    }
+
+    #[test]
     fn late_human_input_and_model_changes_reprepare_before_creating_an_attempt() {
-        check_admission(Default::default());
+        check_attempt_requests(Default::default());
     }
 
     #[cfg(unix)]
     #[test]
     #[ignore = "isolated PostgreSQL fixture; set AROS_TEST_PG_BIN and AROS_TEST_PG_SHARE"]
-    fn postgres_records_the_actual_model_request_on_each_attempt() {
+    fn postgres_first_attempt_and_rerouted_retry_retain_their_own_requests() {
         use aros_storage::{BackendConfig, PostgresConfig, StoreConfig, TlsMode};
         let pg = postgres::Pg::launch();
-        let reference = "AROS_TEST_ADMISSION_STORE";
+        let reference = "AROS_ADMISSION_TEST_PG";
         std::env::set_var(reference, format!("host=localhost port={} user=aros_fixture dbname=postgres", pg.port));
-        let config = PostgresConfig {
-            connection_ref: reference.into(),
-            tls_mode: TlsMode::VerifyFull,
-            tls_ca_file: Some(pg.directory.path().join("server.crt")),
-            connect_timeout_ms: 3000,
-            operation_timeout_ms: 10000,
-        };
-        check_admission(StoreConfig {
-            namespace: "attempts".into(),
-            backend: BackendConfig::Postgres(config),
+        check_attempt_requests(StoreConfig {
+            namespace: "admission".into(),
+            backend: BackendConfig::Postgres(PostgresConfig {
+                connection_ref: reference.into(),
+                tls_mode: TlsMode::VerifyFull,
+                tls_ca_file: Some(pg.directory.path().join("server.crt")),
+                connect_timeout_ms: 3000,
+                operation_timeout_ms: 10000,
+            }),
         });
     }
 
-    fn check_admission(storage: aros_storage::StoreConfig) {
+    fn check_attempt_requests(storage: aros_storage::StoreConfig) {
         let root = tempfile::tempdir().unwrap();
         let executor = Arc::new(
             LocalExecutor::open(root.path().join("workspace"), root.path().join("execution"))
@@ -224,20 +277,6 @@ mod tests {
         assert_eq!(harness.get_run("admission").unwrap().turn_count, 0);
         harness.apply_inputs("admission").unwrap();
         let prepared = harness.get_run("admission").unwrap();
-        let input = harness.inner.store.model_input("admission").unwrap();
-        assert_eq!(input.revision, prepared.revision);
-        assert_eq!(input.messages, prepared.messages);
-        assert!(input.spec.messages.is_empty());
-        let mut dialogue = prepared.spec.clone();
-        dialogue.run_id = "dialogue".into();
-        dialogue.domain = DomainRef { kind: DomainKind::Spirit, id: "branch".into(), ..Default::default() };
-        dialogue.messages[0].provider_extensions.insert("aros".into(), json!({"observation":"dialogue_branch"}));
-        harness.submit_run(dialogue.clone()).unwrap();
-        harness.send_input("dialogue", Message::text("more", MessageRole::User, "Next")).unwrap();
-        harness.apply_inputs("dialogue").unwrap();
-        let input = harness.inner.store.model_input("dialogue").unwrap();
-        assert_eq!(input.spec.messages, dialogue.messages);
-        assert_eq!(input.messages.last().unwrap().message_id, "more");
         let body = ModelClient::request_body(&prepared.spec, &prepared.messages).unwrap();
         assert!(body.to_string().contains("Use the corrected question"));
 
@@ -332,17 +371,17 @@ mod tests {
         assert_eq!(pending, turn);
         assert!(!request.to_string().contains("For the next turn"));
         assert_eq!(request, body);
-        let mut route = retry.spec.model.clone();
-        route.model = "fallback".into();
-        let mut rerouted = request;
-        rerouted["model"] = json!(route.model);
-        let (retried, retry_id) = harness
-            .begin_attempt("admission", retry.revision, Some(pending), &rerouted, &route)
+        let mut alternate = retry.spec.model.clone();
+        alternate.model = "alternate".into();
+        let mut wire = request;
+        wire["model"] = json!(alternate.model);
+        let (retried, second) = harness
+            .begin_attempt("admission", retry.revision, Some(pending), &wire, &alternate)
             .unwrap()
             .unwrap();
         assert_eq!(retried, turn);
         assert_eq!(harness.read_model_attempt("admission", &attempt).unwrap().request, body);
-        assert_eq!(harness.read_model_attempt("admission", &retry_id).unwrap().request, rerouted);
+        assert_eq!(harness.read_model_attempt("admission", &second).unwrap().request, wire);
         assert_eq!(harness.get_run("admission").unwrap().turn_count, 1);
     }
 

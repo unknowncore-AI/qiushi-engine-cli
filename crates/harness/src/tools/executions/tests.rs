@@ -846,28 +846,43 @@ async fn pending_remote_cancellation_collects_recovered_unknown_outcome() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_an_unknown_remote_cancellation_preserves_intent_for_the_next_owner() {
+    shutdown_during_remote_cancellation(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_before_driver_admission_preserves_remote_cancellation_for_the_next_owner() {
+    shutdown_during_remote_cancellation(false).await;
+}
+
+async fn shutdown_during_remote_cancellation(admit_driver: bool) {
     let (root, executor, harness) = cancellation_fixture(ExecutionStatus::Unknown);
     assert_eq!(
         harness.cancel("continuity").unwrap().status,
         RunStatus::Cancelling
     );
-    let runner = harness.clone();
-    let drive = tokio::spawn(async move { runner.drive("continuity").await });
+    let drive = || {
+        let runner = harness.clone();
+        tokio::spawn(async move { runner.drive("continuity").await })
+    };
+    let active = admit_driver.then(drive);
+    let operations = root.path().join("state/executions/exec-remote/operations");
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !root
-        .path()
-        .join("state/executions/exec-remote/operations")
-        .exists()
+    while !operations.exists()
+        || (admit_driver && !harness.inner.driving.lock().unwrap().contains("continuity"))
     {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     harness.begin_shutdown().unwrap();
-    let stopped = tokio::time::timeout(Duration::from_secs(1), drive)
+    let stopped = tokio::time::timeout(Duration::from_secs(1), active.unwrap_or_else(drive))
         .await
         .unwrap()
         .unwrap();
-    assert!(stopped.is_err());
+    if admit_driver {
+        assert!(matches!(stopped, Err(HarnessError::Execution(_))));
+    } else {
+        assert_eq!(stopped.unwrap().status, RunStatus::Cancelling);
+    }
     assert_eq!(
         harness.get_run("continuity").unwrap().status,
         RunStatus::Cancelling
@@ -900,7 +915,7 @@ async fn stopping_an_unknown_remote_cancellation_preserves_intent_for_the_next_o
         b"useful"
     );
     assert_eq!(
-        fs::read_to_string(root.path().join("state/executions/exec-remote/operations"))
+        fs::read_to_string(operations)
             .unwrap()
             .lines()
             .filter(|line| *line == "cancel")

@@ -58,7 +58,48 @@ async fn requests_arrive(requests: &Mutex<Vec<Request>>, count: usize) {
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("model server did not receive request {count}"));
+}
+
+async fn drive_reply(harness: &Harness) -> crate::Result<aros_protocol::RunSnapshot> {
+    tokio::time::timeout(Duration::from_secs(30), harness.drive("retained-reply"))
+        .await
+        .expect("retained-reply driver did not finish")
+}
+
+#[test]
+fn context_measurement_uses_text_and_preserves_the_original_attempt_across_upgrade() {
+    let (temp, owner, executor, db) = harness("http://127.0.0.1:9/v1".into());
+    let id = "retained-reply";
+    assert!(!owner.should_stop(id).unwrap());
+    let run = owner.get_run(id).unwrap();
+    let model = &run.spec.model;
+    let request = |data: &str| json!({"messages":[{"role":"user","content":[
+        {"type":"text","text":"测量\n25 mV"},
+        {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}}
+    ]}]});
+    let body = request(&"YWFh".repeat(16384));
+    let expected = request("").to_string().len() as u64;
+    let (turn, attempt) = owner.begin_attempt(id, run.revision, None, &body, model).unwrap().unwrap();
+    let reply = ModelClient::restore_reply(&model.provider, final_chat()).unwrap();
+    owner.commit_reply(id, &turn, &attempt, &reply).unwrap();
+    let next = json!({"text":"x".repeat(512)});
+    let check = |owner: &Harness, measured| {
+        let run = owner.get_run(id).unwrap();
+        let estimate = owner.context_estimate(&run, model, &next).unwrap().unwrap();
+        assert_eq!(estimate.estimated_input, (2 * next.to_string().len() as u64).div_ceil(expected));
+        let (size, stored): (Option<u64>, String) = db.query_row(
+            "SELECT m.request_text_bytes,a.request FROM attempt_models m JOIN model_attempts a
+                USING(attempt_id) WHERE m.attempt_id=?1", [&attempt],
+            |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(size, measured);
+        assert_eq!(stored, body.to_string());
+    };
+    check(&owner, Some(expected));
+    drop(owner);
+    db.execute_batch("ALTER TABLE attempt_models DROP COLUMN request_text_bytes").unwrap();
+    let upgraded = Harness::open(temp.path().join("harness.sqlite"), executor).unwrap();
+    check(&upgraded, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -86,6 +127,10 @@ async fn queued_model_admission_retries_storage_without_losing_its_driver() {
     let snapshot = harness.get_run("retained-reply").unwrap();
     assert!(result.is_ok(), "admission lost its driver: {result:?}; state={:?}", snapshot.status);
     assert_eq!(snapshot.status, RunStatus::Completed);
+    assert!(snapshot.waiting_reason.is_none());
+    let events = harness.read_events("retained-reply", 0, 100).unwrap();
+    assert_eq!(events.iter().filter(|e| e.data["waiting_reason"] == "model_queue").count(), 1);
+    assert_eq!(events.iter().filter(|e| e.data["model_queue_ms"].is_u64()).count(), 1);
     assert_eq!(snapshot.turn_count, 1);
     assert_eq!(requests.lock().unwrap().len(), 1);
     let attempts: u64 = writer.query_row("SELECT COUNT(*) FROM model_attempts", [], |row| row.get(0)).unwrap();
@@ -106,7 +151,7 @@ async fn failed_tool_result_commit_recovers_the_original_move_receipt() {
         writer.execute_batch("CREATE TRIGGER reject_tool_result BEFORE UPDATE OF status ON tool_calls
             WHEN OLD.status='running' AND NEW.status='completed'
             BEGIN SELECT RAISE(ABORT, 'tool result persistence unavailable'); END;").unwrap();
-        let error = harness.drive("retained-reply").await.unwrap_err();
+        let error = drive_reply(&harness).await.unwrap_err();
         assert!(error.to_string().contains("tool result persistence unavailable"));
         assert_eq!(executor.workspace().read_text("moved.txt", 0, 100).unwrap().text, "original evidence");
         assert!(!executor.workspace().root().join("source.txt").exists());
@@ -119,7 +164,7 @@ async fn failed_tool_result_commit_recovers_the_original_move_receipt() {
         assert_eq!(requests.lock().unwrap().len(), 1);
         if action == "resume" {
             harness.resume("retained-reply").unwrap();
-            assert_eq!(harness.drive("retained-reply").await.unwrap().status, RunStatus::Completed);
+            assert_eq!(drive_reply(&harness).await.unwrap().status, RunStatus::Completed);
             server.await.unwrap();
             assert_eq!(requests.lock().unwrap().len(), 2);
         } else {
@@ -128,7 +173,7 @@ async fn failed_tool_result_commit_recovers_the_original_move_receipt() {
                 drop(harness);
                 harness = Harness::open(temp.path().join("harness.sqlite"), executor.clone()).unwrap();
             }
-            assert_eq!(harness.drive("retained-reply").await.unwrap().status, RunStatus::Cancelled);
+            assert_eq!(drive_reply(&harness).await.unwrap().status, RunStatus::Cancelled);
             server.abort();
             assert_eq!(requests.lock().unwrap().len(), 1);
         }
@@ -503,8 +548,18 @@ async fn shutdown_keeps_the_response_owner_until_storage_recovers() {
     assert_eq!(requests.lock().unwrap().len(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_shutdown_state_write_still_drains_the_received_response() {
+#[test]
+fn failed_shutdown_state_write_still_drains_the_received_response() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(shutdown_with_locked_store());
+}
+
+async fn shutdown_with_locked_store() {
     let release = Arc::new(Notify::new());
     let mut plan = Plan::json(final_chat());
     plan.first_delta = Some(release.clone());
@@ -514,21 +569,24 @@ async fn failed_shutdown_state_write_still_drains_the_received_response() {
     let driven = tokio::spawn(async move { driver.drive("retained-reply").await });
     requests_arrive(&requests, 1).await;
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let owner = harness.clone();
-    let shutdown = tokio::spawn(async move { owner.shutdown().await });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !harness.inner.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }).await.unwrap();
-    release.notify_one();
-    server.await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let drain_pending = !shutdown.is_finished();
+    let shutdown = harness.shutdown();
+    tokio::pin!(shutdown);
+    tokio::select! {
+        biased;
+        result = &mut shutdown => panic!("shutdown skipped the active response owner: {result:?}"),
+        _ = async {
+            let release_after_write = tokio::task::spawn_blocking(move || release.notify_one());
+            tokio::time::timeout(Duration::from_secs(2), release_after_write)
+                .await
+                .expect("shutdown did not attempt the state write")
+                .unwrap();
+            server.await.unwrap();
+        } => {}
+    }
+    assert!(harness.inner.shutting_down.load(std::sync::atomic::Ordering::Acquire));
     lock.execute_batch("ROLLBACK").unwrap();
     let done = tokio::time::timeout(Duration::from_secs(5), driven).await.unwrap().unwrap().unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(5), shutdown).await.unwrap().unwrap().unwrap_err();
-    assert!(drain_pending, "failed shutdown admission skipped the active response owner");
+    let error = tokio::time::timeout(Duration::from_secs(5), shutdown).await.unwrap().unwrap_err();
     assert!(matches!(error, crate::HarnessError::Database(source) if source.is_transaction_contention()));
     assert_eq!(done.messages.iter().filter(|message| message.role == MessageRole::Assistant).count(), 1);
     let completed: u64 = lock.query_row("SELECT COUNT(*) FROM model_attempts WHERE status='completed'", [], |row| row.get(0)).unwrap();
@@ -541,7 +599,7 @@ async fn rejected_stream_events_preserve_the_complete_response_and_usage() {
     let (base, requests, server) = server(vec![Plan::json(final_chat())]).await;
     let (_temp, harness, _, db) = harness(base);
     db.execute_batch("CREATE TRIGGER reject_stream BEFORE INSERT ON events WHEN json_extract(NEW.event,'$.kind')='model_delta' BEGIN SELECT RAISE(ABORT,'fixture stream append rejected'); END;").unwrap();
-    let done = harness.drive("retained-reply").await.unwrap();
+    let done = drive_reply(&harness).await.unwrap();
     server.await.unwrap();
     assert_eq!(done.status, RunStatus::Completed);
     assert_eq!(done.result.as_ref().unwrap().usage.total_tokens, Some(3));

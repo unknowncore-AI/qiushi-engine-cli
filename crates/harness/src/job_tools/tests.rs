@@ -207,6 +207,37 @@ async fn encoded_command_arrays_execute_once_after_restart_and_preserve_original
 }
 
 #[tokio::test]
+async fn missing_execution_directory_is_distinct_from_a_missing_program() {
+    let (_temporary, executor, harness) = fixture();
+    let mut spec = run(&executor, "commands", "p", "http://127.0.0.1:1/v1");
+    spec.tools = crate::tools::default_tools();
+    harness.submit_run(spec).unwrap();
+    let calls = ["shell", "job"].map(|tool| {
+        let mut arguments = json!({"command":command(), "cwd":"unavailable sample"});
+        if tool == "job" {
+            arguments["action"] = json!("start");
+        }
+        ToolCall { tool_call_id: format!("{tool}-cwd"), name: tool.into(), arguments, ..Default::default() }
+    });
+    commit_commands(&harness, calls.to_vec());
+    assert!(harness.process_pending_tools("commands").await.unwrap());
+    let mut seen = 0;
+    for event in harness.read_events("commands", 0, 100).unwrap() {
+        if event.kind != aros_protocol::RunEventKind::ToolCompleted {
+            continue;
+        }
+        let result: ToolResult = serde_json::from_value(event.data["result"].clone()).unwrap();
+        assert!(result.is_error && result.execution_id.is_none());
+        let error = value(&result)["error"].as_str().unwrap().to_owned();
+        assert!(error.contains("cwd") && error.contains("unavailable sample"), "{error}");
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
+    assert!(!executor.workspace().root().join("effect").exists());
+    assert_eq!(harness.get_run("commands").unwrap().status, RunStatus::Running);
+}
+
+#[tokio::test]
 async fn invalid_execution_arguments_return_tool_errors_and_allow_corrected_calls() {
     let (_temporary, executor, harness) = fixture();
     let mut spec = run(&executor, "commands", "p", "http://127.0.0.1:1/v1");
@@ -219,6 +250,8 @@ async fn invalid_execution_arguments_return_tool_errors_and_allow_corrected_call
         json!(serde_json::to_string(&serde_json::to_string(&command()).unwrap()).unwrap()),
     ].into_iter().map(|command| json!({"command":command})).collect();
     invalid.extend([
+        json!({"command":command(),"args":["ignored"]}),
+        json!({"arguments":{"command":command()}}),
         json!({"command":command(),"backend_id":4}),
         json!({"command":command(),"backend_id":null}),
         json!({"command":command(),"environment_ref":"scientific-python"}),
@@ -245,7 +278,15 @@ async fn invalid_execution_arguments_return_tool_errors_and_allow_corrected_call
         let result: ToolResult = serde_json::from_value(event.data["result"].clone()).unwrap();
         assert!(result.is_error);
         assert!(result.execution_id.is_none());
-        assert!(value(&result)["error"].as_str().unwrap().starts_with("invalid request:"));
+        let error = value(&result)["error"].as_str().unwrap().to_owned();
+        assert!(error.starts_with("invalid request:"));
+        let args = &calls.iter().find(|call| call.tool_call_id == result.tool_call_id).unwrap().arguments;
+        if args.get("arguments").is_some() {
+            assert!(error.contains("top level"), "{error}");
+        }
+        if args.get("args").is_some() {
+            assert!(error.contains("args"), "{error}");
+        }
     }
     for call in calls {
         let prefix = if call.name == "shell" { "exec" } else { "job" };
@@ -283,6 +324,23 @@ async fn invalid_execution_arguments_return_tool_errors_and_allow_corrected_call
 }
 
 #[test]
+fn command_limits_describe_the_backend_fields_separately_from_reservations() {
+    let tools = crate::tools::default_tools();
+    let fields = |name| &tools.iter().find(|tool| tool.name == name).unwrap().input_schema["properties"];
+    let limits = &fields("job")["limits"];
+    assert_eq!(fields("shell")["limits"], *limits);
+    let guidance = limits["description"].as_str().unwrap();
+    assert!(guidance.contains("supported_limits"));
+    for field in limits["properties"].as_object().unwrap().keys() {
+        assert!(guidance.contains(field), "{field}");
+    }
+    for name in ["shell", "job"] {
+        assert!(fields(name)["resources"]["properties"]["cpu_millis"].is_object());
+        assert!(fields(name)["limits"]["properties"].get("cpu_millis").is_none());
+    }
+}
+
+#[test]
 fn relative_execution_locations_keep_remote_backend_roots_and_source_capabilities() {
     let local = aros_protocol::ExecutionBackendCapabilities {
         kind: "local".into(), backend_id: "local".into(), workspace_root: "/host/Research".into(),
@@ -297,6 +355,78 @@ fn relative_execution_locations_keep_remote_backend_roots_and_source_capabilitie
             ..Default::default()
         };
         assert_eq!(model_backend(&remote, "Sessions/demo/workspace")["workspace_root"], remote.workspace_root);
+    }
+}
+
+#[test]
+fn failed_command_guidance_preserves_paths_and_program_diagnostics() {
+    let program = "python3 -c 'print(2+2)'";
+    let mut request = ExecutionRequest {
+        command: vec![program.into()],
+        write_scope: Some(Default::default()),
+        ..Default::default()
+    };
+    let receipt = ExecutionReceipt {
+        status: ExecutionStatus::Failed,
+        backend_id: Some("local".into()),
+        exit_code: Some(1),
+        ..Default::default()
+    };
+    let project = |request: &ExecutionRequest, text: &str, truncated| {
+        let mut view = model_receipt(&receipt);
+        let mut stderr = json!(text);
+        command_failure(&Default::default(), request, &receipt, &mut view, Some(&mut stderr), truncated);
+        (view["hint"].is_string(), stderr)
+    };
+    let raw = format!("bwrap: execvp {program}: No such file or directory\n");
+    let (hint, stderr) = project(&request, &raw, false);
+    assert!(hint);
+    assert_eq!(stderr, "bwrap: execvp command[0]: No such file or directory\n");
+    let partial = "bwrap: execvp python3 -c 'print(";
+    assert!(!project(&request, partial, true).1.as_str().unwrap().contains("print("));
+    for text in [partial, "bwrap: execvp another: denied", "Traceback: failed in print(2+2)"] {
+        assert_eq!(project(&request, text, false), (false, json!(text)));
+    }
+    request.write_scope = None;
+    assert_eq!(project(&request, &raw, false), (false, json!(raw)));
+    let policy = aros_execution::ExecutionPolicy {
+        filesystem: aros_execution::FilesystemPolicy::ReadOnly,
+        ..Default::default()
+    };
+    let mut view = model_receipt(&receipt);
+    let mut output = json!(raw);
+    command_failure(&policy, &request, &receipt, &mut view, Some(&mut output), false);
+    assert_eq!(output, stderr);
+    request.write_scope = Some(Default::default());
+    request.command = vec!["scientific tools/run analysis".into()];
+    let path = "bwrap: execvp scientific tools/run analysis: No such file or directory";
+    assert_eq!(project(&request, path, false), (false, json!(path)));
+    request.command = vec!["python3".into(), "- <<'PY'\nprint(2+2)\nPY".into()];
+    let option = "Unknown option: - \nusage: python3 ...";
+    assert_eq!(project(&request, option, false), (true, json!(option)));
+    request.command = vec!["python3".into(), "-c".into(), "print(2+2)".into()];
+    assert_eq!(project(&request, option, false), (false, json!(option)));
+}
+
+#[test]
+fn failed_command_guidance_only_shortens_the_reported_missing_program() {
+    let program = "python -c pass";
+    let request = ExecutionRequest { command: vec![program.into()], ..Default::default() };
+    let mut receipt = ExecutionReceipt { status: ExecutionStatus::Failed, ..Default::default() };
+    for (error, hint) in [
+        ("No such file or directory (os error 2)", true),
+        ("Program 'python -c pass' was not found on this Windows execution host's PATH. Shell executables found: pwsh", true),
+        ("Program 'helper' was not found on this Windows execution host's PATH. Shell executables found: pwsh", false),
+        ("Environment preparation failed", false),
+    ] {
+        receipt.error = Some(error.into());
+        let mut view = model_receipt(&receipt);
+        command_failure(&Default::default(), &request, &receipt, &mut view, None, false);
+        assert_eq!(view["hint"].is_string(), hint);
+        let projected = view["error"].as_str().unwrap();
+        assert!(!projected.contains(program));
+        assert!(projected.ends_with(error.split_once("PATH.").map_or(error, |(_, tail)| tail)));
+        assert_eq!(receipt.error.as_deref(), Some(error));
     }
 }
 
@@ -515,7 +645,13 @@ async fn repeated_start_is_one_process_and_scope_controls_followup_runs() {
     );
     let backends = invoke(&harness, "owner", &call("backends", json!({"action":"backends"})))
         .await.unwrap();
-    assert_eq!(value(&backends)["backends"][0]["workspace_root"], ".");
+    let backend = &value(&backends)["backends"][0];
+    assert_eq!(backend["workspace_root"], ".");
+    assert_eq!(backend["supported_limits"], if cfg!(unix) {
+        json!(["address_space_bytes", "cpu_time_seconds"])
+    } else {
+        json!([])
+    });
     assert_eq!(executor.backend_capabilities().unwrap()[0].workspace_root,
         executor.workspace().root().to_str().unwrap());
     let duplicate = invoke(&harness, "owner", &start).await.unwrap();
@@ -1245,4 +1381,39 @@ async fn cancelling_observer_preserves_owner_job_and_owner_cancel_collects_compl
         fs::read(executor.workspace().root().join("effect")).unwrap(),
         b"once"
     );
+}
+
+#[tokio::test]
+async fn strict_shell_reopens_an_effect_accepted_before_extra_fields_were_rejected() {
+    let (tmp, executor, harness) = fixture();
+    let mut spec = run(&executor, "commands", "p", "http://127.0.0.1:1/v1");
+    spec.tools = crate::tools::default_tools();
+    harness.submit_run(spec).unwrap();
+    let mut arguments = start_args("output");
+    arguments.as_object_mut().unwrap().remove("action");
+    arguments["args"] = json!(["legacy"]);
+    let mut old = call("old", arguments);
+    old.name = "shell".into();
+    commit_commands(&harness, vec![old]);
+    executor.start_background(ExecutionRequest {
+        execution_id: "exec-old".into(),
+        run_id: Some("commands".into()),
+        tool_call_id: Some("old".into()),
+        command: command(),
+        timeout_ms: Some(10_000),
+        env: BTreeMap::from([("AROS_JOB_TEST_MODE".into(), "output".into())]),
+        ..Default::default()
+    }).unwrap();
+    drop(harness);
+
+    let reopened = Harness::open(tmp.path().join("harness.sqlite"), executor.clone()).unwrap();
+    reopened.resume("commands").unwrap();
+    assert!(!reopened.should_stop("commands").unwrap());
+    assert!(reopened.process_pending_tools("commands").await.unwrap());
+    let completed = reopened.read_events("commands", 0, 100).unwrap().into_iter()
+        .find(|event| event.kind == aros_protocol::RunEventKind::ToolCompleted).unwrap();
+    let result: ToolResult = serde_json::from_value(completed.data["result"].clone()).unwrap();
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(result.execution_id.as_deref(), Some("exec-old"));
+    assert_eq!(fs::read(executor.workspace().root().join("effect")).unwrap(), b"once");
 }

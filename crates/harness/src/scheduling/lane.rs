@@ -3,7 +3,7 @@ use crate::{HarnessError, Result};
 use aros_protocol::DomainKind;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit};
 
@@ -61,9 +61,7 @@ impl Group {
         let required_runs = &state.required_runs;
         let mut candidates: [Option<(u64, usize, usize)>; 2] = [None, None];
         for (owner_index, owner) in self.owners.iter().enumerate() {
-            if self.class == Class::Ttcs
-                && state.ttcs_active.get(&owner.key).copied().unwrap_or(0) >= state.ttcs_limit
-            {
+            if self.class == Class::Ttcs && state.ttcs_full(&owner.key) {
                 continue;
             }
             let mut first = [None, None];
@@ -111,6 +109,10 @@ struct Waiter {
     run_id: Option<String>,
 }
 impl State {
+    fn ttcs_full(&self, owner: &Owner) -> bool {
+        self.ttcs_active.get(owner).copied().unwrap_or(0) >= self.ttcs_limit
+    }
+
     fn selected(&self) -> Option<(usize, Selection)> {
         if self.active >= self.limit {
             return None;
@@ -211,7 +213,7 @@ impl Lane {
         kind: DomainKind,
         session: Option<&str>,
     ) -> Result<Permit> {
-        self.acquire_for_run(workspace, Class::Domain(kind), session, None)
+        self.acquire_for_run(workspace, Class::Domain(kind), session, None, None)
             .await
     }
     pub async fn acquire_for_run(
@@ -220,6 +222,7 @@ impl Lane {
         class: Class,
         session: Option<&str>,
         run_id: Option<&str>,
+        queued: Option<&OnceLock<&'static str>>,
     ) -> Result<Permit> {
         let ready = Arc::new(Notify::new());
         let ticket =
@@ -291,6 +294,26 @@ impl Lane {
                         permit.slot = Some(granted);
                         return Ok(permit);
                     }
+                }
+                if let Some(source) = queued {
+                    source.get_or_init(|| {
+                        if state.active >= state.limit
+                            && state.limit < self.slots.options.concurrent_models
+                        {
+                            "account"
+                        } else if class == Class::Ttcs
+                            && state.ttcs_full(&Owner {
+                                workspace: workspace.into(),
+                                session: session.map(str::to_owned),
+                            })
+                        {
+                            "session_ttcs"
+                        } else if selected.is_some() || total.available_permits() == 0 {
+                            "pool"
+                        } else {
+                            "scheduler"
+                        }
+                    });
                 }
                 selected.is_some()
             };
@@ -385,6 +408,7 @@ mod tests {
                 Class::Domain(kind),
                 session,
                 Some(run_id),
+                None,
             ));
             assert!(future
                 .as_mut()

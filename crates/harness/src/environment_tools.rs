@@ -153,13 +153,12 @@ pub(crate) fn extend_spec(spec: &mut ToolSpec) {
         crate::job_tools::action_schema(&["environment_register"], &["environment_file"], &[]),
         crate::job_tools::action_schema(&["environment_disable","environment_enable"], &["environment_ref"], &["backend_id"]),
     ]);
-    let schema: Value =
-        serde_json::from_str(aros_protocol::SCHEMA_JSON).expect("bundled protocol schema");
+    let schema = crate::tools::protocol_schema();
     spec.input_schema["properties"]["environment_file"] = json!({
         "type":"string",
         "description":"environment_register: environment-config.json returned by preparation. Pass its environment_file unchanged; the program loads the saved definition. Paths are relative to the current directory or absolute within the research root."
     });
-    let mut preparation = inline_schema(&schema["$defs"]["EnvironmentPrepareRequest"], &schema);
+    let mut preparation = inline_schema(&schema["$defs"]["EnvironmentPrepareRequest"], schema);
     preparation["properties"]
         .as_object_mut()
         .expect("preparation properties")

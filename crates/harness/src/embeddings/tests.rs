@@ -148,18 +148,67 @@ fn budget(h: &Harness, limit: u64, command: &str) {
 }
 
 fn persistence_fixture(root: &std::path::Path) -> (Harness, rusqlite::Connection, Arc<Semaphore>) {
+    let admission = Arc::new(Semaphore::new(1));
+    let (h, writer) = fixture_with_admission(root, admission.clone());
+    budget(&h, 100, "initial-budget");
+    (h, writer, admission)
+}
+
+fn fixture_with_admission(root: &std::path::Path, admission: Arc<Semaphore>) -> (Harness, rusqlite::Connection) {
     let executor = Arc::new(LocalExecutor::open(root.join("workspace"), root.join("execution")).unwrap());
     let database = root.join("harness.sqlite");
     let harness = Harness::open(&database, executor).unwrap();
-    let admission = Arc::new(Semaphore::new(1));
-    harness.bind_model_admission(admission.clone()).unwrap();
+    harness.bind_model_admission(admission).unwrap();
     harness.save_stored_credential("embedding", StoredCredentialWrite {
         label: "local fixture".into(), api_key: Some("fixture-secret".into()),
     }).unwrap();
-    budget(&harness, 100, "initial-budget");
     harness.inner.store.connection.lock().unwrap()
         .execute_batch(Sql::new("short fixture lock wait", "PRAGMA busy_timeout=1", "")).unwrap();
-    (harness, rusqlite::Connection::open(database).unwrap(), admission)
+    (harness, rusqlite::Connection::open(database).unwrap())
+}
+
+#[tokio::test]
+async fn a_busy_account_reader_cannot_hold_the_shared_model_slot_during_settlement() {
+    let root = tempfile::tempdir().unwrap();
+    let (h, _, admission) = persistence_fixture(&root.path().join("first"));
+    let (other, _) = fixture_with_admission(&root.path().join("second"), admission);
+    let first = provider().await;
+    let second = provider().await;
+    let mut input = request(&second.url, "independent");
+    input.scope.user_id = "other-reader".into();
+    other.write_budget_group(&input.budget_group_id, BudgetGroupWrite {
+        command_id: "independent-budget".into(),
+        scope: input.scope.clone(),
+        max_total_tokens: Some(100),
+        ..Default::default()
+    }).unwrap();
+    let saving = h.inner.settlements.begin(crate::budgets::BudgetOwner::Group("knowledge".into()));
+    let readers: Vec<_> = (0..4).map(|_| h.inner.store.reader().unwrap()).collect();
+    let queued = tokio::spawn({
+        let h = h.clone();
+        let input = request(&first.url, "queued");
+        async move { h.embeddings(input).await.unwrap() }
+    });
+    let observed = tokio::time::timeout(Duration::from_secs(2), async {
+        while saving.receiver_count() == 1 {
+            tokio::task::yield_now().await;
+        }
+    }).await;
+    second.release.add_permits(1);
+    let independent = tokio::time::timeout(
+        Duration::from_secs(2),
+        other.embeddings(input),
+    ).await;
+    drop(readers);
+    observed.unwrap();
+    assert_eq!(independent.unwrap().unwrap().usage.unwrap().total_tokens, Some(7));
+    assert_eq!(second.requests.lock().unwrap().len(), 1);
+    assert!(first.requests.lock().unwrap().is_empty());
+    first.release.add_permits(1);
+    drop(saving);
+    let result = tokio::time::timeout(Duration::from_secs(2), queued).await.unwrap().unwrap();
+    assert_eq!(result.usage.unwrap().total_tokens, Some(7));
+    assert_eq!(first.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -267,10 +316,7 @@ async fn queued_embedding_observes_the_returned_usage_before_reusing_the_slot() 
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn removing_a_limit_releases_calls_queued_behind_an_uncommitted_reply() {
-    let root = tempfile::tempdir().unwrap();
-    let (h, _, admission) = persistence_fixture(root.path());
+fn source_run(h: &Harness) {
     h.submit_run(RunSpec {
         run_id: "source".into(),
         scope: scope(),
@@ -289,10 +335,9 @@ async fn removing_a_limit_releases_calls_queued_behind_an_uncommitted_reply() {
         ..Default::default()
     })
     .unwrap();
-    let _saving = h
-        .inner
-        .settlements
-        .begin(crate::budgets::BudgetOwner::Run("source".into()));
+}
+
+fn bind_source(h: &Harness) {
     h.bind_budget_group(
         "knowledge",
         BudgetGroupBindRequest {
@@ -301,16 +346,9 @@ async fn removing_a_limit_releases_calls_queued_behind_an_uncommitted_reply() {
         },
     )
     .unwrap();
-    let provider = provider().await;
-    let queued = h.embeddings(request(&provider.url, "queued"));
-    tokio::pin!(queued);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), &mut queued)
-            .await
-            .is_err()
-    );
-    assert!(provider.requests.lock().unwrap().is_empty());
-    assert_eq!(admission.available_permits(), 1);
+}
+
+fn remove_limit(h: &Harness) {
     h.write_budget_group(
         "knowledge",
         BudgetGroupWrite {
@@ -321,6 +359,110 @@ async fn removing_a_limit_releases_calls_queued_behind_an_uncommitted_reply() {
         },
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn admission_observes_membership_and_new_limits_while_waiting_for_a_slot() {
+    use crate::budgets::BudgetOwner;
+
+    for joining in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let (h, _, admission) = persistence_fixture(root.path());
+        source_run(&h);
+        if !joining {
+            bind_source(&h);
+            remove_limit(&h);
+        }
+        let saving = h.inner.settlements.begin(BudgetOwner::Run("source".into()));
+        let slot = admission.acquire().await.unwrap();
+        let arrived = Semaphore::new(0);
+        let queued = h.acquire_model(BudgetOwner::Group("knowledge".into()), || async {
+            arrived.add_permits(1);
+            Ok(admission.acquire().await.unwrap())
+        });
+        tokio::pin!(queued);
+        tokio::select! {
+            _ = &mut queued => panic!("the only slot is occupied"),
+            acquired = tokio::time::timeout(Duration::from_secs(2), arrived.acquire()) => {
+                acquired.unwrap().unwrap().forget();
+            }
+        }
+        if joining {
+            bind_source(&h);
+        } else {
+            budget(&h, 7, "limited-again");
+        }
+        drop(slot);
+        assert!(tokio::time::timeout(Duration::from_millis(150), &mut queued).await.is_err());
+        assert_eq!(admission.available_permits(), 1);
+        drop(saving);
+        let _granted = tokio::time::timeout(Duration::from_secs(2), queued).await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_queued_run_only_yields_to_an_embedding_settlement_when_they_share_a_limit() {
+    use crate::budgets::BudgetOwner;
+
+    for (grouped, add_limit) in [(false, false), (true, false), (false, true), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let (h, _, admission) = persistence_fixture(root.path());
+        source_run(&h);
+        if grouped {
+            bind_source(&h);
+            remove_limit(&h);
+        }
+        let changes = h.inner.settlements.budget_changes();
+        let limited = h.configured_route("source").unwrap().unwrap().limited;
+        assert!(!limited);
+        let saving = h.inner.settlements.begin(BudgetOwner::Group("knowledge".into()));
+        let grants = std::cell::Cell::new(0);
+        let queued = h.acquire_run_model("source", Some(changes), || async {
+            let slot = admission.acquire().await.unwrap();
+            grants.set(grants.get() + 1);
+            if add_limit && grants.get() == 1 {
+                if grouped {
+                    budget(&h, 7, "limited-again");
+                } else {
+                    bind_source(&h);
+                }
+            }
+            Ok(slot)
+        });
+        tokio::pin!(queued);
+        if add_limit {
+            assert!(tokio::time::timeout(Duration::from_millis(150), &mut queued).await.is_err());
+            assert_eq!(grants.get(), 1);
+            assert_eq!(admission.available_permits(), 1);
+            drop(saving);
+        }
+        let _granted = tokio::time::timeout(Duration::from_secs(2), queued).await.unwrap().unwrap();
+        assert_eq!(grants.get(), if add_limit { 2 } else { 1 });
+        assert_eq!(h.configured_route("source").unwrap().unwrap().limited, add_limit);
+    }
+}
+
+#[tokio::test]
+async fn removing_a_limit_releases_calls_queued_behind_an_uncommitted_reply() {
+    let root = tempfile::tempdir().unwrap();
+    let (h, _, admission) = persistence_fixture(root.path());
+    source_run(&h);
+    let _saving = h
+        .inner
+        .settlements
+        .begin(crate::budgets::BudgetOwner::Run("source".into()));
+    bind_source(&h);
+    let provider = provider().await;
+    let queued = h.embeddings(request(&provider.url, "queued"));
+    tokio::pin!(queued);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut queued)
+            .await
+            .is_err()
+    );
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert_eq!(admission.available_permits(), 1);
+    remove_limit(&h);
     provider.release.add_permits(1);
     let result = tokio::time::timeout(Duration::from_secs(3), queued)
         .await
@@ -393,9 +535,9 @@ async fn embedding_admission_preserves_run_closing_and_keeps_unknown_receipts() 
     assert!(!h.should_stop("parent").unwrap());
     let run = h.get_run("parent").unwrap();
     let body = crate::model::ModelClient::request_body(&run.spec, &run.messages).unwrap();
-    let (turn, attempt) = h.begin_attempt_prepared("parent", run.revision, None, &body.to_string(), &run.spec.model, &[],
+    let (turn, attempt) = h.begin_attempt_prepared("parent", run.revision, None, &body, &run.spec.model, &[],
         &crate::budgets::RequestForecast { request_tokens: Some(500), remaining_closing_tokens: Some(500), closing_tokens: Some(500),
-            ..Default::default() }).unwrap().unwrap();
+            ..Default::default() }).unwrap().unwrap().identity;
     h.commit_reply("parent", &turn, &attempt, &crate::model::ModelReply {
         raw: json!({"fixture":true}), message: Message::text("observation", MessageRole::Assistant, "A condition remains unresolved."),
         usage: Usage { input_tokens: Some(500), output_tokens: Some(0), total_tokens: Some(500) }, finish_reason: "stop".into(),

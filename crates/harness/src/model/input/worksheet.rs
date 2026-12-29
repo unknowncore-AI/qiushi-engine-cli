@@ -13,15 +13,9 @@ pub(super) fn render(spec: &RunSpec, calls: &[ToolCall], message: &Message) -> O
     }
     let id = message.tool_call_id.as_ref()?;
     let call = calls.iter().find(|call| &call.tool_call_id == id)?;
-    let document = match call.name.as_str() {
-        "read" => {
-            call.arguments.get("ref").is_none()
-                && crate::file_tools::reading::schema(call, &spec.tools).is_some()
-        }
-        "files" => call.arguments["action"] == "read_document",
-        _ => false,
-    };
-    if !document || crate::file_tools::reading::external(call, &spec.tools, &spec.external_tools) {
+    let (reader, deferred) = crate::tools::reader_route(&spec.tools, &spec.external_tools, call);
+    let legacy = call.name == "files" && call.arguments["action"] == "read_document";
+    if deferred || call.arguments.get("ref").is_some() || (reader.is_none() && !legacy) {
         return None;
     }
     let mut view: Value = serde_json::from_str(text).ok()?;

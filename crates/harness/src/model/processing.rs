@@ -14,7 +14,7 @@ pub(super) async fn offload<T: Send + 'static>(
     })?
 }
 
-// Retried Turns may contain an older canonical or already prepared request.
+// Project before admission, including when retrying a pre-upgrade request.
 fn prepare_body(provider: Provider, body: &mut Value, stream: bool) -> Result<()> {
     let body = body.as_object_mut().ok_or_else(|| {
         HarnessError::InvalidRequest("model request body must be an object".into())
@@ -52,21 +52,30 @@ fn prepare_body(provider: Provider, body: &mut Value, stream: bool) -> Result<()
 }
 
 impl ModelClient {
-    pub(crate) fn streams(model: &ModelConfig) -> bool {
+    pub(crate) fn streaming(model: &ModelConfig) -> bool {
         model.provider_options.get("streaming") != Some(&Value::Bool(false))
     }
 
     pub(crate) fn prepare_transport_body(model: &ModelConfig, mut body: Value) -> Result<Value> {
-        prepare_body(Provider::resolve(&model.provider)?, &mut body, Self::streams(model))?;
+        prepare_body(Provider::resolve(&model.provider)?, &mut body, Self::streaming(model))?;
         Ok(body)
     }
 }
 
 #[cfg(test)]
-pub(super) fn encode(model: &ModelConfig, body: &Value, stream: bool) -> Result<String> {
+pub(super) fn encode_fixture(model: &ModelConfig, body: &Value, stream: bool) -> Result<String> {
     let mut body = body.clone();
     prepare_body(Provider::resolve(&model.provider)?, &mut body, stream)?;
     Ok(serde_json::to_string(&body)?)
+}
+
+/// Move the exact JSON retained by admission into the HTTP body.
+pub(super) fn request(
+    client: &reqwest::Client,
+    endpoint: reqwest::Url,
+    body: String,
+) -> reqwest::RequestBuilder {
+    client.post(endpoint).header(reqwest::header::CONTENT_TYPE, "application/json").body(body)
 }
 
 pub(super) async fn complete_json(
@@ -95,6 +104,16 @@ pub(super) async fn complete_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_body_preserves_the_admitted_json_bytes_and_content_type() {
+        let client = reqwest::Client::new();
+        let endpoint = "http://127.0.0.1:9/v1/chat/completions".parse().unwrap();
+        let json = r#"{"stream":true,"messages":[{"role":"user","content":"Δ\n数据"}],"stream_options":{"include_usage":false}}"#;
+        let sent = request(&client, endpoint, json.to_owned()).build().unwrap();
+        assert_eq!(sent.headers()[reqwest::header::CONTENT_TYPE], "application/json");
+        assert_eq!(sent.body().unwrap().as_bytes().unwrap(), json.as_bytes());
+    }
 
     #[test]
     fn transport_projection_is_idempotent_and_preserves_explicit_usage_options() {

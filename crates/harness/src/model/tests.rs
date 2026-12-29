@@ -1,6 +1,8 @@
 use aros_protocol::{ContentBlock, Message, MessageRole, ModelConfig, RunSpec, ToolSpec};
 use serde_json::{json, Value};
 use std::{
+    future::{Future, IntoFuture},
+    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -89,27 +91,45 @@ impl Plan {
 }
 struct Request {
     head: String,
-    body: Value,
     raw_body: Vec<u8>,
+    body: Value,
 }
 
-async fn server(
-    plans: Vec<Plan>,
-) -> (
-    String,
-    Arc<Mutex<Vec<Request>>>,
-    tokio::task::JoinHandle<()>,
-) {
+struct Server(tokio::task::JoinHandle<()>);
+
+impl Server {
+    fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+impl IntoFuture for Server {
+    type Output = Result<(), tokio::task::JoinError>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
+
+    fn into_future(mut self) -> Self::IntoFuture {
+        Box::pin(async move {
+            tokio::time::timeout(Duration::from_secs(5), &mut self.0)
+                .await
+                .expect("model server did not finish serving all expected requests")
+        })
+    }
+}
+
+async fn server(plans: Vec<Plan>) -> (String, Arc<Mutex<Vec<Request>>>, Server) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let saved = requests.clone();
     let task = tokio::spawn(async move {
         for plan in plans {
-            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
             let mut bytes = Vec::new();
             let boundary = loop {
                 let mut chunk = [0; 4096];
@@ -187,7 +207,7 @@ async fn server(
             }
         }
     });
-    (base, requests, task)
+    (base, requests, Server(task))
 }
 
 fn event(kind: &str, data: Value) -> String {
@@ -818,6 +838,11 @@ async fn malformed_completed_tools_return_errors_and_the_next_turn_can_correct_t
     assert_eq!(results.len(), 4);
     assert!(results[..3].iter().all(|result| result.is_error));
     assert!(!results[3].is_error);
+    for result in &results {
+        let message = done.messages.iter()
+            .find(|m| m.tool_call_id.as_ref() == Some(&result.tool_call_id)).unwrap();
+        assert_eq!(message.provider_extensions.get("is_error"), result.is_error.then_some(&Value::Bool(true)));
+    }
     assert!(!events
         .iter()
         .any(|event| event.kind == RunEventKind::ModelAttemptFailed));
@@ -854,8 +879,13 @@ async fn malformed_completed_tools_return_errors_and_the_next_turn_can_correct_t
         .filter(|message| message["role"] == "tool")
         .collect();
     assert_eq!(errors.len(), 3);
-    for (result, id) in errors.iter().zip(["bad-owner", "bad-list", "bad-shell"]) {
-        assert_eq!(result["tool_call_id"], id);
+    for (index, id) in ["bad-owner", "bad-list", "bad-shell"].into_iter().enumerate() {
+        assert_eq!(assistant["tool_calls"][index]["id"], id);
+        let result = errors
+            .iter()
+            .find(|message| message["tool_call_id"] == id)
+            .unwrap_or_else(|| panic!("missing tool error for {id}"));
+        assert!(result.get("is_error").is_none());
         assert!(result["content"]
             .to_string()
             .contains("tool arguments were not valid JSON"));
@@ -1404,52 +1434,107 @@ async fn tool_images_use_legal_provider_content_and_chat_waits_for_all_parallel_
 }
 
 #[test]
-fn preview_references_keep_each_source_and_require_a_visible_matching_render() {
-    use aros_protocol::{AssetRef, ToolCall};
-    let run = RunSpec::default();
-    let mut history = Vec::new();
-    for (id, name, detail, data) in [
-        ("left", "image", "low", "AQ=="),
-        ("same-thumbnail", "read_image", "low", "AQ=="),
-        ("high", "image", "high", "AQ=="),
-        ("resized", "image", "low", "Ag=="),
-        ("legacy", "image", "low", "AQ=="),
-        ("unrelated", "external", "low", "AQ=="),
-    ] {
-        history.push(Message {
-            role: MessageRole::Assistant,
-            tool_calls: vec![ToolCall {
-                tool_call_id: id.into(),
-                name: name.into(),
-                arguments: json!({"path":format!("{id}.png")}),
-                ..Default::default()
-            }],
+fn read_previews_require_the_same_bytes_and_detail_in_the_current_request() {
+    use aros_protocol::{AssetRef, ToolCall, ToolResult};
+    let mut run = spec("openai_compatible", "http://localhost/v1".into());
+    let calls: Vec<_> = ["copy.png", "original.png", "original.png", "copy.png"].into_iter()
+        .enumerate().map(|(n, path)| ToolCall {
+            name: "read".into(), tool_call_id: format!("read-{n}"), arguments: json!({"path":path}),
             ..Default::default()
+        }).collect();
+    let mut batch = Message::text("batch", MessageRole::Assistant, "");
+    batch.tool_calls.clone_from(&calls);
+    let response = |i: usize, bytes: &str, detail: Option<&str>| {
+        let call = &calls[i];
+        let mut message = result(&call.tool_call_id, &call.arguments.to_string());
+        message.content.push(ContentBlock::Image {
+            source: AssetRef { uri: format!("data:image/png;base64,{bytes}"),
+                asset_id: format!("source-{i}"), media_type: "image/png".into(), ..Default::default() },
+            detail: detail.map(str::to_owned),
         });
-        let mut observation = result(id, &format!("{id}.png"));
-        if id != "legacy" {
-            observation.provider_extensions.insert("aros".into(), json!({"file_preview":true}));
-        }
-        observation.content.push(ContentBlock::Image {
-            source: AssetRef {
-                asset_id: id.into(),
-                uri: format!("data:image/png;base64,{data}"),
-                media_type: "image/png".into(),
-                ..Default::default()
-            },
-            detail: Some(detail.into()),
+        message.provider_extensions = super::tool_result_extensions("openai_compatible", call, &ToolResult {
+            content: message.content.clone(), ..Default::default()
         });
-        observation.content.push(ContentBlock::Text { text: format!("Check {id}") });
-        history.push(observation);
-    }
-    let mut expected = history.clone();
-    expected[3].content[1] = ContentBlock::Text {
-        text: "[Same preview as tool batch 1, call 1, image 1.]".into(),
+        message
     };
-    assert_eq!(super::input::for_request(&run, &history).as_ref(), expected);
-    assert!(matches!(history[3].content[1], ContentBlock::Image { .. }));
-    // After compaction the former duplicate may be the only remaining source.
-    assert_eq!(super::input::for_request(&run, &history[2..]).as_ref(), &history[2..]);
+    let first = response(1, "AAAB", None);
+    let mut copy = response(0, "AAAB", None);
+    copy.provider_extensions.insert(crate::runtime_observation::USAGE_EXTENSION.into(),
+        json!({"content_index":2,"facts":{"turn_count":1}}));
+    copy.content.push(ContentBlock::Text { text: "usage".into() });
+    let changed = response(2, "AAAD", None);
+    let detailed = response(3, "AAAB", Some("high"));
+    run.messages.extend([batch, first.clone(), copy.clone(), changed.clone(), detailed.clone()]);
+    let messages = super::input::request_view(&run, &run.messages);
+    let tail = &messages[messages.len()-4..];
+    assert_eq!(tail[0], first);
+    assert_eq!(tail[2], changed);
+    assert_eq!(tail[3], detailed);
+    let ContentBlock::Text { text } = &tail[1].content[0] else { panic!() };
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), json!({"path":"copy.png",
+        "preview_references":[{"image":1,"same_as":{"tool_batch":1,"call":2,"image":1}}]}));
+    assert_eq!(tail[1].content[1], copy.content[2]);
+    assert_eq!(tail[1].provider_extensions[crate::runtime_observation::USAGE_EXTENSION]["content_index"], 1);
+    assert_eq!(run.messages[run.messages.len()-3], copy);
+    let mut retained = run.messages.clone();
+    retained.remove(retained.len()-4);
+    retained.iter_mut().find(|m| !m.tool_calls.is_empty()).unwrap().tool_calls.remove(1);
+    assert_eq!(super::input::request_view(&run, &retained).as_ref(), retained);
+    let mut legacy = run.messages.clone();
+    let base = legacy.len()-4;
+    legacy[base].provider_extensions.remove("aros");
+    assert_eq!(super::input::request_view(&run, &legacy)[base+1], tail[1]);
+    for message in &mut legacy { message.provider_extensions.remove("aros"); }
+    assert_eq!(super::input::request_view(&run, &legacy).as_ref(), legacy);
+}
+
+#[test]
+fn tool_recordings_follow_the_receiving_model_without_rewriting_the_source() {
+    use aros_protocol::{AssetRef, ModelCapabilities, ToolCall};
+    let mut run = spec("gemini", "http://localhost/v1beta".into());
+    run.messages.push(Message {
+        tool_calls: vec![ToolCall {
+            tool_call_id: "read-recordings".into(),
+            provider_call_id: Some("recordings".into()),
+            name: "extensions".into(),
+            arguments: json!({}),
+        }],
+        ..Message::text("assistant", MessageRole::Assistant, "Read recordings")
+    });
+    let asset = |mime: &str, data: &str| AssetRef {
+        uri: format!("data:{mime};base64,{data}"),
+        media_type: mime.into(),
+        ..Default::default()
+    };
+    let mut recorded = result("read-recordings", "Two samples");
+    recorded.content.push(ContentBlock::Audio {
+        source: asset("audio/wav", "YXVkaW8="), transcript: None,
+    });
+    recorded.content.push(ContentBlock::File { source: asset("video/mp4", "dmlkZW8=") });
+    run.messages.push(recorded);
+    let saved = run.messages.clone();
+    run.model.capabilities = Some(ModelCapabilities {
+        input_modalities: Some(vec!["text".into(), "audio".into()]),
+        ..Default::default()
+    });
+    let body = ModelClient::request_body(&run, &run.messages).unwrap();
+    let response = &body["contents"][2]["parts"][0]["functionResponse"];
+    assert_eq!(response["id"], "recordings");
+    assert_eq!(response["parts"].as_array().unwrap().len(), 1);
+    assert_eq!(response["parts"][0]["inlineData"]["data"], "YXVkaW8=");
+    let text = response["response"]["result"].as_str().unwrap();
+    assert!(text.contains("Two samples") && text.contains("video") && text.contains("not sent"));
+    assert!(!body.to_string().contains("dmlkZW8="));
+    run.model.capabilities = None;
+    run.model.provider = "openai_compatible".into();
+    let chat = ModelClient::request_body(&run, &run.messages).unwrap();
+    let text = chat["messages"][3]["content"].as_str().unwrap();
+    assert!(text.contains("audio") && text.contains("video"));
+    assert!(!text.contains("base64"));
+    run.model.provider = "gemini".into();
+    let full = ModelClient::request_body(&run, &run.messages).unwrap();
+    assert_eq!(full["contents"][2]["parts"][0]["functionResponse"]["parts"][1]["inlineData"]["data"], "dmlkZW8=");
+    assert_eq!(run.messages, saved);
 }
 
 #[test]
@@ -1555,7 +1640,6 @@ async fn ollama_native_stream_preserves_thinking_tools_images_options_and_catalo
     .await;
     let mut spec = spec("ollama", format!("{base}/proxy/api/chat?route=local"));
     spec.messages[0].role = MessageRole::Developer;
-    spec.messages[1].provider_extensions.insert("aros".into(), json!({"observation":"dialogue_branch"}));
     spec.messages[1].content.push(image.clone());
     spec.model.temperature = Some(0.25);
     spec.model
@@ -1619,6 +1703,7 @@ async fn ollama_native_stream_preserves_thinking_tools_images_options_and_catalo
     let mut first_result = result(&reply.message.tool_calls[0].tool_call_id, "image of result");
     first_result.content.push(image);
     let mut second_result = result(&reply.message.tool_calls[1].tool_call_id, "second result");
+    second_result.provider_extensions.insert("is_error".into(), json!(true));
     second_result.provider_extensions.insert(
         crate::runtime_observation::USAGE_EXTENSION.into(),
         json!({"content_index":1,"facts":{"kind":"runtime_usage","turn_count":1}}),
@@ -1680,6 +1765,7 @@ async fn ollama_native_stream_preserves_thinking_tools_images_options_and_catalo
     assert_eq!(followup["messages"][4]["tool_name"], "write_file");
     assert!(followup["messages"][4].get("tool_call_id").is_none());
     assert!(followup["messages"][4].get(crate::runtime_observation::USAGE_EXTENSION).is_none());
+    assert!(followup["messages"][4].get("is_error").is_none());
     assert!(followup["messages"][4]["content"].as_str().unwrap()
         .starts_with("second result\nRuntime usage observation\n"));
     assert!(requests[2]
@@ -1811,24 +1897,6 @@ async fn cancelling_ollama_closes_the_http_body_and_new_attempt_starts_clean() {
     assert_eq!(requests[0].body, requests[1].body);
 }
 
-#[test]
-fn retained_refusal_fields_do_not_complete_a_run() {
-    for (provider, raw) in [
-        ("openai", json!({"choices":[{"finish_reason":"stop","message":{
-            "role":"assistant","content":null,"refusal":"Request declined."}}]})),
-        ("openai_responses", json!({"status":"completed","output":[{
-            "type":"message","role":"assistant","content":[{"type":"refusal","refusal":"Request declined."}]}]})),
-    ] {
-        let reply = ModelClient::restore_reply(provider, raw.clone()).unwrap();
-        assert_eq!(reply.finish_reason, "refusal");
-        assert_eq!(reply.raw, raw);
-        assert!(!ModelClient::is_final_response(provider, &raw));
-    }
-    assert!(ModelClient::is_final_response("openai", &json!({"choices":[{
-        "finish_reason":"stop","message":{"role":"assistant","refusal":null,"content":"Study refusal rates."}
-    }]})));
-}
-
 #[tokio::test]
 async fn explicit_context_and_output_limits_are_distinct_from_parameter_errors() {
     let mut context_error = Plan::json(
@@ -1885,4 +1953,71 @@ async fn explicit_context_and_output_limits_are_distinct_from_parameter_errors()
         assert!(!ModelClient::is_final_response(provider, &reply.raw));
     }
     task.await.unwrap();
+}
+
+#[test]
+fn retained_refusal_fields_do_not_complete_a_run() {
+    for (provider, raw) in [
+        ("openai", json!({"choices":[{"finish_reason":"stop","message":{
+            "role":"assistant","content":null,"refusal":"Request declined."}}]})),
+        ("openai_responses", json!({"status":"completed","output":[{
+            "type":"message","role":"assistant","content":[{"type":"refusal","refusal":"Request declined."}]}]})),
+    ] {
+        let reply = ModelClient::restore_reply(provider, raw.clone()).unwrap();
+        assert_eq!(reply.finish_reason, "refusal");
+        assert_eq!(reply.raw, raw);
+        assert!(!ModelClient::is_final_response(provider, &raw));
+    }
+    assert!(ModelClient::is_final_response("openai", &json!({"choices":[{
+        "finish_reason":"stop","message":{"role":"assistant","refusal":null,"content":"Study refusal rates."}
+    }]})));
+}
+
+#[test]
+fn preview_references_keep_each_source_and_require_a_visible_matching_render() {
+    use aros_protocol::{AssetRef, ToolCall};
+    let run = RunSpec::default();
+    let mut history = Vec::new();
+    for (id, name, detail, data) in [
+        ("left", "image", "low", "AQ=="),
+        ("same-thumbnail", "read_image", "low", "AQ=="),
+        ("high", "image", "high", "AQ=="),
+        ("resized", "image", "low", "Ag=="),
+        ("legacy", "image", "low", "AQ=="),
+        ("unrelated", "external", "low", "AQ=="),
+    ] {
+        history.push(Message {
+            role: MessageRole::Assistant,
+            tool_calls: vec![ToolCall {
+                tool_call_id: id.into(),
+                name: name.into(),
+                arguments: json!({"path":format!("{id}.png")}),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut observation = result(id, &format!("{id}.png"));
+        if id != "legacy" {
+            observation.provider_extensions.insert("aros".into(), json!({"file_preview":true}));
+        }
+        observation.content.push(ContentBlock::Image {
+            source: AssetRef {
+                asset_id: id.into(),
+                uri: format!("data:image/png;base64,{data}"),
+                media_type: "image/png".into(),
+                ..Default::default()
+            },
+            detail: Some(detail.into()),
+        });
+        observation.content.push(ContentBlock::Text { text: format!("Check {id}") });
+        history.push(observation);
+    }
+    let mut expected = history.clone();
+    expected[3].content[1] = ContentBlock::Text {
+        text: "[Same preview as tool batch 1, call 1, image 1.]".into(),
+    };
+    assert_eq!(super::input::request_view(&run, &history).as_ref(), expected);
+    assert!(matches!(history[3].content[1], ContentBlock::Image { .. }));
+    // After compaction the former duplicate may be the only remaining source.
+    assert_eq!(super::input::request_view(&run, &history[2..]).as_ref(), &history[2..]);
 }

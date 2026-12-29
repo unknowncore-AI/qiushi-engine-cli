@@ -13,53 +13,68 @@ mod executions;
 #[cfg(test)]
 mod permissions_tests;
 
+pub(crate) fn protocol_schema() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| serde_json::from_str(SCHEMA_JSON).expect("bundled protocol schema"))
+}
+
 /// Legacy named schemas for callers that explicitly construct RunSpec.tools.
 /// New default catalogs use Harness::available_tools(); stored catalogs remain
 /// authoritative, and a model cannot invoke an unadvertised capability.
 pub fn builtin_tools() -> Vec<ToolSpec> {
-    catalog(false)
-}
-
-fn catalog(unified: bool) -> Vec<ToolSpec> {
     vec![
         crate::mcp_tools::spec(),
         crate::job_tools::spec(),
         crate::remote_tool::spec(),
-        if unified { crate::file_tools::grep_spec() } else { crate::file_tools::search_spec() },
-        if unified { crate::file_ops::spec_for_actions(&["find","mkdir","move","delete","asset","upload","download"]) }
-        else { crate::file_ops::spec() },
+        crate::file_tools::search_spec(),
+        crate::file_ops::spec(),
         crate::git_tools::spec(),
         ToolSpec {name:"ask".into(),description:"Ask a substantive question and wait for the human reply. Use ordinary messages for nonblocking discoveries and explanations.".into(),input_schema:json!({"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}}},"required":["question"],"additionalProperties":false})},
         crate::job_tools::shell_spec(),
-        if unified { crate::file_tools::glob_spec() } else { ToolSpec {name:"read_image".into(),description:"View an image with its original reference; requires a vision-capable model. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string"},"max_dimension":{"type":"integer","minimum":1,"default":1600},"max_bytes":{"type":"integer","minimum":1,"default":2097152}},"required":["path"],"additionalProperties":false})} },
-        if unified { crate::file_tools::reading::spec() } else { crate::file_tools::read_spec() },
+        ToolSpec {name:"read_image".into(),description:"View an image with its original reference; requires a vision-capable model. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string"},"max_dimension":{"type":"integer","minimum":1,"default":1600},"max_bytes":{"type":"integer","minimum":1,"default":2097152}},"required":["path"],"additionalProperties":false})},
+        crate::file_tools::read_spec(),
         ToolSpec {name:"write_file".into(),description:"Write UTF-8 text atomically. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"expected_sha256":{"type":"string"}},"required":["path","content"],"additionalProperties":false})},
         ToolSpec {name:"edit_file".into(),description:"Replace one unique exact text occurrence. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"expected_sha256":{"type":"string"}},"required":["path","old","new"],"additionalProperties":false})},
         ToolSpec {name:"list_files".into(),description:"List directory entries; continue the same path using next_cursor as cursor. Paths are relative to the current directory or absolute within the research root.".into(),input_schema:json!({"type":"object","properties":{"path":{"type":"string","default":"."},"max_entries":{"type":"integer","minimum":1},"cursor":{"type":"string"}},"additionalProperties":false})},
     ]
 }
 
+fn default_files() -> &'static ToolSpec {
+    static FILES: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+    FILES.get_or_init(|| crate::file_ops::spec_for_actions(&[
+        "find", "mkdir", "move", "delete", "asset", "upload", "download",
+    ]))
+}
+
 /// New model catalogs use short names and omit caller-computed write hashes.
 /// Existing explicit catalogs retain their schemas; both views reach the same
 /// handlers and execution ledger.
 pub(crate) fn default_tools() -> Vec<ToolSpec> {
-    catalog(true).into_iter().filter(|tool| tool.name != "remote_compute").map(|mut tool| {
+    builtin_tools().into_iter().filter(|tool| !matches!(tool.name.as_str(), "remote_compute" | "read_image")).map(|mut tool| {
+        if tool.name == "read_file" {
+            return crate::reading::spec();
+        }
         if matches!(tool.name.as_str(), "write_file" | "edit_file") {
             tool.input_schema["properties"].as_object_mut()
                 .expect("builtin tool properties").remove("expected_sha256");
         }
         if tool.name == "files" {
-            tool.input_schema["properties"].as_object_mut()
-                .expect("builtin tool properties").remove("expected_sha256");
+            return default_files().clone();
         }
         tool.name = match tool.name.as_str() {
             "write_file" => "write",
             "edit_file" => "edit",
             "list_files" => "list",
+            "search" => {
+                tool.input_schema["properties"]["glob"] = crate::file_tools::glob_pattern();
+                tool.input_schema["properties"]["offset"] = crate::file_tools::search_offset();
+                tool.description = "Find lines by literal or regex. Continue a page with next_offset. For a clipped line, read its path at byte_offset. Narrow path, glob or pattern if the scan is incomplete.".into();
+                "grep"
+            }
             name => name,
         }.into();
         tool
-    }).collect()
+    }).chain([crate::file_tools::glob_spec()]).collect()
 }
 
 pub(crate) fn model_tools(spec: &RunSpec) -> std::borrow::Cow<'_, [ToolSpec]> {
@@ -81,6 +96,10 @@ pub(crate) fn project_model_tool(name: &str, description: &str, input_schema: &V
         "remote_compute" => (REMOTE.get_or_init(crate::remote_tool::spec), crate::remote_tool::spec_for_actions),
         _ => return None,
     };
+    let current = if name == "files" { default_files() } else { full };
+    if description == current.description && input_schema == &current.input_schema {
+        return None;
+    }
     let actions = input_schema.pointer("/properties/action/enum").and_then(Value::as_array)?
         .iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
     let available = full.input_schema["properties"]["action"]["enum"].as_array().unwrap();
@@ -96,7 +115,10 @@ pub(crate) fn project_model_tool(name: &str, description: &str, input_schema: &V
     properties.retain(|field, _| !removed.contains(&field));
     for (field, definition) in selected_properties {
         let Some(property) = properties.get_mut(field).and_then(Value::as_object_mut) else { continue; };
-        if property.get("description") == full_properties[field].get("description") {
+        if [full, current].iter().any(|source| {
+            source.input_schema["properties"].get(field)
+                .is_some_and(|original| property.get("description") == original.get("description"))
+        }) {
             match definition.get("description") {
                 Some(description) => { property.insert("description".into(), description.clone()); }
                 None => { property.remove("description"); }
@@ -106,8 +128,20 @@ pub(crate) fn project_model_tool(name: &str, description: &str, input_schema: &V
     if let Some(required) = projected.input_schema.get_mut("required").and_then(Value::as_array_mut) {
         required.retain(|field| !field.as_str().is_some_and(|field| removed.iter().any(|removed| removed.as_str() == field)));
     }
-    if projected.description == full.description { projected.description = selected.description; }
+    if projected.description == full.description || projected.description == current.description {
+        projected.description = selected.description;
+    }
     (projected.input_schema != *input_schema || projected.description != description).then_some(projected)
+}
+
+/// File and remote operations use the action set saved with this Run.
+/// Legacy schemas without an enum leave validation to the builtin handler.
+fn offers_action(schema: &Value, action: &str) -> bool {
+    schema.pointer("/properties/action/enum").is_none_or(|values| {
+        values.as_array().is_some_and(|choices| {
+            choices.iter().any(|choice| choice.as_str() == Some(action))
+        })
+    })
 }
 
 /// Resolve built-in aliases only at their consumer. Do not rewrite persisted
@@ -123,23 +157,14 @@ pub(crate) fn builtin_name(name: &str) -> &str {
     }
 }
 
-pub(crate) fn file_preview(call: &ToolCall) -> bool {
-    builtin_name(&call.name) == "read_image"
-        || (call.name == "read" && call.arguments.get("ref").is_none())
-        || (call.name == "files" && call.arguments["action"] == "read_pdf")
-}
-
 pub(crate) fn execution_environment_schema()->Value {
     json!({"type":"object","properties":{"id":{"type":"string"},"version":{"type":"string"}},"required":["id","version"],"additionalProperties":false})
 }
 
-pub(crate) fn protocol_schema() -> &'static Value {
-    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    SCHEMA.get_or_init(|| serde_json::from_str(SCHEMA_JSON).expect("bundled protocol schema"))
-}
-
 pub(crate) fn execution_limits_schema()->Value {
-    protocol_schema()["$defs"]["ExecutionLimits"].clone()
+    let mut schema = protocol_schema()["$defs"]["ExecutionLimits"].clone();
+    schema["description"] = json!("Check supported_limits with job action=backends. Local Unix and SSH accept address_space_bytes and cpu_time_seconds. Omit on local Windows. Containers may support memory_bytes, cpu_cores and pids_limit. The lower cap applies.");
+    schema
 }
 
 pub(crate) enum ToolProgress {
@@ -162,7 +187,59 @@ pub(crate) struct ToolContext {
     pub(crate) execution_target: Option<SessionExecutionTarget>,
 }
 
+impl ToolContext {
+    fn reader_route(&self, call: &ToolCall) -> (Option<&ToolSpec>, bool) {
+        reader_route(&self.tools, &self.external_tools, call)
+    }
+}
+
+// A combined reader handles paths natively and defers retained references.
+// Apply the same distinction when showing its results to the model.
+pub(crate) fn reader_route<'a>(
+    tools: &'a [ToolSpec], external_tools: &[String], call: &ToolCall,
+) -> (Option<&'a ToolSpec>, bool) {
+    let external = external_tools.contains(&call.name);
+    let reader = tools.iter().find(|tool| call.name == "read" && tool.name == "read"
+        && tool.input_schema.pointer("/properties/pages").is_some()
+        && tool.input_schema.pointer("/properties/format/enum").is_some()
+        && (!external || tool.input_schema.pointer("/properties/ref").is_some()));
+    let deferred = external && (reader.is_none() || call.arguments.get("ref").is_some());
+    (reader, deferred)
+}
+
 impl Harness {
+    pub(crate) fn project_execution_tools(&self, spec: &mut RunSpec) {
+        let scoped = spec.write_scope.is_some();
+        let delegating = matches!(spec.domain.kind, DomainKind::Spirit | DomainKind::ResearchStep);
+        if !scoped && !delegating {
+            return;
+        }
+        let executor = &self.inner.executor;
+        let backends = std::cell::LazyCell::new(|| executor.scoped_execution_backends().collect::<Vec<_>>());
+        spec.tools.retain_mut(|tool| {
+            if scoped && matches!(tool.name.as_str(), "shell" | "job") && !spec.external_tools.contains(&tool.name) {
+                let commands = !backends.is_empty();
+                if tool.name == "job" {
+                    if !crate::job_tools::project_scoped(tool, commands) { return false; }
+                } else if !commands {
+                    return false;
+                }
+                if commands && !backends.contains(&executor.policy().default_backend.as_str()) {
+                    if let Some(field) = tool.input_schema.pointer_mut("/properties/backend_id/description") {
+                        *field = json!(format!("For commands in this directory select {} explicitly. Check availability with job backends.", backends.join(" or ")));
+                    }
+                }
+            }
+            if delegating && matches!(tool.name.as_str(), "ttcs" | "knowledge") && spec.external_tools.contains(&tool.name) {
+                let action = if tool.name == "ttcs" { "submit" } else { "investigate" };
+                if offers_action(&tool.input_schema, action) && backends.is_empty() {
+                    tool.description.push_str(" Delegated workers cannot launch commands in their assigned directories on these backends.");
+                }
+            }
+            true
+        });
+    }
+
     /// Tool dispatch needs its declared capabilities and file scope, not the
     /// complete model history. Missing legacy fields use RunSpec's defaults;
     /// explicit nulls, invalid JSON and wrong types remain read errors.
@@ -190,7 +267,15 @@ impl Harness {
         dispatch::process(self, id).await
     }
 
+    #[cfg(test)]
     async fn invoke_tool(&self, id: &str, call: &ToolCall) -> Result<ToolProgress> {
+        let context = self.blocking_run(id, Self::tool_context).await?;
+        self.invoke_with_context(id, call, &context).await
+    }
+
+    // Share the Turn's tool definitions and scope. Live stop and execution
+    // state are still checked independently for each admitted call.
+    async fn invoke_with_context(&self, id: &str, call: &ToolCall, context: &ToolContext) -> Result<ToolProgress> {
         let stopped = self.inner.store.tool_stop_signal(id)?;
         if self.blocking_run(id, Self::control_state).await?.0 != RunStatus::Running {
             let call_id = call.tool_call_id.clone();
@@ -205,50 +290,37 @@ impl Harness {
                 "tool arguments were not valid JSON".into(),
             ));
         }
-        let context = self.blocking_run(id, Self::tool_context).await?;
-        if crate::mcp_tools::service_action(call).is_some() {
-            // Older Runs delegate the entire extensions tool to Research.
-            if let Some(tool) = context.tools.iter().find(|tool| {
-                tool.name == call.name && tool.input_schema.pointer("/properties/server").is_some()
-            }) {
-                let action = &call.arguments["action"];
-                if !tool.input_schema["properties"]["action"]["enum"]
-                    .as_array().is_some_and(|actions| actions.contains(action))
-                {
-                    return Err(HarnessError::InvalidRequest(format!(
-                        "extensions action {action} is not available in this Run"
-                    )));
-                }
-                return self.mcp_tool(id, call, &context.tools).await;
+        let (reader, defer) = context.reader_route(call);
+        let routed = reader.map(|tool| crate::reading::resolve(call, &tool.input_schema)).transpose()?;
+        if crate::mcp_tools::service_action(call).is_some() && context.tools.iter().any(|tool|
+            tool.name == "extensions" && tool.input_schema.pointer("/properties/server").is_some())
+        {
+            let action = required_string(&call.arguments, "action")?;
+            let declared = context.tools.iter().any(|tool| tool.name == "extensions"
+                && tool.input_schema.pointer("/properties/action/enum").is_some()
+                && offers_action(&tool.input_schema, action));
+            if !declared {
+                return Err(HarnessError::InvalidRequest(format!("extensions action {action} is not available for this Run")));
             }
+            return self.mcp_tool(id, call, &context.tools).await;
         }
-        let unified = crate::file_tools::reading::schema(call, &context.tools);
-        if crate::file_tools::reading::external(call, &context.tools, &context.external_tools) {
-            if let Some(schema) = unified {
-                crate::file_tools::reading::validate_reference(&call.arguments, schema)?;
-            }
+        if defer {
             let call = call.clone();
             self.blocking_run(id, move |harness, id| harness.defer_tool(id, &call, false)).await?;
             return Ok(ToolProgress::Deferred);
         }
-        if call.name == "files" {
-            if let Some(actions) = context.tools.iter().find(|tool| tool.name == call.name)
-                .and_then(|tool| tool.input_schema.pointer("/properties/action/enum"))
-                .and_then(Value::as_array)
-            {
-                if !actions.contains(&call.arguments["action"]) {
-                    let offered = actions.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
-                    return Err(HarnessError::InvalidRequest(format!(
-                        "files.action must be one of the actions available in this Run: {offered}"
-                    )));
-                }
+        if matches!(call.name.as_str(), "files" | "remote_compute") {
+            let action = required_string(&call.arguments, "action")?;
+            if !context.tools.iter().any(|tool| {
+                tool.name == call.name && offers_action(&tool.input_schema, action)
+            }) {
+                return Err(HarnessError::InvalidRequest(format!(
+                    "{} action {action} is not available for this Run", call.name
+                )));
             }
         }
         let directory=crate::scope_paths::directory(&context.working_directory)?;
-        let mut scoped_call=crate::scope_paths::call(&self.inner.executor,&directory,call)?;
-        if let Some(schema) = unified {
-            crate::file_tools::reading::prepare(&mut scoped_call, schema)?;
-        }
+        let scoped_call=crate::scope_paths::call(&self.inner.executor,&directory,routed.as_ref().unwrap_or(call))?;
         let call=&scoped_call;
         let mut progress=match builtin_name(&call.name) {
             "mcp" => self.mcp_tool(id,call,&context.tools).await,
@@ -258,8 +330,12 @@ impl Harness {
                 self.blocking_run(id, move |harness, id| harness.defer_tool(id, &call, true)).await?;
                 Ok(ToolProgress::Deferred)
             }
-            "shell" => self.shell_tool(id, call).await,
-            "search" | "grep" | "glob" => Ok(ToolProgress::Finished(crate::file_tools::search(self, id, call, stopped).await?)),
+            "shell" => self.shell_tool(id, call, context.write_scope.clone()).await,
+            "glob" | "grep" | "search" => {
+                let call_id = call.tool_call_id.clone();
+                let limit = self.blocking_run(id, move |owner, id| owner.search_page_bytes(id, &call_id)).await?;
+                Ok(ToolProgress::Finished(crate::file_tools::search(self, id, call, stopped, limit).await?))
+            }
             "job" => Ok(ToolProgress::Finished(crate::job_tools::invoke(self,id,call).await?)),
             "remote_compute" => Ok(ToolProgress::Finished(crate::remote_tool::invoke(self, id, call).await?)),
             "files" => {
@@ -345,21 +421,62 @@ fn tool_error(call: &ToolCall, message: &str) -> ToolResult {
     result
 }
 
-// A late branch answer has no authority over a plan that already took in
-// the human input. Both messages must still be pending in this Run, in order.
-pub(crate) fn pending_correction(db: &aros_storage::Connection, id: &str) -> Result<bool> {
-    let mut statement = db.prepare(crate::store::queries::PENDING_INPUTS)?;
-    let mut earlier = std::collections::HashSet::new();
-    for row in statement.query_map([id], |row| row.get::<_, String>(0))? {
-        let input: Message = serde_json::from_str(&row?)?;
-        let source = input.provider_extensions.get("aros")
-            .and_then(|value| value["reconsider_for"].as_str());
-        if source.is_some_and(|id| earlier.contains(id)) {
+pub(crate) fn correction_source(message: &Message) -> Option<&str> {
+    message.provider_extensions.get("aros")?.get("reconsider_for")?.as_str()
+}
+
+// A dialogue reply may arrive several turns late. It can only affect work
+// planned before the original Run took in the human input it answers.
+pub(crate) fn pending_correction(tx: &aros_storage::Connection, id: &str) -> Result<bool> {
+    let mut inputs = tx.prepare(crate::store::queries::PENDING_INPUTS)?;
+    let mut pending = std::collections::BTreeSet::new();
+    for row in inputs.query_map([id], |row| row.get::<_, String>(0))? {
+        let message: Message = serde_json::from_str(&row?)?;
+        if correction_source(&message).is_some_and(|source| pending.contains(source)) {
             return Ok(true);
         }
-        earlier.insert(input.message_id);
+        pending.insert(message.message_id);
     }
     Ok(false)
+}
+
+/// Input and tool admission serialize on the same Run. A recovered call can
+/// be pending again even though it already ran, so keep its original outcome.
+pub(crate) fn reconsider_pending(tx: &Transaction<'_>, snapshot: &mut RunSnapshot) -> Result<()> {
+    use crate::store::queries::{STARTED_TOOLS_IN_TURN, UNSTARTED_CANDIDATES};
+    let id = &snapshot.spec.run_id;
+    let pending = tx.prepare(UNSTARTED_CANDIDATES)?
+        .query_map([id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let turns = pending.iter().map(|(turn, _)| turn).collect::<std::collections::BTreeSet<_>>();
+    let mut started = std::collections::BTreeSet::new();
+    for turn in turns {
+        let mut stmt = tx.prepare(STARTED_TOOLS_IN_TURN)?;
+        for row in stmt.query_map(params![id, turn], |row| row.get::<_, String>(0))? {
+            let event: RunEvent = serde_json::from_str(&row?)?;
+            let call: ToolCall = serde_json::from_value(event.data["tool_call"].clone())?;
+            started.insert(call.tool_call_id);
+        }
+    }
+    for (_, body) in pending {
+        let call: ToolCall = serde_json::from_str(&body)?;
+        if !started.contains(&call.tool_call_id) {
+            return_for_reconsideration(tx, snapshot, &call)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn return_for_reconsideration(
+    tx: &Transaction<'_>, snapshot: &mut RunSnapshot, call: &ToolCall,
+) -> Result<()> {
+    let mut result = tool_value(call, json!({
+        "executed": false,
+        "error": {"code": "input_correction",
+            "message": "Not started. Reconsider this action in light of the new human input. Preserve completed work."}
+    }));
+    result.is_error = true;
+    commit_result(tx, snapshot, call, &result)
 }
 
 /// One commit path for builtin, human and research-worker results.
@@ -391,7 +508,7 @@ pub(crate) fn commit_result_recorded(
         content: result.content.clone(),
         tool_calls: Vec::new(),
         tool_call_id: Some(call.tool_call_id.clone()),
-        provider_extensions: crate::model::tool_result_extensions(provider, result),
+        provider_extensions: crate::model::tool_result_extensions(provider, call, result),
     };
     if reconciliation.is_some() {
         // Preserve the supplied payload for replay. Only the conversation needs
@@ -401,12 +518,6 @@ pub(crate) fn commit_result_recorded(
             text: format!("An unknown tool outcome was later reported as a {outcome}.\n"),
         });
         message.provider_extensions.entry("aros".into()).or_default()["reconciled"] = json!(true);
-    } else if !result.is_error
-        && file_preview(call)
-        && !crate::file_tools::reading::external(call, &snapshot.spec.tools, &snapshot.spec.external_tools)
-        && result.content.iter().any(|block| matches!(block, ContentBlock::Image { .. }))
-    {
-        message.provider_extensions.entry("aros".into()).or_default()["file_preview"] = json!(true);
     }
     snapshot.messages.push(message.clone());
     emit(

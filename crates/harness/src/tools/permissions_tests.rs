@@ -38,7 +38,6 @@ fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
     }
 }
 
-// Exercise the real tool ledger/dispatcher without a model or network request.
 fn commit_calls(harness: &Harness, id: &str, calls: Vec<ToolCall>) {
     assert!(!harness.should_stop(id).unwrap());
     let before = harness.get_run(id).unwrap();
@@ -89,43 +88,6 @@ fn text_of(result: &ToolResult) -> String {
 }
 
 #[tokio::test]
-async fn service_dispatch_obeys_the_saved_extension_catalog() {
-    let root = tempfile::tempdir().unwrap();
-    let executor = Arc::new(
-        LocalExecutor::open(root.path().join("workspace"), root.path().join("execution")).unwrap(),
-    );
-    let h = Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap();
-    for (id, services) in [("new", true), ("legacy", false)] {
-        let mut run = spec(&executor, id);
-        let mut tool = crate::mcp_tools::spec();
-        tool.name = "extensions".into();
-        let fields = &mut tool.input_schema["properties"];
-        fields["action"]["enum"] = json!(["discover", "servers"]);
-        if !services {
-            fields.as_object_mut().unwrap().remove("server");
-        }
-        run.tools = vec![tool];
-        run.external_tools = vec!["extensions".into()];
-        h.submit_run(run).unwrap();
-        commit_calls(&h, id, vec![
-            call(&format!("find-{id}"), "extensions", json!({"action":"servers"})),
-            call(&format!("denied-{id}"), "extensions", json!({"action":"call","server":"local"})),
-            call(&format!("package-{id}"), "extensions", json!({"action":"discover"})),
-        ]);
-        h.process_pending_tools(id).await.unwrap();
-        let finished = results(&h, id);
-        if services {
-            assert_eq!(finished.len(), 2);
-            assert!(!finished["find-new"].is_error);
-            assert!(text_of(&finished["denied-new"]).contains("not available"));
-        } else {
-            assert!(finished.is_empty());
-        }
-        assert_eq!(h.get_run(id).unwrap().waiting_reason.as_deref(), Some("external_tools"));
-    }
-}
-
-#[tokio::test]
 async fn mcp_request_distinguishes_a_missing_method_from_a_wrong_type() {
     let root = tempfile::tempdir().unwrap();
     let executor = Arc::new(
@@ -164,6 +126,41 @@ async fn pause_before_tool_registration_prevents_new_file_work() {
     let progress = harness.invoke_tool("paused", &call("after-pause", "search", json!({"pattern":"needle"}))).await.unwrap();
     assert!(matches!(progress, ToolProgress::Waiting));
     assert_eq!(harness.get_run("paused").unwrap().status, RunStatus::Paused);
+}
+
+#[tokio::test]
+async fn unoffered_commands_only_suggest_an_available_native_shell() {
+    let root = tempfile::tempdir().unwrap();
+    let executor = Arc::new(
+        LocalExecutor::open(root.path().join("workspace"), root.path().join("execution")).unwrap(),
+    );
+    let harness = Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap();
+    for id in ["native", "absent", "restricted", "external"] {
+        let mut run = spec(&executor, id);
+        match id {
+            "absent" => run.tools.retain(|tool| tool.name != "shell"),
+            "restricted" => run.allowed_tools = Some(vec!["read".into()]),
+            "external" => run.external_tools.push("shell".into()),
+            _ => {}
+        }
+        harness.submit_run(run).unwrap();
+        let unrelated = format!("lookup-{id}");
+        commit_calls(
+            &harness,
+            id,
+            vec![
+                call(id, "bash", json!({"command":"must-not-execute"})),
+                call(&unrelated, "lookup", json!({"query":"record"})),
+            ],
+        );
+        assert!(harness.process_pending_tools(id).await.unwrap());
+        let completed = results(&harness, id);
+        let message = text_of(&completed[id]);
+        assert!(completed[id].is_error && message.contains("not offered"));
+        assert_eq!(message.contains("shell"), id == "native", "{id}: {message}");
+        assert!(!text_of(&completed[&unrelated]).contains("shell"));
+        assert!(executor.receipt_snapshot(&format!("exec-{id}")).unwrap().is_none());
+    }
 }
 
 #[tokio::test]
@@ -392,6 +389,118 @@ async fn omitted_permissions_keep_existing_dispatch_and_empty_permissions_deny_a
 }
 
 #[test]
+fn legacy_actions_keep_handler_defaults_and_an_empty_list_offers_none() {
+    assert!(offers_action(&json!({"type":"object"}), "mkdir"));
+    assert!(!offers_action(&json!({"properties":{"action":{"enum":[]}}}), "mkdir"));
+    assert!(offers_action(&crate::file_ops::spec().input_schema, "mkdir"));
+}
+
+#[tokio::test]
+async fn restricted_actions_are_enforced_even_inside_the_writable_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let executor = Arc::new(
+        LocalExecutor::open(root.path().join("workspace"), root.path().join("execution")).unwrap(),
+    );
+    executor.workspace().write("record.txt", b"original", None).unwrap();
+    let harness = Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap();
+    let mut run = spec(&executor, "sources");
+    run.tools = vec![
+        crate::file_ops::spec_for_actions(&["asset"]),
+        crate::remote_tool::spec_for_actions(&["targets"]),
+    ];
+    harness.submit_run(run).unwrap();
+    commit_calls(
+        &harness,
+        "sources",
+        vec![
+            call("asset", "files", json!({"action":"asset","path":"record.txt"})),
+            call("delete", "files", json!({"action":"delete","path":"record.txt"})),
+            call("targets", "remote_compute", json!({"action":"targets"})),
+            call("run", "remote_compute", json!({"action":"run","command":["unavailable"]})),
+        ],
+    );
+    assert!(harness.process_pending_tools("sources").await.unwrap());
+    let completed = results(&harness, "sources");
+    for id in ["asset", "targets"] {
+        assert!(!completed[id].is_error, "{id}: {:?}", completed[id]);
+    }
+    for id in ["delete", "run"] {
+        assert!(completed[id].is_error);
+        assert!(text_of(&completed[id]).contains("not available for this Run"));
+    }
+    assert_eq!(
+        std::fs::read(executor.workspace().root().join("record.txt")).unwrap(),
+        b"original"
+    );
+}
+
+#[test]
+fn scoped_commands_follow_allowed_backends_after_reopen_without_changing_saved_tools() {
+    let root = tempfile::tempdir().unwrap();
+    let open = |allowed: &[&str]| {
+        let executor = Arc::new(LocalExecutor::open_with_options(
+            root.path().join("workspace"),
+            root.path().join("execution"),
+            aros_execution::ExecutorOptions {
+                policy: aros_execution::ExecutionPolicy {
+                    default_backend: "remote".into(),
+                    allowed_backends: Some(allowed.iter().map(|id| id.to_string()).collect()),
+                    ..Default::default()
+                },
+                backends: serde_json::from_value(json!([
+                    {"kind":"ssh","backend_id":"remote","target":"unused","workspace_root":"/study","state_root":"/state"},
+                    {"kind":"container","backend_id":"compute","image":"fixture"}
+                ])).unwrap(),
+                ..Default::default()
+            },
+        ).unwrap());
+        Harness::open(root.path().join("harness.sqlite"), executor).unwrap()
+    };
+    let harness = open(&["remote"]);
+    let mut run = spec(&harness.inner.executor, "branch");
+    run.tools = builtin_tools();
+    run.write_scope = Some(WorkspaceWriteScope { roots: vec![".".into()] });
+    harness.submit_run(run.clone()).unwrap();
+    let mut routed = run.clone();
+    harness.project_execution_tools(&mut routed);
+    let has = |name: &str| routed.tools.iter().any(|tool| tool.name == name);
+    assert!(!has("shell"));
+    assert!(has("read_file") && has("write_file"));
+    let job = &routed.tools.iter().find(|t| t.name == "job").unwrap().input_schema;
+    for action in ["backends", "environments", "status", "collect", "output", "wait", "extend", "cancel"] {
+        assert!(offers_action(job, action));
+    }
+    assert!(!offers_action(job, "start") && !offers_action(job, "environment_prepare"));
+    assert!(job["properties"].get("command").is_none());
+    assert!(job["anyOf"].as_array().unwrap().iter().all(|b| !offers_action(b, "start")));
+    let mut main = run.clone();
+    main.write_scope = None;
+    main.domain.kind = DomainKind::Spirit;
+    main.external_tools = vec!["ttcs".into(), "knowledge".into()];
+    for (name, action) in [("ttcs", "submit"), ("knowledge", "investigate")] {
+        main.tools.push(ToolSpec {
+            name: name.into(),
+            description: "Delegate.".into(),
+            input_schema: json!({"properties":{"action":{"enum":[action]}}}),
+        });
+    }
+    harness.project_execution_tools(&mut main);
+    assert_eq!(main.tools[..run.tools.len()], run.tools);
+    assert!(main.tools[run.tools.len()..].iter().all(|t| t.description.contains("cannot launch")));
+    drop(harness);
+
+    let harness = open(&["remote", "compute"]);
+    let mut restored = harness.get_run("branch").unwrap().spec;
+    assert_eq!(restored, run);
+    harness.project_execution_tools(&mut restored);
+    assert!(restored.tools.iter().any(|tool| tool.name == "shell"));
+    let job = &restored.tools.iter().find(|t| t.name == "job").unwrap().input_schema;
+    assert!(offers_action(job, "start"));
+    assert!(job["properties"]["backend_id"]["description"].as_str().unwrap().contains("compute"));
+    assert!(!offers_action(job, "environment_register"));
+}
+
+#[test]
 fn permission_names_must_be_offered_exactly() {
     let root = tempfile::tempdir().unwrap();
     let executor =
@@ -474,6 +583,43 @@ fn execution_permissions_leave_each_provider_native_request_unchanged() {
             before,
             "{provider}"
         );
+    }
+}
+
+#[tokio::test]
+async fn service_dispatch_obeys_the_saved_extension_catalog() {
+    let root = tempfile::tempdir().unwrap();
+    let executor = Arc::new(
+        LocalExecutor::open(root.path().join("workspace"), root.path().join("execution")).unwrap(),
+    );
+    let h = Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap();
+    for (id, services) in [("new", true), ("legacy", false)] {
+        let mut run = spec(&executor, id);
+        let mut tool = crate::mcp_tools::spec();
+        tool.name = "extensions".into();
+        let fields = &mut tool.input_schema["properties"];
+        fields["action"]["enum"] = json!(["discover", "servers"]);
+        if !services {
+            fields.as_object_mut().unwrap().remove("server");
+        }
+        run.tools = vec![tool];
+        run.external_tools = vec!["extensions".into()];
+        h.submit_run(run).unwrap();
+        commit_calls(&h, id, vec![
+            call(&format!("find-{id}"), "extensions", json!({"action":"servers"})),
+            call(&format!("denied-{id}"), "extensions", json!({"action":"call","server":"local"})),
+            call(&format!("package-{id}"), "extensions", json!({"action":"discover"})),
+        ]);
+        h.process_pending_tools(id).await.unwrap();
+        let finished = results(&h, id);
+        if services {
+            assert_eq!(finished.len(), 2);
+            assert!(!finished["find-new"].is_error);
+            assert!(text_of(&finished["denied-new"]).contains("not available"));
+        } else {
+            assert!(finished.is_empty());
+        }
+        assert_eq!(h.get_run(id).unwrap().waiting_reason.as_deref(), Some("external_tools"));
     }
 }
 

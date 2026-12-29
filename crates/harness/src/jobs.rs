@@ -174,7 +174,7 @@ impl Harness {
             let receipt = self
                 .inner
                 .executor
-                .listed_receipt(&execution_id)
+                .receipt_observed(&execution_id)
                 .map_err(execution)?;
             let control = self
                 .inner
@@ -213,7 +213,7 @@ impl Harness {
                 let receipt = self
                     .inner
                     .executor
-                    .listed_receipt(&id)
+                    .receipt_observed(&id)
                     .map_err(execution)?;
                 if !receipt
                     .as_ref()
@@ -247,6 +247,7 @@ impl Harness {
             has_more,
             producer_runs,
             active_executions,
+            execution_details: None,
         })
     }
 
@@ -329,7 +330,16 @@ impl Harness {
                 self.inner.executor.control_job(id, command.request.action, command.sequence)
             };
             if let Err(error) = result {
-                failed.get_or_insert_with(|| execution(error));
+                failed.get_or_insert_with(|| match error {
+                    aros_execution::ExecutionError::Disconnected(_) => {
+                        HarnessError::JobControlPending {
+                            command_id: command.request.command_id.clone(),
+                            execution_id: id.clone(),
+                            reason: error.to_string(),
+                        }
+                    }
+                    _ => execution(error),
+                });
             }
         }
         if let Some(error) = failed {
@@ -466,6 +476,11 @@ pub(crate) fn reserve_control(
     let sequence = tx.query_row(Sql::new("next job control sequence",
         "SELECT COALESCE(MAX(json_extract(request,'$.sequence')),0)+1 FROM job_delivery_commands",
         "SELECT COALESCE(MAX((request::jsonb->>'sequence')::bigint),0)+1 FROM job_delivery_commands"), [], |row| row.get(0))?;
+    if request.action == JobControlAction::ForceCancel && request.execution_ids.is_none() {
+        return Err(HarnessError::InvalidRequest(
+            "force_cancel requires explicit execution_ids".into(),
+        ));
+    }
     if request.execution_ids.as_ref().is_some_and(Vec::is_empty) {
         return Err(HarnessError::InvalidRequest("execution_ids must not be empty".into()));
     }
@@ -510,6 +525,22 @@ pub(crate) fn reserve_control(
                 return Err(HarnessError::InvalidRequest(
                     "Every execution_id must belong to the selected scope, Session, Loop and Run".into(),
                 ));
+            }
+        }
+        if request.action == JobControlAction::ForceCancel {
+            for id in &selected {
+                let receipt = executor.receipt_snapshot(id).map_err(execution)?;
+                if receipt.as_ref().is_some_and(|r| r.status.is_terminal()) {
+                    continue;
+                }
+                if !matches!(receipt.as_ref().map(|r| r.status),
+                    Some(ExecutionStatus::Running | ExecutionStatus::Paused))
+                    || !executor.job_control(id, receipt.as_ref()).map_err(execution)?.force_cancel_supported
+                {
+                    return Err(HarnessError::InvalidRequest(
+                        format!("Execution {id} has no confirmed support for immediate termination"),
+                    ));
+                }
             }
         }
         execution_ids = selected;

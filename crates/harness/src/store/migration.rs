@@ -490,7 +490,7 @@ const TABLES: &[Table] = &[
         "rowid",
         ordered
     ),
-    table!("attempt_models", "attempt_id,config", "attempt_id"),
+    table!("attempt_models", "attempt_id,config,request_text_bytes", "attempt_id"),
     table!(
         "tool_calls",
         "tool_call_id,run_id,turn_id,position,call,execution_id,status,result,index_data",
@@ -566,6 +566,7 @@ fn source_definition(db: &rusqlite::Connection, table: &Table) -> Result<Table> 
         "job_results" => Some(("index_data", "sequence,delivery_id,execution_id,payload")),
         "model_operations" => Some(("index_data", "operation_key,request,budget_group_id")),
         "job_delivery_commands" => Some(("index_data", "command_id,request,response")),
+        "attempt_models" => Some(("request_text_bytes", "attempt_id,config")),
         "attempt_usage" => Some(("estimated_total_tokens", "attempt_id,run_id,input_tokens,output_tokens,total_tokens,usage_source")),
         "attempt_costs" => Some(("reference_usage", "attempt_id,run_id,projection")),
         "retired_run_usage" => Some(("provisional_tokens", "run_id,scope,group_id,usage,costs")),

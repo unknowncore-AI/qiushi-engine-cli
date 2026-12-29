@@ -1,37 +1,46 @@
 //! Ordered native messages share the owning Run transaction. Appending a tool
 //! result or model reply never rewrites the preceding conversation.
-use crate::Result;
+use super::{RunState, Store};
+use crate::{HarnessError, Result};
 use aros_protocol::Message;
-use aros_storage::{params, Connection, OptionalExtension, Sql};
+use aros_storage::{params, Cell, Connection, OptionalExtension, Sql};
 
-pub(super) fn initial(db: &Connection, id: &str) -> Result<String> {
-    Ok(db.query_row(Sql::new("initial native messages",
-        "SELECT body FROM run_contexts WHERE run_id=?1 AND kind='initial'",
-        "SELECT body FROM run_contexts WHERE run_id=$1 AND kind='initial'"), [id], |r| r.get(0))?)
-}
+// One read keeps the revision and its ordered messages together. The header
+// precedes the zero-based message ordinals. Only Spirit checks the original
+// input for a dialogue branch after the active context has been replaced.
+const MODEL_INPUT: Sql<'static> = Sql::new(
+    "native model input",
+    r#"SELECT -1 AS ordinal, snapshot AS body,
+              CASE WHEN json_extract(snapshot,'$.spec.domain.kind')='spirit' THEN initial_messages END,
+              initial_messages IS NOT NULL AND result IS NOT NULL
+       FROM run_snapshot_parts WHERE run_id=?1
+       UNION ALL SELECT ordinal,body,NULL,NULL FROM run_messages WHERE run_id=?1
+       ORDER BY ordinal"#,
+    r#"SELECT -1 AS ordinal, snapshot AS body,
+              CASE WHEN snapshot::jsonb#>>'{spec,domain,kind}'='spirit' THEN initial_messages END,
+              initial_messages IS NOT NULL AND result IS NOT NULL
+       FROM run_snapshot_parts WHERE run_id=$1
+       UNION ALL SELECT ordinal,body,NULL,NULL FROM run_messages WHERE run_id=$1
+       ORDER BY ordinal"#,
+);
 
-impl super::Store {
-    /// Read the active context and its control revision from one committed view.
-    /// Only Spirit also consults the original input to identify a dialogue branch.
-    pub(crate) fn model_input(&self, id: &str) -> Result<super::RunState> {
-        let (mut state, initial, rows) = {
-            let mut connection = self.reader()?;
-            let tx = connection.snapshot_transaction()?;
-            let state = super::get_state(&tx, id)?;
-            let initial = (state.spec.domain.kind == aros_protocol::DomainKind::Spirit)
-                .then(|| initial(&tx, id)).transpose()?;
-            let rows = tx.query(Sql::new("ordered model input",
-                "SELECT body FROM run_messages WHERE run_id=?1 ORDER BY ordinal",
-                "SELECT body FROM run_messages WHERE run_id=$1 ORDER BY ordinal"), [id])?;
-            tx.commit()?;
-            (state, initial, rows)
-        };
-        if let Some(body) = initial {
-            state.spec.messages = serde_json::from_str(&body)?;
+impl Store {
+    pub(crate) fn model_input(&self, id: &str) -> Result<RunState> {
+        let mut rows = self.reader()?.query_repeated(MODEL_INPUT, [id])?.into_iter();
+        let header = rows.next().ok_or_else(|| HarnessError::NotFound(id.into()))?;
+        if !header.get::<_, bool>(3)? {
+            return Err(HarnessError::Configuration("Run context is missing from the owning ledger".into()));
         }
-        state.messages = rows.into_iter().map(|row| {
-            Ok(serde_json::from_str(&row.get::<_, String>(0)?)?)
-        }).collect::<Result<_>>()?;
+        let mut state = RunState(serde_json::from_str(&header.get::<_, String>(1)?)?);
+        if let Some(initial) = header.get::<_, Option<String>>(2)? {
+            state.spec.messages = serde_json::from_str(&initial)?;
+        }
+        state.messages = rows
+            .map(|row| match &row.into_values()[1] {
+                Cell::Text(body) => Ok(serde_json::from_str(body)?),
+                _ => Err(HarnessError::Configuration("Stored Run message must be JSON text".into())),
+            })
+            .collect::<Result<_>>()?;
         Ok(state)
     }
 }

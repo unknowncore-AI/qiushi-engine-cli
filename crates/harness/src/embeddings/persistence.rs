@@ -165,6 +165,10 @@ fn admit_prepared(
         .map_err(|_| HarnessError::LockPoisoned)?;
     let tx = db.transaction()?;
     let budget = check_budget(&tx, request)?;
+    #[cfg(feature = "licensing")]
+    if !h.license_allows_start() {
+        return Ok(Err(waiting(request, h.license_error())));
+    }
     if crate::budgets::exhausted(&tx, &request.budget_group_id, budget.max_total_tokens)? {
         return Ok(Err(waiting(
             request,
@@ -210,7 +214,8 @@ fn admit_prepared(
             return admit_prepared(h, key, request, Some(tokens));
         };
         if let Some(pressure) = crate::budgets::group_reservation_pressure(&tx, &request.budget_group_id, limit, Some(tokens))? {
-            return Ok(Err(waiting(request, crate::budgets::wait_error(vec![pressure], Some(tokens)))));
+            let (_, error) = crate::budgets::budget_wait(vec![pressure], Some(tokens), true);
+            return Ok(Err(waiting(request, error)));
         }
         Some(tokens)
     } else { None };
@@ -251,7 +256,7 @@ pub(super) fn finish(
     tx.execute(Sql::new("settle embedding attempt",
         "UPDATE model_attempts SET status=?2,finished_at=?3,response=?4,error=?5 WHERE attempt_id=?1",
         "UPDATE model_attempts SET status=$2,finished_at=$3,response=$4,error=$5 WHERE attempt_id=$1"),
-        params![attempt,if error.is_some() { "failed" } else { "completed" },now(),
+        params![attempt,if error.as_ref().is_some_and(|e| e.code == "license_drain_ended") { "interrupted" } else if error.is_some() { "failed" } else { "completed" },now(),
             raw.map(serde_json::to_string).transpose()?,error.map(serde_json::to_string).transpose()?])?;
     crate::budgets::recover_attempt_usage(&tx, attempt)?;
     if let Some(error) = error {

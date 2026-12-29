@@ -11,8 +11,8 @@ use std::{
 };
 
 impl Harness {
-    // The executor can confirm owner loss while a local job is still queued.
-    // No child PID is available then. Remote receipts remain observable.
+    // The local executor checks the owner lock. A queued command can lose
+    // that owner before it has a PID. A disconnected directory has no backend.
     pub(crate) fn local_supervisor_lost(receipt: &ExecutionReceipt) -> bool {
         receipt.status == ExecutionStatus::Unknown
             && receipt.backend_id.as_deref() == Some("local")
@@ -32,125 +32,45 @@ impl Harness {
 
     pub(crate) const LOST_SUPERVISOR: &'static str = "The local supervisor was lost. Output may be partial and the process may have had effects. Check before repeating dependent work. Independent work can continue.";
 
-    pub(super) async fn shell_tool(&self, id: &str, call: &ToolCall) -> Result<ToolProgress> {
-        let command = crate::job_tools::command_arguments(
-            call.arguments
-                .get("command")
-                .cloned()
-                .ok_or_else(|| HarnessError::InvalidRequest("command is required".into()))?,
-        )
-        .map_err(|_| {
-            HarnessError::InvalidRequest("command must be a nonempty array of strings".into())
-        })?;
-        if command.is_empty() || command[0].is_empty() {
-            return Err(HarnessError::InvalidRequest(
-                "command must include a program".into(),
-            ));
-        }
-        let env: BTreeMap<String, String> =
-            serde_json::from_value(call.arguments.get("env").cloned().unwrap_or(json!({})))
-                .map_err(|_| {
-                    HarnessError::InvalidRequest("env must map names to strings".into())
-                })?;
-        let cwd = call
-            .arguments
-            .get("cwd")
-            .map(|value| {
-                value
-                    .as_str()
-                    .ok_or_else(|| HarnessError::InvalidRequest("cwd must be a string".into()))
-            })
-            .transpose()?
-            .unwrap_or(".");
+    pub(super) async fn shell_tool(
+        &self,
+        id: &str,
+        call: &ToolCall,
+        write_scope: Option<WorkspaceWriteScope>,
+    ) -> Result<ToolProgress> {
+        let launch = crate::job_tools::Launch::shell(&call.arguments)
+            .and_then(crate::job_tools::Launch::into_request);
         let execution_id = format!("exec-{}", call.tool_call_id);
-        let environment = call.arguments.get("environment_ref").cloned()
-            .map(serde_json::from_value::<crate::environment_tools::EnvironmentSelection>)
-            .transpose().map_err(|error| {
-                HarnessError::InvalidRequest(format!("invalid execution environment: {error}"))
-            })?;
-        let context = self.blocking_run(id, Self::tool_context).await?;
-        let request = ExecutionRequest {
-            execution_id: execution_id.clone(),
-            run_id: Some(id.into()),
-            tool_call_id: Some(call.tool_call_id.clone()),
-            write_scope: context.write_scope,
-            command,
-            cwd: cwd.into(),
-            env,
-            timeout_ms: call
-                .arguments
-                .get("timeout_ms")
-                .map(|value| {
-                    value.as_u64().ok_or_else(|| {
-                        HarnessError::InvalidRequest(
-                            "timeout_ms must be an unsigned integer".into(),
-                        )
-                    })
-                })
-                .transpose()?,
-            max_output_bytes: call
-                .arguments
-                .get("max_output_bytes")
-                .map(|value| {
-                    value.as_u64().ok_or_else(|| {
-                        HarnessError::InvalidRequest(
-                            "max_output_bytes must be an unsigned integer".into(),
-                        )
-                    })
-                })
-                .transpose()?,
-            backend_id: call
-                .arguments
-                .get("backend_id")
-                .map(|value| {
-                    value.as_str().map(str::to_owned).ok_or_else(|| {
-                        HarnessError::InvalidRequest("backend_id must be a string".into())
-                    })
-                })
-                .transpose()?,
-            environment_scope: call
-                .arguments
-                .get("environment_scope")
-                .map(|value| {
-                    value.as_str().map(str::to_owned).ok_or_else(|| {
-                        HarnessError::InvalidRequest("environment_scope must be a string".into())
-                    })
-                })
-                .transpose()?,
-            limits: serde_json::from_value(
-                call.arguments.get("limits").cloned().unwrap_or(json!({})),
-            )
-            .map_err(|error| {
-                HarnessError::InvalidRequest(format!("invalid execution limits: {error}"))
-            })?,
-            resources: call
-                .arguments
-                .get("resources")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|error| {
-                    HarnessError::InvalidRequest(format!("invalid execution resources: {error}"))
-                })?,
-            ..ExecutionRequest::default()
-        };
+        let owner = id.to_owned();
+        let call_id = call.tool_call_id.clone();
         let (mut receipt, detached, remote) = self
             .blocking(move |harness| {
-                let request = crate::environment_tools::execution_request(
-                    &harness.inner.executor, request, environment,
-                )?;
-                let receipt = harness
-                    .inner
-                    .executor
-                    .start_background(request)
+                let executor = &harness.inner.executor;
+                let receipt = match launch {
+                    Ok((mut request, environment)) => {
+                        request.execution_id = execution_id;
+                        request.run_id = Some(owner);
+                        request.tool_call_id = Some(call_id);
+                        request.write_scope = write_scope;
+                        let request = crate::environment_tools::execution_request(executor, request, environment)?;
+                        executor.start_background(request)?
+                    }
+                    // Older shells ignored extra fields. Return their accepted effect on recovery.
+                    Err(error) => executor.receipt_snapshot(&execution_id)?
+                        .filter(|saved| {
+                            saved.run_id.as_ref() == Some(&owner)
+                                && saved.tool_call_id.as_ref() == Some(&call_id)
+                        })
+                        .ok_or(error)?,
+                };
+                let detached = executor.execution_is_detached(&receipt.execution_id)
                     .map_err(|error| HarnessError::Execution(error.to_string()))?;
-                let detached = harness.inner.executor.execution_is_detached(&receipt.execution_id)
-                    .map_err(|error| HarnessError::Execution(error.to_string()))?;
-                let remote = !matches!(harness.inner.executor.execution_backend(&receipt.execution_id)?,
+                let remote = !matches!(executor.execution_backend(&receipt.execution_id)?,
                     aros_execution::BackendConfig::Local { .. });
                 Ok((receipt, detached, remote))
             })
             .await?;
+        let execution_id = receipt.execution_id.clone();
         let state_changed = self.inner.store.state_notify_for(id)?;
         // Subscribe before reading pending input. Keep the subscription alive
         // across receipt polls so a branch reply cannot fall between them.
@@ -248,7 +168,7 @@ impl Harness {
         )?;
         let waiting_for_resources = receipt.status == ExecutionStatus::Queued
             && self.inner.executor.execution_waiting_for_resources(&receipt.execution_id)?;
-        let latest;
+        let current;
         let receipt = if watched || waiting_for_resources {
             receipt
         } else {
@@ -257,9 +177,9 @@ impl Harness {
             {
                 return Ok(None);
             }
-            // The input notification may precede the next observation of a pause or exit.
-            latest = self.inner.executor.listed_receipt(&receipt.execution_id)?;
-            match &latest {
+            // A correction can wake this Run before the poll sees a manual pause or exit.
+            current = self.inner.executor.receipt_observed(&receipt.execution_id)?;
+            match &current {
                 Some(job) if matches!(job.status, ExecutionStatus::Running | ExecutionStatus::Paused) => job,
                 _ => return Ok(None),
             }
@@ -268,13 +188,13 @@ impl Harness {
             self.watch_job(id, call, &receipt.execution_id)?;
         }
         let mut value = crate::job_tools::model_receipt(receipt);
-        value["message"] = if Self::lost_local_shell(id, call, receipt) {
-            json!(Self::LOST_SUPERVISOR)
-        } else {
-            json!("The command is retained as a background job. Its final output will arrive automatically; use job status/output/cancel with this execution_id. Do not submit this command again.")
-        };
         if waiting_for_resources {
             value["waiting_reason"] = json!("resources");
+            value["message"] = json!("Output arrives automatically. Do not resubmit. For independent files, use read or list in a separate batch if available. Other jobs can keep running.");
+        } else if Self::lost_local_shell(id, call, receipt) {
+            value["message"] = json!(Self::LOST_SUPERVISOR);
+        } else if !receipt.status.is_terminal() {
+            value["message"] = json!("Output arrives automatically. Use job status or output with this execution_id. Do not resubmit.");
         }
         let mut result = tool_value(call, value);
         result.execution_id = Some(receipt.execution_id.clone());
@@ -307,18 +227,25 @@ impl Harness {
         let stderr = read(OutputStream::Stderr);
         let stdout_text = stdout.as_ref().map(|output| crate::output_text::output_text(&self.inner.executor, &receipt, OutputStream::Stdout, output));
         let stderr_text = stderr.as_ref().map(|output| crate::output_text::output_text(&self.inner.executor, &receipt, OutputStream::Stderr, output));
+        let stderr_truncated = stderr.as_ref().is_some_and(|output| output.truncated) || receipt.stderr_truncated;
         let mut value = json!({
             "execution_id":execution_id,"backend_id":receipt.backend_id,"cwd":cwd,"status":receipt.status,"exit_code":receipt.exit_code,
-            "stdout":stdout_text.as_ref().map(|output| &output.text),"stderr":stderr_text.as_ref().map(|output| &output.text),
+            "stdout":stdout_text.as_ref().map(|output| &output.text),
             "stdout_encoding":stdout_text.as_ref().map(|output| &output.encoding),"stderr_encoding":stderr_text.as_ref().map(|output| &output.encoding),
             "stdout_lossy":stdout_text.as_ref().map(|output| output.lossy),"stderr_lossy":stderr_text.as_ref().map(|output| output.lossy),
             "stdout_next_offset":stdout.as_ref().zip(stdout_text.as_ref()).map(|(output, text)| output.offset + text.consumed as u64),
             "stderr_next_offset":stderr.as_ref().zip(stderr_text.as_ref()).map(|(output, text)| output.offset + text.consumed as u64),
             "stdout_truncated":stdout.as_ref().is_some_and(|output| output.truncated)||receipt.stdout_truncated,
-            "stderr_truncated":stderr.as_ref().is_some_and(|output| output.truncated)||receipt.stderr_truncated,
+            "stderr_truncated":stderr_truncated,
             "error":receipt.error,"environment":receipt.environment.as_ref().map(crate::environment_tools::binding_view),
             "resources":receipt.resources.as_ref().map(crate::job_tools::model_resources)
         });
+        let mut error_output = json!(stderr_text.as_ref().map(|output| &output.text));
+        if receipt.status == ExecutionStatus::Failed {
+            crate::job_tools::command_failure(self.inner.executor.policy(), &request, &receipt, &mut value,
+                Some(&mut error_output), stderr_truncated);
+        }
+        value["stderr"] = error_output;
         if receipt.status == ExecutionStatus::Unknown {
             value["message"] = json!(Self::LOST_SUPERVISOR);
         }
@@ -398,20 +325,15 @@ impl Harness {
                 let receipt = self
                     .blocking(move |harness| {
                         let executor = &harness.inner.executor;
-                        Ok(if refresh {
+                        (if refresh {
                             executor.receipt_observed(&receipt_id)
                         } else {
                             executor.receipt_snapshot(&receipt_id)
                         })
+                        .map_err(|error| HarnessError::Execution(error.to_string()))
                     })
                     .await;
-                if recovering
-                    && matches!(receipt, Ok(Err(aros_execution::ExecutionError::ExecutionDirectoryUnavailable)))
-                {
-                    waiting.push((id, call, execution_id, needs_result));
-                    continue;
-                }
-                let receipt = match receipt.and_then(|read| read.map_err(|error| HarnessError::Execution(error.to_string()))) {
+                let receipt = match receipt {
                     Ok(receipt) => receipt,
                     Err(error) => {
                         if failure.is_none() {

@@ -7,7 +7,7 @@ const INDEX: Sql<'static> = Sql::new("attempt operation index",
     "CREATE INDEX IF NOT EXISTS model_attempts_by_operation ON model_attempts(operation_key,row_order);");
 
 pub(crate) fn upgrade(db: &mut Connection) -> Result<()> {
-    if matches!(db.query_row(queries::SCHEMA_VERSION, [], |row| row.get::<_, String>(0))?.as_str(), "4" | "5") {
+    if crate::store::schema_version(db)? >= 4 {
         db.execute_batch(INDEX)?;
         return Ok(());
     }

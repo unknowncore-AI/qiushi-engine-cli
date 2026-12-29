@@ -55,6 +55,43 @@ fn input_target(snapshot: &RunSnapshot, model: &ModelConfig, reserve: Option<u64
 }
 
 impl Harness {
+    /// Share the remaining input space among the calls in this reply. Use
+    /// the producing turn's usage, never a different route or older context.
+    pub(crate) fn search_page_bytes(&self, id: &str, call_id: &str) -> Result<usize> {
+        use aros_storage::Sql;
+        let reader = self.inner.store.reader()?;
+        let state = crate::store::get_state(&reader, id)?;
+        let model = crate::recovery::selected_model(&state)?;
+        if input_target(&state, model, None).is_none() {
+            return Ok(32 * 1024);
+        }
+        let usage = reader.query_row(Sql::new(
+            "search_turn_usage",
+            r#"SELECT u.input_tokens,u.output_tokens,
+                (SELECT count(*) FROM tool_calls b WHERE b.run_id=c.run_id AND b.turn_id=c.turn_id)
+                FROM tool_calls c JOIN model_attempts a ON a.turn_id=c.turn_id
+                JOIN attempt_usage u ON u.attempt_id=a.attempt_id
+                WHERE c.run_id=?1 AND c.tool_call_id=?2 AND a.status='completed'"#,
+            r#"SELECT u.input_tokens,u.output_tokens,
+                (SELECT count(*) FROM tool_calls b WHERE b.run_id=c.run_id AND b.turn_id=c.turn_id)
+                FROM tool_calls c JOIN model_attempts a ON a.turn_id=c.turn_id
+                JOIN attempt_usage u ON u.attempt_id=a.attempt_id
+                WHERE c.run_id=$1 AND c.tool_call_id=$2 AND a.status='completed'"#,
+        ), params![id, call_id], |row| Ok((
+            row.get::<_, Option<u64>>(0)?, row.get::<_, Option<u64>>(1)?, row.get::<_, u64>(2)?,
+        ))).optional()?;
+        let (input, output, calls) = usage.unwrap_or((None, None, 1));
+        let reserve = output_reserve(model, output).map(|(limit, _)| limit);
+        let Some((target, _)) = input_target(&state, model, reserve) else { return Ok(32 * 1024); };
+        // One UTF-8 byte per spare token is a conservative display allowance.
+        // Preserve a usable locator even when a context refresh is due.
+        let room = match input {
+            Some(n) if n > 0 => target.saturating_sub(n).saturating_sub(output.unwrap_or(0)),
+            _ => target.min(8192),
+        };
+        Ok((room / calls.max(1)).clamp(512, 32 * 1024) as usize)
+    }
+
     pub(crate) fn initial_context_needs_refresh(&self, snapshot: &RunSnapshot) -> Result<bool> {
         if snapshot.turn_count != 0 {
             return Ok(false);
@@ -188,7 +225,8 @@ impl Harness {
                         Ok((
                             row.get::<_, u64>(0)?,
                             row.get::<_, Option<u64>>(1)?,
-                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<u64>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
                         ))
                     },
                 )
@@ -196,15 +234,17 @@ impl Harness {
             connection.commit()?;
             usage
         };
-        let Some((input, output, prior)) = observation else {
+        let Some((input, output, measured, prior)) = observation else {
             return Ok(None);
         };
         if input == 0 {
             return Ok(None);
         }
-        let previous_bytes = prior.map(|body| -> Result<u64> {
-            request_text_bytes(&serde_json::from_str(&body)?)
-        }).transpose()?.unwrap_or(0);
+        let previous_bytes = match (measured, prior) {
+            (Some(size), _) => size,
+            (None, Some(body)) => request_text_bytes(&serde_json::from_str(&body)?)?,
+            (None, None) => 0,
+        };
         // Growth calibrated to reported input usage is an estimate, not billing
         // or an exact tokenizer count. Preserve that distinction in the event.
         let mut estimate = ContextEstimate {
@@ -236,7 +276,11 @@ pub(crate) fn wait_for_initial_context(transaction: &Transaction<'_>, snapshot: 
 fn request_text_bytes(request: &Value) -> Result<u64> {
     let mut size = ByteCount(0);
     serde_json::to_writer(&mut size, request)?;
-    Ok(size.0.saturating_sub(encoded_media_bytes(request)))
+    Ok(text_bytes(request, size.0))
+}
+
+pub(crate) fn text_bytes(request: &Value, encoded_bytes: u64) -> u64 {
+    encoded_bytes.saturating_sub(encoded_media_bytes(request))
 }
 
 // A provider may bill media separately. Keep the surrounding text and media

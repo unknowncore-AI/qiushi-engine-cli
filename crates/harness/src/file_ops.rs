@@ -64,22 +64,9 @@ pub(crate) fn spec_for_actions(actions: &[&str]) -> ToolSpec {
         }
     }
     properties["source"]["description"] = json!("move: existing file/directory path.");
-    properties["path"] = json!({"type":"string","description":"find: subtree to search, default current directory. mkdir/delete/asset: required local path. read_pdf: exactly one of path or source_id. read_document: exactly one of path, source_id or cursor. upload/download: remote path relative to the server's workspace. Other actions use paths relative to the current research directory or absolute within the research root."});
-    properties["query"]["description"] = json!("find: literal part of a file or directory name/path; does not search file contents.");
-    properties["source_id"]["description"] = json!("read_pdf/read_document: retained source_id from an earlier read, instead of path or cursor.");
-    properties["cursor"]["description"] = json!("read_document: returned next_cursor, instead of path or source_id; it retains the source and next reading position.");
-    properties["start_page"]["description"] = json!("read_pdf: first page, starting at 1; use the returned next_page to continue.");
-    properties["backend_id"] = json!({"type":"string","description":"upload/download: registered remote server. Omit when execution_id identifies the original job or only one server exists."});
-    properties["execution_id"] = json!({"type":"string","description":"upload/download: use an existing job's original server and workspace."});
-    properties["local_path"] = json!({"type":"string","description":"upload/download: local file relative to the research directory; path is the file in the remote workspace."});
-    let mut spec = ToolSpec {
-        name: "files".into(),
-        description: "Manage workspace entries: find(query,path) locates names without reading file contents; narrow query/path if incomplete or truncated. mkdir(path), move(source,destination) without overwrite, permanent delete(path,recursive=false), asset(path) for original binary/text references, read_pdf(path,start_page,page_count) for selected page images and text, or read_document(path,offset,limit) for Word, slides, spreadsheets, EPUB, HTML and text with source locators. Continue PDF snapshots with source_id/next_page; document next_cursor pins both source and parser representation. upload/download transfer local_path to/from remote path using backend_id or an original execution_id. Other paths are relative to the current research directory.".into(),
-        input_schema: json!({"type":"object","properties":properties,"required":["action"],"additionalProperties":false}),
-    };
-    if selected.as_slice() == ACTIONS {
-        return spec;
-    }
+    properties["query"]["description"] = json!("find only. Nonempty text in a file or directory path. Wildcard characters match themselves.");
+    properties["cursor"]["description"] = json!("read_document only. Use the returned next_cursor without a path or source_id to keep the same source and reading position.");
+    properties["start_page"]["description"] = json!("read_pdf only. First page, starting at 1. Use next_page to continue.");
     let local = ["mkdir", "delete", "asset"].into_iter().filter(|action| selected.contains(action)).collect::<Vec<_>>().join("/");
     let reads = ["read_pdf", "read_document"].into_iter().filter(|action| selected.contains(action)).collect::<Vec<_>>().join("/");
     let transfers = ["upload", "download"].into_iter().filter(|action| selected.contains(action)).collect::<Vec<_>>().join("/");
@@ -101,12 +88,11 @@ pub(crate) fn spec_for_actions(actions: &[&str]) -> ToolSpec {
         paths.push(format!("{transfers}: remote path relative to the server's workspace."));
     }
     paths.push("Other actions use paths relative to the current research directory or absolute within the research root.".into());
-    let properties = spec.input_schema["properties"].as_object_mut().unwrap();
-    properties.get_mut("path").unwrap()["description"] = json!(paths.join(" "));
+    properties["path"] = json!({"type":"string","description":paths.join(" ")});
     let source_alternatives = if selected.contains(&"read_document") { "path or cursor" } else { "path" };
-    properties.get_mut("source_id").unwrap()["description"] = json!(format!("{reads}: retained source_id from an earlier read, instead of {source_alternatives}."));
+    properties["source_id"]["description"] = json!(format!("{reads}: retained source_id from an earlier read, instead of {source_alternatives}."));
     let timeout_description = schema["$defs"]["PdfReadRequest"]["properties"]["timeout_ms"]["description"].as_str().unwrap_or("");
-    properties.get_mut("timeout_ms").unwrap()["description"] = json!(if timeout_description.is_empty() {
+    properties["timeout_ms"]["description"] = json!(if timeout_description.is_empty() {
         format!("{reads} only.")
     } else {
         format!("{reads}: {timeout_description}")
@@ -116,11 +102,11 @@ pub(crate) fn spec_for_actions(actions: &[&str]) -> ToolSpec {
         ("execution_id", "use an existing job's original server and workspace."),
         ("local_path", "local file relative to the research directory; path is the file in the remote workspace."),
     ] {
-        properties.get_mut(field).unwrap()["description"] = json!(format!("{transfers}: {description}"));
+        properties[field] = json!({"type":"string","description":format!("{transfers}: {description}")});
     }
-    properties.retain(|field, _| fields.contains(field.as_str()));
+    properties.as_object_mut().unwrap().retain(|field, _| fields.contains(field.as_str()));
     let descriptions: Vec<_> = selected.iter().map(|action| match *action {
-        "find" => "find(query,path) locates file and directory names without reading contents. Narrow query/path if incomplete or truncated.",
+        "find" => "find(query) searches paths recursively for literal text. Optionally set path to narrow the search if incomplete or truncated.",
         "mkdir" => "mkdir(path) creates a directory.",
         "move" => "move(source,destination) moves without overwrite.",
         "delete" => "delete(path,recursive=false) permanently deletes an entry.",
@@ -131,8 +117,11 @@ pub(crate) fn spec_for_actions(actions: &[&str]) -> ToolSpec {
         "download" => "download transfers remote path to local_path using backend_id or an original execution_id.",
         _ => unreachable!(),
     }).collect();
-    spec.description = format!("Manage workspace entries. {} Local paths are relative to the current research directory or absolute within the research root.", descriptions.join(" "));
-    spec
+    ToolSpec {
+        name: "files".into(),
+        description: format!("Manage workspace entries. {} Local paths are relative to the current research directory or absolute within the research root.", descriptions.join(" ")),
+        input_schema: json!({"type":"object","properties":properties,"required":["action"],"additionalProperties":false}),
+    }
 }
 
 fn parse_arguments<T: serde::de::DeserializeOwned>(action: &str, arguments: Value) -> Result<T> {

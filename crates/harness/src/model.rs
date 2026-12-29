@@ -178,7 +178,7 @@ impl ModelClient {
 
     pub fn request_body(spec: &RunSpec, messages: &[Message]) -> Result<Value> {
         capabilities::validate(&spec.model)?;
-        let messages = input::for_request(spec, messages);
+        let messages = input::request_view(spec, messages);
         let messages = messages.as_ref();
         let tools = crate::tools::model_tools(spec);
         capabilities::assess(&spec.model, &spec.model, messages, &tools, None).check()?;
@@ -329,14 +329,16 @@ impl ModelClient {
     pub async fn complete_observed(
         &self, model: &ModelConfig, body: &Value, observer: impl Into<DeltaObserver>,
     ) -> Result<ModelReply> {
-        self.complete_prepared(model, processing::encode(model, body, false)?, false, observer).await
+        let encoded = processing::encode_fixture(model, body, false)?;
+        self.complete_prepared(model, encoded, false, observer).await
     }
 
     #[cfg(test)]
     pub async fn complete_stream(
         &self, model: &ModelConfig, body: &Value, observer: impl Into<DeltaObserver>,
     ) -> Result<ModelReply> {
-        self.complete_prepared(model, processing::encode(model, body, true)?, true, observer).await
+        let encoded = processing::encode_fixture(model, body, true)?;
+        self.complete_prepared(model, encoded, true, observer).await
     }
 
     /// Calls one physical model request. Callbacks carry native provider events;
@@ -350,12 +352,8 @@ impl ModelClient {
         on_delta: impl Into<DeltaObserver>,
     ) -> Result<ModelReply> {
         let on_delta = on_delta.into();
-        Self::check_configuration(model)?;
         let provider = Provider::resolve(&model.provider)?;
-        let request = self.client.post(endpoint(model, provider, stream)?)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body);
-        let (mut response, error_context) = self.send_http(model, provider, request).await?;
+        let (mut response, error_context) = self.send(model, body, stream).await?;
         if !stream {
             return processing::complete_json(response, provider, model.provider.clone(), error_context, on_delta).await;
         }
@@ -510,6 +508,19 @@ impl ModelClient {
             Provider::Cohere => cohere::parse_response(raw),
             Provider::Bedrock => bedrock::parse_response(raw),
         }.map_err(normalize_parse_error)
+    }
+
+    async fn send(
+        &self,
+        model: &ModelConfig,
+        body: String,
+        stream: bool,
+    ) -> Result<(reqwest::Response, failure::HttpErrorContext)> {
+        Self::check_configuration(model)?;
+        let provider = Provider::resolve(&model.provider)?;
+        let endpoint = endpoint(model, provider, stream)?;
+        let request = processing::request(&self.client, endpoint, body);
+        self.send_http(model, provider, request).await
     }
 
     async fn send_http(
@@ -856,16 +867,21 @@ fn catalog_endpoint(model: &ModelConfig, provider: Provider) -> Result<reqwest::
 
 pub(crate) fn tool_result_extensions(
     provider: &str,
+    call: &aros_protocol::ToolCall,
     result: &ToolResult,
 ) -> BTreeMap<String, Value> {
-    if result.is_error || matches!(
-        Provider::resolve(provider),
-        Ok(Provider::Anthropic | Provider::Gemini | Provider::Bedrock)
-    ) {
-        [("is_error".into(), json!(result.is_error))].into()
-    } else {
-        BTreeMap::new()
+    let mut extensions = BTreeMap::new();
+    if result.is_error
+        || matches!(Provider::resolve(provider), Ok(Provider::Anthropic | Provider::Gemini | Provider::Bedrock))
+    {
+        extensions.insert("is_error".into(), json!(result.is_error));
     }
+    if input::reads_preview(call)
+        && result.content.iter().any(|block| matches!(block, aros_protocol::ContentBlock::Image { .. }))
+    {
+        extensions.insert("aros".into(), json!({"read_preview":true}));
+    }
+    extensions
 }
 
 fn provider_error_body(raw: &Value) -> Option<&Value> {

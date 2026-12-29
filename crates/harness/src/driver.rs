@@ -10,8 +10,9 @@ use aros_storage::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     future::{poll_fn, Future},
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, OnceLock},
     task::Poll,
+    time::Instant,
 };
 
 struct DriveGuard {
@@ -19,10 +20,15 @@ struct DriveGuard {
     run_id: String,
 }
 
+pub(crate) struct AdmittedAttempt {
+    pub identity: (String, String),
+    body: String,
+}
+
 enum PreparedAttempt {
     Reprepare,
     Stopped,
-    Request((String, String), ModelConfig, String, Option<Arc<crate::scheduling::Probe>>),
+    Request(AdmittedAttempt, ModelConfig, Option<Arc<crate::scheduling::Probe>>),
 }
 
 impl Drop for DriveGuard {
@@ -111,7 +117,7 @@ impl Harness {
         if snapshot.status == RunStatus::Waiting
             && !matches!(
                 snapshot.waiting_reason.as_deref(),
-                Some("tools" | "recovery" | "host_shutdown")
+                Some("tools" | "recovery" | "host_shutdown" | "license")
             )
         {
             return self.blocking_run(id, Self::get_run).await;
@@ -119,7 +125,18 @@ impl Harness {
         self.blocking_run(id, move |harness, _| harness.restore_output_marker(&snapshot)).await?;
         self.blocking_run(id, |harness, id| {
             harness.inner.store.mutate_state(id, |transaction, snapshot| {
+                #[cfg(feature = "licensing")]
+                if snapshot.status == RunStatus::Waiting
+                    && snapshot.waiting_reason.as_deref() == Some("license")
+                    && harness.license_allows_start()
+                {
+                    snapshot.status = RunStatus::Ready;
+                    snapshot.waiting_reason = None;
+                    snapshot.error = None;
+                }
                 domain_control::enforce(transaction, snapshot)?;
+                #[cfg(feature = "licensing")]
+                if !harness.license_admission(transaction, snapshot)? { return Ok(()); }
                 // A pause may have arrived after the scheduling check.
                 if !harness.inner.shutting_down.load(Ordering::Acquire)
                     && (matches!(snapshot.status, RunStatus::Ready | RunStatus::Running)
@@ -183,15 +200,18 @@ impl Harness {
                 }
                 if !allowed { return self.blocking_run(id, Self::get_run).await; }
             }
+            let changes = self.inner.settlements.budget_changes();
             let Some(route) = self.blocking_run(id, Self::configured_route).await? else {
                 return self.blocking_run(id, Self::get_run).await;
             };
-            let recovery::ConfiguredRoute { scope, domain, pool, recovery } = route;
+            let recovery::ConfiguredRoute { scope, domain, pool, recovery, limited } = route;
+            let queue = OnceLock::new();
             // Drop the queued ticket before awaiting tool and process cleanup.
             let admitted = 'admit: {
                 let admission = async {
                     // A shared provider wait must not occupy a model or budget slot.
                     while let Err(wait) = self.inner.scheduler.limits.admission(&pool, false) {
+                        let _ = queue.set("rate_limited");
                         let changed = state_changed.notified();
                         tokio::pin!(changed);
                         changed.as_mut().enable();
@@ -206,8 +226,8 @@ impl Harness {
                             _ = changed => {}
                         }
                     }
-                    self.acquire_model(budgets::BudgetOwner::Run(id.to_owned()),
-                        || self.inner.scheduler.acquire_for_run(&scope, &domain, id)).await
+                    self.acquire_run_model(id, (!limited).then_some(changes),
+                        || self.inner.scheduler.acquire_for_run(&scope, &domain, id, Some(&queue))).await
                 };
                 tokio::pin!(admission);
                 let immediate = poll_fn(|cx| Poll::Ready(match admission.as_mut().poll(cx) {
@@ -215,25 +235,57 @@ impl Harness {
                     Poll::Pending => None,
                 })).await;
                 let permits = if let Some(permits) = immediate { permits? } else {
-                    self.blocking_run(id, |harness, id| {
+                    let mut started = Instant::now();
+                    let since = now();
+                    let source = queue.get().copied().unwrap_or("settlement");
+                    self.persist_received(id, (since, source), |harness, id, (since, source)| {
                         harness.inner.store.mutate_state(id, |transaction, snapshot| {
                             if snapshot.status == RunStatus::Running && snapshot.waiting_reason.is_none() {
                                 snapshot.waiting_reason = Some("model_queue".into());
                                 emit(transaction, snapshot, RunEventKind::StatusChanged,
-                                    json!({"status":"running","waiting_reason":"model_queue"}))?;
+                                    json!({"status":"running","waiting_reason":"model_queue",
+                                        "model_queue_source":source,"model_queue_since":since}))?;
                             }
                             Ok(())
                         })
                     }).await?;
-                    loop {
+                    let permits = loop {
                         let notified = state_changed.notified();
                         tokio::pin!(notified);
                         notified.as_mut().enable();
-                        if self.blocking_run(id, Self::should_stop).await? {
+                        let (stop, since) = self.persist_received(id, started, |harness, id, previous| {
+                            let mut started = *previous;
+                            let stop = harness.check_control(id, Some(&mut started))?;
+                            Ok((stop, started))
+                        }).await?;
+                        if stop {
                             break 'admit None;
                         }
-                        tokio::select! {p=&mut admission=>break p?,_=notified=>{}}
-                    }
+                        started = since;
+                        #[cfg(feature = "licensing")]
+                        tokio::select! {
+                            p = &mut admission => break p?,
+                            _ = notified => {}
+                            _ = self.license_blocked() => {}
+                        }
+                        #[cfg(not(feature = "licensing"))]
+                        tokio::select! {
+                            p = &mut admission => break p?,
+                            _ = notified => {}
+                        }
+                    };
+                    let waited = started.elapsed().as_millis() as u64;
+                    self.persist_received(id, waited, |harness, id, waited| {
+                        harness.inner.store.mutate_state(id, |transaction, snapshot| {
+                            if snapshot.status == RunStatus::Running && snapshot.waiting_reason.as_deref() == Some("model_queue") {
+                                snapshot.waiting_reason = None;
+                                emit(transaction, snapshot, RunEventKind::StatusChanged,
+                                    json!({"status":"running","model_queue_ms":waited}))?;
+                            }
+                            Ok(())
+                        })
+                    }).await?;
+                    permits
                 };
                 Some(permits)
             };
@@ -276,22 +328,27 @@ impl Harness {
                     let Ok(probe) = harness.inner.scheduler.limits.admission(&(&selected_model).into(), true) else {
                         return Ok(PreparedAttempt::Reprepare);
                     };
-                    let mut prepared_messages = None;
+                    let request_body = |snapshot: &RunSnapshot| {
+                        let mut routed = snapshot.spec.clone();
+                        routed.model = selected_model.clone();
+                        harness.project_execution_tools(&mut routed);
+                        ModelClient::request_body(&routed, &snapshot.messages)
+                    };
+                    let original_len = snapshot.messages.len();
+                    let mut prepared_from = original_len;
                     let (pending, request) = if let Some((turn, mut request)) = pending {
                         ModelClient::project_pending_tools(&selected_model, &snapshot.spec.external_tools, &mut request)?;
                         (Some(turn), request)
                     } else {
-                        let mut routed_spec = snapshot.spec.clone();
-                        routed_spec.model = selected_model.clone();
-                        let mut messages = snapshot.messages.clone();
-                        messages.extend(crate::output_continuation::instruction(&messages));
-                        harness.add_usage_observation(&snapshot, &mut messages)?;
-                        messages.extend(crate::finalization::instruction(&snapshot));
-                        match ModelClient::request_body(&routed_spec, &messages) {
-                            Ok(body) => {
-                                prepared_messages = Some(messages);
-                                (None, body)
-                            },
+                        let continuation = crate::output_continuation::instruction(&snapshot.messages);
+                        let closing = crate::finalization::instruction(&snapshot);
+                        snapshot.messages.extend(continuation);
+                        if harness.add_usage_observation(&mut snapshot)? {
+                            prepared_from = snapshot.messages.len() - 1;
+                        }
+                        snapshot.messages.extend(closing);
+                        match request_body(&snapshot) {
+                            Ok(body) => (None, body),
                             Err(error) => {
                                 return Ok(if harness.recover_request_configuration(id, &selected_model, &error)? {
                                     PreparedAttempt::Reprepare
@@ -312,14 +369,20 @@ impl Harness {
                         }
                     };
                     let mut estimate = harness.admission_context_estimate(&snapshot, &selected_model, &request)?;
-                    if let (Some(messages), Some(estimate)) = (&mut prepared_messages, &mut estimate) {
-                        if crate::runtime_observation::advise_long_context(&snapshot, messages, estimate.estimated_input) {
-                            let mut routed = snapshot.spec.clone();
-                            routed.model = selected_model.clone();
-                            request = ModelClient::prepare_transport_body(&selected_model, ModelClient::request_body(&routed, messages)?)?;
+                    if let Some(estimate) = estimate.as_mut().filter(|_| pending.is_none() && snapshot.messages.len() == original_len) {
+                        if crate::runtime_observation::advise_long_context(&mut snapshot, estimate.estimated_input, prepared_from < original_len) {
+                            prepared_from = original_len - 1;
+                            request = ModelClient::prepare_transport_body(&selected_model, request_body(&snapshot)?)?;
                             estimate.update_request(&request)?;
                         }
                     }
+                    // Only the trailing input can gain an observation. Keep the
+                    // added instructions for admission, but use the original
+                    // response boundary for finalization and budget decisions.
+                    let prepared = snapshot.messages.iter().enumerate().skip(prepared_from)
+                        .map(|(index, message)| crate::store::messages::PreparedMessage::new(index, message))
+                        .collect::<Result<Vec<_>>>()?;
+                    snapshot.messages.truncate(original_len);
                     if pending.is_none() {
                         if harness.request_finalization(&mut snapshot, &selected_model, estimate.as_ref())? {
                             return Ok(PreparedAttempt::Reprepare);
@@ -328,39 +391,30 @@ impl Harness {
                             return Ok(PreparedAttempt::Stopped);
                         }
                     }
-                    // Preserve exactly what the provider saw. Only the changed
-                    // trailing input and newly appended runtime instructions are
-                    // encoded; admission owns their atomic publication.
-                    let prepared = prepared_messages.as_deref().unwrap_or(&[])
-                        .iter().enumerate()
-                        .filter(|(index, message)| snapshot.messages.get(*index) != Some(*message))
-                        .map(|(index, message)| crate::store::messages::PreparedMessage::new(index, message))
-                        .collect::<Result<Vec<_>>>()?;
                     let mut forecast = budgets::request_forecast(&snapshot, &selected_model, estimate.as_ref(), pending.is_some(),
                         crate::output_continuation::unfinished_response(&snapshot.messages).is_some());
                     if forecast.request_tokens.is_none()
-                        && (snapshot.spec.budget.max_total_tokens.is_some() || harness.has_limited_group(&snapshot)?)
+                        && (snapshot.spec.budget.max_total_tokens.is_some()
+                            || harness.has_limited_group(&snapshot)?)
                     {
                         forecast.request_tokens = Some(crate::context_pressure::prepared_input_tokens(&request)?);
                         forecast.input_only = true;
                     }
-                    // Encode the final projection on this worker. Admission borrows
-                    // the exact bytes that will be moved into the HTTP request.
-                    let body = serde_json::to_string(&request)?;
                     Ok(harness
-                        .begin_attempt_prepared(id, snapshot.revision, pending, &body, &selected_model, &prepared, &forecast)?
-                        .map(|identity| PreparedAttempt::Request(identity, selected_model, body, probe))
+                        .begin_attempt_prepared(id, snapshot.revision, pending, &request, &selected_model, &prepared, &forecast)?
+                        .map(|attempt| PreparedAttempt::Request(attempt, selected_model, probe))
                         .unwrap_or(PreparedAttempt::Reprepare))
                 })
                 .await?;
-            let ((turn_id, attempt_id), selected_model, request, probe) = match prepared {
+            let (attempt, selected_model, probe) = match prepared {
                 PreparedAttempt::Reprepare => continue,
                 PreparedAttempt::Stopped => {
                     drop(permits);
                     return self.blocking_run(id, Self::get_run).await;
                 }
-                PreparedAttempt::Request(identity, model, request, probe) => (identity, model, request, probe),
+                PreparedAttempt::Request(attempt, model, probe) => (attempt, model, probe),
             };
+            let (turn_id, attempt_id) = attempt.identity;
             let (on_delta, stream_written) = stream_writer::start(
                 self.clone(),
                 id.to_owned(),
@@ -368,11 +422,13 @@ impl Harness {
                 attempt_id.clone(),
                 probe.clone(),
             );
+            #[cfg(feature = "licensing")]
+            let mut license_stopped = false;
             let mut attempt_interrupted = false;
             let response: Result<_> = async {
                 let receipt = on_delta.clone();
                 let complete = self.inner.model.complete_prepared(
-                    &selected_model, request, ModelClient::streams(&selected_model), on_delta,
+                    &selected_model, attempt.body, ModelClient::streaming(&selected_model), on_delta,
                 );
                 tokio::pin!(complete);
                 loop {
@@ -388,10 +444,21 @@ impl Harness {
                         attempt_interrupted = true;
                         break Ok(if receipt.response_received() { Some(complete.await) } else { None });
                     }
+                    #[cfg(not(feature = "licensing"))]
                     tokio::select! {
                         biased;
                         reply = &mut complete => break Ok(Some(reply)),
                         _ = notified => {}
+                    }
+                    #[cfg(feature = "licensing")]
+                    tokio::select! {
+                        biased;
+                        reply = &mut complete => break Ok(Some(reply)),
+                        _ = notified => {}
+                        _ = self.license_drained() => {
+                            license_stopped = true;
+                            break Ok(if receipt.response_received() { Some(complete.await) } else { None });
+                        }
                     }
                 }
             }.await;
@@ -436,11 +503,31 @@ impl Harness {
                     let error = if attempt_interrupted {
                         let info = crate::model_attempts::interruption_info(&attempt_id, "interrupted");
                         HarnessError::Model { code: info.code, message: info.message, retryable: false, retry_after_ms: None, details: info.details }
-                    } else { HarnessError::Provider("local request cancelled; remote processing may already have occurred".into()) };
+                    } else {
+                        let cancelled = || HarnessError::Provider("local request cancelled; remote processing may already have occurred".into());
+                        #[cfg(feature = "licensing")]
+                        if license_stopped {
+                            aros_licensing::Error::new("license_drain_ended", "Product license drain ended; partial output is saved and provider processing may already have occurred").into()
+                        } else { cancelled() }
+                        #[cfg(not(feature = "licensing"))]
+                        cancelled()
+                    };
+                    #[cfg(feature = "licensing")]
+                    let attempt_interrupted = attempt_interrupted || license_stopped;
                     let status = if attempt_interrupted { "interrupted" } else { "cancelled" };
                     self.persist_received(id, (turn_id, attempt_id, error), move |harness, id, (turn, attempt, error)| {
                         harness.record_attempt_error(id, turn, attempt, error, status)
                     }).await?;
+                    #[cfg(feature = "licensing")]
+                    if license_stopped {
+                        self.blocking_run(id, |harness, id| {
+                            harness.inner.store.mutate_state(id, |tx, state| {
+                                domain_control::enforce(tx, state)?;
+                                harness.license_admission(tx, state)?;
+                                Ok(())
+                            })
+                        }).await?;
+                    }
                     return self.settle_stopped(id).await;
                 }
             }
@@ -550,6 +637,10 @@ impl Harness {
     }
 
     pub(super) fn should_stop(&self, id: &str) -> Result<bool> {
+        self.check_control(id, None)
+    }
+
+    fn check_control(&self, id: &str, queued_since: Option<&mut Instant>) -> Result<bool> {
         // A late resume/control is durable intent for the next process; it must
         // not reopen admission while this process is draining.
         if self.inner.shutting_down.load(Ordering::Acquire) {
@@ -564,21 +655,27 @@ impl Harness {
             Some("cancelled") => !terminal(&status) && status != RunStatus::Cancelling,
             _ => false,
         };
+        #[cfg(feature = "licensing")]
+        let interrupted = interrupted || !self.license_allows_start();
         if enforce || (interrupted && matches!(status, RunStatus::Ready | RunStatus::Running))
             || (status == RunStatus::Ready && !self.inner.shutting_down.load(Ordering::Acquire))
         {
             status = self.inner.store.mutate_state(id, |transaction, snapshot| {
                 domain_control::enforce(transaction, snapshot)?;
+                #[cfg(feature = "licensing")]
+                if !self.license_admission(transaction, snapshot)? { return Ok(snapshot.status); }
                 if snapshot.status == RunStatus::Ready
                     && !self.inner.shutting_down.load(Ordering::Acquire)
                 {
                     snapshot.status = RunStatus::Running;
-                    emit(
-                        transaction,
-                        snapshot,
-                        RunEventKind::StatusChanged,
-                        json!({"status":"running"}),
-                    )?;
+                    let data = if let Some(started) = queued_since {
+                        *started = Instant::now();
+                        snapshot.waiting_reason = Some("model_queue".into());
+                        json!({"status":"running","waiting_reason":"model_queue","model_queue_since":now()})
+                    } else {
+                        json!({"status":"running"})
+                    };
+                    emit(transaction, snapshot, RunEventKind::StatusChanged, data)?;
                 }
                 Ok(snapshot.status)
             })?;
@@ -707,6 +804,11 @@ impl Harness {
                     json!({"turn_id":turn_id,"message":message}))?;
                 if limited {
                     crate::output_continuation::close_truncated_tools(transaction, snapshot, &message)?;
+                } else if !message.tool_calls.is_empty() && crate::tools::pending_correction(transaction, id)? {
+                    // A correction may have arrived while this reply was still in flight.
+                    for call in &message.tool_calls {
+                        crate::tools::return_for_reconsideration(transaction, snapshot, call)?;
+                    }
                 }
                 emit(transaction, snapshot, RunEventKind::UsageRecorded,
                     json!({"turn_id":turn_id,"attempt_id":attempt_id,"usage":reply.usage}))?;

@@ -80,6 +80,33 @@ async fn restricted_native_actions_reach_all_provider_requests_without_dead_fiel
 }
 
 #[test]
+fn narrowed_default_file_actions_reach_the_model_with_their_own_instructions() {
+    let files = crate::tools::default_tools().into_iter().find(|tool| tool.name == "files").unwrap();
+    for actions in [json!(["find", "asset"]), json!(["find", "asset", "download"])] {
+        let mut spec = spec("openai", "http://127.0.0.1:1".into());
+        let mut narrow = files.clone();
+        narrow.input_schema["properties"]["action"]["enum"] = actions.clone();
+        narrow.input_schema["properties"]["query"]["description"] = json!("Match experiment names.");
+        spec.tools = vec![narrow];
+        let body = ModelClient::request_body(&spec, &spec.messages).unwrap();
+        let (schema, description) = declaration("openai", &body, 0);
+        assert_eq!(schema["properties"]["action"]["enum"], actions);
+        assert_eq!(schema["properties"]["query"]["description"], "Match experiment names.");
+        let find = description.as_str().unwrap();
+        assert!(find.contains("recursively"));
+        assert!(find.contains("literal"));
+        assert!(schema["properties"].get("recursive").is_none());
+        for unavailable in ["mkdir", "delete", "move", "upload", "read_pdf", "read_document"] {
+            assert!(!description.as_str().unwrap().contains(unavailable));
+            assert!(!schema.to_string().contains(unavailable));
+        }
+        let download = actions.as_array().unwrap().contains(&json!("download"));
+        assert_eq!(description.as_str().unwrap().contains("download"), download);
+        assert_eq!(schema["properties"].get("local_path").is_some(), download);
+    }
+}
+
+#[test]
 fn native_tool_projection_preserves_full_catalogs_external_ownership_and_custom_descriptions() {
     for provider in PROVIDERS {
         let mut spec = spec(provider, "http://127.0.0.1:1".into());

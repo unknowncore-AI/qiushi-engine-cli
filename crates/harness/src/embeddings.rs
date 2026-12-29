@@ -214,6 +214,10 @@ impl Harness {
         {
             return Ok(response);
         }
+        #[cfg(feature = "licensing")]
+        if !self.license_allows_start() {
+            return Ok(persistence::waiting(&request, self.license_error()));
+        }
         let credential = request
             .configuration
             .credential_ref
@@ -240,9 +244,20 @@ impl Harness {
                         ),
                     ));
                 }
+                #[cfg(feature = "licensing")]
+                if !self.license_allows_start() {
+                    return Ok(persistence::waiting(&request, self.license_error()));
+                }
+                #[cfg(not(feature = "licensing"))]
                 tokio::select! {
                     result = &mut admission => break result?,
                     _ = notified => continue,
+                }
+                #[cfg(feature = "licensing")]
+                tokio::select! {
+                    result = &mut admission => break result?,
+                    _ = notified => continue,
+                    _ = self.license_blocked() => continue,
                 }
             }
         };
@@ -256,7 +271,16 @@ impl Harness {
             Err(response) => return Ok(response),
         };
         let body = persistence::body(&request);
-        let outcome = self.inner.model.embedding(endpoint, &body, credential).await;
+        let request_future = self.inner.model.embedding(endpoint, &body, credential);
+        #[cfg(not(feature = "licensing"))]
+        let outcome = request_future.await;
+        #[cfg(feature = "licensing")]
+        let outcome = tokio::select! {
+            result = request_future => result,
+            _ = self.license_drained() => Err(aros_licensing::Error::new(
+                "license_drain_ended", "Product license drain ended; provider processing may already have occurred",
+            ).into()),
+        };
         let _settling = self.inner.settlements.begin(
             crate::budgets::BudgetOwner::Group(request.budget_group_id.clone()),
         );

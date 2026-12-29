@@ -62,9 +62,8 @@ fn append_facts(message: &mut Message, facts: Value) {
 
 /// Attach one advisory to a fresh input. Never change an admitted prefix,
 /// interrupt an output continuation, or request a handoff from a dialogue branch.
-pub(crate) fn advise_long_context(snapshot: &RunSnapshot, messages: &mut [Message], input: u64) -> bool {
+pub(crate) fn advise_long_context(snapshot: &mut RunSnapshot, input: u64, added_usage: bool) -> bool {
     if input < 250_000 || snapshot.finalization.is_some() || snapshot.spec.finalization.is_none()
-        || messages.len() != snapshot.messages.len()
     {
         return false;
     }
@@ -80,15 +79,14 @@ pub(crate) fn advise_long_context(snapshot: &RunSnapshot, messages: &mut [Messag
     {
         return false;
     }
-    let Some(original) = snapshot.messages.last() else { return false };
-    if !matches!(original.role, MessageRole::User | MessageRole::Tool)
-        || original.provider_extensions.contains_key(USAGE_EXTENSION)
-        || crate::output_continuation::runtime_instruction(original)
+    let Some(message) = snapshot.messages.last_mut() else { return false };
+    if !matches!(message.role, MessageRole::User | MessageRole::Tool)
+        || (!added_usage && message.provider_extensions.contains_key(USAGE_EXTENSION))
+        || crate::output_continuation::runtime_instruction(message)
     {
         return false;
     }
     // Merge any budget notice prepared for the same turn into the same block.
-    let message = messages.last_mut().expect("trailing input exists");
     let mut facts = if let Some(usage) = message.provider_extensions.remove(USAGE_EXTENSION) {
         message.content.pop();
         usage["facts"].clone()
@@ -102,8 +100,8 @@ pub(crate) fn advise_long_context(snapshot: &RunSnapshot, messages: &mut [Messag
 }
 
 // Compare the original tool content, without budget observations added at admission.
-fn repeated_observation(messages: &[Message]) -> Option<(&str, usize)> {
-    fn exchange(pair: &[Message]) -> Option<(&str, &Value, &[ContentBlock])> {
+fn repeated_observation(messages: &[Message]) -> Option<(&str, usize, bool)> {
+    fn exchange(pair: &[Message]) -> Option<(&str, &Value, &[ContentBlock], bool)> {
         let [request, response] = pair else { return None };
         let [call] = request.tool_calls.as_slice() else { return None };
         if request.role != MessageRole::Assistant || response.role != MessageRole::Tool
@@ -115,7 +113,8 @@ fn repeated_observation(messages: &[Message]) -> Option<(&str, usize)> {
         if let Some(observation) = response.provider_extensions.get(USAGE_EXTENSION) {
             content = content.get(..observation["content_index"].as_u64()? as usize)?;
         }
-        Some((&call.name, &call.arguments, content))
+        let failed = response.provider_extensions.get("is_error") == Some(&Value::Bool(true));
+        Some((&call.name, &call.arguments, content, failed))
     }
 
     let mut pairs = messages.rchunks_exact(2);
@@ -126,25 +125,25 @@ fn repeated_observation(messages: &[Message]) -> Option<(&str, usize)> {
     }
     // Look back only far enough to distinguish the fourth repeat from later ones.
     let count = 1 + pairs.take(4).take_while(|pair| exchange(pair) == Some(last)).count();
-    matches!(count, 2 | 4).then_some((last.0, count))
+    matches!(count, 2 | 4).then_some((last.0, count, last.3))
 }
 
 impl Harness {
     pub(crate) fn add_usage_observation(
         &self,
-        snapshot: &RunSnapshot,
-        messages: &mut [Message],
-    ) -> Result<()> {
+        snapshot: &mut RunSnapshot,
+    ) -> Result<bool> {
+        let messages = &mut snapshot.messages;
         let Some(message) = messages
             .last()
             .filter(|message| matches!(message.role, MessageRole::User | MessageRole::Tool))
         else {
-            return Ok(());
+            return Ok(false);
         };
         // A retry/reconfigured route may reuse the same trailing input. The
         // observation already sent with it is immutable historical context.
         if message.provider_extensions.contains_key(USAGE_EXTENSION) {
-            return Ok(());
+            return Ok(false);
         }
         let domain = &snapshot.spec.domain;
         let repeated = if snapshot.finalization.is_none() && domain.kind == DomainKind::ResearchTask
@@ -162,7 +161,7 @@ impl Harness {
             && previous.is_none()
             && repeated.is_none()
         {
-            return Ok(());
+            return Ok(false);
         }
         let mut connection = self.inner.store.reader()?;
         let db = connection.snapshot_transaction()?;
@@ -181,13 +180,18 @@ impl Harness {
             facts["shared"] = usage(&group.usage, group.max_total_tokens);
         }
         db.commit()?;
-        if let Some((tool, 4)) = repeated {
+        if let Some((tool, 4, _)) = repeated {
             facts["unchanged_calls"] = json!(4);
             facts["tool"] = json!(tool);
-        } else if repeated.is_some() {
-            facts["repeated_observation"] = json!("The same call returned the same content twice. Continue if the next step can change the finding. If an experiment is pending, wait for it. Otherwise return what is established and what remains open.");
+        } else if let Some((_, _, failed)) = repeated {
+            let advice = if failed {
+                "This call failed twice for the same reason. Check what took effect before retrying. Correct the cause or try another approach. If blocked, return what you have and what needs to change."
+            } else {
+                "The same call returned the same content twice. Continue if the next step can change the finding. If an experiment is pending, wait for it. Otherwise return what is established and what remains open."
+            };
+            facts["repeated_observation"] = json!(advice);
         } else if !notice_due(previous, &facts) {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(previous) = previous {
             // A lifted limit must be explicit: historical notices stay intact.
@@ -202,7 +206,7 @@ impl Harness {
         }
         let message = messages.last_mut().expect("trailing input exists");
         append_facts(message, facts);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -226,16 +230,26 @@ mod tests {
         append_facts(&mut messages[1], json!({"run":{"turns_remaining":10}}));
         assert_eq!(repeated_observation(&messages), None);
         messages.extend(pair("second", "raw", "42"));
-        assert_eq!(repeated_observation(&messages), Some(("read", 2)));
+        assert_eq!(repeated_observation(&messages), Some(("read", 2, false)));
         messages.extend(pair("third", "raw", "42"));
         assert_eq!(repeated_observation(&messages), None);
         messages.extend(pair("fourth", "raw", "42"));
-        assert_eq!(repeated_observation(&messages), Some(("read", 4)));
+        assert_eq!(repeated_observation(&messages), Some(("read", 4, false)));
         messages.extend(pair("fifth", "raw", "42"));
         assert_eq!(repeated_observation(&messages), None);
         messages.extend(pair("control", "other", "42"));
         assert_eq!(repeated_observation(&messages), None);
         messages.extend(pair("changed", "other", "43"));
+        assert_eq!(repeated_observation(&messages), None);
+        let mut failed = pair("failed", "other", "43");
+        failed[1].provider_extensions.insert("is_error".into(), json!(true));
+        messages.extend(failed);
+        assert_eq!(repeated_observation(&messages), None);
+        let mut retry = pair("retry", "other", "43");
+        retry[1].provider_extensions.insert("is_error".into(), json!(true));
+        messages.extend(retry);
+        assert_eq!(repeated_observation(&messages), Some(("read", 2, true)));
+        messages.extend(pair("succeeded", "other", "43"));
         assert_eq!(repeated_observation(&messages), None);
         let mut waiting = pair("poll", "raw", "pending");
         waiting[0].tool_calls[0].arguments = json!({"action":"wait"});
@@ -248,14 +262,30 @@ mod tests {
         snapshot.spec.domain.kind = DomainKind::Spirit;
         snapshot.spec.finalization = Some(Default::default());
         snapshot.messages.push(Message::text("new", MessageRole::User, "Use the new data."));
-        let mut messages = snapshot.messages.clone();
-        assert!(!advise_long_context(&snapshot, &mut messages, 249_999));
-        assert!(advise_long_context(&snapshot, &mut messages, 250_000));
-        let facts = &messages[0].provider_extensions[USAGE_EXTENSION]["facts"];
+        assert!(!advise_long_context(&mut snapshot, 249_999, false));
+        assert!(advise_long_context(&mut snapshot, 250_000, false));
+        let facts = &snapshot.messages[0].provider_extensions[USAGE_EXTENSION]["facts"];
         assert!(facts["long_context"].as_str().unwrap().contains("Session memory"));
-        snapshot.messages = messages.clone();
-        assert!(!advise_long_context(&snapshot, &mut messages, 260_000));
+        let messages = snapshot.messages.clone();
+        assert!(!advise_long_context(&mut snapshot, 260_000, false));
         assert_eq!(messages, snapshot.messages);
+    }
+
+    #[test]
+    fn long_context_advice_only_merges_into_new_usage() {
+        let mut snapshot = RunSnapshot::default();
+        snapshot.spec.domain.kind = DomainKind::ResearchStep;
+        snapshot.spec.finalization = Some(Default::default());
+        let mut message = Message::text("new", MessageRole::User, "Use the new data.");
+        append_facts(&mut message, json!({"run":{"turns_remaining":3}}));
+        snapshot.messages.push(message.clone());
+        assert!(!advise_long_context(&mut snapshot, 250_000, false));
+        assert_eq!(snapshot.messages[0], message);
+        assert!(advise_long_context(&mut snapshot, 250_000, true));
+        let facts = &snapshot.messages[0].provider_extensions[USAGE_EXTENSION]["facts"];
+        assert_eq!(facts["run"]["turns_remaining"], 3);
+        assert!(facts.get("long_context").is_some());
+        assert_eq!(snapshot.messages[0].content.len(), message.content.len());
     }
 
     #[test]

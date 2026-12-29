@@ -20,6 +20,7 @@ pub(crate) struct ConfiguredRoute {
     pub recovery: RecoveryPolicy,
     pub scope: Scope,
     pub domain: DomainRef,
+    pub limited: bool,
 }
 
 enum RecoveryDecision {
@@ -79,6 +80,7 @@ impl Harness {
                     recovery: snapshot.spec.recovery.clone(),
                     scope: snapshot.spec.scope.clone(),
                     domain: snapshot.spec.domain.clone(),
+                    limited: self.has_limited_group(&snapshot)?,
                 })),
                 Err(error) => match self.advance_route(id, model, &error.info())? {
                     RouteAdvance::Selected | RouteAdvance::Changed => continue,

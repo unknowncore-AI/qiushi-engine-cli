@@ -422,7 +422,12 @@ pathlib.Path(__file__).with_name('mcp-closed').write_text('closed')
         "output\noutput\n"
     );
     assert_eq!(harness.job_inbox(None, 0, 50).unwrap().items.len(), 1);
-    assert_eq!(harness.pending_job_ids(None, 100).unwrap().len(), 6);
+    let first = harness.pending_job_ids(None, 3).unwrap();
+    assert_eq!(first, ["queued-0", "queued-1", "queued-2"]);
+    assert_eq!(
+        harness.pending_job_ids(Some(&first[2]), 100).unwrap(),
+        ["queued-3", "queued-4", "queued-5"]
+    );
     drop(harness);
     let reopened = Harness::open(root.path().join("harness.sqlite"), executor).unwrap();
     reopened.refresh_jobs().unwrap();

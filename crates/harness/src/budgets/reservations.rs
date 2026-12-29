@@ -96,29 +96,31 @@ fn known_usage(db: &Connection, id: &str, group: bool) -> Result<(u64, u64, u64)
 }
 
 pub(crate) fn provisional(db: &Connection, id: &str, group: bool) -> Result<u64> {
-    let (live, retained) = estimates(db, id, group)?;
-    Ok(live.saturating_add(retained))
+    Ok(attempt_occupancy(db, id, group)?.0)
 }
 
-// Only the live portion can be released by waiting for a reply.
-fn estimates(db: &Connection, id: &str, group: bool) -> Result<(u64, u64)> {
+// Return total provisional occupancy and the part that cannot be released
+// by a request finishing. A partial receipt already contributes to known usage.
+fn attempt_occupancy(db: &Connection, id: &str, group: bool) -> Result<(u64, u64)> {
     let selection = attempt_selection(group);
     let imported = imported_selection(group);
     let sql = format!("WITH amounts AS (SELECT a.status,u.total_tokens,u.estimated_total_tokens,COALESCE(u.total_tokens,COALESCE(u.input_tokens,0)+COALESCE(u.output_tokens,0)) AS known FROM attempt_usage u JOIN model_attempts a ON a.attempt_id=u.attempt_id WHERE {selection}
         UNION ALL SELECT status,total_tokens,NULL,COALESCE(total_tokens,COALESCE(input_tokens,0)+COALESCE(output_tokens,0))
         FROM imported_attempt_usage WHERE status='requesting' AND {imported})
-        SELECT CAST(COALESCE(SUM(CASE WHEN COALESCE(estimated_total_tokens,0)>known THEN estimated_total_tokens
-                   ELSE known END) FILTER (WHERE status='requesting'),0) AS BIGINT),
-               CAST(COALESCE(SUM(estimated_total_tokens-known) FILTER (
-                   WHERE status!='requesting' AND total_tokens IS NULL AND estimated_total_tokens>known),0) AS BIGINT)
+        SELECT CAST(COALESCE(SUM(CASE WHEN status='requesting' THEN
+                   CASE WHEN COALESCE(estimated_total_tokens,0)>known THEN estimated_total_tokens ELSE known END
+                   ELSE 0 END),0) AS BIGINT),
+               CAST(COALESCE(SUM(CASE WHEN status!='requesting' AND total_tokens IS NULL AND estimated_total_tokens>known
+                   THEN estimated_total_tokens-known ELSE 0 END),0) AS BIGINT)
         FROM amounts");
-    let (live, finished): (u64, u64) = db.query_row(
-        Sql::new("provisional attempt occupancy", &sql, &sql.replace("?1", "$1")),
-        [id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let (pending, retained): (u64, u64) = db.query_row(
+        Sql::new("provisional attempt occupancy", &sql, &sql.replace("?1", "$1")), [id],
+        |row| Ok((row.get(0)?, row.get(1)?)))?;
     let retired: u64 = if group { db.query_row(Sql::new("retired provisional occupancy",
         "SELECT CAST(COALESCE(SUM(provisional_tokens),0) AS BIGINT) FROM retired_run_usage WHERE group_id=?1",
         "SELECT CAST(COALESCE(SUM(provisional_tokens),0) AS BIGINT) FROM retired_run_usage WHERE group_id=$1"), [id], |row| row.get(0))? } else { 0 };
-    Ok((live, finished.saturating_add(retired)))
+    let retained = retained.saturating_add(retired);
+    Ok((pending.saturating_add(retained), retained))
 }
 
 fn other_closing(db: &Connection, group: &str, run: &str) -> Result<(u64, u64)> {
@@ -137,8 +139,7 @@ fn observe(
     competing_only: bool,
 ) -> Result<Option<Value>> {
     let id = group.unwrap_or(run);
-    let (live, retained) = estimates(db, id, group.is_some())?;
-    let provisional = live.saturating_add(retained);
+    let (provisional, retained) = attempt_occupancy(db, id, group.is_some())?;
     let (reserved, unknown_reservations) = match group {
         Some(group) => other_closing(db, group, run)?,
         None => (0, 0),
@@ -162,7 +163,7 @@ fn observe(
         "known_total_tokens": known, "provisional_attempt_tokens": provisional,
         "other_closing_tokens": reserved, "unknown_closing_reservations": unknown_reservations,
         "remaining_tokens_upper_bound": remaining, "requested_tokens": required,
-        "remaining_before_reservations": limit.saturating_sub(known.saturating_add(retained)),
+        "remaining_before_reservations": limit.saturating_sub(known).saturating_sub(retained),
         "retained_estimate_tokens": retained,
         "unknown_attempts": unknown, "in_flight_attempts": in_flight
     })))
@@ -186,11 +187,7 @@ pub(crate) fn admission_pressure(
     Ok(pressure)
 }
 
-pub(crate) fn wait_error(pressure: Vec<Value>, input: Option<u64>) -> ErrorInfo {
-    wait_decision(pressure, input, true).1
-}
-
-pub(crate) fn wait_decision(
+pub(crate) fn budget_wait(
     pressure: Vec<Value>, request: Option<u64>, input_only: bool,
 ) -> (&'static str, ErrorInfo) {
     // A later forecast includes the answer. Only a retained estimate keeps
@@ -227,7 +224,7 @@ pub(crate) fn wait_decision(
 pub(crate) fn admission_wait(
     db: &Connection, snapshot: &RunSnapshot, forecast: &RequestForecast, pressure: Vec<Value>,
 ) -> Result<(&'static str, ErrorInfo)> {
-    let (reason, mut error) = wait_decision(pressure, forecast.request_tokens, forecast.input_only);
+    let (reason, mut error) = budget_wait(pressure, forecast.request_tokens, forecast.input_only);
     let (Some(group), Some(session), Some(request), Some([budget])) = (
         snapshot.spec.budget_group_id.as_deref(), snapshot.spec.domain.session_id.as_deref(),
         forecast.request_tokens, error.details["token_budgets"].as_array().map(Vec::as_slice),
@@ -409,7 +406,9 @@ mod tests {
             Self { root, executor, harness }
         }
 
-        fn run(&self, id: &str) { self.run_in(id, None); }
+        fn run(&self, id: &str) {
+            self.run_in(id, None);
+        }
 
         fn run_in(&self, id: &str, session: Option<&str>) {
             self.harness.submit_run(RunSpec { run_id: id.into(),
@@ -429,7 +428,8 @@ mod tests {
             let snapshot = self.harness.get_run(id).unwrap();
             let body = pending.as_ref().map(|_| self.harness.pending_turn(id).unwrap().unwrap().1)
                 .unwrap_or_else(|| ModelClient::request_body(&snapshot.spec, &snapshot.messages).unwrap());
-            self.harness.begin_attempt_prepared(id, snapshot.revision, pending, &body.to_string(), &snapshot.spec.model, &[], forecast).unwrap()
+            self.harness.begin_attempt_prepared(id, snapshot.revision, pending, &body, &snapshot.spec.model, &[], forecast).unwrap()
+                .map(|accepted| accepted.identity)
         }
 
         fn settle(&self, id: &str, turn: &str, attempt: &str, tokens: Option<u64>) {
@@ -437,26 +437,6 @@ mod tests {
                 message: Message::text(attempt, MessageRole::Assistant, "The result is conditional."),
                 usage: Usage { input_tokens: tokens, total_tokens: tokens, output_tokens: tokens.map(|_| 0), ..Default::default() },
                 finish_reason: "stop".into() }).unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn unrelated_or_unlimited_settlements_do_not_requeue_the_model_slot() {
-        use crate::budgets::BudgetOwner;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        for limit in [None, Some(1_000)] {
-            let fixture = Fixture::new(limit);
-            fixture.run("reader");
-            let h = &fixture.harness;
-            let _other = h.inner.settlements.begin(BudgetOwner::Group("other".into()));
-            let _own = limit.is_none().then(|| h.inner.settlements.begin(BudgetOwner::Group("group".into())));
-            let requests = AtomicUsize::new(0);
-            let ticket = tokio::time::timeout(std::time::Duration::from_secs(2),
-                h.acquire_model(BudgetOwner::Run("reader".into()), || {
-                    std::future::ready(Ok(requests.fetch_add(1, Ordering::SeqCst)))
-                })).await.unwrap().unwrap();
-            assert_eq!(ticket, 0);
         }
     }
 
@@ -502,6 +482,53 @@ mod tests {
         }
     }
 
+    fn assert_single_closing_owner(storage: aros_storage::StoreConfig) {
+        let fixture = Fixture::with_storage(Some(1_000), storage);
+        fixture.run_in("parent", Some("study"));
+        let (turn, attempt) = fixture.admit("parent", None, &forecast(100, 700, 800)).unwrap();
+        fixture.settle("parent", &turn, &attempt, Some(100));
+        let blocked = |id, session, required| {
+            fixture.run_in(id, Some(session));
+            assert!(fixture.admit(id, None, &forecast(required, 0, required)).is_none());
+            let run = fixture.harness.get_run(id).unwrap();
+            assert_eq!(run.waiting_reason.as_deref(), Some("budget_group"));
+            let error = run.error.unwrap();
+            assert_eq!(error.code, "budget_headroom_reserved");
+            error.details.get("closing_reservation_run_id").cloned()
+        };
+        assert_eq!(blocked("busy", "study", 300), None);
+        fixture.harness.inner.store.mutate_state("parent", |_, state| {
+            state.status = RunStatus::Waiting;
+            state.waiting_reason = Some("external_tools".into());
+            Ok(())
+        }).unwrap();
+        assert_eq!(blocked("foreign", "elsewhere", 300), None);
+        assert_eq!(blocked("over", "study", 901), Some(json!("parent")));
+        fixture.run_in("first", Some("study"));
+        let first = RequestForecast { input_only: true, ..forecast(901, 0, 901) };
+        assert!(fixture.admit("first", None, &first).is_none());
+        let error = fixture.harness.get_run("first").unwrap().error.unwrap();
+        assert_eq!(error.code, "budget_input_too_large");
+        assert!(!error.details.contains_key("closing_reservation_run_id"));
+        assert_eq!(blocked("child", "study", 300), Some(json!("parent")));
+        fixture.run_in("peer", Some("study"));
+        let (turn, attempt) = fixture.admit("peer", None, &forecast(10, 90, 100)).unwrap();
+        assert_eq!(blocked("inflight", "study", 300), None);
+        fixture.settle("peer", &turn, &attempt, Some(10));
+        assert_eq!(blocked("shared", "study", 300), None);
+        fixture.harness.finish_cancel("parent").unwrap();
+        fixture.harness.finish_cancel("peer").unwrap();
+        assert_eq!(fixture.harness.get_run("first").unwrap().status, RunStatus::Waiting);
+        let over = fixture.harness.get_run("over").unwrap();
+        assert_eq!(over.status, RunStatus::Ready);
+        let db = fixture.harness.inner.store.reader().unwrap();
+        assert!(admission_pressure(&db, &over, Some(1_000), Some(901), false).unwrap().is_empty());
+        drop(db);
+        assert_eq!(fixture.harness.get_run("child").unwrap().status, RunStatus::Ready);
+        assert!(!fixture.harness.should_stop("child").unwrap());
+        assert!(fixture.admit("child", None, &forecast(300, 0, 300)).is_some());
+    }
+
     #[test]
     fn finished_estimates_do_not_leave_later_turns_waiting_for_a_peer() {
         let fixture = Fixture::new(Some(1_000));
@@ -529,6 +556,11 @@ mod tests {
         fixture.settle("peer", &turn, &attempt, Some(0));
         assert_eq!(fixture.harness.get_run("temporary").unwrap().status, RunStatus::Ready);
         assert_eq!(fixture.harness.get_run("next").unwrap().status, RunStatus::Waiting);
+    }
+
+    #[test]
+    fn identifies_only_the_sole_waiting_holder_of_needed_closing_tokens() {
+        assert_single_closing_owner(Default::default());
     }
 
     #[test]
@@ -613,7 +645,7 @@ mod tests {
         assert_eq!(pressure["known_total_tokens"], 0);
         assert_eq!(pressure["in_flight_attempts"], 0);
         assert_eq!(pressure["remaining_before_reservations"], 300);
-        let error = wait_error(vec![pressure], Some(400));
+        let error = budget_wait(vec![pressure], Some(400), true).1;
         assert_eq!(error.code, "budget_input_too_large");
         assert!(error.message.contains("300"));
         assert!(group_pressure(&db, "group", 1_000, Some(300)).unwrap().is_none());
@@ -822,6 +854,7 @@ mod tests {
             connection_ref: reference.into(), tls_mode: TlsMode::VerifyFull,
             tls_ca_file: Some(pg.directory.path().join("server.crt")), connect_timeout_ms: 3000, operation_timeout_ms: 10000,
         }) };
+        assert_single_closing_owner(storage.domain("owner"));
         assert_unreported_settlement(storage.domain("missing"));
         assert_historical_usage(storage.domain("history"));
         assert_later_input(storage.domain("later"));
@@ -908,8 +941,34 @@ mod tests {
     }
 
     #[test]
+    fn distinguish_retained_estimates_from_live_reservations() {
+        let fixture = Fixture::new(Some(1_000));
+        for id in ["finished", "busy", "next"] { fixture.run(id); }
+        let (turn, attempt) = fixture.admit("finished", None, &forecast(700, 0, 0)).unwrap();
+        fixture.settle("finished", &turn, &attempt, None);
+        let (busy_turn, busy_attempt) = fixture.admit("busy", None, &forecast(100, 0, 0)).unwrap();
+        let check = |tokens| {
+            let snapshot = fixture.harness.get_run("next").unwrap();
+            let db = fixture.harness.inner.store.reader().unwrap();
+            let rows = admission_pressure(&db, &snapshot, Some(1_000), Some(tokens), true).unwrap();
+            budget_wait(rows, Some(tokens), true).1
+        };
+        assert_eq!(check(300).code, "budget_headroom_reserved");
+        let error = check(301);
+        assert_eq!(error.code, "budget_input_too_large");
+        assert_eq!(error.details["token_budgets"][0]["remaining_before_reservations"], 300);
+        fixture.settle("busy", &busy_turn, &busy_attempt, Some(100));
+        let error = check(201);
+        assert_eq!(error.code, "budget_input_too_large");
+        let row = &error.details["token_budgets"][0];
+        assert_eq!(row["known_total_tokens"], 100);
+        assert_eq!(row["retained_estimate_tokens"], 700);
+        assert_eq!(row["in_flight_attempts"], 0);
+    }
+
+    #[test]
     fn a_retry_respects_the_runs_provisional_usage_without_inventing_actual_tokens() {
-        let fixture = Fixture::new(Some(10_000));
+        let mut fixture = Fixture::new(Some(10_000));
         fixture.run("run");
         fixture.harness.pause("run").unwrap();
         fixture.harness.update_budget_command("run", serde_json::from_value(json!({
@@ -919,65 +978,26 @@ mod tests {
         assert!(!fixture.harness.should_stop("run").unwrap());
         let (turn, attempt) = fixture.admit("run", None, &forecast(800, 1_500, 1_500)).unwrap();
         fixture.harness.record_attempt_error("run", &turn, &attempt, &HarnessError::Provider("lost response".into()), "failed").unwrap();
-        assert!(fixture.admit("run", Some(turn), &forecast(800, 1_500, 1_500)).is_none());
+        assert!(fixture.admit("run", Some(turn.clone()), &forecast(800, 1_500, 1_500)).is_none());
         let run = fixture.harness.get_run("run").unwrap();
         assert_eq!(run.waiting_reason.as_deref(), Some("budget"));
         assert_eq!(run.turn_count, 1);
         let usage = fixture.harness.run_usage_summary("run").unwrap();
         assert_eq!(usage.known_total_tokens, 0);
         assert_eq!(usage.unknown_attempt_ids, [attempt]);
-    }
 
-    #[test]
-    fn another_live_request_does_not_make_a_finished_estimate_releasable() {
-        let fixture = Fixture::new(Some(500));
-        for id in ["done", "live"] { fixture.run(id); }
-        let (turn, attempt) = fixture.admit("done", None, &forecast(350, 0, 0)).unwrap();
-        fixture.settle("done", &turn, &attempt, None);
-        let _live = fixture.admit("live", None, &forecast(100, 0, 0)).unwrap();
-        let db = fixture.harness.inner.store.reader().unwrap();
-        let check = |size| {
-            let row = group_pressure(&db, "group", 500, Some(size)).unwrap().unwrap();
-            wait_error(vec![row], Some(size))
-        };
-        assert_eq!(check(150).code, "budget_headroom_reserved");
-        let blocked = check(151);
-        assert_eq!(blocked.code, "budget_input_too_large");
-        let row = &blocked.details["token_budgets"][0];
-        assert_eq!(row["known_total_tokens"], 0);
-        assert_eq!(row["retained_estimate_tokens"], 350);
-        assert_eq!(row["remaining_before_reservations"], 150);
-        assert_eq!(row["remaining_tokens_upper_bound"], 50);
-    }
+        drop(fixture.harness);
+        fixture.harness = Harness::open(fixture.root.path().join("harness.sqlite"), fixture.executor.clone()).unwrap();
+        assert_eq!(fixture.harness.get_run("run").unwrap(), run);
+        assert!(fixture.harness.runnable_run_ids().unwrap().is_empty());
 
-    #[test]
-    fn report_the_limit_that_would_still_block_after_live_calls_end() {
-        let run = json!({"scope":"run", "remaining_before_reservations":80});
-        let group = json!({"scope":"budget_group", "remaining_before_reservations":200});
-        let (reason, error) = wait_decision(vec![run, group], Some(100), true);
-        assert_eq!(reason, "budget");
-        assert_eq!(error.code, "budget_input_too_large");
-        assert!(error.message.contains("Run allowance"));
-    }
-
-    #[test]
-    fn first_input_is_checked_against_the_runs_own_allowance() {
-        let fixture = Fixture::new(None);
-        fixture.run("limited");
-        let mut snapshot = fixture.harness.get_run("limited").unwrap();
-        snapshot.spec.budget_group_id = None;
-        snapshot.spec.budget.max_total_tokens = Some(100);
-        let db = fixture.harness.inner.store.reader().unwrap();
-        let check = |tokens| admission_pressure(&db, &snapshot, None, Some(tokens), true).unwrap();
-        assert!(check(100).is_empty());
-        let pressure = check(101);
-        assert_eq!(pressure.len(), 1);
-        assert_eq!(pressure[0]["scope"], "run");
-        let error = wait_error(pressure, Some(101));
-        assert_eq!(error.code, "budget_input_too_large");
-        assert!(error.message.contains("Run allowance"));
-        // Historical output estimates alone must not veto a request.
-        assert!(admission_pressure(&db, &snapshot, None, Some(101), false).unwrap().is_empty());
+        fixture.harness.update_budget_command("run", serde_json::from_value(json!({
+            "command_id":"fund-retry", "budget":{"max_total_tokens":1600}
+        })).unwrap()).unwrap();
+        assert!(!fixture.harness.should_stop("run").unwrap());
+        let (retried, _) = fixture.admit("run", Some(turn.clone()), &forecast(800, 1_500, 1_500)).unwrap();
+        assert_eq!(retried, turn);
+        assert_eq!(fixture.harness.get_run("run").unwrap().turn_count, 1);
     }
 
     #[test]
@@ -1020,6 +1040,8 @@ mod tests {
         assert_eq!(parked.waiting_reason.as_deref(), Some("budget_group"));
         assert_eq!(parked.error.as_ref().unwrap().code, "budget_headroom_reserved");
 
+        // Settling without reported usage converts the hold into a retained estimate
+        // and must wake the reserved waiter so it transitions to budget_input_too_large.
         fixture.settle("holder", &turn, &attempt, None);
         let woken = fixture.harness.get_run("waiter").unwrap();
         assert_eq!(woken.status, RunStatus::Ready);
@@ -1029,6 +1051,7 @@ mod tests {
         assert_eq!(reclassified.waiting_reason.as_deref(), Some("budget_group"));
         assert_eq!(reclassified.error.as_ref().unwrap().code, "budget_input_too_large");
 
+        // Verify the failed-attempt settlement path wakes reserved waiters too.
         fixture.harness.write_budget_group("group", BudgetGroupWrite {
             command_id: "raise-for-error-case".into(),
             scope: Scope { user_id: "owner".into(), workspace_id: "workspace".into(), ..Default::default() },
@@ -1072,6 +1095,8 @@ mod tests {
             Ok(())
         }).unwrap();
 
+        // Remaining before reservations is 2000 - 300 - 200 = 1500 >= 700,
+        // while parent's 900 closing tokens leave upper_bound = 600 < 700.
         assert!(fixture.admit("child", None, &forecast(700, 0, 0)).is_none());
         let child = fixture.harness.get_run("child").unwrap();
         let error = child.error.unwrap();

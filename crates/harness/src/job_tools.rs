@@ -19,17 +19,65 @@ use serde_json::{json, Value};
 use crate::tools::tool_value;
 use crate::{Harness, HarnessError, Result};
 
-const USAGE: &str = "Start and observe background computation in this research workspace. environments lists interpreter/toolchain versions; backends lists execution targets; resources inspects the local resource pool; start.resources reserves CPU, memory and GPUs (GPU default 0). Explicit CPU/memory amounts also cap that container job; limits may restrict it further. Pass an exact environment_ref to start or shell to select an interpreter/toolchain version. start returns an execution_id immediately so you can continue other work; it requires command (explicit argv), with optional cwd, env, timeout_ms and max_output_bytes (optional retained bytes per stream; omitted output is kept on disk). status/output/wait/collect/extend/cancel require execution_id from a job in this user/workspace/project scope. output reads stdout or stderr using byte offset; continue with next_offset. status returns the latest stored observation and requests a native refresh. wait is observation only (default 1000 ms, capped at 30000 ms); a timeout does not cancel. collect returns bounded terminal output and artifact references without acknowledging automatic delivery. Terminal results enter this Run once at its next safe model boundary; results from finished Runs remain in the session inbox. extend increases timeout_ms to a new total running time for a live local or container background job, excluding confirmed pauses; it never restarts one. cancel requests process-tree cancellation; observe the receipt for actual exit. Unknown process outcomes are reported without replay.";
+const USAGE: &str = "Start and observe background computation in this research workspace. environments lists interpreter/toolchain versions; backends lists execution targets; resources inspects the local resource pool; start.resources reserves CPU, memory and GPUs (GPU default 0). Explicit CPU/memory amounts also cap that container job; limits may restrict it further. Pass an exact environment_ref to start or shell to select an interpreter/toolchain version. start returns an execution_id immediately so you can continue other work; it requires command (explicit argv), with optional cwd, env, timeout_ms and max_output_bytes (optional retained bytes per stream; omitted output is kept on disk). Use execution_id for status, output, wait or collect within the same user/workspace/project scope. Only the originating Session and Loop can extend or cancel, including after a Step handoff. output reads stdout or stderr using byte offset; continue with next_offset. status returns the latest stored observation and requests a native refresh. wait is observation only (default 1000 ms, capped at 30000 ms); a timeout does not cancel. collect returns bounded terminal output and artifact references without acknowledging automatic delivery. Terminal results enter this Run once at its next safe model boundary; results from finished Runs remain in the session inbox. extend increases timeout_ms to a new total running time for a live local or container background job, excluding confirmed pauses; it never restarts one. cancel requests process-tree cancellation; observe the receipt for actual exit. Unknown process outcomes are reported without replay.";
 
 const MAX_PAGE: usize = 65_536;
 const MAX_WAIT_MS: u64 = 30_000;
 const WAIT_SLICE: Duration = Duration::from_millis(100);
+const EXISTING_JOBS: &str = "Commands cannot run in this directory. Inspect backends, resources or software. Use execution_id for status, output, wait or collect. Only the originating Session and Loop can extend or cancel.";
+const SCOPED_PREPARATION: &str = "environment_prepare creates a background job. Collect its environment_file and return the path to the caller for registration.";
 
 fn command_schema() -> Value {
     json!({
         "type": "array", "items": {"type": "string"}, "minItems": 1,
-        "description": r#"Pass the program first, then one string per argument, e.g. ["python3","-c","print(2+2)"]. No implicit shell. For pipes, redirects or heredocs, invoke an installed shell explicitly, e.g. ["sh","-c","printf x | wc -c"] on POSIX or ["powershell.exe","-NoProfile","-Command","1..3 | Measure-Object"] on Windows."#
+        "description": r#"Run one program per command array. Use separate calls for independent programs. Keep the executable path in command[0] even with spaces. Pass each argument separately, e.g. ["python3","-c","print(2+2)"]. For pipes, redirects or heredocs, invoke a shell explicitly, e.g. ["sh","-c","printf x | wc -c"] on POSIX or ["powershell.exe","-NoProfile","-Command","1..3 | Measure-Object"] on Windows."#
     })
+}
+
+pub(crate) fn command_failure(
+    policy: &aros_execution::ExecutionPolicy,
+    request: &ExecutionRequest,
+    receipt: &ExecutionReceipt,
+    summary: &mut Value,
+    stderr: Option<&mut Value>,
+    truncated: bool,
+) {
+    let Some((program, args)) = request.command.split_first() else { return; };
+    let text = stderr.as_deref().and_then(Value::as_str).unwrap_or_default();
+    if args.first().and_then(|arg| arg.strip_prefix('-')).is_some_and(|arg| arg.trim_start().starts_with("<<"))
+        && text.starts_with("Unknown option: -")
+    {
+        summary["hint"] = json!(r#"A heredoc needs a shell. For inline Python use ["python3","-c","print(2+2)"]."#);
+        return;
+    }
+    if !program.split_whitespace().skip(1).any(|word| word.len() > 1 && word.starts_with('-') || word.starts_with("<<")) {
+        return;
+    }
+    if receipt.started_at.is_none() && receipt.pid.is_none() && receipt.exit_code.is_none() {
+        let Some(error) = receipt.error.as_deref() else { return; };
+        if let Some(rest) = error.strip_prefix("Program '").and_then(|s| s.strip_prefix(program))
+            .and_then(|s| s.strip_prefix("' was not found on this Windows execution host's PATH."))
+        {
+            summary["error"] = json!(format!("Executable command[0] was not found on this Windows execution host's PATH.{rest}"));
+        } else if !error.contains(" (os error ") {
+            return;
+        }
+    } else {
+        if receipt.backend_id.as_deref() != Some("local") || receipt.exit_code != Some(1)
+            || (request.write_scope.is_none() && !policy.native_boundary())
+        {
+            return;
+        }
+        let Some(stderr) = stderr else { return; };
+        let Some(echo) = stderr.as_str().and_then(|s| s.strip_prefix("bwrap: execvp ")) else { return; };
+        let detail = match echo.strip_prefix(program) {
+            Some(suffix) if suffix.starts_with(": ") => suffix,
+            _ if truncated && !echo.is_empty() && program.starts_with(echo) => " (see job output for full stderr)",
+            _ => return,
+        };
+        *stderr = json!(format!("bwrap: execvp command[0]{detail}"));
+    }
+    summary["hint"] = json!(r#"command[0] is one executable path. Pass arguments separately, e.g. ["python3","-c","print(2+2)"]."#);
 }
 
 pub(crate) fn command_arguments(value: Value) -> serde_json::Result<Vec<String>> {
@@ -56,55 +104,52 @@ pub(crate) fn action_schema(actions: &[&str], required: &[&str], optional: &[&st
 }
 
 fn launch_properties() -> Value {
-    let protocol = crate::tools::protocol_schema();
     let mut fields = json!({
         "command":command_schema(),
-        "cwd":{"type":"string","default":".","description":"Relative to the research directory or the selected server's workspace."},
-        "backend_id":{"type":"string","description":"Omit for the assigned backend. Use a server ID from job backends for remote execution."},
-        "environment_ref":crate::tools::execution_environment_schema(),
-        "environment_scope":{"type":"string","description":"Writable toolchain directory relative to the research working directory. Defaults to cwd."},
-        "limits":protocol["$defs"]["ExecutionLimits"],
-        "resources":protocol["$defs"]["ExecutionResources"],
+        "cwd":{"type":"string","default":".","description":"Relative to the Run's directory or remote workspace for this call."},
         "env":{"type":"object","additionalProperties":{"type":"string"}},
-        "timeout_ms":{"type":"integer","minimum":1,"description":"Optional running time, excluding queueing and confirmed pauses."},
-        "max_output_bytes":protocol["$defs"]["ExecutionRequest"]["properties"]["max_output_bytes"]
+        "timeout_ms":{"type":"integer","minimum":1,"description":"Total running time excluding admission waits and confirmed pauses. Omit for no fixed deadline."},
+        "max_output_bytes":crate::tools::protocol_schema()["$defs"]["ExecutionRequest"]["properties"]["max_output_bytes"],
+        "backend_id":{"type":"string","description":"Defaults to the assigned backend. Use job backends to find a registered server."},
+        "environment_ref":crate::tools::execution_environment_schema(),
+        "environment_scope":{"type":"string","description":"Toolchain write scope relative to the research directory. Defaults to cwd. Use the project directory for project-specific state."},
+        "limits":crate::tools::execution_limits_schema(),
+        "resources":crate::tools::protocol_schema()["$defs"]["ExecutionResources"]
     });
-    fields["resources"]["description"] = json!("Reserve CPU, memory and GPUs. CPU and memory reservations also cap container jobs. GPUs default to zero.");
-    fields["limits"]["description"] = json!("OS restrictions. Lower container limits still apply.");
-    fields["environment_ref"]["description"] = json!("Select {id,version} from job environments and use its backend_id.");
+    fields["resources"]["description"] = json!("Reserve CPU, memory and optional GPUs. Explicit CPU and memory also cap container jobs. See job resources for defaults and capacity.");
     fields
 }
 
 pub(crate) fn shell_spec() -> ToolSpec {
+    let mut fields = launch_properties();
+    fields["environment_ref"]["description"] = json!("Select {id,version} from job environments. Use backend_id if the same version exists on multiple backends.");
     ToolSpec {
         name: "shell".into(),
-        description: "Run a program. Save files for other tools in the workspace. Temporary directories may be private to this command. A queued command returns its execution_id and delivers the result through the job inbox. Continue independent work or use job to control that execution without resubmitting it.".into(),
-        input_schema: json!({
-            "type":"object", "properties":launch_properties(),
-            "required":["command"], "additionalProperties":false
-        }),
+        description: "Run a program. Save files for other tools in the workspace before exit. System temp directories may be private to this execution. Saved connections provide network access and login. A command waiting for capacity returns its queued execution_id. Its output arrives through the job inbox. Continue other work or control that execution with job. Do not resubmit it.".into(),
+        input_schema: json!({"type":"object","properties":fields,"required":["command"],"additionalProperties":false}),
     }
 }
 
 pub(crate) fn spec() -> ToolSpec {
+    let definitions = &crate::tools::protocol_schema()["$defs"];
     let mut launch = launch_properties();
-    launch["timeout_ms"]["description"] = json!("Running time excluding queueing and confirmed pauses. Extend sets a new total without restarting.");
-    launch["backend_id"]["description"] = json!("Execution target or environment filter. Defaults to the assigned backend.");
-    let launch = launch.as_object_mut().expect("launch properties");
-    let options: Vec<_> = launch.keys().map(String::as_str).filter(|&key| key != "command").collect();
+    launch["backend_id"]["description"] = json!("Execution target or environments filter. Defaults to the assigned backend.");
+    launch["timeout_ms"]["description"] = json!("Total running time excluding admission waits and confirmed pauses. Use extend to increase it without restarting.");
+    let launch = launch.as_object_mut().expect("launch fields");
+    let options = launch.keys().map(String::as_str).filter(|&name| name != "command").collect::<Vec<_>>();
     let mut spec = ToolSpec {
         name: "job".into(),
-        description: "Start or observe background commands. software finds installed tools by name or domain; query an exact ID or program for its command. environments lists dependency sets and commands. backends/resources describe execution locations and capacity. Use help for job control and result delivery.".into(),
+        description: "Start a background command once. Use status for progress, output for pages, collect for results and help for delivery.".into(),
         input_schema: json!({
             "type":"object", "properties":{
                 "action":{"type":"string"},
-                "query":{"type":"string","description":"For software: an installed program, capability or domain. Omit for domains."},
-                "include_unavailable":{"type":"boolean","default":false,"description":"For environments: include disabled or unavailable registered versions. By default, list currently executable environments."},
-                "execution_id":{"type":"string","description":"Existing job for status/output/wait/collect/extend/cancel."},
+                "query":{"type":"string","description":"software only. Omit for domains, search capabilities or supply an exact program or ID for commands."},
+                "include_unavailable":{"type":"boolean","default":false,"description":"environments only. Include disabled or unavailable versions."},
+                "execution_id":{"type":"string","description":"ID returned by start."},
                 "stream":{"type":"string","enum":["stdout","stderr"],"default":"stdout"},
                 "offset":{"type":"integer","minimum":0,"default":0},
                 "max_bytes":{"type":"integer","minimum":1,"maximum":65536,"default":32768},
-                "wait_ms":{"type":"integer","minimum":0,"maximum":30000,"default":1000,"description":"Only for action=wait: milliseconds to observe an existing job; reaching this deadline does not cancel it."}
+                "wait_ms":{"type":"integer","minimum":0,"maximum":30000,"default":1000,"description":"wait only. A timeout does not cancel the job."}
             }, "required":["action"], "additionalProperties":false,
             "anyOf":[
                 action_schema(&["help","backends","resources"], &[], &[]),
@@ -118,18 +163,58 @@ pub(crate) fn spec() -> ToolSpec {
             ]
         }),
     };
-    spec.input_schema["properties"].as_object_mut().expect("job properties").append(launch);
-    spec.input_schema["properties"]["refresh"] =
-        crate::tools::protocol_schema()["$defs"]["ExecutionEnvironmentQuery"]["properties"]["refresh"].clone();
-    let refresh = &mut spec.input_schema["properties"]["refresh"];
-    refresh["description"] = format!("Only for action=environments: {}",
-        refresh["description"].as_str().unwrap_or("Refresh the registered environment list.")).into();
+    spec.input_schema["properties"].as_object_mut().expect("job fields").append(launch);
+    spec.input_schema["properties"]["refresh"] = definitions["ExecutionEnvironmentQuery"]["properties"]["refresh"].clone();
+    spec.input_schema["properties"]["refresh"]["description"] =
+        json!("environments only. Rescan local software on request.");
     crate::environment_tools::extend_spec(&mut spec);
     spec.input_schema["properties"]["action"]["enum"] = spec.input_schema["anyOf"]
         .as_array().expect("job actions").iter()
         .flat_map(|branch| branch["properties"]["action"]["enum"].as_array().expect("action names").iter().cloned())
         .collect();
     spec
+}
+
+pub(crate) fn project_scoped(tool: &mut ToolSpec, commands: bool) -> bool {
+    let allowed = |action: &Value| match action.as_str() {
+        Some("start" | "environment_prepare") => commands,
+        Some("environment_register" | "environment_disable" | "environment_enable") => false,
+        _ => true,
+    };
+    let schema = &mut tool.input_schema;
+    if let Some(actions) = schema.pointer_mut("/properties/action/enum").and_then(Value::as_array_mut) {
+        actions.retain(allowed);
+        if actions.is_empty() { return false; }
+    }
+    if let Some(branches) = schema.get_mut("anyOf").and_then(Value::as_array_mut) {
+        branches.retain_mut(|branch| {
+            if let Some(fields) = branch.get_mut("properties").and_then(Value::as_object_mut) {
+                fields.remove("refresh");
+            }
+            let Some(names) = branch.pointer_mut("/properties/action/enum").and_then(Value::as_array_mut) else { return true; };
+            names.retain(allowed);
+            !names.is_empty()
+        });
+        if branches.is_empty() { return false; }
+    }
+    if let Some(fields) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        fields.remove("refresh");
+        fields.remove("environment_file");
+        if let Some(reference) = fields.get_mut("environment_ref").and_then(Value::as_object_mut) {
+            reference.insert("description".into(), json!("Select a version from software or environments. Use backend_id to disambiguate."));
+        }
+        if !commands {
+            for name in ["command", "cwd", "env", "max_output_bytes", "environment_scope", "limits", "resources", "preparation"] {
+                fields.remove(name);
+            }
+        }
+    }
+    if !commands {
+        tool.description = EXISTING_JOBS.into();
+    } else if let Some(description) = schema.pointer_mut("/properties/preparation/description") {
+        *description = json!(SCOPED_PREPARATION);
+    }
+    true
 }
 
 pub(crate) fn invalid_arguments(arguments: &Value, error: serde_json::Error) -> HarnessError {
@@ -149,7 +234,76 @@ pub(crate) fn invalid_arguments(arguments: &Value, error: serde_json::Error) -> 
             }
         }
     }
+    argument_error(arguments, message)
+}
+
+fn argument_error(arguments: &Value, message: String) -> HarnessError {
+    if arguments.pointer("/arguments/command").is_some() && arguments.get("command").is_none() {
+        return HarnessError::InvalidRequest(
+            "Pass command and the other fields at the top level, without an arguments wrapper.".into(),
+        );
+    }
     HarnessError::InvalidRequest(message)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Launch {
+    #[serde(deserialize_with = "deserialize_command")]
+    command: Vec<String>,
+    #[serde(default = "default_cwd")]
+    cwd: String,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    max_output_bytes: Option<u64>,
+    #[serde(default)]
+    backend_id: Option<String>,
+    #[serde(default)]
+    environment_ref: Option<crate::environment_tools::EnvironmentSelection>,
+    #[serde(default)]
+    environment_scope: Option<String>,
+    #[serde(default)]
+    limits: ExecutionLimits,
+    #[serde(default)]
+    resources: Option<ExecutionResources>,
+}
+
+impl Launch {
+    pub(crate) fn shell(arguments: &Value) -> Result<Self> {
+        // Explicit null never meant an unbounded shell request.
+        if let Some((key, _)) = arguments.as_object().and_then(|args| args.iter().find(|(_, v)| v.is_null())) {
+            return Err(HarnessError::InvalidRequest(format!("omit {key} instead of passing null")));
+        }
+        serde_path_to_error::deserialize(arguments).map_err(|error| {
+            argument_error(arguments, format!("invalid shell arguments: {error}"))
+        })
+    }
+
+    pub(crate) fn into_request(
+        self,
+    ) -> Result<(ExecutionRequest, Option<crate::environment_tools::EnvironmentSelection>)> {
+        if self.command.first().is_none_or(String::is_empty) {
+            return Err(HarnessError::InvalidRequest("command must include a program".into()));
+        }
+        if self.timeout_ms == Some(0) {
+            return Err(HarnessError::InvalidRequest("timeout_ms must be positive or omitted".into()));
+        }
+        Ok((ExecutionRequest {
+            command: self.command,
+            cwd: self.cwd,
+            env: self.env,
+            timeout_ms: self.timeout_ms,
+            max_output_bytes: self.max_output_bytes,
+            backend_id: self.backend_id,
+            environment_scope: self.environment_scope,
+            limits: self.limits,
+            resources: self.resources,
+            ..ExecutionRequest::default()
+        }, self.environment_ref))
+    }
 }
 
 #[derive(Deserialize)]
@@ -165,28 +319,7 @@ enum Action {
     },
     Backends,
     Resources,
-    Start {
-        #[serde(deserialize_with = "deserialize_command")]
-        command: Vec<String>,
-        #[serde(default = "default_cwd")]
-        cwd: String,
-        #[serde(default)]
-        env: BTreeMap<String, String>,
-        #[serde(default)]
-        timeout_ms: Option<u64>,
-        #[serde(default)]
-        max_output_bytes: Option<u64>,
-        #[serde(default)]
-        backend_id: Option<String>,
-        #[serde(default)]
-        environment_ref: Option<crate::environment_tools::EnvironmentSelection>,
-        #[serde(default)]
-        environment_scope: Option<String>,
-        #[serde(default)]
-        limits: ExecutionLimits,
-        #[serde(default)]
-        resources: Option<ExecutionResources>,
-    },
+    Start(Launch),
     Status {
         execution_id: String,
     },
@@ -262,7 +395,17 @@ fn invoke_blocking(
 ) -> Result<ToolResult> {
     let executor = &harness.inner.executor;
     match action {
-        Action::Help => Ok(tool_value(call, json!({"usage":USAGE,"environment_usage":crate::environment_tools::USAGE}))),
+        Action::Help => {
+            let scoped = harness.tool_context(run_id)?.write_scope.is_some();
+            let help = if !scoped {
+                json!({"usage": USAGE, "environment_usage": crate::environment_tools::USAGE})
+            } else if executor.scoped_execution_backends().next().is_some() {
+                json!({"usage": USAGE, "environment_usage": SCOPED_PREPARATION})
+            } else {
+                json!({"usage": EXISTING_JOBS})
+            };
+            Ok(tool_value(call, help))
+        }
         Action::Software { query } => {
             harness.run_identity(run_id)?;
             let state = harness.inner.store.get_state(run_id)?;
@@ -272,8 +415,9 @@ fn invoke_blocking(
         }
         Action::Environments { refresh, include_unavailable, environment_ref, backend_id } => {
             harness.run_identity(run_id)?;
-            let directory = harness.inner.store.get_state(run_id)?.spec.working_directory.clone();
-            let scope = harness.tool_context(run_id)?.write_scope;
+            let context = harness.tool_context(run_id)?;
+            let directory = context.working_directory;
+            let scope = context.write_scope;
             if refresh && scope.is_some() {
                 return Err(HarnessError::InvalidRequest("write_scope does not permit refreshing shared software catalogs".into()));
             }
@@ -288,12 +432,17 @@ fn invoke_blocking(
             let visible = matching.into_iter().filter(|item| {
                 item.available || include_unavailable || reference.is_some()
             }).map(|item| crate::environment_tools::descriptor_view(executor, item)).collect::<Vec<_>>();
-            Ok(tool_value(
-                call,
-                json!({"environments":visible,"unavailable_count":unavailable_count,
-                    "local_software": {"commands":crate::scope_paths::display(&directory, "System/software/catalog.json"), "python":crate::scope_paths::display(&directory, "System/env/discovered.json"),
-                        "refresh":"job(action=\"environments\", refresh=true)", "refreshed":refresh}}),
-            ))
+            let mut software = json!({
+                "commands": crate::scope_paths::display(&directory, "System/software/catalog.json"),
+                "python": crate::scope_paths::display(&directory, "System/env/discovered.json"),
+                "refreshed": refresh
+            });
+            if scope.is_none() {
+                software["refresh"] = json!("job(action=\"environments\", refresh=true)");
+            }
+            Ok(tool_value(call, json!({
+                "environments": visible, "unavailable_count": unavailable_count, "local_software": software
+            })))
         }
         Action::Backends => {
             harness.run_identity(run_id)?;
@@ -316,46 +465,16 @@ fn invoke_blocking(
                 }
                 view
             });
-            Ok(tool_value(
-                call,
-                json!({"configured":snapshot.is_some(),"scope":"local_host","snapshot":snapshot}),
-            ))
+            let mut value = json!({"configured":snapshot.is_some(),"scope":"local_host","snapshot":snapshot});
+            if snapshot.is_some() {
+                value["message"] = json!("snapshot.used reports reservations. Its processes field counts job slots. A default CPU grant can use a fraction of a core. Specify resources.cpu_millis if you need a fixed reservation.");
+            }
+            Ok(tool_value(call, value))
         }
-        Action::Start {
-            command,
-            cwd,
-            env,
-            timeout_ms,
-            max_output_bytes,
-            backend_id,
-            environment_ref,
-            environment_scope,
-            limits,
-            resources,
-        } => {
+        Action::Start(launch) => {
             harness.run_identity(run_id)?;
-            if command.first().is_none_or(|program| program.is_empty()) {
-                return Err(HarnessError::InvalidRequest(
-                    "job start command must include a program".into(),
-                ));
-            }
-            if timeout_ms == Some(0) {
-                return Err(HarnessError::InvalidRequest(
-                    "timeout_ms must be positive or omitted".into(),
-                ));
-            }
-            start_background(harness, run_id, call, "start", ExecutionRequest {
-                command,
-                cwd,
-                env,
-                timeout_ms,
-                max_output_bytes,
-                backend_id,
-                environment_scope,
-                limits,
-                resources,
-                ..ExecutionRequest::default()
-            }, environment_ref)
+            let (request, environment) = launch.into_request()?;
+            start_background(harness, run_id, call, "start", request, environment)
         }
         Action::Collect { execution_id } => {
             let receipt = scoped_receipt(harness, run_id, &execution_id)?;

@@ -5,7 +5,7 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, Weak};
 
 use aros_protocol::{RunEvent, RunEventKind, RunSnapshot, RunStatus, ServiceMigration};
 use aros_storage::{
-    params, BackendConfig, Cell, Connection, OptionalExtension, Params, Sql, StoreConfig, Transaction,
+    params, BackendConfig, Connection, OptionalExtension, Params, Sql, StoreConfig, Transaction,
 };
 use fs2::FileExt;
 use serde_json::Value;
@@ -104,8 +104,7 @@ impl Store {
                     row.get(0)
                 })?;
             let postgres = transaction.is_postgres();
-            let batch = postgres && deltas.len() > 1;
-            let mut fields = Vec::new();
+            let mut rows = Vec::new();
             for data in deltas {
                 let event = RunEvent {
                     schema_version: 1,
@@ -116,26 +115,24 @@ impl Store {
                     occurred_at: now(),
                     data: data.clone(),
                 };
-                let raw = serde_json::to_string(&event)?;
-                // SQLite indexes the original event. Transfers build PostgreSQL's projection.
+                let body = serde_json::to_string(&event)?;
                 let index = postgres.then(|| content_index::event(&event)).transpose()?;
-                if batch {
-                    if fields.is_empty() {
-                        fields.push(Cell::Text(id.to_owned()));
-                    }
-                    fields.extend(params![seq, raw, index].values()?);
+                let row = params![id, seq, body, index];
+                if postgres && deltas.len() > 1 {
+                    rows.extend(row.values()?);
                 } else {
-                    transaction.execute(queries::INSERT_EVENT, params![id, seq, raw, index])?;
+                    transaction.execute(queries::INSERT_EVENT, row)?;
                 }
                 seq += 1;
             }
-            if batch {
-                // One statement for the pending fragments. All rows share the Run binding.
+            // Bind the bounded writer batch in one PostgreSQL round trip.
+            // Each fragment retains its own sequence, payload and index.
+            if !rows.is_empty() {
                 let mut sql = queries::INSERT_EVENT.postgres.to_owned();
-                for i in (5..fields.len()).step_by(3) {
-                    sql.push_str(&format!(",($1,${i},${},${})", i + 1, i + 2));
+                for p in (4..rows.len()).step_by(4) {
+                    sql.push_str(&format!(",(${},${},${},${})", p + 1, p + 2, p + 3, p + 4));
                 }
-                transaction.execute(Sql::new("insert streamed events", "", &sql), fields)?;
+                transaction.execute(Sql::new("insert model deltas", "", &sql), rows)?;
             }
             Ok(())
         })();
@@ -177,8 +174,8 @@ impl Store {
             Ok(())
         };
         report("schema")?;
-        connection.execute_batch(queries::BASE_SCHEMA)?;
         if matches!(config.backend, BackendConfig::Postgres(_)) {
+            connection.execute_batch(queries::BASE_SCHEMA)?;
             bind_executor(
                 &connection,
                 executor_id.ok_or_else(|| {
@@ -188,6 +185,10 @@ impl Store {
                 })?,
             )?;
             migration::complete_binding(path, &connection, &config, executor_id.unwrap())?;
+        } else {
+            let tx = connection.transaction()?;
+            tx.execute_batch(queries::BASE_SCHEMA)?;
+            tx.commit()?;
         }
         report("attempts")?;
         crate::embeddings::schema::upgrade(&mut connection)?;
@@ -426,6 +427,13 @@ impl Store {
     }
 }
 
+pub(crate) fn schema_version(connection: &Connection) -> Result<u32> {
+    let version: String = connection.query_row(queries::SCHEMA_VERSION, [], |row| row.get(0))?;
+    version.parse().map_err(|_| HarnessError::Configuration(
+        format!("invalid Harness schema version: {version}"),
+    ))
+}
+
 fn pending_migration(connection: &Connection) -> Result<Option<ServiceMigration>> {
     let existing: bool = connection.query_row(Sql::new(
         "existing Harness ledger",
@@ -435,10 +443,7 @@ fn pending_migration(connection: &Connection) -> Result<Option<ServiceMigration>
     if !existing {
         return Ok(None);
     }
-    let version: String = connection.query_row(queries::SCHEMA_VERSION, [], |row| row.get(0))?;
-    let version: u32 = version.parse().map_err(|_| HarnessError::Configuration(
-        format!("invalid Harness schema version: {version}"),
-    ))?;
+    let version = schema_version(connection)?;
     Ok((version < 7).then(|| ServiceMigration {
         component: "harness".into(),
         from_version: version,
@@ -488,8 +493,7 @@ fn ensure_request_source(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn initialize(connection: &Connection) -> Result<()> {
-    connection.execute_batch(queries::BASE_SCHEMA)?;
+fn initialize(connection: &Connection) -> Result<()> {
     connection.execute_batch(queries::JOB_SCHEMA)?;
     content_index::add_columns(connection)?;
     crate::domain_control::initialize(connection)?;
@@ -504,13 +508,32 @@ pub(crate) fn initialize(connection: &Connection) -> Result<()> {
         connection.execute_batch(crate::store::queries::ADD_ATTEMPT_REQUEST)?;
     }
     ensure_request_source(connection)?;
+    let measured: bool = connection.query_row(Sql::new(
+        "has request text measurement",
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attempt_models') WHERE name='request_text_bytes')",
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+            AND table_name='attempt_models' AND column_name='request_text_bytes')",
+    ), [], |row| row.get(0))?;
+    if !measured {
+        // Historical requests are only measured when selected after a restart.
+        connection.execute_batch(Sql::new(
+            "add request text measurement",
+            "ALTER TABLE attempt_models ADD COLUMN request_text_bytes INTEGER",
+            "ALTER TABLE attempt_models ADD COLUMN request_text_bytes BIGINT",
+        ))?;
+    }
     context::upgrade(connection)?;
-    let version: String = connection.query_row(queries::SCHEMA_VERSION, [], |row| row.get(0))?;
-    if version != "7" {
+    let version = schema_version(connection)?;
+    if version < 7 {
         content_index::upgrade(connection, false)?;
     }
-    if !matches!(version.as_str(), "5" | "6" | "7") {
+    if version < 5 {
         connection.execute_batch(queries::JOB_BACKFILL)?;
+    }
+    if connection.is_postgres()
+        && !connection.query_row(queries::HAS_JOB_AWAITING_RESULT, [], |row| row.get::<_, bool>(0))?
+    {
+        connection.execute_batch(queries::INDEX_JOB_OBSERVATIONS)?;
     }
     crate::budgets::initialize(&connection)?;
     crate::purge::initialize(&connection)?;
@@ -877,15 +900,12 @@ mod stream_tests {
         let paused = harness.pause("stream").unwrap();
         assert!(paused.last_event_seq > streamed.last_event_seq);
         drop(harness);
-        let db = rusqlite::Connection::open(&path).unwrap();
-        let unprojected: u64 = db.query_row(
-            "SELECT count(*) FROM events WHERE run_id='stream' AND index_data IS NULL
-             AND json_extract(event, '$.kind')='model_delta'",
-            [],
+        let indexed: u64 = rusqlite::Connection::open(&path).unwrap().query_row(
+            "SELECT COUNT(index_data) FROM events WHERE run_id='stream' AND seq>?1 AND seq<=?2",
+            [original.last_event_seq, streamed.last_event_seq],
             |row| row.get(0),
         ).unwrap();
-        assert_eq!(unprojected, 64);
-        drop(db);
+        assert_eq!(indexed, 0);
         let reopened = Harness::open(&path, executor).unwrap();
         let current = reopened.get_run("stream").unwrap();
         assert_eq!(current.status, RunStatus::Paused);

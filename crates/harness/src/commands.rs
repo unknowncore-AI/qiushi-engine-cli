@@ -110,6 +110,8 @@ impl Harness {
                 crate::context_pressure::wait_for_initial_context(&transaction, &mut snapshot)?;
             }
             domain_control::admit(&transaction, &mut snapshot)?;
+            #[cfg(feature = "licensing")]
+            self.license_admission(&transaction, &mut snapshot)?;
             job_inbox::initial(&transaction, &mut snapshot, &request.initial_job_deliveries, &self.inner.executor)?;
             save_snapshot(&transaction, &snapshot)?;
             snapshot
@@ -264,49 +266,32 @@ impl Harness {
     }
 
     pub fn read_events(&self, id: &str, after_seq: u64, limit: usize) -> Result<Vec<RunEvent>> {
-        let connection = self.inner.store.reader()?;
-        let exists: bool =
-            connection.query_row(crate::store::queries::RUN_EXISTS, [id], |row| row.get(0))?;
-        if !exists {
-            return Err(HarnessError::NotFound(id.into()));
-        }
-        let mut statement = connection.prepare(crate::store::queries::EVENTS)?;
-        let values = statement
-            .query_map(params![id, after_seq, limit.min(10_000) as i64], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(statement);
-        drop(connection);
-        values
-            .into_iter()
-            .map(|value| serde_json::from_str(&value).map_err(HarnessError::from))
-            .collect()
+        self.event_page(id, after_seq, limit, None)
     }
 
     /// Bound a transport batch by serialized bytes as well as event count.
     /// The first complete event always fits logically, even when it exceeds the
     /// byte target: no native field is truncated and its cursor can advance.
     pub fn read_events_bounded(&self, id: &str, after_seq: u64, limit: usize, max_bytes: usize) -> Result<Vec<RunEvent>> {
+        self.event_page(id, after_seq, limit, Some(max_bytes))
+    }
+
+    fn event_page(&self, id: &str, after_seq: u64, limit: usize, max_bytes: Option<usize>) -> Result<Vec<RunEvent>> {
+        use crate::store::queries;
         let connection = self.inner.store.reader()?;
-        let exists: bool = connection.query_row(crate::store::queries::RUN_EXISTS, [id], |r| r.get(0))?;
-        if !exists { return Err(HarnessError::NotFound(id.into())); }
-        let sizes = connection.query(crate::store::queries::EVENT_SIZES,
-            params![id, after_seq, limit.min(10_000) as i64])?;
-        let mut last = after_seq;
-        let mut bytes = 0_u64;
-        for row in sizes {
-            let size: u64 = row.get(1)?;
-            if last != after_seq && bytes.saturating_add(size) > max_bytes as u64 { break; }
-            last = row.get(0)?;
-            bytes = bytes.saturating_add(size);
+        let sql = if max_bytes.is_some() { queries::BOUNDED_EVENTS } else { queries::EVENTS };
+        let values = connection.query_text_page(
+            sql, params![id, after_seq, limit.min(10_000) as i64], max_bytes,
+        )?;
+        // An event references its owning Run. Only an empty page can mean
+        // either an exhausted cursor or a missing Run.
+        if values.is_empty()
+            && !connection.query_row(queries::RUN_EXISTS, [id], |r| r.get::<_, bool>(0))?
+        {
+            return Err(HarnessError::NotFound(id.into()));
         }
-        if last == after_seq { return Ok(vec![]); }
-        let values = connection.query(crate::store::queries::EVENT_RANGE, params![id, after_seq, last])?;
         drop(connection);
-        values.into_iter().map(|row| {
-            Ok(serde_json::from_str(&row.get::<_, String>(0)?)?)
-        }).collect()
+        values.into_iter().map(|event| serde_json::from_str(&event).map_err(HarnessError::from)).collect()
     }
 
     pub fn send_input(&self, id: &str, message: Message) -> Result<RunSnapshot> {
@@ -345,6 +330,10 @@ impl Harness {
                 let ordinal:i64 = transaction.query_row(crate::store::queries::NEXT_INPUT_ORDINAL,[id],|row|row.get(0))?;
                 transaction.execute(crate::store::queries::INSERT_INPUT_SPACED,params![request.message.message_id,id,serde_json::to_string(&request.message)?,ordinal])?;
                 emit(transaction,snapshot,RunEventKind::InputReceived,json!({"message":request.message,"command_id":request.command_id,"applied":false}))?;
+                if crate::tools::correction_source(&request.message).is_some()
+                    && crate::tools::pending_correction(transaction, id)? {
+                    crate::tools::reconsider_pending(transaction, snapshot)?;
+                }
             }
             record_command(transaction,&request.command_id,&value,snapshot)?;
             Ok(snapshot.clone())
@@ -554,6 +543,22 @@ pub(super) fn check_revision(snapshot: &RunSnapshot, expected: Option<u64>) -> R
     }
 }
 
+fn read_receipt(mut request: Value, snapshot: &str) -> Result<RunSnapshot> {
+    if request["op"] != "create" {
+        return Ok(serde_json::from_str(snapshot)?);
+    }
+    let mut state: Value = serde_json::from_str(snapshot)?;
+    if state["spec"]["from_create_request"] == true {
+        let spec = request["request"]["spec"].take();
+        if state["spec"]["run_id"] != spec["run_id"] || state.get("messages") != Some(&Value::Null) {
+            return Err(HarnessError::Conflict("Creation receipt does not match its request".into()));
+        }
+        state["messages"] = spec["messages"].clone();
+        state["spec"] = spec;
+    }
+    Ok(serde_json::from_value(state)?)
+}
+
 pub(super) fn existing_command(
     transaction: &Transaction<'_>,
     id: &str,
@@ -578,7 +583,7 @@ pub(super) fn existing_command(
                 "command_id was already used with a different request".into(),
             ));
         }
-        Ok(serde_json::from_str(&snapshot)?)
+        read_receipt(previous, &snapshot)
     })
     .transpose()
 }
@@ -611,6 +616,65 @@ pub(super) fn usage_for(connection: &aros_storage::Connection, id: &str) -> Resu
     })
 }
 
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use aros_execution::LocalExecutor;
+
+    #[test]
+    fn reopening_and_resubmitting_returns_the_original_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = Arc::new(LocalExecutor::open(root.path().join("ws"), root.path().join("exec")).unwrap());
+        let spec = RunSpec {
+            run_id: "trial".into(),
+            scope: Scope { user_id: "owner".into(), workspace_id: "research".into(), ..Default::default() },
+            model: ModelConfig { base_url: "http://127.0.0.1:9/v1".into(), model: "unused".into(), ..Default::default() },
+            workspace_root: executor.workspace().root().to_string_lossy().into_owned(),
+            messages: vec![Message::text("start", MessageRole::User, "Measure the spectral minimum")],
+            ..Default::default()
+        };
+        let path = root.path().join("harness.sqlite");
+        let harness = Harness::open(&path, executor.clone()).unwrap();
+        let first = harness.submit_run(spec.clone()).unwrap();
+        harness.inner.store.mutate_state("trial", |_, state| {
+            state.status = RunStatus::Paused;
+            Ok(())
+        }).unwrap();
+        drop(harness);
+        let reopened = Harness::open(&path, executor).unwrap();
+        assert_eq!(reopened.submit_run(spec.clone()).unwrap(), first);
+        assert_eq!(reopened.get_run("trial").unwrap().status, RunStatus::Paused);
+        let mut other = spec;
+        other.messages.clear();
+        assert!(matches!(reopened.submit_run(other), Err(HarnessError::Conflict(_))));
+    }
+
+    #[test]
+    fn compact_and_full_receipts_preserve_every_field() {
+        let mut state = RunSnapshot::default();
+        state.spec.run_id = "study".into();
+        state.spec.messages.push(Message::text("first", MessageRole::User, "λ".repeat(16384)));
+        state.messages = state.spec.messages.clone();
+        state.status = RunStatus::Waiting;
+        state.waiting_reason = Some("context".into());
+        state.last_event_seq = 821;
+        let request = json!({"op":"create","request":{"spec":state.spec}});
+        let original = serde_json::to_string(&state).unwrap();
+        let mut compact = serde_json::to_value(&state).unwrap();
+        compact["spec"] = json!({"run_id":"study","from_create_request":true});
+        compact["messages"] = Value::Null;
+        let small = compact.to_string();
+        assert_eq!(read_receipt(request.clone(), &small).unwrap(), state);
+        assert_eq!(read_receipt(request.clone(), &original).unwrap(), state);
+        let mut wrong = request.clone();
+        wrong["request"]["spec"]["run_id"] = json!("another");
+        assert!(read_receipt(wrong, &small).is_err());
+
+        compact["messages"] = json!([]);
+        assert!(read_receipt(request, &compact.to_string()).is_err());
+    }
+}
 
 #[cfg(test)]
 mod pause_intent_tests {
