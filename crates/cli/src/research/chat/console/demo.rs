@@ -1,5 +1,5 @@
-//! A local reference experiment. No session, synthetic messages or model calls.
 use super::{clip, paint, plot::Plot, Console, Result, Tone, View};
+use crate::research::routing::{needs_powershell, shell_arg};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -29,6 +29,38 @@ struct Results {
     epsilon_power: f64,
 }
 
+fn interpreter(client: &Path) -> PathBuf {
+    let (paths, default) = if cfg!(windows) {
+        (
+            [
+                "environment/Scripts/python.exe",
+                "venv/Scripts/python.exe",
+                "interpreter/python.exe",
+            ],
+            "python",
+        )
+    } else {
+        (
+            [
+                "environment/bin/python",
+                "venv/bin/python",
+                "interpreter/bin/python3",
+            ],
+            "python3",
+        )
+    };
+    if let Some(root) = client
+        .parent()
+        .filter(|p| p.ends_with("bin"))
+        .and_then(Path::parent)
+    {
+        if let Some(python) = paths.iter().map(|p| root.join(p)).find(|p| p.is_file()) {
+            return python;
+        }
+    }
+    default.into()
+}
+
 pub(crate) fn demo(save: Option<PathBuf>, goal: bool, json: bool) -> Result<()> {
     if goal {
         print!("{GOAL}");
@@ -40,14 +72,7 @@ pub(crate) fn demo(save: Option<PathBuf>, goal: bool, json: bool) -> Result<()> 
     fs::create_dir(&data)?;
     let script = data.join("cloaking.py");
     fs::write(&script, SOLVER)?;
-    let client = std::env::current_exe()?;
-    let python = client
-        .ancestors()
-        .nth(2)
-        .map(|root| root.join("venv/bin/python"))
-        .filter(|file| file.is_file())
-        .unwrap_or_else(|| PathBuf::from("python3"));
-    let output = std::process::Command::new(python)
+    let output = std::process::Command::new(interpreter(&std::env::current_exe()?))
         .arg("-I")
         .arg(script)
         .arg(&data)
@@ -107,12 +132,20 @@ pub(crate) fn demo(save: Option<PathBuf>, goal: bool, json: bool) -> Result<()> 
             values.stretch_linear, values.stretch_power
         );
         if let Some(dir) = save {
-            let path = dir.to_string_lossy().replace('\'', "'\\''");
+            let goal = shell_arg(&dir.join("cloaking.md").to_string_lossy());
+            let data = shell_arg(&dir.join("baseline").to_string_lossy());
+            let shell = if cfg!(windows) && needs_powershell(&dir.to_string_lossy()) {
+                " in PowerShell"
+            } else {
+                ""
+            };
             println!(
                 "Saved the objective, notes, solver and tables in {}.",
                 dir.display()
             );
-            println!("Start with a connected model\n{cmd} --goal-file '{path}/cloaking.md' --briefing '{path}/baseline'");
+            println!(
+                "Start with a connected model{shell}\n{cmd} --goal-file={goal} --briefing={data}"
+            );
         } else {
             println!(
                 "Save the research objective and numerical data with `{cmd} demo --save study`."
@@ -180,7 +213,6 @@ impl Study {
             let text = fs::read_to_string(root.join(&file))?;
             plots.push(Plot::parse(&file, &text).ok_or_else(|| format!("Cannot plot {file}"))?);
         }
-        // Start at closest approach on the same ray in both designs.
         for plot in &mut plots[..2] {
             plot.select(0., 0.75);
         }
@@ -499,6 +531,23 @@ impl Study {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_uses_the_python_distributed_with_the_cli() {
+        let root = tempfile::tempdir().unwrap();
+        let client = root.path().join("bin").join(crate::command_name());
+        let paths = if cfg!(windows) {
+            ["interpreter/python.exe", "environment/Scripts/python.exe"]
+        } else {
+            ["interpreter/bin/python3", "venv/bin/python"]
+        };
+        for path in paths {
+            let python = root.path().join(path);
+            fs::create_dir_all(python.parent().unwrap()).unwrap();
+            fs::File::create(&python).unwrap();
+            assert_eq!(interpreter(&client), python);
+        }
+    }
 
     #[test]
     fn narrow_chart_titles_keep_the_quantity_and_reference_unit() {

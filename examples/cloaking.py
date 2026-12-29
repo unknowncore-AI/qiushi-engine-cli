@@ -1,4 +1,4 @@
-"""A finite cylindrical cloak. Run with Python 3 on Linux, no model required.
+"""A finite cylindrical cloak. Run with Python 3, no model required.
 
 All lengths are in free-space wavelengths. The time convention is exp(-iωt).
 The conducting core enforces Ez=0. This is a reference calculation for the
@@ -17,9 +17,12 @@ k = 2 * pi
 power = log(b / delta) / log(b / a)
 linear_peak = a * (b - delta) / (delta * (b - a))
 
-# Use the platform's integer-order Bessel functions without a Python dependency.
-libm = ctypes.CDLL("libm.so.6")
-jn, yn = libm.jn, libm.yn
+if sys.platform == "win32":
+    libm = ctypes.CDLL("ucrtbase.dll")
+    jn, yn = libm._jn, libm._yn
+else:
+    libm = ctypes.CDLL(None)
+    jn, yn = libm.jn, libm.yn
 for function in (jn, yn):
     function.argtypes = [ctypes.c_int, ctypes.c_double]
     function.restype = ctypes.c_double
