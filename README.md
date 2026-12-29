@@ -335,7 +335,7 @@ The CLI sends the objective and material references to the research service. The
 | [crates/host](crates/host) and [crates/harness](crates/harness) | HTTP requests, model turns, tool calls and recovery |
 | [crates/execution](crates/execution) and [crates/storage](crates/storage) | Files and processes on the selected backend, SQLite and PostgreSQL access |
 | [universe](universe) and [extensions](extensions) | Retained research materials and installed research tools |
-| [protocol/schema.json](protocol/schema.json) | Shared data definitions. [The generator](tools/generate_protocol.py) writes the Rust and Python types. |
+| [protocol/schema.json](protocol/schema.json) | Shared data definitions. [The generator](tools/generate_protocol.py) generates Rust and Python bindings. Run `python3 tools/generate_protocol.py --check` to check them without rewriting files. |
 
 For example, a model can read the current workbook by path or use a saved reference to check the version it saw in an earlier step. To inspect a worksheet from the terminal, run `qiushi files document PATH --sheet 'Trial 2' --json` with a path relative to the service workspace. Continue with `qiushi files document --cursor CURSOR --json` to read the next page of that same version.
 

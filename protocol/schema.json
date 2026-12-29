@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:qiushi:aros:protocol:v1",
-  "title": "Qiushi Engine CLI wire types",
+  "title": "Agentic Research OS protocol v1",
   "description": "The authoritative wire types for the first shared Run, model, tool and execution path. Timestamps are UTC RFC3339; IDs are opaque strings.",
   "$defs": {
     "Scope": {
@@ -15774,6 +15774,36 @@
         }
       }
     },
+    "JobReservation": {
+      "type": "string",
+      "enum": [
+        "unallocated",
+        "reserved",
+        "uncertain",
+        "released"
+      ]
+    },
+    "JobExecutionInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "program": {
+          "type": "string"
+        },
+        "requested": {
+          "$ref": "#/$defs/ExecutionResources"
+        },
+        "reservation": {
+          "$ref": "#/$defs/JobReservation"
+        },
+        "container_memory_bytes": {
+          "description": "Current memory charged to this container, including cache. Absent when no per-container reading is available.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
     "JobPage": {
       "type": "object",
       "additionalProperties": false,
@@ -22332,36 +22362,6 @@
           "items": {
             "$ref": "#/$defs/StepExplanationExportStep"
           }
-        }
-      }
-    },
-    "JobReservation": {
-      "type": "string",
-      "enum": [
-        "unallocated",
-        "reserved",
-        "uncertain",
-        "released"
-      ]
-    },
-    "JobExecutionInfo": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [],
-      "properties": {
-        "program": {
-          "type": "string"
-        },
-        "requested": {
-          "$ref": "#/$defs/ExecutionResources"
-        },
-        "reservation": {
-          "$ref": "#/$defs/JobReservation"
-        },
-        "container_memory_bytes": {
-          "description": "Current memory charged to this container, including cache. Absent when no per-container reading is available.",
-          "type": "integer",
-          "minimum": 0
         }
       }
     }
