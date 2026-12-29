@@ -1166,6 +1166,20 @@ fn run_with_human_wait(executor: &LocalExecutor, id: &str, url: &str) -> RunSpec
     spec
 }
 
+// A failed provider assertion closes the listener. Propagate it while the driver
+// is still active, before it can keep retrying the closed endpoint.
+async fn drive_to_question<T>(
+    harness: &Harness,
+    run_id: &str,
+    provider: tokio::task::JoinHandle<T>,
+) -> T {
+    let (result, ()) = tokio::join!(
+        async { provider.await.unwrap() },
+        async { assert_eq!(harness.drive(run_id).await.unwrap().status, RunStatus::Waiting) },
+    );
+    result
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_run_collects_preparation_after_its_tool_has_returned() {
     let (_temporary, executor, harness) = fixture();
@@ -1215,11 +1229,7 @@ async fn cancelling_run_collects_preparation_after_its_tool_has_returned() {
     harness
         .submit_run(run_with_human_wait(&executor, "preparation-run", &url))
         .unwrap();
-    assert_eq!(
-        harness.drive("preparation-run").await.unwrap().status,
-        RunStatus::Waiting
-    );
-    let execution_id = server.await.unwrap();
+    let execution_id = drive_to_question(&harness, "preparation-run", server).await;
     harness.pause("preparation-run").unwrap();
     assert_eq!(
         executor.receipt(&execution_id).unwrap().unwrap().status,
@@ -1262,7 +1272,10 @@ async fn cancelling_observer_preserves_owner_job_and_owner_cancel_collects_compl
         let (mut socket, _) = owner_listener.accept().await.unwrap();
         let request = read_request(&mut socket).await;
         let started = last_tool(&request);
-        let id = started["execution_id"].as_str().unwrap().to_string();
+        let id = started["execution_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{started}"))
+            .to_string();
         ready(&owner_executor, &id).await;
         tool_reply(
             &mut socket,
@@ -1277,9 +1290,7 @@ async fn cancelling_observer_preserves_owner_job_and_owner_cancel_collects_compl
     owner_spec.domain.session_id = Some("owner-session".into());
     owner_spec.domain.loop_id = Some("owner-loop".into());
     harness.submit_run(owner_spec).unwrap();
-    let owner = harness.drive("owner-run").await.unwrap();
-    assert_eq!(owner.status, RunStatus::Waiting);
-    let id = owner_server.await.unwrap();
+    let id = drive_to_question(&harness, "owner-run", owner_server).await;
 
     let observer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let observer_url = format!("http://{}/v1", observer_listener.local_addr().unwrap());
@@ -1333,9 +1344,7 @@ async fn cancelling_observer_preserves_owner_job_and_owner_cancel_collects_compl
     observer_spec.domain.loop_id = Some("observer-loop".into());
     let observer_scope = observer_spec.scope.clone();
     harness.submit_run(observer_spec).unwrap();
-    let observer = harness.drive("observer-run").await.unwrap();
-    assert_eq!(observer.status, RunStatus::Waiting);
-    observer_server.await.unwrap();
+    drive_to_question(&harness, "observer-run", observer_server).await;
     let original_pid = executor.receipt(&id).unwrap().unwrap().pid;
     for (command, action) in [
         ("pause-observer", aros_protocol::RunDomainAction::Pause),

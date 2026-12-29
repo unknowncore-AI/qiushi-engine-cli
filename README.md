@@ -352,6 +352,15 @@ Research installs `tiktoken` by default. To reuse an existing `o200k_base` vocab
 
 For noninteractive use, `qiushi demo --goal` prints the Markdown research objective and `qiushi demo --json` returns the computed values.
 
+The Harness tests run real background jobs. On Linux, build the supervisor in the same checkout and point the tests at that executable.
+
+```sh
+cargo build --locked -p aros-execution --bin aros-execution-supervisor
+supervisor_dir=$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)
+AROS_EXECUTION_SUPERVISOR="$supervisor_dir/aros-execution-supervisor" \
+  cargo test --locked -p aros-harness --lib
+```
+
 ## Research and press
 
 ### Preprints
