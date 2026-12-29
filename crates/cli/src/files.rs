@@ -96,6 +96,9 @@ pub enum FilesCommand {
         source_id: Option<String>,
         #[arg(long, conflicts_with_all = ["path", "source_id"])]
         cursor: Option<String>,
+        /// Read one XLSX worksheet by exact name. A continuation keeps the selection.
+        #[arg(long)]
+        sheet: Option<String>,
         #[arg(long, default_value_t = 0)]
         offset: u64,
         #[arg(long, default_value_t = 65536)]
@@ -254,6 +257,7 @@ pub fn run_scoped(
             path,
             source_id,
             cursor,
+            sheet,
             offset,
             limit,
             json,
@@ -265,6 +269,7 @@ pub fn run_scoped(
                     path,
                     source_id,
                     cursor,
+                    sheet,
                     offset,
                     limit,
                     ..Default::default()
