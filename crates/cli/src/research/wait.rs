@@ -103,6 +103,20 @@ fn attached_publication(message: &Value, step: &Value) -> bool {
         && has_outputs(&message["outputs"])
 }
 
+fn handoff_owner(step: &Value, owner: &str) -> bool {
+    !owner.is_empty() && step["trace"]["runs"].as_array().is_some_and(|runs| {
+        runs.iter().any(|r| r["kind"] == "spirit" && r["step_id"] == step["id"] && r["id"] == owner)
+    })
+}
+
+fn publication_page(api: &ResearchApi, sid: &str, run: &str, reference: &str) -> Result<Value> {
+    api.request(
+        &["sessions", sid, "messages"],
+        &[("publication_run_id", run.into()), ("message_ids", reference.into())],
+        None,
+    )
+}
+
 fn closing_message(messages: &Value, step: &Value, result: &mut Value) -> bool {
     let (Some(items), Some(id)) = (messages.as_array(), step["id"].as_str()) else {
         return false;
@@ -119,11 +133,7 @@ fn closing_message(messages: &Value, step: &Value, result: &mut Value) -> bool {
             let Some(owner) = message["outputs"]["source_run_id"].as_str() else {
                 continue;
             };
-            if !step["trace"]["runs"].as_array().is_some_and(|runs| {
-                runs.iter().any(|run| {
-                    run["kind"] == "spirit" && run["step_id"] == id && run["id"] == owner
-                })
-            }) {
+            if !handoff_owner(step, owner) {
                 continue;
             }
         } else if message["kind"] != "response"
@@ -206,9 +216,11 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
     };
     let sid = field(session, "id");
     let recent = &session["conversation"];
-    let needs_owner = recent
-        .as_array()
-        .is_some_and(|items| items.iter().any(|m| attached_publication(m, step)));
+    // A handoff can select a public update even when Core wrote a later response.
+    let needs_owner = session["conversation_has_more"] == true
+        || recent.as_array().is_some_and(|items| {
+            items.iter().any(|m| m["step_id"] == id && m["kind"] == "communication")
+        });
     if !needs_owner && closing_message(recent, step, result) {
         return Ok(());
     }
@@ -221,6 +233,29 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
         None
     };
     let record = record.as_ref().unwrap_or(step);
+    let reuse = &record["trace"]["reused_publication"];
+    if !reuse.is_null() {
+        let owner = field(reuse, "run_id");
+        let message = field(reuse, "published_message_id");
+        if message.is_empty() || !handoff_owner(record, owner) {
+            return Err("The closing publication does not identify a handoff for this step.".into());
+        }
+        let page = publication_page(api, sid, owner, message)?;
+        let item = &page["items"][0];
+        if page["publication_run_id"] != owner || item["id"] != message
+            || item["session_id"] != sid || item["step_id"] != id
+            || item["kind"] != "communication" || !item["recipient"].is_null()
+            || (item["actor"] != "SessionSpirit" && item["actor"] != record["role"])
+        {
+            result["unresolved_publication"] = json!(message);
+            return Ok(());
+        }
+        result["answer"] = json!(prose(item));
+        if has_outputs(&item["outputs"]) {
+            set_outputs(result, &item["outputs"]);
+        }
+        return Ok(());
+    }
     if needs_owner && closing_message(recent, record, result) {
         return Ok(());
     }
@@ -252,14 +287,7 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
         before = page["next_before"].as_u64().filter(|n| *n < seq);
     }
     if let (Some(reference), Some(run)) = (reference.as_deref(), run) {
-        let page = api.request(
-            &["sessions", sid, "messages"],
-            &[
-                ("publication_run_id", run.into()),
-                ("message_ids", reference.into()),
-            ],
-            None,
-        )?;
+        let page = publication_page(api, sid, run, reference)?;
         let item = &page["items"][0];
         let text = if let Some(applied) = page.get("publication_run_id") {
             if applied != run {
