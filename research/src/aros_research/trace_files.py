@@ -415,12 +415,28 @@ def _awaiting_capture(dialect):
         AND r.kind='core' AND r.status='completed' AND r.consumed=0)"""
 
 
-def pending(service, *, limit=100, ready_only=False):
+def pending(service, *, limit=100, ready_only=False, positions=None):
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("Trace export limit must be in 1..1000")
     ready = f" AND NOT {_awaiting_capture(service.db.dialect)}" if ready_only else ""
-    return [row["command_id"] for row in service.store.all(f"""SELECT command_id FROM research_outbox o
-        WHERE operation='trace_export' AND state='pending'{ready} ORDER BY seq LIMIT :limit""", {"limit": limit})]
+    params = {"limit": limit if positions is None else limit + 1}
+    window = ""
+    if positions is not None and service.db.target in positions:
+        params["after"], params["through"] = positions[service.db.target]
+        window = " AND seq>:after AND seq<=:through"
+    rows = service.store.all(f"""SELECT command_id,seq FROM research_outbox o
+        WHERE operation='trace_export' AND state='pending'{window}{ready} ORDER BY seq LIMIT :limit""", params)
+    if positions is not None:
+        # Visit later sessions even if an earlier writer stays busy. Stop at a
+        # fixed upper bound so continuous arrivals cannot postpone old retries.
+        if len(rows) > limit:
+            through = params.get("through")
+            if through is None:
+                through = service.store.one("SELECT MAX(seq) AS last_seq FROM research_outbox")["last_seq"]
+            positions[service.db.target] = (rows[limit - 1]["seq"], through)
+        else:
+            positions.pop(service.db.target, None)
+    return [row["command_id"] for row in rows[:limit]]
 
 
 def _files(service, step_id, target_session_id):

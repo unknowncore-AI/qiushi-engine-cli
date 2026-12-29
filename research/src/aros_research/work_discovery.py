@@ -33,6 +33,7 @@ class PendingResearch:
         self.spirit_memory_candidates = {}
         self.observer_positions = {}
         self.run_statistics_positions = {}
+        self.trace_positions = {}
         self.work_scopes = {}
         from .knowledge.work import AcquisitionDiscovery, KnowledgeDiscovery
         from .knowledge.demand import DemandDiscovery
@@ -126,7 +127,8 @@ class PendingResearch:
     def trace_files(self):
         from .trace_files import pending
         with self.app.service(sql_only=True) as service:
-            return self._research(service, (("trace_export", ident) for ident in pending(service, ready_only=True)))
+            exports = pending(service, ready_only=True, positions=self.trace_positions)
+            return self._research(service, (("trace_export", ident) for ident in exports))
 
     def notifications(self):
         from .notifications.worker import pending
