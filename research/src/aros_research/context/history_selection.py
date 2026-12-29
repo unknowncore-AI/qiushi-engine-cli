@@ -203,10 +203,17 @@ def _inherited(context, actor):
         if row.get("recipient") not in (None, actor):
             continue
         row = attributed(row)
-        conversation.append({key: deepcopy(row[key]) for key in
-                             ("id", "actor", "kind", "content", "in_reply_to", "recipient", "step_id", "run_id", "seq", "created_at",
-                              "session_id", "source_session_id", "source_record", "source_run_id", "source_message_id", "human_user_id")
-                             if key in row})
+        message = {key: deepcopy(row[key]) for key in
+                   ("id", "actor", "kind", "content", "in_reply_to", "recipient", "step_id", "run_id", "seq",
+                    "created_at", "session_id", "source_session_id", "source_record", "source_run_id",
+                    "source_message_id", "human_user_id") if key in row}
+        if row["actor"] == "human" and row.get("sources"):
+            sources = row["sources"]
+            if isinstance(sources, str):
+                sources = json.loads(sources)
+            if sources:
+                message["sources"] = deepcopy(sources)
+        conversation.append(message)
     view = {"kind": "legacy_import" if legacy else "historical_fork", "origin": deepcopy(origin),
             "goal_versions": deepcopy(context.get("goal_versions", [])),
             "conversation": conversation, "spirit_memory": deepcopy(context.get("spirit_memory"))}

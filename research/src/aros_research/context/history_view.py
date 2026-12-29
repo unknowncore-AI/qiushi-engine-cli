@@ -29,7 +29,7 @@ def inherited(value, *, tools=None):
         result["goal_versions"] = [_pick(goal, ("goal", "reason", "actor", "source_actor")) if isinstance(goal, dict) else deepcopy(goal)
                                    for goal in value["goal_versions"]]
     if isinstance(value.get("conversation"), list):
-        result["conversation"] = [_pick(message, ("actor", "kind", "content", "in_reply_to", "recipient", "human_user_id"))
+        result["conversation"] = [_pick(message, ("actor", "kind", "content", "sources", "in_reply_to", "recipient", "human_user_id"))
                                   for message in value["conversation"]]
     if memory := value.get("spirit_memory"):
         fields = ("content", "session_id", "revision") if memory.get("session_id") else ("content",)

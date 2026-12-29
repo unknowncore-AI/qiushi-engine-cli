@@ -13,6 +13,33 @@ from aros_research.history import _records_at_commit
 
 
 class ForkDialogueTests(unittest.TestCase):
+    def test_fork_keeps_each_visible_human_message_bound_to_its_original_citation(self):
+        step = {"id": "s", "ordinal": 1, "role": "Agent2", "phase": "Explore", "artifacts": [],
+                "meta_trace": {"Deep-Reasoning": "Calibrated.",
+                               "Research-Relay": {"tx_task": "Read", "rx_task": "Compare"}}}
+        frozen = {"origin": {"session_id": "parent", "step_id": "s", "snapshot_id": "snap"}, "steps": [step]}
+        message = {"actor": "human", "kind": "communication", "content": [{"type": "text", "text": "This one."}]}
+
+        def citation(version):
+            ref = {"origin": "lab", "object_id": "sample", "version_id": version}
+            return {"scope": {"user_id": "u", "workspace_id": "w", "project_id": "prior"},
+                    "ref": ref, "title": "Scan", "location": {"ref": ref, "offset": 12}}
+
+        frozen["conversation"] = [
+            {**message, "id": "first", "sources": json.dumps([citation("v1")])},
+            {**message, "id": "second", "sources": [citation("v2")]},
+            {**message, "id": "plain"},
+            {**message, "id": "direct", "recipient": "Agent4", "sources": [citation("v3")]},
+        ]
+        state = {"id": "child", "inherited_context": frozen}
+        for actor in ("SessionSpirit", "Agent4"):
+            view = select_history(state, actor=actor).render()
+            rows = json.loads(view.split("\n", 1)[1])["inherited_context"]["conversation"]
+            expected = [[citation("v1")], [citation("v2")], None]
+            if actor == "Agent4":
+                expected.append([citation("v3")])
+            self.assertEqual([row.get("sources") for row in rows], expected)
+
     def test_choice_is_frozen_at_commit_and_mode_has_no_human_author(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         db = connect(root / "research.sqlite")
