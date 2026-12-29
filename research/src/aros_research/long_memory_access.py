@@ -192,11 +192,17 @@ def _capture(application, research, session_id):
 
 
 def admit(application, research, session_id):
+    from .long_memory.service import AdmissionChanged
+
     session = research.store.require("research_sessions", session_id)
     if session["paused"] or session["cancelled"]:
         return None
     configure(application, research, session_id)
-    job = owner(application).tick(session_id)
+    try:
+        job = owner(application).tick(session_id)
+    except AdmissionChanged:
+        # The next due_sessions scan will plan from the new sources.
+        return None
     if job:
         observe(application, research, job)
     return job

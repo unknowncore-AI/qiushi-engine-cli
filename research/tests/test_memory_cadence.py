@@ -60,6 +60,34 @@ class MemoryCadence(TestCase):
         with patch.object(self.memory, "get"):
             self.memory.publish(plan["job_id"])
 
+    def test_changed_sources_defer_only_unaccepted_background_work(self):
+        from aros_research import long_memory_access
+        from aros_research.ttcs import Conflict
+
+        self.observations(1, 2)
+        research = Mock()
+        research.store.require.return_value = {"paused": False, "cancelled": False}
+        self.memory.publisher.read.side_effect = lambda _: self.observations(3)
+        with self.assertRaises(Conflict):
+            self.memory.tick("lab", force=True)
+
+        self.memory.publisher.read.side_effect = lambda _: self.observations(4)
+        with (patch.object(long_memory_access, "configure"),
+              patch.object(long_memory_access, "owner", return_value=self.memory)):
+            self.assertIsNone(long_memory_access.admit(None, research, "lab"))
+            self.assertEqual(self.memory.pending_ids(), [])
+            self.assertEqual(self.memory.due_sessions(), ["lab"])
+
+            self.memory.publisher.read.side_effect = None
+            self.memory.publisher.read.return_value = None
+            with patch.object(self.memory.runs, "flush", side_effect=Conflict("delivery failed")):
+                with self.assertRaisesRegex(Conflict, "delivery failed"):
+                    long_memory_access.admit(None, research, "lab")
+        job = self.memory.tick("lab")
+        self.assertEqual(job["kind"], "dense")
+        self.assertEqual([r["source"]["step_id"] for r in job["plan"]["raw_refs"]], list("1234"))
+        self.assertEqual(self.memory.pending_ids(), [job["job_id"]])
+
     def test_queued_observations_use_the_new_anchor(self):
         self.observations(1, 2)
         self.assertEqual(self.memory.plan("lab")["kind"], "sparse")

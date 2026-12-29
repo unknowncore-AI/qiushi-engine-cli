@@ -14,6 +14,10 @@ from .state import LongMemoryState, initialize
 from .agent import TASK_GUIDANCE, finalization, memory_tools, work_directory
 
 
+class AdmissionChanged(Conflict):
+    """The saved plan changed before any job or Run was reserved."""
+
+
 class LongMemoryService(BatchedMemory, LongMemoryState):
     """Own interpretations/coverage, not Session Steps or model execution.
 
@@ -120,7 +124,7 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
                 live = db.execute("SELECT * FROM long_memory_sessions WHERE session_id=:session", {"session": plan["session_id"]}).fetchone()
                 if (live["revision"] != plan["revision"] or (kind != "review" and
                         (not live["enabled"] or live["source_revision"] != plan["source_revision"] or live["active_job"]))):
-                    raise Conflict("Saved inputs or admission changed; read the next plan")
+                    raise AdmissionChanged("Saved inputs or admission changed; read the next plan")
                 db.execute("""INSERT INTO long_memory_jobs(job_id,session_id,kind,source_revision,request,status)
                     VALUES(:job,:session,:kind,:revision,:request,'running')""",
                     {"job": job_id, "session": plan["session_id"], "kind": kind,
