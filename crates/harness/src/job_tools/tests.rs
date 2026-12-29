@@ -256,6 +256,8 @@ async fn invalid_execution_arguments_return_tool_errors_and_allow_corrected_call
         json!({"command":command(),"backend_id":null}),
         json!({"command":command(),"environment_ref":"scientific-python"}),
         json!({"command":command(),"environment_ref":{"id":"scientific-python"}}),
+        json!({"command":command(),"environment_ref":{"id":"test","version":"1","timeout_ms":5000}}),
+        json!({"command":command(),"environment_ref":{"id":"test","version":"1","unknown_setting":true}}),
     ]);
     let calls: Vec<_> = ["shell", "job"].into_iter().flat_map(|tool| {
         invalid.iter().enumerate().map(move |(index, arguments)| {
@@ -286,6 +288,16 @@ async fn invalid_execution_arguments_return_tool_errors_and_allow_corrected_call
         }
         if args.get("args").is_some() {
             assert!(error.contains("args"), "{error}");
+        }
+        if let Some(reference) = args.get("environment_ref") {
+            assert!(error.contains("environment_ref") && error.contains("version"), "{error}");
+            assert!(!error.contains("manifest_sha256"), "{error}");
+            if reference.get("timeout_ms").is_some() {
+                assert!(error.contains("environment_ref.timeout_ms") && error.contains("top level"), "{error}");
+            }
+            if reference.get("unknown_setting").is_some() {
+                assert!(error.contains("unknown_setting") && !error.contains("top level"), "{error}");
+            }
         }
     }
     for call in calls {

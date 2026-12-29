@@ -120,6 +120,26 @@ fn launch_properties() -> Value {
     fields
 }
 
+pub(crate) fn invalid_launch_environment(
+    error: serde_path_to_error::Error<serde_json::Error>,
+) -> HarnessError {
+    let launch = launch_properties();
+    let fields = launch["environment_ref"]["properties"].as_object().expect("environment fields");
+    let expected = fields.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+    let full = &crate::tools::protocol_schema()["$defs"]["ExecutionEnvironmentRef"]["properties"];
+    let detail = match error.path().iter().next() {
+        Some(serde_path_to_error::Segment::Map { key }) if full.get(key).is_none() => {
+            let mut message = format!("unknown field `environment_ref.{key}`");
+            if launch.get(key).is_some() {
+                message.push_str(&format!(". `{key}` belongs at the top level"));
+            }
+            message
+        }
+        _ => format!("invalid environment_ref: {error}"),
+    };
+    HarnessError::InvalidRequest(format!("{detail}. Use an environment_ref object with fields {expected}."))
+}
+
 pub(crate) fn shell_spec() -> ToolSpec {
     let mut fields = launch_properties();
     fields["environment_ref"]["description"] = json!("Select {id,version} from job environments. Use backend_id if the same version exists on multiple backends.");

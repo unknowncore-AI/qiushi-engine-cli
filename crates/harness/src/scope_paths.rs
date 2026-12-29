@@ -154,12 +154,9 @@ fn path_request(executor: &LocalExecutor, call: &ToolCall) -> Result<ExecutionRe
         let environment = call
             .arguments
             .get("environment_ref")
-            .cloned()
-            .map(serde_json::from_value)
+            .map(serde_path_to_error::deserialize)
             .transpose()
-            .map_err(|error| {
-                HarnessError::InvalidRequest(format!("invalid execution environment: {error}"))
-            })?;
+            .map_err(crate::job_tools::invalid_launch_environment)?;
         request = crate::environment_tools::execution_request(executor, request, environment)?;
     }
     Ok(request)
