@@ -132,7 +132,7 @@ fn empty(data_dir: &Path) -> ServiceReceipt {
         state: "stopped".into(),
         data_dir: data_dir.to_string_lossy().into_owned(),
         workspace_root: config::default_workspace(data_dir)
-            .unwrap_or_else(|_| data_dir.join("workspace"))
+            .unwrap_or_else(|_| data_dir.join("Research"))
             .to_string_lossy()
             .into_owned(),
         ..Default::default()

@@ -4,7 +4,7 @@ import posixpath
 from urllib.parse import quote, unquote
 
 
-WORKSPACE_DIRECTORIES = ("briefing", "resources")
+WORKSPACE_DIRECTORIES = ("briefing", "resources", "notes", "scripts", "data", "figures", "plans", "drafts")
 SESSION_AREAS = ("workspace", "deliverables", "trace", "memory", "scaling")
 
 
@@ -66,9 +66,10 @@ def session_directory(session_id, working_directory):
 
 
 def initial_directories(working_directory, session_root):
-    directories = [working_directory, (PurePosixPath(working_directory) / "resources").as_posix()]
+    standard = session_root and working_directory == session_root + "/workspace"
+    folders = WORKSPACE_DIRECTORIES if standard else ("resources",)
+    directories = [working_directory]
+    directories.extend((PurePosixPath(working_directory) / name).as_posix() for name in folders)
     if session_root:
-        if working_directory == session_root + "/workspace":
-            directories.extend(f"{working_directory}/{name}" for name in WORKSPACE_DIRECTORIES if name != "resources")
         directories.extend(session_root + "/" + name for name in SESSION_AREAS if name != "workspace")
     return directories

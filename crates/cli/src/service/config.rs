@@ -93,7 +93,13 @@ pub(super) fn directory(path: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn default_workspace(data_dir: &Path) -> Result<PathBuf> {
-    Ok(data_dir.join("workspace"))
+    // An existing standalone installation can predate the service config.
+    // Never split its Sessions and Knowledge across two roots on upgrade.
+    let previous = data_dir.join("workspace");
+    if previous.try_exists()? {
+        return Ok(previous);
+    }
+    Ok(data_dir.join("Research"))
 }
 
 pub(super) fn prepare_workspace(config: &Config) -> Result<()> {
@@ -501,4 +507,16 @@ pub(super) fn same_requested(args: &UpArgs, config: &Config) -> Result<bool> {
         && args
             .research_port
             .is_none_or(|port| port == 0 || port == config.research_port))
+}
+
+
+#[test]
+fn standalone_research_root_keeps_an_existing_installation() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path();
+    assert_eq!(default_workspace(root).unwrap(), root.join("Research"));
+    let previous = root.join("workspace");
+    fs::create_dir_all(previous.join("Sessions")).unwrap();
+    assert_eq!(default_workspace(root).unwrap(), previous);
+    assert!(!root.join("Research").exists());
 }
