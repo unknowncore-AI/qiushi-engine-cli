@@ -1,7 +1,7 @@
 """Local research-domain adapter. The Rust host remains the execution owner."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
@@ -106,10 +106,9 @@ class ResearchApplication:
             self._prepared_session_areas.add(key)
 
     @contextmanager
-    def service(self):
+    def service(self, *, sql_only=False):
         from .core import ResearchService
-        db = connect(self.db_target("research"))
-        try:
+        with closing(connect(self.db_target("research"))) as db, (db.session() if sql_only else nullcontext()):
             shared_context = (lambda scope, *, task=None: self.memory().shared_context(scope, task=task)) if self.universe_executable else None
             from .long_memory_access import selected
             from .knowledge_access import context_map
@@ -132,8 +131,6 @@ class ResearchApplication:
                 from .observers.recovery import recover
                 service.observer_recovery = lambda snapshot, checkpoint: recover(self, service, snapshot, checkpoint)
             yield service
-        finally:
-            db.close()
 
     @staticmethod
     def maintenance_read(method, target):

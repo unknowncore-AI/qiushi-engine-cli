@@ -132,10 +132,19 @@ def observe(service, row, snapshot, *, checkpoint=None):
     terminal = snapshot["status"] in TERMINAL
     usage = service.gateway.usage(run_id) if terminal else None
     with service.store.transaction(row["session_id"]):
-        current = service.store.one("SELECT snapshot FROM research_observer_runs WHERE run_id=:run", {"run": run_id})
+        current = service.store.one("SELECT snapshot,checkpoint FROM research_observer_runs WHERE run_id=:run",
+                                    {"run": run_id})
         saved = json.loads(current["snapshot"] or "null")
         if saved and saved["revision"] > snapshot["revision"]:
             return
+        if checkpoint is not None:
+            # Model refresh can commit while the native read is in flight.
+            # Context recovery owns just its two entries.
+            merged = json.loads(current["checkpoint"])
+            for key in ("context_job_id", "context_recovery"):
+                if key in checkpoint:
+                    merged[key] = checkpoint[key]
+            checkpoint = merged
         from aros_research.trace_files import enqueue_native
         enqueue_native(service, snapshot, through_event=snapshot.get("last_event_seq"),
                        actor=ACTORS[row["role"]], target_session_id=row["session_id"])
