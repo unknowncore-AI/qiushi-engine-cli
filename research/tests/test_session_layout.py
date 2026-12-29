@@ -96,5 +96,19 @@ class SessionLayoutTests(unittest.TestCase):
                 first["initial"] = False
                 self.assertIn("/Session/", trace_files._native_directory(service, first, 1))
                 self.assertTrue(trace_files._stage_directory(service, sid, sid, 100).endswith("/Step-000100"))
+
+                # A previous exporter could write the first page before saving its projection.
+                trace = session["session_directory"] + "/trace"
+                pinned = {**first, "activity_directory": trace + "/Activity"}
+
+                def resume(**overrides):
+                    return trace_files._native_directory(service, {**pinned, **overrides}, 1)
+
+                legacy = trace + "/Session/Memory-Progress-01"
+                self.assertEqual(resume(), directory)
+                self.assertEqual(resume(projection={"directory": legacy}), legacy)
+                self.assertEqual(resume(activity_directory="Sessions/other/trace/Activity"), legacy)
+                self.assertIn("/Step-000000/", resume(initial=True))
+                self.assertIn("/Inherited/S0000SRC/Session/", resume(source_session_id="S0000SRC"))
             finally:
                 db.close()

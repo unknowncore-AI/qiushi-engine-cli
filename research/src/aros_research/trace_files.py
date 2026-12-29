@@ -48,10 +48,13 @@ def _numbered_trace(service, target_session_id):
     return bool(created and json.loads(created["data"]).get("trace_layout") == "numbered")
 
 
-def _stage_directory(service, source_session_id, target_session_id, ordinal):
+def _stage_directory(service, source_session_id, target_session_id, ordinal, *, activity_directory=None):
     root = trace_directory(service, target_session_id)
     if source_session_id != target_session_id:
         root += "/Inherited/" + source_session_id
+    elif ordinal is None and activity_directory == root + "/Activity":
+        # Older commands pinned this Session's Activity folder before their first file write.
+        return root + "/Activity"
     # The destination Session owns the layout, including for forked steps.
     # An upgrade must not split an active step between two directories.
     if _numbered_trace(service, target_session_id):
@@ -353,7 +356,8 @@ def _native_directory(service, payload, seq):
     if "run_ordinal" in payload or _numbered_trace(service, session_id):
         stage = (_directory(service, step, session_id) if step else
                  _stage_directory(service, payload["source_session_id"], session_id,
-                                  0 if payload.get("initial") else None))
+                                  0 if payload.get("initial") else None,
+                                  activity_directory=payload.get("activity_directory")))
     else:
         # Keep the original non-numbered layout for pending legacy exports.
         root = trace_directory(service, session_id).rstrip("/")
