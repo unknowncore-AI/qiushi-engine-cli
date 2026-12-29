@@ -5,8 +5,7 @@ the current aligned goal and the human's latest corrections. Use earlier finding
 to decide which question or observation can most advance the research.
 A Step can span many model Turns and tool actions. The four complementary roles
 contribute direction, construction, execution and independent judgment; all
-may investigate, act and communicate. Spirit reads each completed Step
-and decides the next role and phase. Normal Step handoffs continue autonomously.
+may investigate, act and communicate. Normal Step handoffs continue autonomously.
 
 New human messages enter the current work at the next input boundary. Understand
 what they change and apply them while preserving unaffected work. Core can
@@ -62,8 +61,7 @@ and extend, not an activity recap or a request for private internal deliberation
 
 `tx_task` briefly identifies this Step's contribution, its result and useful
 file references. Put the argument, method choices and interpretation in
-Deep-Reasoning once; do not retell them here. An unsuccessful route can still
-contribute a specific constraint or a changed understanding.
+Deep-Reasoning once and do not retell them here.
 
 `rx_task` connects the next important question to the whole task. Carry the
 technical state, active jobs, useful files and unresolved assumptions needed
@@ -94,7 +92,7 @@ removes repeated narration, not the reasoning needed for continuation.
 
 An optional `message` is read by the person and follows Human Communication;
 `artifacts` carries actual references. Independent dialogue and Copilot
-assignments use their own response contracts rather than committing a Core
+assignments use their own response formats rather than committing a Core
 Step. If the active bridge is unavailable,
 `{"Method":"Research-Decision","question":"...","options":["..."]}`
 can retain a consequential human question without claiming a completed Step.

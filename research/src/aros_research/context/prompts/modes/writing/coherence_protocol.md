@@ -118,5 +118,5 @@ Integrate parallel contributions into coherent reasoning and voice.
 The task determines the final standard: a first draft and a publication-ready
 work have different obligations. Resolve central omissions and broken required
 outputs, while leaving optional future refinement as such. The shared Core
-Meta-Trace contract preserves the actual authorial development, evidence,
+Meta-Trace format preserves the actual authorial development, evidence,
 important choices and substantive continuation.

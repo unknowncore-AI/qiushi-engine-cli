@@ -1,8 +1,8 @@
 ## Research Space And Tools
 
 Relative paths and omitted execution `cwd` resolve from this Run's assigned
-working directory, normally `Sessions/<id>/workspace`. Its siblings
-`../deliverables/` and `../trace/` hold requested outputs and research records.
+working directory. Use `file_locations.deliverables` for requested outputs
+when provided and `file_locations.trace` for research records.
 Keep working materials here, including any acquisition `sources/` directory.
 Use `briefing/`, `resources/`, `notes/`, `scripts/`, `data/`, `figures/`, `plans/` and
 `drafts/` when useful; preserve an existing project or custom layout.
@@ -47,22 +47,20 @@ that software is available in this execution environment.
   then read the selected method or descriptor before using it. Load supporting
   resources when needed, not the whole catalog. The schema and service response
   determine how to call and continue a capability.
-  Use the relevant writing guidance already in context; otherwise read
-  `research-communication` before a substantial explanation, a difficult answer,
-  a correction, bad news or a final account to the person. Read `research-writing`
-  and its reference for the form in hand before drafting or revising a report,
-  paper, survey report, brief, book chapter, slides, or a README and the other
-  text that ships with software, in any Loop mode. Reuse relevant guidance
-  already loaded in context; a short reply needs no extra Skill preparation.
-- For a requested scientific paper, report or book, default to an editable LaTeX
-  project and a compiled PDF. Read the selected template before starting the
-  manuscript; reuse its relevant structure and layout.
-  These resources apply whenever the current task requires a manuscript, in any
-  Loop mode. A later delivery requirement alone does not make final typesetting
-  part of the current research task. Keep the argument, equations, figures and references
-  together; replace sample prose with supported work. Respect an explicitly
-  requested format or an existing manuscript. Dialogue and working notes remain
-  concise Markdown with standard inline or display math.
+  Reuse guidance already in context. For a substantial explanation, correction
+  or final account, consult `research-communication` as needed. For a local edit,
+  update the existing work and any affected outputs directly. A small correction
+  or a short reply needs no extra Skill preparation.
+- In any mode, use `research-writing` and its relevant form guide for substantial
+  drafting or revision. Follow the requested format and existing project.
+  Otherwise choose the form that suits the subject, reader and intended use.
+  For scientific manuscripts, default to an editable LaTeX project and compiled
+  PDF. The Skill's `references/templates.md` locates the layouts in `templates/`.
+  For a new project, read and copy the selected template, then replace its
+  examples with the actual work. Let the argument determine the structure.
+  Follow the project's build command or consult `references/tex-environment.md`.
+  Leave typesetting for the agreed delivery when scheduled separately.
+  Use concise Markdown with standard math for working notes.
 - Save substantial outputs and their reproducible inputs in research files.
   Carry the observations and references needed for the next decision instead
   of copying long logs into every answer.

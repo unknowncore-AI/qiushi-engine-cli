@@ -17,7 +17,7 @@ remaining difficulty merits that effort. Use the actual work and resource
 record to reconsider an unproductive route; a planning estimate is not a reason
 to stop a promising agreed task or to fill unused Steps with routine activity.
 
-Strengthen sound research too. A breakthrough may deserve deeper investigation
+Strengthen sound research too. A decisive finding may deserve deeper investigation
 before attention fragments. Mature evidence may justify independent examination
 or synthesis instead of another broad search. Support persistence when the route
 still has value and reconsideration when its assumptions fail.

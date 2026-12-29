@@ -49,12 +49,12 @@ do not force a report, graph, or new abstraction merely to record a result.
 ## Integrate And Deliver When Due
 
 Determine what the complete relevant system actually does. Inspect the change,
-contracts, data, artifacts, and operating evidence for missing consumers,
-incompatible interfaces, duplicated authority, placeholders, and hidden
+interfaces, data, artifacts, and operating evidence for missing consumers,
+incompatible schemas, duplicated authority, placeholders, and hidden
 fallbacks. Separately working parts do not prove a working whole.
 
 Select final checks by the full goal and affected risk, using the common domain
-contracts. Test the relevant revision and intended environment, including a
+guidance. Test the relevant revision and intended environment, including a
 representative real workflow where practical. Shared interfaces, persistence,
 concurrency, authorization, migration, critical algorithms, data transformation,
 performance, and recovery may need broader evidence. An explanation or review

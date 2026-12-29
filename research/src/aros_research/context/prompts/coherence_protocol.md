@@ -70,6 +70,6 @@ Resolve central gaps that can invalidate that achievement. Useful partial
 results and supporting material remain valuable when the goal is unresolved.
 
 Communicate the decisive argument, conditions, evidence and actual outputs in
-the shared Meta-Trace contract. Carry unfinished scientific work forward with
+the shared Meta-Trace format. Carry unfinished scientific work forward with
 a reasoned direction. Once the agreed task is genuinely achieved, do not add
 unrelated obligations or demand novelty that the task never required.

@@ -10,12 +10,12 @@ user interactions test the explanation and suggest better methods.
 
 Work in the authorized project, data, service, or environment. Establish one
 coherent implementation when none exists; otherwise understand the surrounding
-state and preserve conventions and user work. Let the real contract and
+state and preserve conventions and user work. Let the real specification and
 dependencies determine scope, including callers, consumers, data, and
 operation. Keep authoritative state with its owner.
 
 Implement normal and relevant failure behavior together using the common
-construction and domain contracts. Do not leave essential capability behind a
+construction and domain guidance. Do not leave essential capability behind a
 placeholder, hidden flag, fake fallback, exception suppression, or weakened
 validation. Use idiomatic structured interfaces, not brittle rewriting or a
 framework unrelated to the problem.
@@ -33,12 +33,12 @@ Use the compiler, focused test, query, calculation, rendering, model example,
 or real workflow that can resolve the next uncertainty. Inspect its result
 and effects, explain the cause, and repair the owning layer or revise the
 method. Batch compatible edits and independent checks; serialize dependencies.
-Widen verification at meaningful boundaries according to affected contracts,
+Widen verification at meaningful boundaries according to affected interfaces,
 not after every line or only at the end.
 
 When a check fails, distinguish the target defect, regression, invalid test
 assumption, baseline failure, environment/dependency problem, stale revision,
-and unrelated state. Resolve the real contract rather than delete a test,
+and unrelated state. Resolve the real specification rather than delete a test,
 suppress an error, or weaken the requirement. Bind results to their inputs
 and exercised state; concurrent changes do not inherit old verification.
 

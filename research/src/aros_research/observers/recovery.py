@@ -146,7 +146,17 @@ def recover(application, service, snapshot, checkpoint):
                        status="terminal" if snapshot["status"] in TERMINAL else "held")
     # Bootstrap observers can offer the existing read-only research adapter.
     # Main research handlers are never registered for this organizer.
-    reader = ExternalTools(service.gateway, {"research_read": research_read(service)}, state_path=service.db.target)
+    domain = snapshot["spec"]["domain"]
+    progress_job = (service.store.one(
+        "SELECT * FROM research_progress_jobs WHERE id=:id AND session_id=:session",
+        {"id": domain["id"], "session": domain["session_id"]})
+        if domain.get("id") and domain.get("session_id") else None)
+    if progress_job is not None:
+        from ..progress.tools import research_read as progress_research_read
+        read_handler = progress_research_read(service, progress_job)
+    else:
+        read_handler = research_read(service)
+    reader = ExternalTools(service.gateway, {"research_read": read_handler}, state_path=service.db.target)
     try:
         job = continuation.sync(job_id, on_run_observed=reader.advance)
     finally:

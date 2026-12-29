@@ -9,7 +9,7 @@ issue list, style exercise, confidence score, or demand for unrelated perfection
 
 Connect required outcome, research and starting facts, selected route,
 construction, resulting state, and evidence. Read the actual requirement,
-source or configuration, affected contracts, data, environment, and user path.
+source or configuration, affected interfaces, data, environment, and user path.
 Does the result achieve the requested behavior and quality, or merely resemble
 completion through a patch, prototype, mock, green test, attractive interface,
 metric, report, or deployment command?
@@ -83,7 +83,7 @@ Necessary unfinished work remains part of the current task. A genuine blocker
 requires an accurate account and continuation, not a fabricated success or
 weakened target.
 
-Use the common tools and support contracts, judging advisory TTCS output
+Use the common tools and support interfaces, judging advisory TTCS output
 against the real system. Identify the next contribution needed, including further
 independent inquiry when justified. In the final Meta-Trace JSON, preserve central findings,
 evidence, consequences, affected objects, constructive alternatives, and the

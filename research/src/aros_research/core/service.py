@@ -710,11 +710,12 @@ class ResearchService:
         return {"items": items, "next_cursor": next_cursor} if page else items
 
     def pending_sessions(self):
-        from aros_research.spirit.boundary import UNPREPARED, attention_sql
-        from .loops import handoff_pending_sql
-        return [row["id"] for row in self.store.all(f"""WITH pending AS (
-          SELECT o.session_id AS id FROM research_outbox o
-            WHERE o.state='pending' AND o.operation!='trace_export'
+        from aros_research.spirit.boundary import awaiting_retry_sql
+        from .loops import handoff_spirit_sql, pending_handoff_sessions_sql
+        return [row["id"] for row in self.store.all(f"""WITH {handoff_spirit_sql(self.db.dialect)}, pending AS (
+          SELECT s.id FROM research_sessions s WHERE EXISTS(
+            SELECT 1 FROM research_outbox o
+            WHERE o.session_id=s.id AND o.state='pending' AND o.operation!='trace_export')
           UNION
           SELECT b.session_id FROM research_budget_groups b WHERE b.revision>b.synced_revision
           UNION
@@ -727,14 +728,14 @@ class ResearchService:
           SELECT q.session_id FROM research_replies q JOIN research_sessions s ON s.id=q.session_id
             WHERE s.paused=0 AND s.cancelled=0 AND q.state IN ('pending','awaiting')
           UNION
-          SELECT s.id FROM research_sessions s WHERE s.paused=0 AND s.cancelled=0 AND {UNPREPARED}
+          SELECT session_id FROM handoff_spirit WHERE run_id IS NULL
           UNION
-          SELECT s.id FROM research_sessions s WHERE s.paused=0 AND s.cancelled=0
-            AND {handoff_pending_sql(self.db.dialect)}
+          {pending_handoff_sessions_sql(self.db.dialect)}
           UNION
-          SELECT s.id FROM research_sessions s WHERE s.paused=0 AND s.cancelled=0
-            AND EXISTS(SELECT 1 FROM research_loops c WHERE c.session_id=s.id AND c.status='active')
-            AND NOT {attention_sql(self)}
+          SELECT s.id FROM research_loops c JOIN research_sessions s ON s.id=c.session_id
+            WHERE c.status='active' AND s.paused=0 AND s.cancelled=0
+            AND s.id NOT IN (SELECT h.session_id FROM handoff_spirit h
+                WHERE {awaiting_retry_sql(self.db.dialect, 'h.run_id')})
             AND NOT EXISTS(SELECT 1 FROM research_decisions d WHERE d.session_id=s.id AND d.status='pending')
             AND NOT EXISTS(SELECT 1 FROM research_steps t WHERE t.session_id=s.id AND t.status='needs_attention'))
           SELECT s.id FROM research_sessions s JOIN pending p ON p.id=s.id ORDER BY s.created_at,s.id""")]

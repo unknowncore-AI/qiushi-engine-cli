@@ -9,7 +9,7 @@ method; do not duplicate it into a report or delivery directory. Existing
 software can be reused in place.
 
 Use structured APIs and parsers for structured data. Make identity, units,
-ordering, type and meaning consistent across callers. A changed contract
+ordering, type and meaning consistent across callers. A changed interface
 includes the implementation, its consumers and any required data transition.
 Separate generic behavior from task-specific configuration. Define the actual
 state owner rather than letting several modules independently advance it.
@@ -32,7 +32,7 @@ Select observations that distinguish the suspected cause or establish the
 changed behavior. A focused regression may settle a narrow defect; a change
 to shared state or a cross-component path needs evidence at those boundaries.
 Do not mirror implementation details in tests or weaken requirements to make
-a check pass. Resolve a wrong test assumption against the real contract.
+a check pass. Resolve a wrong test assumption against the real specification.
 
 Compilation establishes buildability. A running process establishes neither a
 usable service nor correct results. Distinguish source code, installed files,
@@ -102,5 +102,5 @@ unnecessary output formats.
 
 Document the non-obvious reasoning, interfaces, environment and continuation
 needed to use or maintain the result. Make important limitations clear.
-The shared Core completion and Meta-Trace contract carries this outcome,
+The shared Core completion and Meta-Trace format carries this outcome,
 its evidence and any substantial remaining work.

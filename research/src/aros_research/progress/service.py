@@ -319,9 +319,11 @@ def _start_job(service, session_id, state, request, messages, model, fallbacks, 
     job_id = identity("progress")
     model = models.for_run(model)
     fallbacks = [models.for_run(item) for item in fallbacks]
+    allowed = sorted({tool["name"] for tool in native_tools} | {RESEARCH_READ["name"]})
     run_id = runs.create(service, session_id, role="progress", owner_id=job_id,
                          follow_session_control=context.automatic(request),
                          messages=messages, tools=[RESEARCH_READ], native_tools=native_tools,
+                         allowed_tools=allowed,
                          model=model, fallback_models=fallbacks, budget={"max_total_tokens": 80_000},
                          checkpoint={"derived_message_ids": context.derived_message_ids(messages)},
                          finalization=finalization.policy(explanations_only=request.get("explanations_only", False),

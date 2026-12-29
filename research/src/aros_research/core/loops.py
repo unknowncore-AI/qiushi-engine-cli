@@ -40,7 +40,7 @@ def _completed_loop(dialect, *, columns=None):
     return f"""SELECT {columns}
         FROM research_sessions owner JOIN research_loops c ON c.id=owner.current_loop
         JOIN research_steps t ON {current_step_sql('owner')} AND t.status='committed'
-        JOIN research_runs r ON r.id=({latest_review_sql('t.id')})
+        JOIN research_runs r ON r.step_id=t.id AND r.kind='spirit' AND r.id=({latest_review_sql('t.id')})
         JOIN research_commands review ON review.id={outcome_id_sql('r.id')}
         WHERE c.status='completed'
         AND {json_text(dialect, 'review.result', 'status')}='complete'
@@ -55,19 +55,21 @@ def agreed_delivery_of_active_research(service, session_id, *, legacy=False):
     return bool(row and row["delivery"])
 
 
-def _completed_research(dialect):
-    return _completed_loop(dialect) + " AND c.stage='research'"
+def _completed_research(dialect, *, columns=None):
+    return _completed_loop(dialect, columns=columns) + " AND c.stage='research'"
 
 
 def alignment_pending_sql(dialect):
     from aros_research.storage.sql import json_int, json_text
-    from aros_research.spirit.boundary import latest_review_sql, outcome_id_sql
+    from aros_research.spirit.boundary import outcome_id_sql
     # The closing review covers the goal actually considered, which can be newer
     # than the goal at Loop admission. Retained Loops may have no review receipt.
-    return f"""(EXISTS({_completed_research(dialect)} AND owner.id=s.id)
+    # Ask for one owner's unique review. An EXISTS here can make PostgreSQL
+    # join all Sessions to every review with the same goal revision.
+    return f"""(({_completed_research(dialect, columns='r.id')} AND owner.id=s.id) IS NOT NULL
         OR EXISTS(SELECT 1 FROM research_loops c WHERE c.id=s.current_loop AND c.status='completed'
             AND s.goal_revision>COALESCE((SELECT MAX({json_int(dialect, 'review.result', 'goal_revision')})
-                FROM research_steps t JOIN research_runs r ON r.id=({latest_review_sql('t.id')})
+                FROM research_steps t JOIN research_runs r ON r.step_id=t.id AND r.kind='spirit'
                 JOIN research_commands review ON review.id={outcome_id_sql('r.id')}
                 WHERE t.session_id=s.id AND t.loop_id=c.id AND {json_text(dialect, 'review.result', 'status')} IN ('complete','stop')),
                 c.goal_revision)))"""
@@ -76,32 +78,38 @@ def alignment_pending_sql(dialect):
 def completed_handoff(service, session_id, *, research_only=False):
     """Derive the next responsibility from the saved review, without scheduling it."""
     query = _completed_research if research_only else _completed_loop
-    row = service.store.one(query(service.db.dialect) +
-        " AND owner.id=:session ORDER BY r.created_at DESC,r.id DESC LIMIT 1", {"session": session_id})
+    row = service.store.one(query(service.db.dialect) + " AND owner.id=:session", {"session": session_id})
     if row is None:
         return None
     return {"source_loop_id": row["loop_id"], "step_id": row["step_id"], "run_id": row["run_id"],
             "completion_reason": json.loads(row["result"])["completion_reason"]}
 
 
-def handoff_pending_sql(dialect):
-    return f"({handoff_status_sql(dialect)}='pending')"
+def handoff_spirit_sql(dialect):
+    from aros_research.spirit.boundary import current_step_sql, latest_review_sql
+    # SQLite can otherwise scan every historical Step and repeat the same
+    # latest-ordinal lookup for each. Start from each active Session instead.
+    join = "CROSS JOIN" if dialect == "sqlite" else "JOIN"
+    return f"""handoff_spirit AS MATERIALIZED (
+        SELECT owner.id AS session_id,({latest_review_sql('t.id')}) AS run_id
+        FROM research_sessions owner {join} research_steps t ON {current_step_sql('owner')}
+        WHERE owner.paused=0 AND owner.cancelled=0 AND t.status='committed')"""
 
 
-def handoff_status_sql(dialect):
-    """A saved next stage may still need more steps or tokens."""
+def _has_budget_sql(dialect):
+    from aros_research.storage.sql import json_int
+    known = json_int(dialect, "usage_run.usage", "known_total_tokens")
+    total = json_int(dialect, "usage_run.usage", "total_tokens")
+    return f"""(owner.max_steps IS NULL OR (SELECT COUNT(*) FROM research_steps used WHERE used.session_id=owner.id)<owner.max_steps)
+        AND (owner.max_total_tokens IS NULL OR (SELECT COALESCE(SUM(COALESCE({known},{total},0)),0)
+            FROM research_runs usage_run WHERE usage_run.session_id=owner.id)<owner.max_total_tokens)"""
+
+
+def _handoff_ready_sql(dialect):
     from aros_research.storage.sql import json_int, json_text
     next_stage = json_text(dialect, "review.result", "next_loop", "stage")
     human_seq = json_int(dialect, "review.result", "human_seq")
-    known = json_int(dialect, "usage_run.usage", "known_total_tokens")
-    total = json_int(dialect, "usage_run.usage", "total_tokens")
-    state = f"""CASE WHEN (owner.max_steps IS NULL OR (SELECT COUNT(*) FROM research_steps used WHERE used.session_id=owner.id)<owner.max_steps)
-        AND (owner.max_total_tokens IS NULL OR (SELECT COALESCE(SUM(COALESCE({known},{total},0)),0)
-            FROM research_runs usage_run WHERE usage_run.session_id=owner.id)<owner.max_total_tokens)
-        THEN 'pending' ELSE 'budget_exhausted' END"""
-    source = _completed_loop(dialect, columns=state) + " AND owner.id=s.id"
-    return f"""({source}
-        AND owner.paused=0 AND owner.cancelled=0
+    return f"""owner.paused=0 AND owner.cancelled=0
         AND ({next_stage} IS NOT NULL OR {_delivery_due_sql(dialect)})
         AND NOT EXISTS(SELECT 1 FROM research_commands done WHERE done.id='delivery-handoff:' || c.id)
         AND NOT EXISTS(SELECT 1 FROM research_commands done WHERE done.id='loop-handoff:' || c.id)
@@ -110,8 +118,31 @@ def handoff_status_sql(dialect):
             AND q.state IN ('pending','awaiting','needs_attention'))
         AND NOT EXISTS(SELECT 1 FROM research_messages m LEFT JOIN research_replies q ON q.message_id=m.id
             WHERE m.session_id=owner.id AND m.actor='human' AND m.kind='communication'
-                AND m.seq>COALESCE({human_seq},0) AND q.message_id IS NULL)
-        LIMIT 1)"""
+                AND m.seq>COALESCE({human_seq},0) AND q.message_id IS NULL)"""
+
+
+def pending_handoff_sessions_sql(dialect):
+    from aros_research.storage.sql import json_int, json_text
+    return f"""SELECT r.session_id FROM handoff_spirit r
+        JOIN research_sessions owner ON owner.id=r.session_id
+        JOIN research_loops c ON c.id=owner.current_loop AND c.status='completed'
+        LEFT JOIN research_commands replay ON replay.id='spirit-completion-replay:' || r.run_id
+            AND replay.operation='spirit_completion'
+        JOIN research_commands review ON review.id=COALESCE(replay.id,'spirit-completion:' || r.run_id)
+        WHERE {json_text(dialect, 'review.result', 'status')}='complete'
+            AND {json_int(dialect, 'review.result', 'goal_revision')}=owner.goal_revision
+            AND {_handoff_ready_sql(dialect)} AND {_has_budget_sql(dialect)}"""
+
+
+def handoff_pending_sql(dialect):
+    return f"({handoff_status_sql(dialect)}='pending')"
+
+
+def handoff_status_sql(dialect):
+    """A saved next stage may still need more steps or tokens."""
+    state = f"CASE WHEN {_has_budget_sql(dialect)} THEN 'pending' ELSE 'budget_exhausted' END"
+    return f"""({_completed_loop(dialect, columns=state)}
+        AND owner.id=s.id AND {_handoff_ready_sql(dialect)} LIMIT 1)"""
 
 
 def valid_route(agent, phase):

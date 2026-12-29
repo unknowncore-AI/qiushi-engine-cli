@@ -33,7 +33,9 @@ RESEARCH_READ = {
             "run_id": {"type": "string"}, "revision": {"type": "integer", "minimum": 0},
             "message_id": {"type": "string"}, "snapshot_id": {"type": "string"},
             "continuation_job_id": {"type": "string"}, "content_index": {"type": "integer", "minimum": 0}},
-            "required": ["kind", "run_id", "revision", "message_id"], "additionalProperties": False},
+            "required": ["kind", "run_id", "revision"],
+            "anyOf": [{"required": ["message_id"]}, {"required": ["continuation_job_id"]}],
+            "additionalProperties": False},
             {"type": "object", "properties": {
                 "kind": {"type": "string", "enum": ["native_observation"]},
                 "source_index": {"type": "integer", "minimum": 1},
@@ -144,11 +146,47 @@ def lineage_range(service, session_id, from_step=None, to_step=None, *, working_
     return value
 
 
+class MissingReference(ValueError):
+    pass
+
+
+def _step_explanation(service, session_id, step_id):
+    owner = "j.step_id IS NULL" if step_id is None else "j.step_id=:step"
+    return service.store.one(f"""SELECT j.language,j.text FROM research_step_explanation_jobs j
+        JOIN research_step_explanation_sources s ON s.version=j.source_version
+        WHERE j.session_id=:session AND {owner} AND j.state='available'
+        ORDER BY s.source_event DESC,s.created_at DESC,j.created_at DESC,j.id DESC LIMIT 1""",
+        {"session": session_id, "step": step_id})
+
+
+def _initial_record(service, session_id):
+    from aros_research import trace_history, trace_views
+    params = {"session": session_id}
+    candidates = service.store.all("""SELECT id FROM research_runs WHERE session_id=:session
+        AND kind='spirit' AND actor='SessionSpirit' AND step_id IS NULL""", params)
+    runs = trace_views.runs(service, session_id, run_ids=[row["id"] for row in candidates],
+                            include_usage=False, include_delegations=False)
+    places = trace_history.locations(runs)
+    initial = [run for run in runs if places[run["id"]].get("initial")]
+    explanation = _step_explanation(service, session_id, None)
+    if not initial and not explanation:
+        raise MissingReference("This Session has no Step 0 dialogue. Select an existing Step.")
+    selected = {f"run_{i}": run["id"] for i, run in enumerate(initial)}
+    snapshots = service.store.all(f"""SELECT snapshot FROM research_runs
+        WHERE session_id=:session AND id IN ({','.join(':' + key for key in selected)})
+        AND snapshot IS NOT NULL ORDER BY created_at,id""", {**params, **selected}) if selected else []
+    guidance = [result_text(json.loads(row["snapshot"])) for row in snapshots]
+    return {"ordinal": 0, "role": "SessionSpirit", "status": initial[-1]["status"] if initial else None,
+            "spirit_guidance": [text for text in guidance if text.strip()], "explanation": explanation}
+
+
 def step_record(service, session_id, ordinal, *, working_directory=None):
+    if ordinal == 0:
+        return _initial_record(service, session_id)
     step = service.store.one("""SELECT id,loop_id,ordinal,role,phase,status,run_id,meta_trace,checkpoint,committed_at
         FROM research_steps WHERE session_id=:session AND ordinal=:ordinal""", {"session": session_id, "ordinal": ordinal})
     if step is None:
-        raise KeyError(f"Step {ordinal}")
+        raise MissingReference(f"Step {ordinal} was not found in this Session. Select an existing Step.")
     checkpoint = json.loads(step["checkpoint"]) if step["checkpoint"] else {}
     command = (checkpoint.get("workspace_capture") or {}).get("command_id")
     outputs = visible_files(checkpoint.get("outputs"), command, step["run_id"])
@@ -157,8 +195,7 @@ def step_record(service, session_id, ordinal, *, working_directory=None):
         f"""SELECT r.snapshot FROM research_runs r JOIN research_run_contexts c ON c.run_id=r.id
         WHERE r.session_id=:session AND r.kind='spirit' AND r.snapshot IS NOT NULL AND {after_step}=:step
         ORDER BY r.created_at,r.id""", {"session": session_id, "step": step["id"]})]
-    explanation = service.store.one("""SELECT language,text FROM research_step_explanation_jobs
-        WHERE step_id=:step AND state='available' ORDER BY created_at DESC LIMIT 1""", {"step": step["id"]})
+    explanation = _step_explanation(service, session_id, step["id"])
     return {"ordinal": step["ordinal"], "role": step["role"], "phase": step["phase"], "status": step["status"],
             "committed_at": step["committed_at"], "mode": checkpoint.get("mode"),
             "meta_trace": json.loads(step["meta_trace"]) if step["meta_trace"] else None,
@@ -235,7 +272,16 @@ def research_read(service):
         session_id = run["spec"]["domain"]["session_id"]
         directory = run["spec"].get("working_directory", ".")
         arguments = call["arguments"]
-        action = arguments["action"]
+        fields = RESEARCH_READ["input_schema"]["properties"]
+        if not isinstance(arguments, dict):
+            raise ValueError("research_read requires an object with an action")
+        action = arguments.get("action")
+        if "query" in arguments and action != "source":
+            raise ValueError("Use query with action=source and an exact reference")
+        for key, value in arguments.items():
+            field = fields.get(key, {})
+            if field.get("type") == "integer" and (type(value) is not int or value < field["minimum"]):
+                raise ValueError(f"{key} must be an integer of at least {field['minimum']}")
         if action == "session":
             value = session_state(service, session_id, working_directory=directory)
         elif action == "lineage":
@@ -243,20 +289,27 @@ def research_read(service):
         elif action == "step":
             ordinal = arguments.get("step")
             if ordinal is None and arguments.get("step_id"):
-                step = service.store.one("SELECT ordinal FROM research_steps WHERE id=:id AND session_id=:session",
-                                         {"id": arguments["step_id"], "session": session_id})
-                ordinal = step["ordinal"] if step else None
+                if not isinstance(arguments["step_id"], str):
+                    raise ValueError("step_id must be a Step identity")
+                if arguments["step_id"] == "initial":
+                    ordinal = 0
+                else:
+                    step = service.store.one("SELECT ordinal FROM research_steps WHERE id=:id AND session_id=:session",
+                                             {"id": arguments["step_id"], "session": session_id})
+                    ordinal = step["ordinal"] if step else None
             if ordinal is None:
                 raise ValueError("step needs a Step ordinal or identity")
             value = step_record(service, session_id, ordinal, working_directory=directory)
         elif action == "source":
             from aros_research.context.native_source import read_source
-            value = read_source(service, arguments["ref"], caller=run["spec"], query=arguments.get("query"),
+            value = read_source(service, arguments.get("ref"), caller=run["spec"], query=arguments.get("query"),
                                 offset=arguments.get("offset", 0),
                                 limit=min(arguments.get("limit", SOURCE_PAGE), MAX_SOURCE_PAGE))
             return source_reply(run, call, value)
-        else:
+        elif action == "messages":
             value = messages(service, session_id, before=arguments.get("before"),
                              after=arguments.get("after"), limit=min(100, arguments.get("limit", 30)))
+        else:
+            raise ValueError("research_read needs an action from " + ", ".join(fields["action"]["enum"]))
         return tool_result(call, value)
     return handle

@@ -97,7 +97,7 @@ Build on the actual achievements of earlier research, not on
 the assumption that every statement in a handoff is established. Pursue this
 Writing loop's full responsibilities without weakening its scope, depth, or
 quality. Resolve relevant gaps through research. When a missing human choice
-changes the work, use the shared human communication contract directly;
+changes the work, use the shared human communication interface directly;
 retain established findings and unresolved obligations while receiving the reply.
 
 Develop the work continuously across Steps. Preserve its important concepts,

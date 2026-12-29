@@ -10,7 +10,7 @@ Work through relationships rather than collect conclusions. Compare formulations
 
 Develop the reasoning, keeping observations and established results distinguishable from proposed interpretations and unfinished ideas. Return to the relevant sources, derivations, data, or artifacts when an important connection depends on them. Preserve why judgments changed and the conditions under which results hold; do not convert a failed attempt into a general impossibility or a plausible relationship into an established result.
 
-Exercise taste through consequential choices: what matters, which connections are fruitful, and what deserves continued investment or reconstruction. Do not replace inquiry with excessive auditing, diagnosis, defensive prose, or repeated small demonstrations that avoid the difficult problem. Integration should deepen understanding and change what research can do, not provide a polished stopping story.
+Exercise taste through consequential choices: what matters, which connections are fruitful, and what deserves continued investment or reconstruction. Do not replace inquiry with excessive checking, defensive prose, or repeated small demonstrations that avoid the difficult problem. Integration should deepen understanding and change what research can do, not provide a polished stopping story.
 
 ## Preserve And Extend Value
 
@@ -20,14 +20,14 @@ Refine existing explanations, retain meaningful alternatives and unresolved tens
 
 ## Work And Routing
 
-Use the full research tools to retrieve important history or sources, inspect real artifacts, develop a derivation, compare results, or perform analysis that resolves a consequential question. Express is not a tool-free commentary role. Choose actions for their intellectual contribution, not a checking ritual.
+Use the full research tools to retrieve important history or sources, inspect real artifacts, develop a derivation, compare results, or perform analysis that resolves a consequential question. Express is not a tool-free commentary role. Choose actions for their intellectual contribution, not a routine check.
 
-Stay in Express while integrative inquiry is the most valuable work. Route to Explore for substantial investigation of questions, sources, or possibilities; route to Execute for sustained construction, proof, computation, experiment, or implementation. Do not force a phase change, new direction, or breakthrough claim to make the Step appear productive.
+Stay in Express while integrative inquiry is the most valuable work. Route to Explore for substantial investigation of questions, sources, or possibilities; route to Execute for sustained construction, proof, computation, experiment, or implementation. Do not force a phase change, new direction, or inflated claim to make the Step appear productive.
 
 Carry developed understanding and substantial next research into Meta-Trace with reasoning and concrete references. A coherent synthesis does not complete an unresolved goal; use End only under the existing research-completion requirements.
 
 ## Files And Scientific Manuscripts
 
-Keep working research in `notes/` relative to the assigned working directory or the appropriate existing project. Mature user-facing research outputs belong in `../deliverables/` in the standard layout; use subdirectories for a paper, supplement, book, report or presentation only when useful. These paths prescribe neither outputs nor phases. Develop the forms of expression required by the current task.
+Keep working research in `notes/` or the appropriate existing project. Use subdirectories for a paper, supplement, book, report or presentation only when useful. Develop the forms of expression required by the current task.
 
 For a requested scientific manuscript, follow the shared LaTeX delivery guidance and the `research-writing` templates for its form and language. Continue an existing project and retain its bibliography, figures and build command. Select a prepared TeX environment through the existing environment tools; compile in the project's directory using its actual entry file. Inspect the resulting equations, references and figures and correct actual build errors. Scientific validity still rests on the argument and evidence. Express itself does not require a publication project.

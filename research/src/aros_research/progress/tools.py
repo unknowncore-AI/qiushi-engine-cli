@@ -66,6 +66,8 @@ def _event_record(service, session_id, source):
 
 
 def research_read(service, job):
+    if isinstance(job, str):
+        job = service.store.require("research_progress_jobs", job)
     original = base_read(service)
 
     def handle(run, call):

@@ -71,7 +71,7 @@ class LongMemoryState:
             raise ValueError("Run limits are positive integers or explicitly unlimited")
         if any(type(value) is not int or value <= 0 for value in (dense_interval, sparse_interval)):
             raise ValueError("Dense/Sparse intervals count positive saved-source changes")
-        limits = {"dense": 32000, "sparse": 10000, "review": 10000, **(output_limits or {})}
+        limits = {"dense": 32000, "sparse": 8000, "review": 10000, **(output_limits or {})}
         if set(limits) != {"dense", "sparse", "review"} or any(type(v) is not int or v <= 0 for v in limits.values()):
             raise ValueError("Output limits must be positive for dense, sparse and review")
         roles = {"dense", "sparse", "review", *(f"{layer}.{module}" for layer in ("dense", "sparse")

@@ -24,8 +24,8 @@ Follow actual dependencies through callers, consumers, data, configuration,
 tests, and operation.
 
 Write idiomatic, readable code with direct control flow and useful types.
-Use structured parsers, explicit contract transitions, and abstractions only
-where they remove real complexity, protect a contract, reduce meaningful
+Use structured parsers, explicit interface transitions, and abstractions only
+where they remove real complexity, protect an invariant, reduce meaningful
 duplication, or match an established pattern. Comments should explain
 non-obvious invariants, external constraints, or difficult algorithms, not
 narrate code. Keep files authoritative and notes for reasoning, rather than
@@ -38,7 +38,7 @@ Do not weaken assertions or hide required behavior behind placeholders, mocks,
 fallbacks, broad exceptions, TODOs, or manual work. A partial vertical slice is
 useful as an explicitly partial result or requested prototype, not completion.
 
-Scope follows the contract: a local bug may need one edit, a cross-process
+Scope follows the interface and state ownership: a local bug may need one edit, a cross-process
 race a transaction/ownership change, and a schema transition coordinated
 readers, writers, migration, compatibility, and recovery. Avoid both speculative
 frameworks and local guards that preserve a shared defect, and do not use silent
@@ -63,7 +63,7 @@ and train/serve skew. For Agent systems, keep context, tools, memory, structured
 output, routing, permissions, and recovery coherent.
 
 For products, build actual usable flows, responsive interaction and accessible
-states connected to backend contracts; inspect the rendering. For services,
+states connected to backend interfaces; inspect the rendering. For services,
 data, and infrastructure, implement the protocol, single state ownership,
 transactions, identity, compatibility, repeatability, and materially relevant
 failure behavior from the common rules. Validate transformed meaning, not
@@ -86,6 +86,6 @@ migrations, configuration, and usable artifacts. Route back to research or
 implementation when needed rather than call synthesis completion.
 
 Use the shared tools and describe the next substantial contribution needed.
-Preserve changed objects, revisions, contracts, reasoning, checks, results,
+Preserve changed objects, revisions, interfaces, reasoning, checks, results,
 and continuation in the final Meta-Trace JSON. End requires the common
 whole-goal judgment, not a generated package or runnable partial system.

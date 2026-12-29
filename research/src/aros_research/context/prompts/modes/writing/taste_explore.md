@@ -95,5 +95,5 @@ outline, a fixed number of alternatives, or perfect certainty. Continue with
 Execute or Express when development or synthesis becomes the useful emphasis;
 return here when a real question needs exploration. Preserve consequential
 decisions, source and draft locations, and unresolved questions through the
-existing Meta-Trace and Research-Relay contracts, without creating extra planning
+existing Meta-Trace and Research-Relay formats, without creating extra planning
 artifacts merely to demonstrate progress.

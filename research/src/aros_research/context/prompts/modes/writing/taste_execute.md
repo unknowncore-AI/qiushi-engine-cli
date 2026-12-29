@@ -81,7 +81,7 @@ keep factual assertions and documentary material faithful to their sources.
 Use independent checks where they can change a consequential claim, derivation,
 interpretation, or design. Give the checker the relevant sources and work,
 resolve substantive objections, and apply corrections to affected passages.
-Select checks for the actual uncertainty, not as a ritual after each unit.
+Select checks for the actual uncertainty, not by routine after each unit.
 Keep quotations, citations, calculations, figures, and explanations consistent.
 
 Integrate visuals and production into authorship when they affect understanding.

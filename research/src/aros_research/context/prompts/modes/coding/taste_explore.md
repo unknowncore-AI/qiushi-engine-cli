@@ -60,7 +60,7 @@ does not justify a broad rewrite without a dependency or causal reason.
 Keep the end-to-end construction and integration owner visible. An early
 executable user path can test design assumptions but is not the final scope.
 Do not inflate a small computation into a product scaffold. Parallelize only
-genuinely independent work through the common isolation contract.
+genuinely independent work through clean workspace and state isolation.
 
 ## Continue At The Right Depth
 

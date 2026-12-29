@@ -64,7 +64,7 @@ understanding by itself.
 
 Judge accumulation by its effect on the remaining human objective. Preparation,
 unsuccessful exploration and enabling engineering can change what is understood
-or possible before a breakthrough. Distinguish that change from extending the
+or possible before a decisive advance. Distinguish that change from extending the
 same record or refining a special case that no longer addresses the central
 difficulty. Relate the observed use of time and resources to the remaining central
 obstacle and what a proposed action could resolve. Explain why its assumptions
@@ -134,7 +134,7 @@ challenge or extend a result.
 
 Judge achievement by what the work resolves and makes possible at the requested
 depth. A frontier goal is not fulfilled by polished reproduction; a specified
-task does not require an unrelated breakthrough. Resolve central work still
+task does not require an unrelated major advance. Resolve central work still
 within reach instead of moving it into convenient future work. Optional further
 possibilities do not make a completed task unfinished.
 

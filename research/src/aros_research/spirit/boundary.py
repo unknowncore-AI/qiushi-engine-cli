@@ -22,9 +22,8 @@ def current_step_sql(session, step="t"):
     # The newest Step can still be in progress. Select it before filtering
     # on status so that a previous review cannot restart the Loop.
     return f"""{step}.session_id={session}.id AND {step}.loop_id={session}.current_loop
-        AND {step}.ordinal=(SELECT recent.ordinal FROM research_steps recent
-            WHERE recent.session_id={session}.id AND recent.loop_id={session}.current_loop
-            ORDER BY recent.ordinal DESC LIMIT 1)"""
+        AND {step}.ordinal=(SELECT MAX(recent.ordinal) FROM research_steps recent
+            WHERE recent.session_id={session}.id AND recent.loop_id={session}.current_loop)"""
 
 
 UNPREPARED = f"""EXISTS(SELECT 1 FROM research_steps t WHERE {current_step_sql('s')}
@@ -39,9 +38,9 @@ def _terminal(step):
 def latest_review_sql(step):
     # A retry supersedes its parent even if their timestamps tie or the clock moves back.
     return f"""SELECT leaf.id FROM research_runs leaf
-        WHERE leaf.step_id={step} AND leaf.kind='spirit'
-        AND NOT EXISTS(SELECT 1 FROM research_runs child WHERE child.step_id=leaf.step_id
-            AND child.kind='spirit' AND child.parent_run_id=leaf.id)
+        LEFT JOIN research_runs child ON child.step_id=leaf.step_id
+            AND child.kind='spirit' AND child.parent_run_id=leaf.id
+        WHERE leaf.step_id={step} AND leaf.kind='spirit' AND child.id IS NULL
         ORDER BY leaf.created_at DESC,leaf.id DESC LIMIT 1"""
 
 
@@ -118,15 +117,20 @@ def _retry_requested(service, run):
         "SELECT id FROM research_commands WHERE id=:id", {"id": "spirit-completion-retry:" + run["id"]}) is not None
 
 
+def awaiting_retry_sql(dialect, run_id):
+    from aros_research.storage.sql import json_text
+    status = json_text(dialect, "review.result", "status")
+    return f"""EXISTS(SELECT 1 FROM research_commands review
+        WHERE review.id={outcome_id_sql(run_id)} AND {status}='needs_attention'
+        AND NOT EXISTS(SELECT 1 FROM research_commands retry
+            WHERE retry.id='spirit-completion-retry:' || {run_id}))"""
+
+
 def attention_sql(service):
     """Compact result receipts, never full native snapshots, drive status queries."""
-    from aros_research.storage.sql import json_text
-    status = json_text(service.db.dialect, "review.result", "status")
     return f"""EXISTS(SELECT 1 FROM research_steps t JOIN research_runs r ON r.step_id=t.id AND r.kind='spirit'
-        JOIN research_commands review ON review.id={outcome_id_sql('r.id')}
-        WHERE {current_step_sql('s')} AND {status}='needs_attention'
-        AND r.id=({latest_review_sql('t.id')})
-        AND NOT EXISTS(SELECT 1 FROM research_commands retry WHERE retry.id='spirit-completion-retry:' || r.id))"""
+        WHERE {current_step_sql('s')} AND r.id=({latest_review_sql('t.id')})
+        AND {awaiting_retry_sql(service.db.dialect, 'r.id')})"""
 
 
 def needs_attention(service, session_id):

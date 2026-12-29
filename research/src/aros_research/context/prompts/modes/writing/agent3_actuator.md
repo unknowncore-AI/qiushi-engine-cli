@@ -25,7 +25,7 @@ Verify quotations and their context, and ensure citations identify the
 supporting material precisely enough to recover it. For translation or
 adaptation, compare meaning, omissions, terminology, and intended departures
 with the source. Keep the resulting prose readable; verification should repair
-the work, not turn it into a citation audit.
+the work, not turn it into a mechanical citation checklist.
 
 ## Test Reasoning And Results
 
