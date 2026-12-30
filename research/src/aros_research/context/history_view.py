@@ -20,7 +20,9 @@ def publication(value):
 
 
 def inherited(value, *, tools=None):
-    result = deepcopy(value)
+    # Project nested records before copying. The source may include every
+    # dialogue since the Session began.
+    result = {}
     if isinstance(value.get("origin"), dict):
         result["origin"] = _pick(value["origin"], ("session_id", "format", "archive"))
     if isinstance(value.get("legacy_origin"), dict):
@@ -34,11 +36,16 @@ def inherited(value, *, tools=None):
     if memory := value.get("spirit_memory"):
         fields = ("content", "session_id", "revision") if memory.get("session_id") else ("content",)
         result["spirit_memory"] = _pick(memory, fields)
+    for key in value:
+        if key not in result:
+            result[key] = deepcopy(value[key])
     return result
 
 
 def history(value, *, tools=None):
-    result = deepcopy(value)
+    result = {key: deepcopy(item) for key, item in value.items()
+              if key not in {"steps", "inherited_publications", "inherited_context", "published_memory"}
+              or item is None}
     if value.get("published_memory") is not None:
         result["published_memory"] = publication(value["published_memory"])
     if value.get("inherited_context") is not None:

@@ -88,6 +88,43 @@ class CaptureProjectionTests(unittest.TestCase):
         current = service.store.require("research_runs", run)
         self.assertEqual([snap["revision"] for _, snap in snapshots(service, current, sid)], [1, 2])
 
+    def test_memory_opens_only_needed_jobs_and_stops_at_a_changed_intermediate_cut(self):
+        from aros_research.spirit.native_coverage import NativeCoverage
+
+        service, sid, run, _, _ = self.prepare_step()
+        spec = json.loads(service.store.require("research_runs", run)["spec"])
+        sample = dict(role="tool", tool_call_id="read", message_id="sample",
+                      content=[dict(type="text", text="12.4 V")])
+        with service.store.transaction(sid):
+            for i in (1, 2, 3):
+                job = f"memory_{i}"
+                native = dict(run_id=f"source_{i}", snapshot_id=f"capture_{i}", revision=1)
+                ref = dict(session_id=sid, job_id=job, **native)
+                cut = dict(previous_revision=i - 1, native_refs=[ref])
+                request = dict(source_cut={} if i == 2 else cut, records=[dict(kind="run_consumed",
+                    record=dict(native_source=native, new_native_messages=[sample]))])
+                params = dict(session=sid, job=job, revision=i, previous=i - 1,
+                              request=json.dumps(request), cut=json.dumps(cut))
+                service.db.execute("""INSERT INTO research_spirit_memory_jobs
+                    (id,session_id,base_revision,after_event,through_event,request,state,published_revision,created_at)
+                    VALUES(:job,:session,:previous,:previous,:revision,:request,'published',:revision,'now')""", params)
+                service.db.execute("""INSERT INTO research_spirit_memory
+                    (session_id,revision,content,artifacts,created_at,through_event,source_cut,job_id)
+                    VALUES(:session,:revision,'{}','[]','now',:revision,:cut,:job)""", params)
+        memory = dict(session_id=sid, revision=3, run_id=None, through_event=3, source_cut=cut, content={})
+        with patch.object(service.store, "one", wraps=service.store.one) as query:
+            coverage = NativeCoverage(service, sid, memory)
+            self.assertIsNone(coverage.match(dict(id="unpublished", spec=spec), sample))
+            query.assert_not_called()
+            newest = dict(id="source_3", spec=spec)
+            captures = [({"snapshot_id": "capture_3"}, dict(revision=1, spec=spec))]
+            self.assertEqual(coverage.match(newest, sample, snapshots=captures)["job_id"], "memory_3")
+            self.assertIsNone(coverage.match(newest, dict(sample, is_error=True)))
+            self.assertEqual(query.call_count, 1)
+            self.assertIsNone(coverage.match(dict(id="source_1", spec=spec), sample))
+            self.assertEqual(set(coverage.refs), {"source_3"})
+            self.assertEqual([call.args[1]["job"] for call in query.call_args_list], ["memory_3", "memory_2"])
+
     def test_merged_observation_survives_parent_completion_but_is_not_added_twice(self):
         from aros_research.context.step_events import read_steps
         from aros_research.context.native_source import read_source

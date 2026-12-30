@@ -8,7 +8,7 @@ import json
 import posixpath
 from .loader import PROMPTS, ROLE_FILES, SOURCE_VERSION, PromptLoader
 from .meta_trace import ROLES
-from .history_selection import select_history
+from .history_selection import select_reading
 
 
 def text_message(identifier, role, text):
@@ -162,8 +162,7 @@ class ContextCompiler:
                 "Both are retained below; the selected saved instruction version remains active. "
                 "Resolve the differing guidance with the human when it affects this research.\n"
                 + _model_json(instruction_conflicts(file_conflicts))))
-        history = select_history(session, actor=actor, policy=history_policy)
-        history_text = history.render(tools=tools)
+        history, history_text = select_reading(session, actor=actor, policy=history_policy, tools=tools)
         if history_text:
             messages.append(text_message("context-history", "user", history_text))
         retrieved = deepcopy(session.get("retrieved_history"))
@@ -271,10 +270,10 @@ class ContextCompiler:
                       "messages": deepcopy(messages), "content_sha256": digest(messages),
                       "conversation_message_ids": [row["id"] for row in conversation],
                       "history_step_ids": [item["step_id"] for item in history.checkpoint["retained"]],
-                      "history_selection": deepcopy(history.checkpoint),
+                      "history_selection": history.checkpoint,
                       "step_event_selection": event_selection,
                       "retrieved_history": retrieved,
-                      "artifacts": deepcopy(history.artifacts),
+                      "artifacts": history.artifacts,
                       "working_directory": session.get("working_directory"),
                       "session_directory": session.get("session_directory"),
                       "model": deepcopy(session["model"]), "tools": deepcopy(session["tools"]),

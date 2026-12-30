@@ -80,16 +80,25 @@ def _goal_receipt(event, arguments):
 
 def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=None):
     prefix = {message["message_id"] for message in run["spec"]["messages"]}
-    seen = set() if seen is None else seen
+    # Message IDs are local to a Run. Only an inherited prefix can repeat
+    # earlier observations from another Run belonging to this Step.
+    emitted = prefix.intersection(seen) if seen is not None else set()
     events, calls = [], {}
+
+    def needed(message):
+        mid = message["message_id"]
+        if mid in emitted:
+            # Cumulative captures repeat every earlier assistant request.
+            # A different Run may still need the request for an inherited result.
+            return any(call["tool_call_id"] not in calls for call in message.get("tool_calls", []))
+        return mid not in prefix or message["role"] == "tool" or message.get("tool_calls")
+
     for origin, snapshot in snapshots:
         spirit_message, spirit_result = _spirit_result(run, snapshot)
         candidates = enumerate(snapshot.get("messages", []))
         if run["kind"] == "branch":
             candidates = ((i, m) for i, m in candidates if m["message_id"] not in prefix)
-        originals = [(index, message) for index, message in candidates
-                     if message.get("tool_calls") or (message["message_id"] not in seen
-                         and (message["message_id"] not in prefix or message["role"] == "tool"))]
+        originals = [(index, message) for index, message in candidates if needed(message)]
         projected = project({"run_id": run["id"], "revision": snapshot["revision"],
                              "messages": [message for _, message in originals]})["messages"]
         projected = {message["message_id"]: message for message in projected}
@@ -101,7 +110,7 @@ def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=No
             for call in message.get("tool_calls", []):
                 calls.setdefault(call["tool_call_id"], {"request": call, "source": source})
             mid = message["message_id"]
-            if mid in seen or (mid in prefix and message["role"] != "tool" and not message.get("tool_calls")):
+            if mid in emitted or (mid in prefix and message["role"] != "tool" and not message.get("tool_calls")):
                 continue
             event = {"source": source, "selection": "complete"}
             if mid in prefix:
@@ -156,12 +165,15 @@ def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=No
                 # Final Meta-Trace and human-facing replies have their own
                 # context projections. Assistant prose is not execution proof.
                 continue
-            seen.add(mid)
-            covered = coverage.match(run, message) if coverage is not None and event["kind"] != "human_input" else None
+            emitted.add(mid)
+            covered = (coverage.match(run, message, snapshots=snapshots)
+                       if coverage is not None and event["kind"] != "human_input" else None)
             if covered:
                 event = _reference(event, arguments=False)
                 event["represented_by"] = covered
             events.append(event)
+    if seen is not None:
+        seen.update(emitted)
     return events
 
 
@@ -421,16 +433,17 @@ def _model_event(event, call_ids, publications, humans, session):
     return view
 
 
-def _request_already_shown(event, requests):
-    if event["selection"] == "complete":
-        for item in event.get("tool_calls", []):
-            if "arguments" in item:
-                requests[(event["source"].get("run_id"), item["tool_call_id"])] = (event["source"], item)
-    saved = event.get("call")
-    if not saved or "arguments" not in saved["request"]:
-        return False
-    key = (saved["source"].get("run_id"), saved["request"]["tool_call_id"])
-    return requests.get(key) == (saved["source"], saved["request"])
+def _matching_results(event, pending):
+    """Only a complete, identical request can replace its copies in later results."""
+    if event["selection"] != "complete":
+        return
+    for item in event.get("tool_calls", []):
+        if "arguments" not in item:
+            continue
+        key = (event["source"].get("run_id"), item["tool_call_id"])
+        for position, saved, view, size in pending.get(key, ()):
+            if saved["source"] == event["source"] and saved["request"] == item:
+                yield position, view, size
 
 
 def _result_text_key(view, run_id):
@@ -466,7 +479,7 @@ def select_events(session, messages, history, source, *, actor):
     policy = history.checkpoint["policy"]
     char_limit = policy["max_chars"]
     if char_limit is not None:
-        char_limit = max(0, char_limit - len(history.render(tools=session["tools"])))
+        char_limit = max(0, char_limit - history.checkpoint["required_chars"])
     checkpoint = {"schema": "research-step-events.v1", "context_window": window,
                   "output_reserve_tokens": reserve, "input_estimate": measurement["measure"],
                   "working_input_target": (session.get("context_policy") or {}).get("target_input_tokens"),
@@ -493,18 +506,18 @@ def select_events(session, messages, history, source, *, actor):
     def wire_size(text):
         return history_size(_json(text)) - 2
 
-    def line(value):
-        text = _json(value) + "\n"
-        return text, wire_size(text)
-
     used, chars = wrapper + wire_size(reserved), len(reserved)
     selected = []
 
-    def fits(text, size):
-        return ((available is None or used + size <= available)
-                and (char_limit is None or chars + len(text) <= char_limit))
+    def price(text, released_tokens=0, released_chars=0):
+        # A character cut can reject a large payload without tokenizing it.
+        if char_limit is not None and chars + len(text) - released_chars > char_limit:
+            return None
+        size = wire_size(text)
+        if available is None or used + size - released_tokens <= available:
+            return size
 
-    if fits("", wire_size("")):
+    if price("") is not None:
         publications, humans = _visible_conversation(session, messages)
         inherited_view = history.payload.get("inherited_context") or {}
         visible = ({m["message_id"] for m in messages}
@@ -518,12 +531,13 @@ def select_events(session, messages, history, source, *, actor):
             if header is None:
                 break
             local = session if header.get("session_id") == session["id"] else None
-            heading, size = line(_model_header(header))
-            if not fits(heading, size):
+            heading = _json(_model_header(header)) + "\n"
+            size = price(heading)
+            if size is None:
                 break
             used += size
             chars += len(heading)
-            chosen = []
+            chosen, rendered, pending = [], [], {}
             call_ids = {}
             for event in events:
                 for call in [*event.get("tool_calls", []), event,
@@ -541,31 +555,42 @@ def select_events(session, messages, history, source, *, actor):
                     if key in printed and printed[key] != view["tool_call_id"]:
                         view["same_content_as"] = printed[key]
                         del view["content"]
-                    text, size = line(view)
-                    if fits(text, size):
+                    # A selected result carries its request until the original
+                    # request fits. Price the replacement together, or the
+                    # duplicated arguments can crowd out the request itself.
+                    replacements = {}
+                    released_tokens = released_chars = 0
+                    for pos, result, old_size in _matching_results(event, pending):
+                        if pos in replacements:
+                            continue
+                        reduced = _json({k: v for k, v in result.items() if k != "call"}) + "\n"
+                        replacements[pos] = reduced
+                        released_tokens += old_size - wire_size(reduced)
+                        released_chars += len(rendered[pos]) - len(reduced)
+                    text = _json(view) + "\n"
+                    size = price(text, released_tokens, released_chars)
+                    if size is not None:
                         if key is not None and "content" in view:
                             printed[key] = view["tool_call_id"]
-                        used += size
-                        chars += len(text)
-                        chosen.append((index, event, view, text, size))
+                        for pos, reduced in replacements.items():
+                            rendered[pos] = reduced
+                        for item in event.get("tool_calls", []):
+                            pending.pop((event["source"].get("run_id"), item["tool_call_id"]), None)
+                        if saved := event.get("call"):
+                            call_key = (saved["source"].get("run_id"), saved["request"]["tool_call_id"])
+                            pending.setdefault(call_key, []).append((len(rendered), saved, view, size))
+                        used += size - released_tokens
+                        chars += len(text) - released_chars
+                        chosen.append((index, event))
+                        rendered.append(text)
                         break
-            chosen.reverse()
-            rendered, requests = [], {}
-            for _, event, view, text, size in chosen:
-                if _request_already_shown(event, requests):
-                    del view["call"]
-                    reduced, new_size = line(view)
-                    used += new_size - size
-                    chars += len(reduced) - len(text)
-                    text = reduced
-                rendered.append(text)
-            selected.append(heading + "".join(rendered))
+            selected.append(heading + "".join(reversed(rendered)))
             bucket = "dialogues" if header["kind"] == "dialogue_source" else "steps"
             checkpoint[bucket].append({"source": header, "selected": [
                 {"source": event["source"], "kind": event["kind"], "selection": event["selection"],
                  **({"represented_by": event["represented_by"]} if "represented_by" in event else {}),
                  "projection_sha256": hashlib.sha256(_json(events[index]).encode("utf-8")).hexdigest()}
-                for index, event, *_ in chosen],
+                for index, event in reversed(chosen)],
                                          "omitted_events": len(events) - len(chosen)})
     checkpoint["steps"].reverse()
     checkpoint["earlier_steps_not_selected"] = count - len(checkpoint["steps"])

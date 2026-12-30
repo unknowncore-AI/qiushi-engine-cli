@@ -17,6 +17,7 @@ DERIVED = {"context-history", "context-retrieved-history", "context-step-events"
            "context-spirit", "context-shared-memory", "context-runtime", "context-knowledge-map"}
 PENDING = ("pending", "organizing", "resume_pending")
 SESSION_AUXILIARY_ACTORS = ACTORS | {"Memory/Navigator"}
+RUN_OWNER = "id,session_id,kind,actor,parent_run_id,step_id,status"
 
 
 def _status(state, job):
@@ -48,6 +49,15 @@ class ContextRecovery:
             raise KeyError(job_id)
         return row
 
+    def _run(self, run_id, *, snapshot=False):
+        # Request and advance work against the live Harness snapshot. Only
+        # automatic planning also needs the recorded capacity boundary.
+        fields = RUN_OWNER + (",snapshot" if snapshot else "")
+        row = self.service.store.one(f"SELECT {fields} FROM research_runs WHERE id=:run", {"run": run_id})
+        if row is None:
+            raise KeyError(run_id)
+        return row
+
     def _view(self, row, *, detail=True):
         job = json.loads(row["job"]) if row["job"] else None
         if job and not detail:
@@ -68,7 +78,12 @@ class ContextRecovery:
         self.service.store.require("research_sessions", session_id)
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("context job limit must be in 1..1000")
-        rows = self.service.store.all("""SELECT q.*,r.actor FROM research_context_requests q
+        # The list never includes retained inputs, resume commands or the
+        # organizer draft. Preserve old escaped NUL records for Python decoding.
+        job = (r"""CASE WHEN strpos(q.job, '\u0000')=0 THEN CAST(CAST(q.job AS jsonb)-'memory' AS TEXT)
+                   ELSE q.job END""" if self.service.db.dialect == "postgresql" else "json_remove(q.job,'$.memory')")
+        rows = self.service.store.all(f"""SELECT q.id,q.session_id,q.run_id,q.state,q.control_epoch,q.error,
+            q.created_at,q.updated_at,{job} AS job,r.actor FROM research_context_requests q
             LEFT JOIN research_runs r ON r.id=q.run_id WHERE q.session_id=:session ORDER BY q.seq DESC LIMIT :limit""",
                                       {"session": session_id, "limit": limit})
         return {"items": [self._view(row, detail=False) for row in rows]}
@@ -118,8 +133,8 @@ class ContextRecovery:
                 continue
             if self.service.store.one("SELECT id FROM research_context_requests WHERE run_id=:run AND state IN ('pending','organizing','resume_pending')", {"run": run["id"]}):
                 continue
-            run = self.service.store.require("research_runs", run["id"])
-            snapshot = json.loads(run["snapshot"])
+            run = self._run(run["id"], snapshot=True)
+            snapshot = json.loads(run.pop("snapshot"))
             if run["actor"] == "Memory/Navigator":
                 from .long_memory.agent import has_work
                 # Untouched raw inputs are still repartitioned by Navigator.
@@ -271,7 +286,8 @@ class ContextRecovery:
         for offset in range(0, len(candidates), 200):
             batch = candidates[offset:offset + 200]
             params = {f"message{i}": item["message_id"] for i, item in enumerate(batch)}
-            rows = self.service.store.all("SELECT * FROM research_messages WHERE session_id=:session AND id IN ("
+            columns = "id,actor,kind" if declared is not None else "*"
+            rows = self.service.store.all(f"SELECT {columns} FROM research_messages WHERE session_id=:session AND id IN ("
                 + ",".join(":" + key for key in params) + ")", {"session": run["session_id"], **params})
             for row in rows:
                 # Old checkpoints predate conversation classification. Their
@@ -344,7 +360,11 @@ class ContextRecovery:
                 if identifier in result:
                     continue
                 if row["run_id"] not in source_inputs:
-                    spec = json.loads(store.require("research_runs", row["run_id"])["spec"])
+                    saved = store.one("SELECT spec FROM research_runs WHERE id=:run AND session_id=:session",
+                                      {"run": row["run_id"], "session": run["session_id"]})
+                    if saved is None:
+                        raise KeyError(row["run_id"])
+                    spec = json.loads(saved["spec"])
                     source_inputs[row["run_id"]] = {item["message_id"]: item for item in spec["messages"]}
                 original = source_inputs[row["run_id"]].get(identifier)
                 if original is not None and _same_message(native[identifier], original):
@@ -389,7 +409,7 @@ class ContextRecovery:
             return self.get(session_id, previous["job_id"])
         epoch = control_epoch(self.service, session_id)
         if run_id is not None:
-            runs = [store.require("research_runs", run_id)]
+            runs = [self._run(run_id)]
             if runs[0]["session_id"] != session_id:
                 raise ValueError("Run belongs to another Session")
             if (runs[0]["kind"] not in {"core", "spirit", "dialogue"}
@@ -397,7 +417,7 @@ class ContextRecovery:
                     and not self._memory_run(runs[0]) and not self._auxiliary_run(runs[0])):
                 raise ValueError("Context recovery requires a Main, its active dialogue branch or a supported auxiliary owner")
         else:
-            runs = store.all("""SELECT * FROM research_runs r WHERE session_id=:session AND consumed=0
+            runs = store.all(f"""SELECT {RUN_OWNER} FROM research_runs r WHERE session_id=:session AND consumed=0
                 AND (kind IN ('core','spirit','dialogue') OR
                     (kind='branch' AND EXISTS(SELECT 1 FROM research_branches b
                         WHERE b.run_id=r.id AND b.session_id=r.session_id AND b.status='running')))
@@ -535,7 +555,7 @@ class ContextRecovery:
             job = continuation.get(job_id)
         except KeyError:
             current = self.app.gateway.get(row["run_id"])
-            run = self.service.store.require("research_runs", row["run_id"])
+            run = self._run(row["run_id"])
             if self._auxiliary_run(run) and current["status"] == "paused":
                 return self._view(row)
             if current["status"] in TERMINAL:

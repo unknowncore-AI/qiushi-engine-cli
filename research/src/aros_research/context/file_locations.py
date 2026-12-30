@@ -10,6 +10,23 @@ from aros_research.workspace_layout import model_locations
 MARKER = "# Current file locations\n"
 
 
+def _owner(service, run_id):
+    # Input delivery already reads the live snapshot. The local copy and
+    # original Run spec can each contain the whole conversation.
+    row = service.store.one("SELECT id,actor,session_id FROM research_runs WHERE id=:run", {"run": run_id})
+    if row is None:
+        raise KeyError(run_id)
+    return row
+
+
+def _location_notice(service, run, snapshot):
+    session = service.store.one("SELECT id,session_directory FROM research_sessions WHERE id=:session",
+                                {"session": run["session_id"]})
+    if session is None:
+        raise KeyError(run["session_id"])
+    return notice(snapshot["messages"], snapshot["spec"], session)
+
+
 def notice(messages, spec, session):
     directory = spec.get("working_directory", ".")
     locations = model_locations(directory, session.get("session_directory"), session_id=session["id"])
@@ -53,13 +70,12 @@ def prepare_input(service, command, payload):
     if not pending and (command["error"] or any(block.get("text", "").startswith(MARKER)
                                                 for block in payload.get("content", []))):
         return payload
-    run = service.store.require("research_runs", command["run_id"])
+    run = _owner(service, command["run_id"])
     from . import ROLES
     if run["actor"] not in (*ROLES, "SessionSpirit"):
         return payload
     snapshot = service.gateway.get(run["id"])
-    update = notice(snapshot["messages"], snapshot["spec"],
-                    service.store.require("research_sessions", run["session_id"]))
+    update = _location_notice(service, run, snapshot)
     from aros_research.core.store import encode
     with service.store.transaction(run["session_id"]):
         saved = service.store.one("SELECT payload,error FROM research_outbox WHERE command_id=:command",
@@ -84,12 +100,11 @@ def prepare_input(service, command, payload):
 def refresh(service, snapshot):
     """A stopped Main adopts locations after organization, before resume CAS."""
     from . import ROLES
-    run = service.store.require("research_runs", snapshot["spec"]["run_id"])
+    run = _owner(service, snapshot["spec"]["run_id"])
     if (run["actor"] not in (*ROLES, "SessionSpirit")
             or snapshot["status"] in {"completed", "failed", "cancelled", "cancelling"}):
         return snapshot
-    update = notice(snapshot["messages"], snapshot["spec"],
-                    service.store.require("research_sessions", run["session_id"]))
+    update = _location_notice(service, run, snapshot)
     if update is None:
         return snapshot
     return service.gateway.input(run["id"], update, f"input:{run['id']}:{update['message_id']}")
