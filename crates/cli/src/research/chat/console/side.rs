@@ -1,5 +1,6 @@
 //! Progress is a saved document. Only Copilot has its own per-user conversation.
 use super::super::{display, field, overview, ResearchApi, Result, Value};
+use super::Tone;
 use serde_json::json;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9,13 +10,13 @@ pub(super) enum Channel {
 }
 
 pub(super) struct Thread {
-    pub(super) lines: Vec<String>,
+    pub(super) lines: Vec<(Tone, String)>,
     pub(super) older: Option<u64>,
     pub(super) running: bool,
     pub(super) running_id: Option<String>,
 }
 
-pub(super) fn load(api: &ResearchApi, id: &str, channel: Channel) -> Result<Vec<String>> {
+pub(super) fn load(api: &ResearchApi, id: &str, channel: Channel) -> Result<Vec<(Tone, String)>> {
     if channel == Channel::Discuss {
         return Ok(read_thread(api, id, None)?.lines);
     }
@@ -23,10 +24,7 @@ pub(super) fn load(api: &ResearchApi, id: &str, channel: Channel) -> Result<Vec<
     if page["session_id"] != id {
         return Err("Could not match this view to the current study.".into());
     }
-    Ok(overview::progress_view(&page)
-        .lines()
-        .map(str::to_owned)
-        .collect())
+    Ok(overview::progress_lines(&page))
 }
 
 pub(super) fn read_thread(api: &ResearchApi, id: &str, before: Option<u64>) -> Result<Thread> {
@@ -58,15 +56,15 @@ fn conversation(page: &Value) -> Result<Thread> {
     let mut lines = Vec::new();
     let mut running_id = None;
     if items.is_empty() {
-        lines.push("Ask about this study without sending a message to the research team.".into());
+        lines.push((Tone::Muted, "Questions here stay out of Chat.".into()));
     }
     for message in items {
         if !lines.is_empty() {
-            lines.push(String::new());
+            lines.push((Tone::Normal, String::new()));
         }
-        let mut label = match field(message, "actor") {
-            "human" => "You".to_owned(),
-            "copilot" => "Copilot".to_owned(),
+        let (tone, mut label) = match field(message, "actor") {
+            "human" => (Tone::Title, "You".to_owned()),
+            "copilot" => (Tone::Brand, "Copilot".to_owned()),
             _ => return Err("Unknown sender in Copilot conversation.".into()),
         };
         if message["actor"] == "copilot" {
@@ -89,20 +87,28 @@ fn conversation(page: &Value) -> Result<Thread> {
                 _ => {}
             }
         }
-        lines.push(label);
+        lines.push((tone, label));
         if let Some(refs) = message["refs"].as_array() {
             lines.extend(
                 refs.iter()
                     .filter_map(reference)
-                    .map(|s| format!("  · {s}")),
+                    .map(|s| (Tone::Muted, format!("  · {s}"))),
             );
         }
-        for text in [
-            field(message, "content"),
-            field(&message["error"], "message"),
-        ] {
-            lines.extend(display::plain(text).lines().map(str::to_owned));
+        let text = display::plain(field(message, "content"));
+        if !text.is_empty() {
+            let body = match (field(message, "actor"), field(message, "state")) {
+                ("human", _) => Tone::Question,
+                (_, "complete") => Tone::Reply,
+                _ => Tone::Normal,
+            };
+            lines.push((body, text));
         }
+        lines.extend(
+            display::plain(field(&message["error"], "message"))
+                .lines()
+                .map(|s| (Tone::Star, s.to_owned())),
+        );
     }
     Ok(Thread {
         lines,
@@ -159,6 +165,10 @@ pub(super) fn ask(
 mod tests {
     use super::*;
 
+    fn text(lines: &[(Tone, String)]) -> Vec<&str> {
+        lines.iter().map(|(_, line)| line.as_str()).collect()
+    }
+
     #[test]
     fn copilot_shows_context_and_preserves_partial_answers() {
         let page = json!({"next_cursor":7, "items": [
@@ -172,15 +182,14 @@ mod tests {
         assert!(thread.running);
         assert_eq!(thread.running_id.as_deref(), Some("answer"));
         assert_eq!(
-            thread.lines,
+            text(&thread.lines),
             [
                 "You",
                 "  · Step 0",
                 "检查这条记录",
                 "",
                 "Copilot · Step 0 · Failed",
-                "First line",
-                "  second",
+                "First line\n  second",
                 "Missing file",
                 "",
                 "Copilot · Answering…"
@@ -235,12 +244,12 @@ mod tests {
         let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
         assert!(load(&api, "S", Channel::Observe)?
             .iter()
-            .any(|s| s == "Saved only"));
+            .any(|(_, s)| s == "Saved only"));
         assert!(ask(&api, "S", Channel::Observe, "Why?", "question-1".into()).is_err());
         ask(&api, "S", Channel::Discuss, "Why?", "question-1".into())?;
-        assert_eq!(load(&api, "S", Channel::Discuss)?, ["You", "Why?"]);
+        assert_eq!(text(&load(&api, "S", Channel::Discuss)?), ["You", "Why?"]);
         let older = read_thread(&api, "S", Some(7))?;
-        assert_eq!(older.lines, ["You", "Earlier"]);
+        assert_eq!(text(&older.lines), ["You", "Earlier"]);
         assert!(older.older.is_none());
         assert_eq!(stop(&api, "S", "answer")?, "Copilot stopped.");
         Ok(())

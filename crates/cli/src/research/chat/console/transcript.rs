@@ -1,80 +1,63 @@
-use super::{clip, display, paint, ResearchApi, Tone, ToolState, Value, View};
+mod inline;
+mod markdown;
+mod table;
+
+use super::{clip, display, paint, width_of, ResearchApi, Tone, ToolState, Value, View};
+use crate::research::terminal::surface;
 use std::{collections::VecDeque, ops::Range, sync::mpsc, thread};
 
-#[derive(Clone, Copy)]
+#[derive(Default, PartialEq, Eq)]
+enum Kind {
+    #[default]
+    Literal,
+    Notice,
+    Human,
+    Answer,
+    Files,
+}
+
+fn speaker(line: &str) -> Option<(Kind, String)> {
+    let name = line.split(" · ").next()?;
+    let suffix = &line[name.len()..];
+    let label = match name {
+        "You" | "human" => format!("You{suffix}"),
+        "Human" => {
+            let user = suffix.strip_prefix(" · ").unwrap_or_default();
+            match user.split(" · ").next()? {
+                "local" => format!("You{}", &user["local".len()..]),
+                "" => "You".to_owned(),
+                _ => user.to_owned(),
+            }
+        }
+        _ => {
+            let actor = display::actor(name.trim_end_matches(" (optional)"));
+            let mark = if actor == "Spirit" {
+                "◆"
+            } else if display::CORE.iter().any(|id| display::actor(id) == actor) {
+                "◇"
+            } else {
+                return None;
+            };
+            let optional = if name.ends_with(" (optional)") {
+                " (optional)"
+            } else {
+                ""
+            };
+            return Some((Kind::Answer, format!("{mark} {actor}{optional}{suffix}")));
+        }
+    };
+    Some((Kind::Human, format!("› {label}")))
+}
+
+// A formatted row keeps its position in the original text. This also lets a
+// reader stay in the same paragraph when a stream completes or the pane resizes.
 enum Style {
-    Text,
-    Speaker,
-    User,
-    Note,
-    Heading,
-    Fence,
-    Code,
-    Tool(Tone),
+    Text(Tone),
+    Human(usize),
+    Rendered(String),
 }
 
-impl Style {
-    fn next(self, chars: &[char]) -> Self {
-        let code = matches!(self, Self::Fence | Self::Code);
-        let line: String = chars.iter().take(64).collect();
-        if line.trim_start().starts_with("```") {
-            return if code { Self::Note } else { Self::Fence };
-        }
-        if code {
-            return Self::Code;
-        }
-        let name = line.split(" · ").next().unwrap_or_default();
-        match name {
-            "You" | "Human" => Self::User,
-            "Spirit" | "Orchestrator" | "Constructor" | "Actuator" | "Preceptor" => {
-                if name == line {
-                    Self::Speaker
-                } else {
-                    Self::Note
-                }
-            }
-            _ if line == "Objective"
-                || line.starts_with("Step ")
-                || line.starts_with('#') && line.trim_start_matches('#').starts_with(' ') =>
-            {
-                Self::Heading
-            }
-            _ if line.starts_with("Use /history ")
-                || line.starts_with("Earlier messages: ")
-                || line.starts_with("Type / for ")
-                || line.starts_with("Return with ") =>
-            {
-                Self::Note
-            }
-            _ => Self::Text,
-        }
-    }
-
-    fn render(self, chars: &[char], width: usize) -> String {
-        let text = clip(&chars.iter().collect::<String>(), width);
-        match self {
-            Self::Text => text,
-            Self::Heading => paint(Tone::Title, text.trim_start_matches('#').trim_start()),
-            Self::Tool(tone) => paint(tone, text),
-            Self::Speaker if text.chars().count() + 2 <= width => {
-                if text == "Spirit" {
-                    return paint(Tone::Star, "◇ Spirit");
-                }
-                let mut label =
-                    format!("{}{}", paint(Tone::Brand, "› "), paint(Tone::Accent, &text));
-                if let Some(id) = display::CORE.iter().find(|&&id| display::actor(id) == text) {
-                    if text.len() + 4 + id.len() <= width {
-                        label.push_str(&paint(Tone::Muted, format!("  {id}")));
-                    }
-                }
-                label
-            }
-            Self::Speaker | Self::Code => paint(Tone::Accent, text),
-            Self::User => paint(Tone::Star, text),
-            Self::Note | Self::Fence => paint(Tone::Muted, text),
-        }
-    }
-}
+type Row = (Range<usize>, Style);
 
 struct Tool {
     run: String,
@@ -89,124 +72,136 @@ struct Message {
     tool: Option<Tool>,
     run: Option<String>,
     text: Vec<char>,
-    rows: Vec<(Range<usize>, Style)>,
+    kind: Kind,
+    rows: Vec<Row>,
     start: usize,
     dirty: bool,
 }
 
+// Copilot is a separate conversation, with the same typography as Chat.
+pub(super) fn reply(text: &str, width: usize, out: &mut Vec<String>) {
+    let mut message = Message::default();
+    message.append(text);
+    markdown::answer(&message.text, 0, width, &mut message.rows);
+    out.extend(message.rows.iter().map(|r| message.render(r, width)));
+}
+
 impl Message {
     fn append(&mut self, text: &str) {
-        self.text
-            .extend(text.chars().map(|c| if c == '\t' { '⇥' } else { c }));
+        self.text.extend(text.chars().filter_map(|ch| match ch {
+            '\t' => Some('⇥'),
+            '\n' => Some(ch),
+            c if c.is_control() => None,
+            c => Some(c),
+        }));
         self.dirty = true;
     }
 
-    // Format only a completed answer. Deltas may end inside a UTF-8 escape
-    // or a Markdown link. Never reinterpret tool output, drafts or file previews.
-    fn finish_answer(&mut self) {
-        let Some(end) = self.text.iter().take(64).position(|&ch| ch == '\n') else {
-            return;
-        };
-        if !matches!(Style::Text.next(&self.text[..end]), Style::Speaker) {
-            return;
-        }
-        if !self.text.contains(&'%') && !self.text.contains(&'[') && !self.text.contains(&'*') {
-            return;
-        }
-        let mut fence = None;
-        let mut rendered = Vec::with_capacity(self.text.len());
-        for line in self.text.split_inclusive(|&ch| ch == '\n') {
-            let line: String = line.iter().collect();
-            let start = line.trim_start();
-            if let Some(mark) = ["```", "~~~"]
-                .into_iter()
-                .find(|mark| start.starts_with(mark))
+    fn new(text: &str, published: bool) -> Self {
+        let mut msg = Self::default();
+        if published {
+            if let Some((kind, header, body)) = text
+                .split_once('\n')
+                .and_then(|(line, body)| speaker(line).map(|(kind, header)| (kind, header, body)))
             {
-                if fence == Some(mark) {
-                    fence = None;
-                } else if fence.is_none() {
-                    fence = Some(mark);
-                }
-                rendered.extend(line.chars());
-            } else if fence.is_some() || line.starts_with("    ") || line.contains('`') {
-                rendered.extend(line.chars());
-            } else {
-                let mut rest = line.as_str();
-                if let Some((title, tail)) =
-                    rest.strip_prefix("**").and_then(|s| s.split_once("**"))
-                {
-                    if !title.is_empty() && (tail.trim().is_empty() || title.ends_with([':', '：']))
-                    {
-                        rendered.extend(title.chars());
-                        rest = tail;
-                    }
-                }
-                workspace_links(rest, &mut rendered);
+                msg.kind = kind;
+                msg.append(&header);
+                msg.append("\n");
+                msg.append(body);
+                return msg;
             }
+            msg.kind = if text.lines().all(|s| markdown::file(s).is_some()) {
+                Kind::Files
+            } else {
+                Kind::Notice
+            };
         }
-        if rendered != self.text {
-            self.text = rendered;
-            self.rows.clear();
-            self.dirty = true;
-        }
+        msg.append(text);
+        msg
     }
 
     fn layout(&mut self, width: usize) {
-        // Appending a delta can only change the last wrapped row.
-        let start = self.rows.pop().map_or(0, |(row, _)| row.start);
+        let human = self.kind == Kind::Human;
+        let indent = if human && width >= 6 { 2 } else { 0 };
         let mut view = View::default();
-        view.layout(&self.text[start..], 0, width, 1);
-        for row in view.rows {
-            let span = start + row.start..start + row.end;
-            let style = match self.rows.last() {
-                Some((prev, style)) if prev.end == span.start => *style,
-                prev => prev
-                    .map_or(Style::Text, |(_, s)| *s)
-                    .next(&self.text[span.clone()]),
-            };
-            self.rows.push((span, style));
+        let mut start = 0;
+        if self.run.is_some() && !self.rows.is_empty() {
+            // Only the last wrapped row changes when another delta arrives.
+            start = self.rows.pop().unwrap().0.start;
+        } else {
+            self.rows.clear();
+            if matches!(self.kind, Kind::Human | Kind::Answer) {
+                let end = self.text.iter().position(|&c| c == '\n').unwrap();
+                view.layout(&self.text[..end], 0, width, 1);
+                for row in view.rows.drain(..) {
+                    let style = if human {
+                        Style::Human(0)
+                    } else {
+                        Style::Text(Tone::Brand)
+                    };
+                    self.rows.push((row, style));
+                }
+                start = end + 1;
+            }
+        }
+        if self.run.is_none() && matches!(self.kind, Kind::Answer | Kind::Files) {
+            markdown::answer(&self.text[start..], start, width, &mut self.rows);
+        } else {
+            view.layout(&self.text[start..], 0, width - indent, 1);
+            for row in view.rows {
+                let span = start + row.start..start + row.end;
+                let style = match self.kind {
+                    Kind::Human => Style::Human(indent),
+                    Kind::Notice => {
+                        let line: String = self.text[span.clone()].iter().take(40).collect();
+                        let tone = if line == "Objective" || line.starts_with("Step ") {
+                            Tone::Title
+                        } else if [
+                            "Use /history ",
+                            "Earlier messages: ",
+                            "Type / for ",
+                            "Return with ",
+                        ]
+                        .iter()
+                        .any(|s| line.starts_with(s))
+                        {
+                            Tone::Muted
+                        } else {
+                            Tone::Normal
+                        };
+                        Style::Text(tone)
+                    }
+                    _ => Style::Text(Tone::Normal),
+                };
+                self.rows.push((span, style));
+            }
         }
         self.dirty = false;
     }
-}
 
-// Preserve the complete session-relative location, including the directory
-// of identically named files. Never turn escaped separators into new paths.
-fn workspace_links(mut rest: &str, out: &mut Vec<char>) {
-    while let Some((before, target)) = rest.split_once("](workspace:///") {
-        let Some((path, after)) = target.split_once(')') else {
-            break;
-        };
-        let decoded = percent_encoding::percent_decode_str(path).decode_utf8();
-        let literal = || {
-            path.is_empty()
-                || path.contains(['(', ' '])
-                || path
-                    .as_bytes()
-                    .windows(3)
-                    .any(|w| w.eq_ignore_ascii_case(b"%2f"))
-                || decoded.as_ref().map_or(true, |name| {
-                    name.contains('\\') || name.chars().any(char::is_control)
-                })
-        };
-        let (Some((prefix, label)), Ok(decoded)) =
-            (before.rsplit_once('[').filter(|_| !literal()), decoded)
-        else {
-            out.extend(rest[..rest.len() - after.len()].chars());
-            rest = after;
-            continue;
-        };
-        out.extend(prefix.chars());
-        if !label.is_empty() && decoded.rsplit('/').next() != Some(label) {
-            out.extend(label.chars());
-            out.push(' ');
+    fn render(&self, (span, style): &Row, width: usize) -> String {
+        if let Style::Rendered(row) = style {
+            return row.clone();
         }
-        out.push('‹');
-        out.extend(decoded.chars());
-        out.push('›');
-        rest = after;
+        let chars = &self.text[span.clone()];
+        let text: String = chars.iter().collect();
+        if let Style::Human(indent) = style {
+            let indent = " ".repeat(*indent);
+            let room = width - indent.len();
+            let pad = " ".repeat(room.saturating_sub(width_of(chars)));
+            return surface(&format!("{indent}{}{pad}", clip(&text, room)));
+        }
+        let tone = match &self.tool {
+            Some(tool) if tool.state == ToolState::Attention => Tone::Star,
+            Some(tool) if tool.state != ToolState::Succeeded => Tone::Accent,
+            Some(_) => Tone::Muted,
+            None => match style {
+                Style::Text(tone) => *tone,
+                _ => unreachable!(),
+            },
+        };
+        paint(tone, clip(&text, width))
     }
-    out.extend(rest.chars());
 }
 
 #[derive(Default)]
@@ -264,11 +259,7 @@ impl Transcript {
         let text = text.trim_matches('\n');
         if !text.is_empty() {
             self.dirty = true;
-            let mut message = Message::default();
-            message.append(text);
-            if answer {
-                message.finish_answer();
-            }
+            let message = Message::new(text, answer);
             self.chars += message.text.len();
             self.messages.push_back(message);
         }
@@ -360,13 +351,8 @@ impl Transcript {
             message.append(text);
             self.chars += message.text.len() - before;
         } else {
-            let mut message = Message {
-                run: Some(id.into()),
-                ..Default::default()
-            };
-            message.append(actor);
-            message.append("\n");
-            message.append(text);
+            let mut message = Message::new(&format!("{actor}\n{text}"), true);
+            message.run = Some(id.into());
             self.chars += message.text.len();
             self.messages.push_back(message);
         }
@@ -380,16 +366,8 @@ impl Transcript {
             .find(|m| m.run.as_deref() == Some(id))
         {
             message.run = None;
-            // Rewriting the item under a reader would invalidate its line anchor.
-            if !self
-                .top
-                .is_some_and(|top| top >= message.start && top < message.start + message.rows.len())
-            {
-                self.chars -= message.text.len();
-                message.finish_answer();
-                self.chars += message.text.len();
-                self.dirty |= message.dirty;
-            }
+            message.dirty = true;
+            self.dirty = true;
         }
     }
 
@@ -469,9 +447,7 @@ impl Transcript {
         }
         self.reveal = self.reveal.map(|i| i + items.len());
         for item in items.iter().rev() {
-            let mut m = Message::default();
-            m.append(&display::chat_message(item, decisions));
-            m.finish_answer();
+            let m = Message::new(&display::chat_message(item, decisions), true);
             self.chars += m.text.len();
             self.messages.push_front(m);
         }
@@ -546,18 +522,23 @@ impl Transcript {
                 .top
                 .and_then(|top| top.checked_sub(message.start))
                 .filter(|&i| !message.rows.is_empty() && i <= message.rows.len())
-                .map(|i| message.rows.get(i).map_or(usize::MAX, |(r, _)| r.start));
+                .map(|i| (i, message.rows.get(i).map_or(usize::MAX, |(r, _)| r.start)));
             if self.width != width {
                 message.rows.clear();
             }
             if message.rows.is_empty() || message.dirty {
                 message.layout(width);
             }
-            if let Some(ch) = offset {
+            if let Some((i, ch)) = offset {
                 let row = if ch == usize::MAX {
                     message.rows.len()
+                } else if message.rows.get(i).is_some_and(|(r, _)| r.start == ch) {
+                    i
                 } else {
-                    message.rows.partition_point(|(r, _)| r.start <= ch) - 1
+                    message
+                        .rows
+                        .partition_point(|(r, _)| r.start <= ch)
+                        .saturating_sub(1)
                 };
                 anchor = Some(start + row);
             }
@@ -617,21 +598,8 @@ impl Transcript {
                 continue;
             }
             let skip = top.saturating_sub(message.start);
-            for (span, style) in message.rows.iter().skip(skip) {
-                let mut chars = &message.text[span.clone()];
-                if matches!(style, Style::Text)
-                    && span.start > 0
-                    && message.text[span.start - 1] != '\n'
-                {
-                    chars = chars.strip_prefix(&[' ']).unwrap_or(chars);
-                }
-                let style = match &message.tool {
-                    Some(tool) if tool.state == ToolState::Attention => Style::Tool(Tone::Star),
-                    Some(tool) if tool.state != ToolState::Succeeded => Style::Tool(Tone::Accent),
-                    Some(_) => Style::Tool(Tone::Muted),
-                    None => *style,
-                };
-                lines.push(style.render(chars, width));
+            for row in message.rows.iter().skip(skip) {
+                lines.push(message.render(row, width));
                 if lines.len() == height {
                     return lines;
                 }
@@ -658,6 +626,23 @@ fn scrolling_keeps_the_reading_position_until_following_again() {
     assert!(!log.scrolled());
 }
 
+#[cfg(test)]
+fn visible(row: &str) -> String {
+    let mut sgr = false;
+    row.chars()
+        .filter(|&ch| {
+            if ch == '\x1b' {
+                sgr = true;
+            } else if !sgr {
+                return true;
+            } else if ch == 'm' {
+                sgr = false;
+            }
+            false
+        })
+        .collect()
+}
+
 #[test]
 fn completed_links_keep_their_directories_and_raw_views_stay_literal() {
     let body = "**成果：** [图](workspace:///Sessions/S/plots/%E5%9B%BE%201.csv) [图](workspace:///Sessions/S/raw/%E5%9B%BE%201.csv)\n```\n[code](workspace:///a/b)\n```\nx**2 + y**2\n[x](workspace:///a%2Fb)\n[y](workspace:///a%1B%5B) [gain](workspace:///a/%23A%20%2850%25%29.csv) [z](workspace:///a%5Cb)";
@@ -665,15 +650,22 @@ fn completed_links_keep_their_directories_and_raw_views_stay_literal() {
     let mut log = Transcript::default();
     log.push(&text);
     let readable = log.rows(160, 20);
-    assert!(
-        readable[1].contains("成果： 图 ‹Sessions/S/plots/图 1.csv› 图 ‹Sessions/S/raw/图 1.csv›")
-    );
+    assert!(visible(&readable[1])
+        .contains("成果： 图 ‹Sessions/S/plots/图 1.csv› 图 ‹Sessions/S/raw/图 1.csv›"));
     assert_eq!(readable[5], "x**2 + y**2");
     assert!(readable[3].contains("[code](workspace:///a/b)"));
     assert!(readable[6].contains("%2F"));
     assert!(readable[7].contains("%1B"));
-    assert!(readable[7].contains("gain ‹a/#A (50%).csv›"));
+    assert!(visible(&readable[7]).contains("gain ‹a/#A (50%).csv›"));
     assert!(readable[7].contains("%5C"));
+    assert_eq!(
+        visible(
+            &inline::Inline::parse("[样品](workspace:///a%23b%25%2B.csv)", Tone::Normal).wrap(40)
+                [0]
+            .text
+        ),
+        "样品 ‹a#b%+.csv›"
+    );
     let mut stream = Transcript::default();
     let (start, end) = body.split_at(body.find("%E5").unwrap() + 2);
     stream.stream("r", "Spirit", start);
@@ -806,7 +798,7 @@ fn scrollback_extends_the_same_conversation_without_stealing_focus() {
     t.rows(60, 5);
     t.scroll(true, 500);
     let first = t.rows(60, 5);
-    assert_eq!(first[1], "measurement-33");
+    assert_eq!(visible(&first[1]).trim(), "measurement-33");
     let page =
         json!({"items":(2..33).map(message).collect::<Vec<_>>(),"has_more":true,"next_before":2});
     t.prepend(&page, &Value::Null).unwrap();
@@ -814,14 +806,73 @@ fn scrollback_extends_the_same_conversation_without_stealing_focus() {
     assert_eq!(t.before, Some(2));
     assert!(t.prepend(&page, &Value::Null).is_err());
     t.scroll(true, 3);
-    assert_eq!(t.rows(60, 5)[1], "measurement-32");
+    assert_eq!(visible(&t.rows(60, 5)[1]).trim(), "measurement-32");
     t.latest();
     t.prepend(
         &json!({"items":[message(1)],"has_more":false}),
         &Value::Null,
     )
     .unwrap();
-    assert_eq!(t.rows(42, 5).last().unwrap(), "measurement-112");
+    assert_eq!(
+        visible(t.rows(42, 5).last().unwrap()).trim(),
+        "measurement-112"
+    );
     assert!(!t.scrolled());
     assert_eq!(t.before, None);
+}
+
+#[test]
+fn wide_and_narrow_tables_keep_their_values_and_align_by_cells() {
+    use unicode_width::UnicodeWidthStr;
+    let mut log = Transcript::default();
+    log.push("Spirit\n| 样品 | 标记 | 效率 |\n|:---|:---:|---:|\n| 甲 | `a|b` | 9 |\n| **长波样品** | x\\|y | 71.25 |");
+    let wide: Vec<_> = log.rows(32, 24).iter().map(|s| visible(s)).collect();
+    assert_eq!(wide.len(), 5);
+    assert_eq!(wide[2], "────────  ────  ─────");
+    for row in [&wide[1], &wide[3], &wide[4]] {
+        assert_eq!(row.width(), wide[2].width());
+        assert!(!row.contains('│'));
+    }
+    assert!(wide[3].ends_with("     9") && wide[3].contains("a|b"));
+    assert!(wide[4].contains("长波样品") && wide[4].ends_with("71.25"));
+    let narrow = visible(&log.rows(12, 24).join("\n"));
+    assert!(narrow.contains("效率  71.25"));
+    assert!(narrow.contains("标记  x|y"));
+    assert_eq!(narrow.matches("样品  ").count(), 2);
+    for width in 2..48 {
+        for line in log.rows(width, 120) {
+            assert!(visible(&line).width() <= width, "{width}  {line}");
+        }
+    }
+}
+
+#[test]
+fn roles_are_local_to_a_turn_and_code_and_human_input_stay_literal() {
+    let mut log = Transcript::default();
+    log.push("Human · local · #3\n## **我的问题**\nSpirit\n`code`");
+    log.push("Orchestrator · #3\n## 答复\n- **含有**`字段`\n~~~rs\n**raw**\n~~~\nFile (current): data/一.csv\nFile (current): data/二.csv\nFile (snapshot old): data/三.csv");
+    let text = visible(&log.rows(48, 80).join("\n"));
+    assert!(text.contains("› You · #3") && !text.contains("local"));
+    assert!(text.contains("## **我的问题**") && text.contains("`code`"));
+    assert!(text.contains("◇ Orchestrator · #3") && !text.contains("Agent1"));
+    assert!(text.contains("答复\n• 含有字段") && text.contains("│ **raw**"));
+    assert!(!text.contains("~~~") && !text.contains("## 答复"));
+    assert_eq!(text.matches("current").count(), 1);
+    assert!(text.contains("snapshot old") && text.matches("data/").count() == 3);
+}
+
+#[test]
+fn compact_cells_and_paths_wrap_without_splitting_a_measurement() {
+    let mut log = Transcript::default();
+    log.push("Spirit\n| 样品 | 拟合峰位 | 已测次数 | 下一步 |\n|---|---:|---:|---|\n| 样品 A | 1524.3 nm | 3 | 保留原始读数 |");
+    let lines = log.rows(39, 32);
+    assert_eq!(lines.len(), 4);
+    assert!(visible(&lines[3]).contains("保留原始读数"));
+    let link = inline::Inline::parse(
+        "[查看测量数据](workspace:///Sessions/DEMO01/deliverables/测量%20B.csv)",
+        Tone::Normal,
+    );
+    let lines = link.wrap(39);
+    assert_eq!(lines.len(), 2);
+    assert!(visible(&lines[1].text).contains("deliverables/测量 B.csv"));
 }

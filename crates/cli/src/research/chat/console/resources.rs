@@ -22,6 +22,8 @@ pub(super) struct Catalog {
 #[derive(Default)]
 pub(super) struct Entry {
     pub(super) label: String,
+    pub(super) meta: String,
+    pub(super) preview: String,
     pub(super) lines: Vec<String>,
 }
 
@@ -87,7 +89,7 @@ fn render(page: &Value, area: Area, query: &str) -> Result<Catalog> {
         .or_else(|| page["items"].as_array())
         .ok_or("Expected a list of resources from the host.")?;
     let source = match area {
-        Area::Knowledge => "Library · ? words to search saved text",
+        Area::Knowledge => "Library · Use ?text to search passages",
         Area::Extensions => "Installed in this workspace",
         Area::Environments => "Installed on this host",
         Area::Schedules => "Scheduled on this host",
@@ -98,9 +100,10 @@ fn render(page: &Value, area: Area, query: &str) -> Result<Catalog> {
     let filter = query.to_lowercase();
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
     for item in items {
-        let (title, status) = summary(area, item, now);
+        let (title, kind, status) = summary(area, item, now);
         if matches!(area, Area::Schedules | Area::Environments) {
-            let searchable = format!("{} {}", title, field(&item["spec"], "id")).to_lowercase();
+            let searchable =
+                format!("{title} {kind} {}", field(&item["spec"], "id")).to_lowercase();
             if !filter.split_whitespace().all(|s| {
                 searchable.contains(s)
                     || status
@@ -110,10 +113,24 @@ fn render(page: &Value, area: Area, query: &str) -> Result<Catalog> {
                 continue;
             }
         }
-        let label = clip(&join(&[&title, &status]), 320);
-        let mut lines = vec![label.clone()];
+        let label = clip(&title, 320);
+        let meta = clip(&join(&[&kind, &status]), 320);
+        let mut lines = vec![join(&[&label, &meta])];
         details(area, item, &mut lines);
-        entries.push(Entry { label, lines });
+        let preview = match area {
+            Area::Knowledge => [field(item, "excerpt"), field(item, "summary")]
+                .into_iter()
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or(""),
+            Area::Extensions => field(item, "description"),
+            _ => "",
+        };
+        entries.push(Entry {
+            label,
+            meta,
+            preview: clip(preview.trim(), 320),
+            lines,
+        });
     }
     let foot = if !page["next_cursor"].is_null() || !page["next_offset"].is_null() {
         "More results available. Narrow the search.".into()
@@ -125,18 +142,18 @@ fn render(page: &Value, area: Area, query: &str) -> Result<Catalog> {
         )
     } else if entries.is_empty() {
         if query.is_empty() {
-            "No entries yet.".into()
+            match area {
+                Area::Knowledge => "No saved sources.",
+                Area::Extensions => "No extensions installed.",
+                Area::Environments => "No environments configured.",
+                Area::Schedules => "No scheduled tasks.",
+            }
+            .into()
         } else {
             "No matches.".into()
         }
     } else {
-        let next = match area {
-            Area::Knowledge => "knowledge library --help",
-            Area::Extensions => "session extensions --help",
-            Area::Environments => "exec environments --help",
-            Area::Schedules => "schedules --help",
-        };
-        format!("Shell · {} {next}", crate::command_name())
+        String::new()
     };
     Ok(Catalog {
         intro: source.into(),
@@ -154,14 +171,18 @@ fn join(parts: &[&str]) -> String {
         .join(" · ")
 }
 
-fn summary(area: Area, item: &Value, now: u64) -> (String, String) {
+fn summary(area: Area, item: &Value, now: u64) -> (String, String, String) {
     match area {
         Area::Knowledge => {
             let title = item["title"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| field(&item["ref"], "object_id"));
-            (join(&[title, field(item, "kind")]), String::new())
+            (
+                title.to_owned(),
+                field(item, "kind").to_owned(),
+                String::new(),
+            )
         }
         Area::Extensions => {
             let title = item["display_name"]
@@ -169,7 +190,8 @@ fn summary(area: Area, item: &Value, now: u64) -> (String, String) {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| field(item, "capability_name"));
             (
-                join(&[title, field(item, "capability_kind")]),
+                title.to_owned(),
+                field(item, "capability_kind").to_owned(),
                 field(item, "content_status").to_owned(),
             )
         }
@@ -185,9 +207,8 @@ fn summary(area: Area, item: &Value, now: u64) -> (String, String) {
                 join(&[
                     field(&item["reference"], "id"),
                     field(&item["reference"], "version"),
-                    field(item, "kind"),
-                    field(item, "backend_id"),
                 ]),
+                join(&[field(item, "kind"), field(item, "backend_id")]),
                 state.into(),
             )
         }
@@ -205,11 +226,8 @@ fn summary(area: Area, item: &Value, now: u64) -> (String, String) {
                 "no next run".into()
             };
             (
-                join(&[
-                    field(spec, "title"),
-                    field(spec, "session_id"),
-                    field(&spec["trigger"], "kind"),
-                ]),
+                field(spec, "title").to_owned(),
+                join(&[field(spec, "session_id"), field(&spec["trigger"], "kind")]),
                 state,
             )
         }
@@ -253,7 +271,9 @@ fn details(area: Area, item: &Value, lines: &mut Vec<String>) {
         }
         Area::Extensions => {
             add("Package", field(&item["ref"], "name"));
-            add("Capability", field(item, "capability_name"));
+            if field(item, "capability_name") != field(&item["ref"], "name") {
+                add("Capability", field(item, "capability_name"));
+            }
             add("Description", field(item, "description"));
             add("Entry", field(item, "entrypoint"));
         }

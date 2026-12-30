@@ -7,6 +7,7 @@ pub(in crate::research) mod projects;
 mod publications;
 mod resources;
 mod side;
+mod status;
 mod study;
 mod trace;
 mod transcript;
@@ -569,7 +570,7 @@ impl Console {
             "Enter the research objective"
         } else {
             self.form.as_ref().map_or(
-                "Send a message or type / for commands",
+                "Message the research team   / commands",
                 super::form::Form::hint,
             )
         };
@@ -591,7 +592,7 @@ impl Console {
         let rules = usize::from(lines >= 6 && width >= 18 && !compact);
         let available = lines - footer - (if home { 2 } else { 1 }) * rules;
         let body = if self.workspace.is_some() {
-            (lines / 3).min(4).min(available.saturating_sub(1))
+            (lines / 2).min(6).min(available.saturating_sub(1))
         } else {
             0
         };
@@ -633,10 +634,14 @@ impl Console {
         );
         let end = (view.top + height).min(view.rows.len());
         let visible = end - view.top;
-        let rule = paint(Tone::Muted, "─".repeat(width));
         if let Some(workspace) = &mut self.workspace {
             let scrolled = workspace.transcript.scrolled();
             let mut bottom = menu;
+            let regular = bottom.is_empty()
+                && self.editing.is_none()
+                && self.form.is_none()
+                && self.saved.is_none()
+                && view.rows.len() == visible;
             let hint = if !bottom.is_empty() {
                 let keys = if width >= 58 {
                     "↑↓ select   Enter choose   Tab complete   Esc close"
@@ -653,48 +658,62 @@ impl Console {
             } else {
                 workspace.transcript.reading_hint().unwrap_or_else(|| {
                     workspace
-                        .hint(width.saturating_sub(2), !self.text.is_empty())
+                        .hint(if regular {
+                            width.saturating_sub(prefix + 32)
+                        } else {
+                            width
+                        })
                         .to_owned()
                 })
             };
-            if rules != 0 {
-                bottom.push(rule);
+            if lines >= 14 && bottom.is_empty() {
+                bottom.push(String::new());
             }
             let caret = bottom.len() + view.row - view.top;
             let column = prefix + width_of(&self.text[view.rows[view.row].start..self.cursor]);
             for (i, row) in view.rows[view.top..end].iter().enumerate() {
-                let label = if i == 0 {
-                    paint(
-                        if workspace.focused() {
-                            Tone::Muted
+                let indent = " ".repeat(prefix);
+                let label = if i == 0 { prompt } else { &indent };
+                let empty = self.text.is_empty();
+                let input = if empty && regular {
+                    use unicode_width::UnicodeWidthStr;
+                    let room = width.saturating_sub(prefix);
+                    let reading_hint = workspace.transcript.reading_hint();
+                    let prompt = if let Some(ref reading) = reading_hint {
+                        reading.as_str()
+                    } else if scrolled {
+                        if room >= 37 {
+                            "End latest   ↑↓ scroll   PgUp PgDn"
                         } else {
-                            Tone::Accent
-                        },
-                        prompt,
-                    )
+                            "End latest   ↑↓ scroll"
+                        }
+                    } else if room >= 31 {
+                        "Message the team   / commands"
+                    } else {
+                        "Message   /"
+                    };
+                    if !scrolled
+                        && reading_hint.is_none()
+                        && prompt.width() + hint.width() + 4 <= room
+                    {
+                        let gap = " ".repeat(room - prompt.width() - hint.width() - 2);
+                        format!("{prompt}{gap}{hint}")
+                    } else {
+                        prompt.to_owned()
+                    }
+                } else if empty {
+                    placeholder.to_owned()
                 } else {
-                    " ".repeat(prefix)
+                    self.text[row.clone()]
+                        .iter()
+                        .collect::<String>()
+                        .replace('\t', "⇥")
                 };
-                let input = if self.text.is_empty() {
-                    let hint =
-                        if self.form.is_none() && self.editing.is_none() && width < prefix + 40 {
-                            "Message or / for commands"
-                        } else {
-                            placeholder
-                        };
-                    paint(Tone::Muted, clip(hint, width.saturating_sub(prefix)))
-                } else {
-                    clip(
-                        &self.text[row.clone()]
-                            .iter()
-                            .collect::<String>()
-                            .replace('\t', "⇥"),
-                        width.saturating_sub(prefix),
-                    )
-                };
-                bottom.push(format!("{label}{input}"));
+                bottom.push(crate::research::terminal::composer(
+                    label, &input, width, empty,
+                ));
             }
-            if footer != 0 {
+            if footer != 0 && !regular {
                 let count = if view.rows.len() > visible {
                     format!("{}/{}  ", view.row + 1, view.rows.len())
                 } else {
@@ -712,6 +731,7 @@ impl Console {
             self.dirty = scrolled != workspace.transcript.scrolled();
             return Ok(());
         }
+        let rule = paint(Tone::Muted, "─".repeat(width));
         if let Some(welcome) = &self.home {
             let start = available - menu.len() - visible;
             let notes = if menu.is_empty() {

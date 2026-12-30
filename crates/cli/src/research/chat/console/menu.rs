@@ -136,16 +136,16 @@ impl Menu {
                 let active = i == self.index;
                 let marker = if active { "›" } else { " " };
                 let name = key.trim_end();
-                let row = if width >= 32 {
-                    format!(" {marker} {name:<16}{description}")
-                } else {
-                    format!(" {marker} {name}")
-                };
-                let label = clip(&row, width);
+                let key = format!(" {marker} {name:<16}");
+                let tone = if active { Tone::Selected } else { Tone::Accent };
+                if width < 32 {
+                    return paint(tone, clip(key.trim_end(), width));
+                }
+                let explanation = clip(description, width.saturating_sub(key.len()));
                 if active {
-                    paint(Tone::Accent, label)
+                    paint(tone, format!("{key}{explanation}"))
                 } else {
-                    label
+                    paint(tone, key) + &paint(Tone::Muted, explanation)
                 }
             })
             .collect()

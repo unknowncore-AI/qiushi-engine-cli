@@ -553,6 +553,7 @@ fn trace(
 
 #[derive(Clone, Copy)]
 pub(super) enum FileRoot {
+    Personal,
     Session,
     Workspace,
     Results,
@@ -569,6 +570,12 @@ impl SessionFiles {
     pub fn new(mut api: ResearchApi, session: &Value, root: FileRoot) -> Result<Self> {
         let cwd = session["working_directory"].as_str();
         let (root, area) = match root {
+            FileRoot::Personal => {
+                if api.shared.is_some() {
+                    return Err("Personal files are unavailable in a shared session.".into());
+                }
+                (Some(".".to_owned()), None)
+            }
             FileRoot::Session => (
                 session["session_directory"]
                     .as_str()
@@ -614,6 +621,8 @@ impl SessionFiles {
     pub fn path(&self, relative: &str) -> String {
         if relative.is_empty() {
             self.root.clone()
+        } else if self.root == "." {
+            relative.to_owned()
         } else {
             format!("{}/{relative}", self.root.trim_end_matches('/'))
         }
@@ -995,6 +1004,9 @@ mod tests {
         };
         let (files, path) = open(&api, &session, "/files");
         assert_eq!(files.service_path(&path), "Studies/a");
+        let personal = SessionFiles::new(api.clone(), &session, FileRoot::Personal).unwrap();
+        assert_eq!(personal.service_path(""), ".");
+        assert_eq!(personal.service_path("Knowledge/item"), "Knowledge/item");
         assert!(files.empty_folder("deliverables").contains("/history"));
         assert_eq!(files.empty_folder("workspace/deliverables"), "Empty folder");
         let (files, path) = open(&api, &session, "/files raw data");
@@ -1011,6 +1023,7 @@ mod tests {
             session: None,
             area: None,
         });
+        assert!(SessionFiles::new(api.clone(), &session, FileRoot::Personal).is_err());
         let (root, path) = open(&api, &session, "/files");
         assert_eq!(root.service_path(&path), ".");
         let route = root.api.shared.unwrap();

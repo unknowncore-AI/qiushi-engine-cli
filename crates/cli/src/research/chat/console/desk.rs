@@ -8,6 +8,7 @@ use super::{
 };
 use crate::research::{
     scope::{self, ScopeArgs},
+    terminal::{composer, selected},
     Value,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -42,18 +43,18 @@ use Place::*;
 pub(super) const MAIN: &[Place] = &[Chat, Study, Observer, Progress, Files, Results];
 const DESTINATIONS: &[(Place, &str, &str)] = &[
     (Chat, "Chat", "Main conversation"),
-    (Study, "Trajectory", "Steps, agents and decisions"),
-    (Observer, "Observer", "Ask Copilot independently"),
+    (Study, "Trajectory", "Steps and decisions"),
+    (Observer, "Observer", "Ask Copilot separately"),
     (Progress, "Progress", "Findings and next steps"),
-    (Files, "Files", "Browse the session"),
-    (Results, "Results", "Read deliverables and plots"),
-    (Calls, "Tools", "Inspect calls and outcomes"),
+    (Files, "Files", "Browse study files"),
+    (Results, "Results", "Deliverables and plots"),
+    (Calls, "Tools", "Calls and outcomes"),
     (Sessions, "Sessions", "Open or start a study"),
-    (Projects, "Projects", "Choose or create a project"),
-    (Knowledge, "Knowledge", "Find sources and passages"),
-    (Extensions, "Extensions", "Inspect session capabilities"),
-    (Environments, "Environments", "View available runtimes"),
-    (Schedules, "Schedules", "Inspect scheduled work"),
+    (Projects, "Projects", "Choose or create"),
+    (Knowledge, "Knowledge", "Sources and passages"),
+    (Extensions, "Extensions", "Skills and plugins"),
+    (Environments, "Environments", "Available runtimes"),
+    (Schedules, "Schedules", "Scheduled tasks"),
 ];
 
 impl Place {
@@ -89,6 +90,13 @@ impl Place {
             Schedules => Area::Schedules,
             _ => return None,
         })
+    }
+    fn group(self) -> &'static str {
+        match self {
+            Sessions | Projects => "Studies",
+            p if p.area().is_some() => "Workspace",
+            _ => "Research",
+        }
     }
     pub(super) fn auxiliary(self) -> bool {
         !matches!(self, Chat | Study | Files | Results | Calls)
@@ -200,18 +208,17 @@ impl Editor {
         let col =
             prompt.width() + super::width_of(&self.chars[view.rows[view.row].start..self.cursor]);
         let mut rows = vec![];
+        let indent = " ".repeat(prompt.width());
         for range in view.rows.iter().skip(view.top).take(height) {
-            let prefix = if rows.is_empty() {
-                paint(Tone::Accent, prompt)
-            } else {
-                " ".repeat(prompt.width())
-            };
-            let value = if self.chars.is_empty() {
-                paint(Tone::Muted, clip(placeholder, room))
-            } else {
-                clip(&self.chars[range.clone()].iter().collect::<String>(), room)
-            };
-            rows.push(prefix + &value);
+            let prefix = if rows.is_empty() { prompt } else { &indent };
+            let value = self.chars[range.clone()].iter().collect::<String>();
+            let empty = self.chars.is_empty();
+            rows.push(composer(
+                prefix,
+                if empty { placeholder } else { &value },
+                width,
+                empty,
+            ));
         }
         (
             rows,
@@ -222,7 +229,7 @@ impl Editor {
 
 enum Data {
     Catalog(resources::Catalog),
-    Lines(Vec<String>),
+    Lines(Vec<(Tone, String)>),
     List(Vec<Item>),
     Created(Item),
     Conversation(side::Thread),
@@ -259,7 +266,7 @@ struct Page {
     editor: Editor,
     items: Vec<Item>,
     selection_lost: bool,
-    lines: Vec<String>,
+    lines: Vec<(Tone, String)>,
     layout: Vec<String>,
     width: usize,
     position: usize,
@@ -310,23 +317,71 @@ impl Page {
         question
     }
 
-    fn rows(&mut self, w: usize, h: usize) -> Vec<String> {
+    fn rows(&mut self, place: Place, w: usize, h: usize) -> Vec<String> {
         if self.width != w {
             self.layout.clear();
             self.width = w;
             let mut view = View::default();
-            for line in &self.lines {
-                let chars: Vec<_> = display::plain(line).chars().collect();
-                view.layout(&chars, 0, w.max(1), usize::MAX);
-                for range in &view.rows {
-                    let text = clip(&chars[range.clone()].iter().collect::<String>(), w);
-                    self.layout.push(
-                        if text == "You" || text.starts_with("Copilot ·") || text == "Copilot" {
-                            paint(Tone::Accent, text)
+            let labels = if self.detail.is_some() {
+                self.lines
+                    .iter()
+                    .skip(1)
+                    .filter_map(|(_, s)| s.split_once("  "))
+                    .map(|(key, _)| key.width() + 2)
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            for (i, (tone, line)) in self.lines.iter().enumerate() {
+                if matches!(tone, Tone::Reply) {
+                    super::transcript::reply(line, w, &mut self.layout);
+                    continue;
+                }
+                let mut text = line.as_str();
+                let mut prefix = String::new();
+                let mut indent = 0;
+                if matches!(tone, Tone::Question) && w >= 6 {
+                    indent = 2;
+                    prefix = "  ".to_owned();
+                } else if i > 0 && labels > 0 {
+                    if let Some((key, value)) = line.split_once("  ") {
+                        text = value;
+                        if labels <= w / 2 {
+                            prefix = paint(Tone::Muted, format!("{key:<labels$}"));
+                            indent = labels;
                         } else {
-                            text
-                        },
-                    );
+                            self.layout.push(paint(Tone::Muted, clip(key, w)));
+                        }
+                    }
+                } else if place == Progress && w > 8 && line.starts_with("  ") {
+                    let bullet = ["✓ ", "› ", "! ", "· "]
+                        .into_iter()
+                        .find(|&m| line[2..].starts_with(m))
+                        .unwrap_or("");
+                    indent = 2 + bullet.width();
+                    prefix = paint(*tone, format!("  {bullet}"));
+                    text = &line[2 + bullet.len()..];
+                }
+                let room = w.saturating_sub(indent);
+                let chars: Vec<_> = text.chars().collect();
+                view.layout(&chars, 0, room.max(1), usize::MAX);
+                for (row, range) in view.rows.iter().enumerate() {
+                    let text = clip(&chars[range.clone()].iter().collect::<String>(), room);
+                    let lead = if row == 0 {
+                        std::mem::take(&mut prefix)
+                    } else {
+                        " ".repeat(indent)
+                    };
+                    if matches!(tone, Tone::Question) {
+                        let pad = " ".repeat(room.saturating_sub(text.width()));
+                        self.layout
+                            .push(crate::research::terminal::surface(&format!(
+                                "{lead}{text}{pad}"
+                            )));
+                    } else {
+                        self.layout.push(lead + &paint(*tone, text));
+                    }
                 }
             }
         }
@@ -370,7 +425,10 @@ impl Page {
             self.notice = "Selection no longer listed. Choose again.".into();
         }
     }
-    fn list(&self, place: Place) -> Vec<(usize, String)> {
+    fn entries(&self) -> &[resources::Entry] {
+        self.catalog.as_ref().map_or(&[], |c| &c.entries)
+    }
+    fn list(&self, place: Place) -> Vec<usize> {
         let needle = if self.creation.is_some() {
             String::new()
         } else {
@@ -378,12 +436,7 @@ impl Page {
         };
         let matches = |s: &str| needle.is_empty() || s.to_lowercase().contains(&needle);
         if place.area().is_some() {
-            self.catalog
-                .iter()
-                .flat_map(|catalog| &catalog.entries)
-                .enumerate()
-                .map(|(i, e)| (i, e.label.clone()))
-                .collect()
+            (0..self.entries().len()).collect()
         } else if place == Chooser {
             DESTINATIONS
                 .iter()
@@ -392,17 +445,121 @@ impl Page {
                     let (key, words) = target.shortcut();
                     matches(name) || matches(desc) || matches(key) || matches(words)
                 })
-                .map(|(i, (target, name, desc))| {
-                    (i, format!("{name:14} {:3} {desc}", target.shortcut().0))
-                })
+                .map(|(i, _)| i)
                 .collect()
         } else {
             self.items
                 .iter()
                 .enumerate()
                 .filter(|(_, item)| item.matches(&needle))
-                .map(|(i, item)| (i, item.label.clone()))
+                .map(|(i, _)| i)
                 .collect()
+        }
+    }
+    fn choice(&self, place: Place, i: usize) -> (&str, &str) {
+        match place {
+            Chooser => {
+                let (_, name, desc) = DESTINATIONS[i];
+                (name, desc)
+            }
+            Sessions | Projects => {
+                let label = self.items[i].label.as_str();
+                if place == Sessions {
+                    let (name, status) = label.rsplit_once("  ·  ").unwrap_or((label, ""));
+                    (name, status.strip_prefix("Research ").unwrap_or(status))
+                } else {
+                    (label, "")
+                }
+            }
+            _ => {
+                let entry = &self.entries()[i];
+                (&entry.label, &entry.meta)
+            }
+        }
+    }
+    fn render_list(&self, place: Place, choices: &[usize], w: usize, rows: &mut Vec<String>) {
+        let top = self
+            .position
+            .saturating_sub(self.span / 2)
+            .min(choices.len().saturating_sub(self.span));
+        // Headings never displace a destination or count as a selectable row.
+        let grouped = place == Chooser && self.span >= choices.len() + 3;
+        let gaps = grouped && self.span >= choices.len() + 5;
+        let mut group = "";
+        let widest = choices
+            .iter()
+            .map(|&i| self.choice(place, i).0.width())
+            .max()
+            .unwrap_or(0);
+        let column = if place == Chooser {
+            14
+        } else {
+            (widest + 2).min(w / 2).min(48)
+        };
+        let note_start = column + 2;
+        let last_column = match place {
+            Chooser => note_start + 25,
+            Extensions | Knowledge => {
+                note_start
+                    + self
+                        .entries()
+                        .iter()
+                        .map(|e| e.meta.width())
+                        .max()
+                        .unwrap_or(0)
+                    + 2
+            }
+            _ => w,
+        };
+        for (index, &i) in choices.iter().enumerate().skip(top).take(self.span) {
+            if grouped {
+                let next = DESTINATIONS[i].0.group();
+                if next != group {
+                    if gaps && !group.is_empty() {
+                        rows.push(String::new());
+                    }
+                    rows.push(paint(Tone::Title, clip(next, w)));
+                    group = next;
+                }
+            }
+            let active = index == self.position && self.creation.is_none();
+            let (name, note) = self.choice(place, i);
+            let key = if place == Chooser {
+                DESTINATIONS[i].0.shortcut().0
+            } else {
+                ""
+            };
+            let show_note = w >= note_start + 8;
+            let show_key = !key.is_empty() && w >= note_start + key.width();
+            let room = if (show_note && !note.is_empty()) || show_key {
+                column
+            } else {
+                w
+            };
+            let marker = if active { "›" } else { " " };
+            let title = clip(&format!("{marker} {name}"), room);
+            let mut used = title.width();
+            let mut line = if active { selected(&title) } else { title };
+            let mut append = |column: usize, text: &str| {
+                if text.is_empty() || column >= w || column < used {
+                    return;
+                }
+                line.push_str(&" ".repeat(column - used));
+                let value = clip(text, w - column);
+                used = column + value.width();
+                line.push_str(&paint(Tone::Muted, value));
+            };
+            if show_note {
+                append(note_start, note);
+                if show_key && last_column + key.width() <= w {
+                    append(last_column, key);
+                } else if matches!(place, Extensions | Knowledge) && last_column + 14 <= w {
+                    append(last_column, &self.entries()[i].preview);
+                }
+            } else if show_key {
+                append(note_start, key);
+            }
+            rows.push(line);
         }
     }
     fn scroll(&mut self, key: KeyCode, place: Place) {
@@ -749,7 +906,7 @@ impl Desk {
             }
             Enter if place.list() => {
                 let list = page.list(place);
-                let &(i, _) = list.get(page.position)?;
+                let &i = list.get(page.position)?;
                 if place == Chooser {
                     return Some(Action::Show(DESTINATIONS[i].0));
                 }
@@ -778,7 +935,17 @@ impl Desk {
                 let query = page.editor.text();
                 if let Some(catalog) = page.catalog.as_ref().filter(|_| page.query == query) {
                     if let Some(entry) = catalog.entries.get(page.position) {
-                        page.lines = entry.lines.clone();
+                        page.lines = entry
+                            .lines
+                            .iter()
+                            .enumerate()
+                            .map(|(i, text)| {
+                                (
+                                    if i == 0 { Tone::Title } else { Tone::Normal },
+                                    text.clone(),
+                                )
+                            })
+                            .collect();
                         page.detail = Some(page.position);
                         page.position = 0;
                         page.width = 0;
@@ -812,15 +979,6 @@ impl Desk {
                 ),
             ));
         }
-        if h > 1 && place == Observer {
-            rows.push(paint(
-                Tone::Muted,
-                clip(
-                    "Only Copilot receives these questions. The main conversation stays separate.",
-                    w,
-                ),
-            ));
-        }
         if !page.notice.is_empty() && h > rows.len() {
             rows.push(paint(Tone::Star, clip(&page.notice, w)));
         }
@@ -839,8 +997,15 @@ impl Desk {
         }
         let catalog = page.catalog.as_ref().filter(|_| page.detail.is_none());
         if let Some(catalog) = catalog {
-            if !catalog.intro.is_empty() && h > rows.len() + 1 {
+            let empty = catalog.entries.is_empty();
+            if !catalog.intro.is_empty()
+                && (h > rows.len() + 1 || empty && catalog.foot.is_empty() && h > rows.len())
+            {
                 rows.push(paint(Tone::Muted, clip(&catalog.intro, w)));
+            }
+            if empty && !catalog.foot.is_empty() && h > rows.len() {
+                rows.push(paint(Tone::Muted, clip(&catalog.foot, w)));
+                return rows;
             }
         }
         let foot = catalog
@@ -862,10 +1027,10 @@ impl Desk {
                     clip(
                         match place {
                             Sessions if self.api.shared.is_none() => {
-                                "No matching studies. Ctrl+N starts a study."
+                                "No matching studies. Ctrl+N to start."
                             }
                             Projects if self.api.shared.is_none() => {
-                                "No matching projects. Ctrl+N creates a project."
+                                "No matching projects. Ctrl+N to create."
                             }
                             _ => "No matches.",
                         },
@@ -874,21 +1039,9 @@ impl Desk {
                 ));
             }
             page.position = page.position.min(choices.len().saturating_sub(1));
-            let top = page
-                .position
-                .saturating_sub(page.span / 2)
-                .min(choices.len().saturating_sub(page.span));
-            for (i, (_, text)) in choices.into_iter().enumerate().skip(top).take(page.span) {
-                let selected = i == page.position && page.creation.is_none();
-                let label = clip(&format!("{} {text}", if selected { "›" } else { " " }), w);
-                rows.push(if selected {
-                    paint(Tone::Selected, label)
-                } else {
-                    label
-                });
-            }
+            page.render_list(place, &choices, w, &mut rows);
         } else {
-            rows.extend(page.rows(w, page.span));
+            rows.extend(page.rows(place, w, page.span));
         }
         if let Some(foot) = foot {
             rows.push(foot);
@@ -906,7 +1059,7 @@ impl Desk {
             return (
                 vec![paint(
                     Tone::Muted,
-                    clip("  Esc list   ↑↓ scroll   PgUp PgDn page", w),
+                    clip("  ↑↓ scroll   PgUp PgDn page   Esc list", w),
                 )],
                 None,
             );
@@ -930,14 +1083,22 @@ impl Desk {
             Projects => (
                 " Find › ",
                 "Project name",
-                "Enter open   Ctrl+N new project   Esc back",
+                "Enter open   Ctrl+N create   Esc back",
             ),
             Sessions => (
                 " Find › ",
                 "Session title or ID",
-                "Enter open   Ctrl+N new study   Esc back",
+                "Enter open   Ctrl+N new   Esc back",
             ),
-            Progress => ("", "", "Enter ask Copilot   Ctrl+R refresh   Esc chat"),
+            Progress => (
+                "",
+                "",
+                if w < 47 {
+                    "Enter ask   Ctrl+R refresh   Esc chat"
+                } else {
+                    "Enter ask Copilot   Ctrl+R refresh   Esc chat"
+                },
+            ),
             Observer => {
                 let hint = if p.submitting {
                     "Editing next question   Esc chat"
@@ -947,6 +1108,8 @@ impl Desk {
                     "Ctrl+L latest   Ctrl+O older   Esc chat"
                 } else if p.running_id.is_some() {
                     "Ctrl+T stop this reply   Esc chat"
+                } else if p.older.is_some() && w < 53 {
+                    "Enter ask   Ctrl+O older   Esc chat"
                 } else if p.older.is_some() {
                     "Enter ask   Ctrl+O older   Ctrl+R refresh   Esc chat"
                 } else {
@@ -962,14 +1125,12 @@ impl Desk {
                     _ if p.query != p.editor.text() => "Enter search   Ctrl+U clear   Esc chat",
                     None => "Enter retry   Ctrl+R refresh   Esc chat",
                     Some(c) if c.entries.is_empty() => "Ctrl+R refresh   Esc chat",
+                    Some(_) if w < 55 => "↑↓ select   Enter details   Esc chat",
                     Some(_) => "↑↓ select   Enter details   Ctrl+R refresh   Esc chat",
                 },
             ),
         };
         let mut rows = vec![];
-        if h >= 6 {
-            rows.push(paint(Tone::Muted, "─".repeat(w)))
-        }
         let mut cursor = None;
         if place != Progress && h >= 3 {
             let (input, (col, row)) =
@@ -1065,6 +1226,7 @@ mod tests {
             entries: vec![resources::Entry {
                 label: "Same title".into(),
                 lines: vec!["Old project".into()],
+                ..Default::default()
             }],
             ..Default::default()
         });
@@ -1072,7 +1234,7 @@ mod tests {
         desk.enter(Chooser, Knowledge);
         desk.enter(Knowledge, Chooser);
         let page = &desk.pages[&Knowledge];
-        assert_eq!(page.lines, ["Old project"]);
+        assert_eq!(page.lines[0].1, "Old project");
         assert!(page.pending.is_none());
 
         desk.enter(Knowledge, Progress);
@@ -1131,11 +1293,14 @@ mod tests {
             Some(Action::Show(Observer))
         ));
         desk.paste(Observer, "new question");
-        tx.send(Ok(Data::Lines(vec!["earlier report".into()])))
-            .unwrap();
+        tx.send(Ok(Data::Lines(vec![(
+            Tone::Normal,
+            "earlier report".into(),
+        )])))
+        .unwrap();
         assert!(desk.poll(Progress));
         assert_eq!(desk.pages[&Observer].editor.text(), "new question");
-        assert_eq!(desk.pages[&Progress].lines, ["earlier report"]);
+        assert_eq!(desk.pages[&Progress].lines[0].1, "earlier report");
     }
 
     #[test]

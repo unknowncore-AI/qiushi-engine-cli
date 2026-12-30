@@ -188,14 +188,14 @@ impl Trace {
                     width,
                 ),
             )];
-            rows.extend(
-                d.view
-                    .rows
-                    .iter()
-                    .skip(d.top)
-                    .take(self.height)
-                    .map(|r| clip(&d.text[r.clone()].iter().collect::<String>(), width)),
-            );
+            rows.extend(d.view.rows.iter().skip(d.top).take(self.height).map(|r| {
+                let text = clip(&d.text[r.clone()].iter().collect::<String>(), width);
+                match text.as_str() {
+                    "Arguments" | "Result" | "Error" => paint(Tone::Title, text),
+                    _ if r.start == 0 => paint(Tone::Accent, text),
+                    _ => text,
+                }
+            }));
             return rows;
         }
         let len = self.page.items.len();
@@ -230,12 +230,12 @@ impl Trace {
             .skip(top)
             .take(self.height)
         {
-            let (prefix, tone) = if i == self.selected {
-                ("› ", Tone::Selected)
-            } else if item["is_error"] == true || field(item, "status") == "failed" {
-                ("! ", Tone::Star)
-            } else {
-                ("  ", Tone::Normal)
+            let failed = item["is_error"] == true || field(item, "status") == "failed";
+            let (prefix, tone) = match (i == self.selected, failed) {
+                (true, true) => ("› ! ", Tone::Selected),
+                (true, false) => ("›   ", Tone::Selected),
+                (false, true) => ("  ! ", Tone::Star),
+                (false, false) => ("    ", Tone::Normal),
             };
             rows.push(paint(
                 tone,

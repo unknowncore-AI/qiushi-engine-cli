@@ -1,5 +1,6 @@
 //! Saved progress and delegated results for the current terminal session.
 use super::{display, field, ResearchApi, Result, Value};
+use crate::research::terminal::Tone;
 use std::num::NonZeroUsize;
 
 #[derive(Default)]
@@ -62,87 +63,121 @@ impl Branches {
 }
 
 pub(super) fn progress_view(data: &Value) -> String {
+    progress_lines(data)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn progress_lines(data: &Value) -> Vec<(Tone, String)> {
     let mut lines = Vec::new();
     if let Some(landscape) = data["record"]["landscape"].as_object() {
         let rev = data["record"]["revision"]
             .as_u64()
             .map_or_else(String::new, |r| format!(" · rev {r}"));
-        lines.push(format!("Tracer overview{rev}"));
+        lines.push((Tone::Title, format!("Tracer overview{rev}")));
         if let Some(summary) = landscape
             .get("summary")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
-            lines.push(summary.trim().to_owned());
+            lines.push((Tone::Normal, summary.trim().to_owned()));
         }
         if let Some(focus) = landscape
             .get("focus")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
-            lines.push(format!("Focus · {}", focus.trim()));
+            lines.push((Tone::Accent, format!("Focus · {}", focus.trim())));
         }
         if let Some(phases) = landscape.get("phases").and_then(Value::as_array) {
             for phase in phases {
-                let mark = match field(phase, "status") {
-                    "completed" => "✓",
-                    "active" => "›",
-                    "revisited" => "↺",
-                    _ => "·",
+                let status = field(phase, "status");
+                let (tone, mark) = match status {
+                    "completed" => (Tone::Success, "✓"),
+                    "active" => (Tone::Brand, "›"),
+                    "revisited" => (Tone::Star, "↺"),
+                    _ => (Tone::Title, "·"),
                 };
                 let title = field(phase, "title");
-                let status = field(phase, "status");
-                lines.push(format!("\n{mark} {title} · {status}"));
+                lines.push((Tone::Normal, String::new()));
+                let mut heading = format!("{mark} {title}");
+                if !status.is_empty() {
+                    heading.push_str(&format!(" · {status}"));
+                }
+                lines.push((tone, heading));
                 let psum = field(phase, "summary").trim();
                 if !psum.is_empty() {
-                    lines.push(format!("  {psum}"));
+                    lines.push((Tone::Normal, format!("  {psum}")));
                 }
                 if let Some(items) = phase["items"].as_array() {
                     for item in items {
-                        let imark = match field(item, "status") {
-                            "done" => "✓",
-                            "active" => "›",
-                            "blocked" => "!",
-                            _ => "·",
+                        let (tone, imark) = match field(item, "status") {
+                            "done" => (Tone::Muted, "✓"),
+                            "active" => (Tone::Accent, "›"),
+                            "blocked" => (Tone::Star, "!"),
+                            _ => (Tone::Normal, "·"),
                         };
                         let text = field(item, "text").trim();
                         if !text.is_empty() {
-                            lines.push(format!("  {imark} {text}"));
+                            lines.push((tone, format!("  {imark} {text}")));
                         }
                     }
                 }
             }
         }
-        if let Some(next) = landscape
-            .get("next")
-            .and_then(Value::as_array)
-            .filter(|n| !n.is_empty())
-        {
-            lines.push("\nNext".into());
+        if let Some(next) = landscape.get("next").and_then(Value::as_array).filter(|n| {
+            n.iter()
+                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        }) {
+            lines.push((Tone::Normal, String::new()));
+            lines.push((Tone::Title, "Next steps".into()));
             for entry in next {
                 if let Some(step) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    lines.push(format!("  · {step}"));
+                    lines.push((Tone::Normal, format!("  · {step}")));
                 }
             }
         }
-    } else {
-        lines.push(
-            "No published progress overview yet. Start or continue research to build one.".into(),
-        );
     }
     let state = field(&data["update"], "state");
+    if lines.len() <= 1 {
+        lines.clear();
+        if !matches!(state, "running" | "waiting" | "pending_create" | "failed") {
+            lines.push((
+                Tone::Muted,
+                "No progress report yet. Updates appear as research proceeds.".into(),
+            ));
+        }
+    }
     if matches!(state, "running" | "waiting" | "pending_create" | "failed") {
-        lines.push(format!("Progress observer · {state}"));
+        if !lines.is_empty() {
+            lines.push((Tone::Normal, String::new()));
+        }
+        let tone = if state == "failed" {
+            Tone::Star
+        } else {
+            Tone::Muted
+        };
+        let state = if state == "pending_create" {
+            "queued"
+        } else {
+            state
+        };
+        lines.push((tone, format!("Progress observer · {state}")));
         for detail in [
             field(&data["update"], "waiting_reason"),
             field(&data["update"]["error"], "message"),
         ] {
             if !detail.is_empty() {
-                lines.push(detail.to_owned());
+                lines.push((Tone::Normal, detail.to_owned()));
             }
         }
     }
-    display::plain(&lines.join("\n"))
+    for (_, line) in &mut lines {
+        *line = display::plain(line);
+    }
+    lines
 }
 
 fn branch_detail(item: &Value) -> Result<String> {

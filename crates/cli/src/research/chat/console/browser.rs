@@ -198,14 +198,9 @@ impl Browser {
     pub(super) fn new(
         api: ResearchApi,
         session: &Value,
-        results: bool,
+        root: FileRoot,
         initial: Option<&str>,
     ) -> Self {
-        let root = if results {
-            FileRoot::Results
-        } else {
-            FileRoot::Session
-        };
         let mut page = Page::new(String::new(), false);
         let files = match SessionFiles::new(api, session, root) {
             Ok(files) => Some(files),
@@ -313,6 +308,16 @@ impl Browser {
         }
     }
 
+    pub(super) fn up(&mut self) -> bool {
+        let Some(parent) = self.parents.pop() else {
+            return false;
+        };
+        self.pending = None;
+        self.page = parent;
+        self.refresh();
+        true
+    }
+
     pub(super) fn key(&mut self, key: KeyEvent) -> bool {
         if key
             .modifiers
@@ -388,14 +393,8 @@ impl Browser {
             KeyCode::Down => (at + 1).min(limit),
             KeyCode::PageUp => at.saturating_sub(page_size),
             KeyCode::PageDown => (at + page_size).min(limit),
-            KeyCode::Esc if self.parents.is_empty() => return false,
             KeyCode::Backspace | KeyCode::Esc => {
-                if let Some(page) = self.parents.pop() {
-                    self.pending = None;
-                    self.page = page;
-                    self.refresh();
-                }
-                return true;
+                return self.up() || key.code == KeyCode::Backspace
             }
             KeyCode::Enter => {
                 if let Some(entry) = self.openable() {
@@ -431,7 +430,7 @@ impl Browser {
             |files| files.path(&self.page.path),
         );
         if height >= 3 && !path.is_empty() {
-            let label = shorten_path(&path, width);
+            let label = shorten_path(if path == "." { "Workspace" } else { &path }, width);
             rows.push(paint(Tone::Title, clip(&label, width)));
         }
         self.height = (height - rows.len()).saturating_sub(1).max(1);
@@ -617,6 +616,7 @@ impl Browser {
 }
 
 fn entry_row(entry: &DirectoryEntry, width: usize, selected: bool) -> String {
+    let width = width.min(86);
     let marker = if selected { "›" } else { " " };
     let mut label = format!("{marker} {}", clean_name(entry));
     let detail = match entry.kind {
