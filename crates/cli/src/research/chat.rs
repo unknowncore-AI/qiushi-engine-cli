@@ -4,7 +4,7 @@ mod streams;
 use streams::Streams;
 mod actions;
 use actions::{Action, Actions, Completion};
-mod console;
+pub(super) mod console;
 pub(crate) use console::demo::demo;
 mod outbox;
 mod overview;
@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 const HELP: &str = "Sessions   /new  /switch  /exit   (other studies keep running)
 Study      /study  /goal  /revise  /progress  /status  /budget  /steps [count]  /decisions
-Parallel   /branches [cursor]  /branch <number>
+Views      /views  /observe  /sessions  /projects  /knowledge  /extensions  /env  /schedules
 Files      /files [directory]  /results [directory]  /outputs [step [file number [current]]]
 Chat       /history [before]  /answer <number> <text>  /choose <number>  /to <recipient>
 Research   /start [steps]  /pause  /resume  /cancel  /retry-step
@@ -33,7 +33,7 @@ Commands   /jobs lists executions   /pause and /cancel affect the whole study
 Delivery   /retry (reply)  /pending  /retry-send [id]  /discard-send <id>
 Recipients Agent1, Agent2, Agent3, Agent4, Spirit or all
 
-Panel      Tab focus   F2 study   F3 files   F4 results   Esc return\nPlots      ↑↓ point   PgUp / PgDn jump   p data or plot\nReading    PgUp / PgDn scroll   End follow   Ctrl+B sidebar\nActivity   F5 fold successes   F6 inspect calls   Enter details   Esc back\nTrace      /trace [before]   /tool <number>\nType / for commands. Use ↑↓ to select, Tab to complete or Esc to close.\nEnter sends. Alt+Enter adds a line.
+Views      F1 views   ← → switch   F2 trajectory   F7 Observer   F3 files   F4 results   Esc return\nPlots      ↑↓ point   PgUp / PgDn jump   p data or plot\nReading    Wheel or ↑↓ with empty input   PgUp / PgDn page   End follow\nDrafts     Ctrl+P / Ctrl+N recall input   Ctrl+O commands\nActivity   F5 fold successes   F6 inspect calls   Enter details   Esc back\nTrace      /trace [before]   /tool <number>\nType / for common commands or keep typing to find any command. Use ↑↓ to select, Tab to complete or Esc to close.\nEnter sends. Alt+Enter adds a line.
 Sending a message in a paused workspace also requests continuation.
 Use // to send a leading slash. /exit or Ctrl+C detaches.";
 
@@ -270,8 +270,8 @@ impl Pending {
 }
 
 enum Navigation {
-    New(super::Scope),
-    Switch,
+    New(super::Scope, Option<String>),
+    Open(String),
     Exit,
 }
 
@@ -283,11 +283,22 @@ pub(super) fn run(
     let data_dir = data_dir.map(std::path::absolute).transpose()?;
     let data_dir = data_dir.as_deref();
     let state = crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?;
+    let mut drafts = std::collections::HashMap::new();
+    let mut snapshot = api.workspace(&args.session)?;
+    let mut notice = None;
     loop {
-        let selected = match conversation(&api, &mut args, data_dir, &state)? {
+        let selected = match conversation(
+            &api,
+            &mut args,
+            data_dir,
+            &state,
+            &mut drafts,
+            snapshot,
+            notice.take(),
+        )? {
             Navigation::Exit => return Ok(()),
-            Navigation::Switch => super::picker::select(&api)?,
-            Navigation::New(scope) => {
+            Navigation::Open(id) => Some(id),
+            Navigation::New(scope, project_label) => {
                 let mut task = super::Goal {
                     user: Some(scope.user_id),
                     workspace: Some(scope.workspace_id),
@@ -295,10 +306,16 @@ pub(super) fn run(
                     mode: "discovery".into(),
                     ..Default::default()
                 };
-                match super::home::read(&api, &mut task.input)? {
+                match super::home::read(&api, &mut task, data_dir, project_label)? {
                     super::home::Choice::Start(goal) => {
                         task.input.goal = Some(goal);
-                        Some(super::prepare_study(&api, task)?)
+                        match super::prepare_study(&api, task) {
+                            Ok(id) => Some(id),
+                            Err(error) => {
+                                notice = Some(format!("Could not start the new study. {error}"));
+                                None
+                            }
+                        }
                     }
                     super::home::Choice::Resume(id) => Some(id),
                     super::home::Choice::Exit => None,
@@ -306,10 +323,18 @@ pub(super) fn run(
             }
         };
         if let Some(id) = selected {
-            args.session = id;
-            args.result = None;
-            args.to = None;
+            match api.workspace(&id) {
+                Ok(next) => {
+                    args.session = id;
+                    args.result = None;
+                    args.to = None;
+                    snapshot = next;
+                    continue;
+                }
+                Err(error) => notice = Some(format!("Could not open {id}. {error}")),
+            }
         }
+        snapshot = api.workspace(&args.session)?;
     }
 }
 
@@ -344,8 +369,10 @@ fn conversation(
     args: &mut ChatArgs,
     data_dir: Option<&std::path::Path>,
     state: &std::path::Path,
+    drafts: &mut std::collections::HashMap<String, console::SessionDraft>,
+    mut snapshot: Value,
+    notice: Option<String>,
 ) -> Result<Navigation> {
-    let mut snapshot = api.workspace(&args.session)?;
     let scope = snapshot["scope"].clone();
     let outbox = Outbox::open(api, &snapshot, state)?;
     let status = api.conversation_status(&snapshot);
@@ -371,9 +398,17 @@ fn conversation(
     let full =
         !args.inline && console.workspace(api, &snapshot, &resume, args.result.as_deref())?;
     if args.result.is_some() && !full {
-        return Err("Opening a result in the side panel requires an interactive terminal.".into());
+        return Err(
+            "Opening a result in the results view requires an interactive terminal.".into(),
+        );
+    }
+    if let Some(draft) = drafts.remove(&args.session) {
+        console.restore_session(draft, &mut args.to);
     }
     console.status(status_line);
+    if let Some(text) = notice {
+        console.write(&text)?;
+    }
     cursor.panel = full;
     if !full {
         console.opening(&display::opening(&snapshot, &status, &api.command_prefix()))?;
@@ -556,7 +591,12 @@ fn conversation(
         } else {
             format!(" {label} › ")
         };
-        let line = match console.read(&prompt)? {
+        let input = console.read(&prompt)?;
+        if let Some(next) = console.navigation() {
+            closing = Some(next);
+            continue;
+        }
+        let line = match input {
             Input::Waiting => continue,
             Input::Exit => {
                 closing = Some(Navigation::Exit);
@@ -601,12 +641,12 @@ fn conversation(
             {
                 console.write("Omit --shared-session to change studies.")?;
             } else if line == "/switch" {
-                closing = Some(Navigation::Switch);
+                console.panel("/sessions");
             } else if api.shared.is_some() {
                 console.write(&api.start_hint())?;
             } else {
                 match super::scope::from_record(&scope) {
-                    Ok(scope) => closing = Some(Navigation::New(scope)),
+                    Ok(scope) => closing = Some(Navigation::New(scope, None)),
                     Err(error) => console.write(&error.to_string())?,
                 }
             }
@@ -747,6 +787,9 @@ fn conversation(
         actions.submit(Action::Send(request))?;
     }
     let navigation = closing.unwrap_or(Navigation::Exit);
+    if !matches!(navigation, Navigation::Exit) {
+        drafts.insert(args.session.clone(), console.session_draft(args.to.clone()));
+    }
     let retained = outbox.pending()?;
     if matches!(navigation, Navigation::Exit) || !retained.is_empty() {
         console.detach()?;

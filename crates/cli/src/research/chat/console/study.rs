@@ -123,7 +123,7 @@ impl Study {
         }
         let parallel: Vec<_> = active.collect();
         if !parallel.is_empty() {
-            self.section(format!("Parallel work · {}", parallel.len()));
+            self.section(format!("Other active runs · {}", parallel.len()));
             for run in parallel {
                 self.run(run);
             }
@@ -187,7 +187,7 @@ impl Study {
             None => format!("Steps   {used} used"),
         });
         let messages = items(&snapshot["conversation"]);
-        for step in steps.iter().rev().take(8) {
+        for step in steps.iter().rev() {
             let (tone, mark) = match field(step, "status") {
                 "committed" => (Tone::Accent, "✓"),
                 "needs_attention" | "failed" => (Tone::Star, "!"),
@@ -207,7 +207,7 @@ impl Study {
                 self.excerpt(text, 2);
             }
         }
-        if preparation && steps.len() < 8 {
+        if preparation {
             self.lines
                 .push((Tone::Normal, "  Step 0  Spirit · Preparation".into(), 1));
             if let Some(text) = messages
@@ -344,8 +344,8 @@ fn study_keeps_the_current_run_distinct_from_parallel_work_and_shows_file_only_o
     let rows = study.rows(64, study.height(64), 0).join("\n");
     for part in [
         "Orchestrator · waiting for tools · 12 turns · 1 tool call",
-        "Parallel work · 2",
-        "Orchestrator · branch · Model request queued",
+        "Other active runs · 2",
+        "Orchestrator · Model request queued",
         "Independent calculation",
         "Step 0  Spirit",
         "Measure the gap.",

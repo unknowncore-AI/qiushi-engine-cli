@@ -1,0 +1,361 @@
+//! Read-only resource views. Only project-aware requests may follow a shared route.
+use crate::research::{field, routing::shell_arg, scope, terminal::clip, ResearchApi, Result};
+use crate::{checked, endpoint};
+use serde_json::{json, Value};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Area {
+    Knowledge,
+    Extensions,
+    Environments,
+    Schedules,
+}
+
+#[derive(Default)]
+pub(super) struct Catalog {
+    pub(super) intro: String,
+    pub(super) entries: Vec<Entry>,
+    pub(super) foot: String,
+}
+
+#[derive(Default)]
+pub(super) struct Entry {
+    pub(super) label: String,
+    pub(super) lines: Vec<String>,
+}
+
+fn host(api: &ResearchApi, path: &[&str], params: &[(&str, &str)]) -> Result<Value> {
+    let response = api
+        .client
+        .get(endpoint(&api.base, path)?)
+        .query(params)
+        .timeout(Duration::from_secs(30))
+        .send()?;
+    Ok(checked(response)?.json()?)
+}
+
+fn knowledge(api: &ResearchApi, id: &str, query: &str) -> Result<Value> {
+    let mut body = json!({"query": query, "limit": 50});
+    if api.shared.is_none() {
+        // A resumed session can belong to a non-default workspace or project.
+        body["scope"] = json!(scope::from_record(&api.progress(id)?["scope"])?);
+    }
+    if let Some(text) = query.strip_prefix('?') {
+        // Never run an embedding request as a side effect of browsing.
+        body["query"] = text.trim().into();
+        body["mode"] = "keyword".into();
+        body["syntax"] = "literal".into();
+        api.request(&["knowledge", "query"], &[], Some(&body))
+    } else {
+        api.request(&["knowledge", "library", "list"], &[], Some(&body))
+    }
+}
+
+pub(super) fn load(api: &ResearchApi, id: &str, area: Area, query: &str) -> Result<Catalog> {
+    let query = query.trim();
+    if api.shared.is_some() && matches!(area, Area::Environments | Area::Schedules) {
+        return Ok(Catalog {
+            intro: "This view belongs to the host account. Open a personal study to see it.".into(),
+            ..Default::default()
+        });
+    }
+    let page = match area {
+        Area::Knowledge => knowledge(api, id, query)?,
+        Area::Extensions => api.request(
+            &["sessions", id, "extensions"],
+            &[
+                ("action", "catalog".into()),
+                ("query", query.into()),
+                ("limit", "50".into()),
+            ],
+            None,
+        )?,
+        Area::Environments => host(
+            api,
+            &["v1", "execution-environments"],
+            &[("refresh", "false")],
+        )?,
+        Area::Schedules => host(api, &["v1", "schedules"], &[("limit", "200")])?,
+    };
+    render(&page, area, query)
+}
+
+fn render(page: &Value, area: Area, query: &str) -> Result<Catalog> {
+    let items = page
+        .as_array()
+        .or_else(|| page["items"].as_array())
+        .ok_or("Expected a list of resources from the host.")?;
+    let source = match area {
+        Area::Knowledge => "Library · ? words to search saved text",
+        Area::Extensions => "Installed in this workspace",
+        Area::Environments => "Installed on this host",
+        Area::Schedules => "Scheduled on this host",
+    };
+    let mut entries = Vec::new();
+    // Knowledge and extension search happen on the server, including fields
+    // absent from the condensed rows. Only host lists need local filtering.
+    let filter = query.to_lowercase();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    for item in items {
+        let (title, status) = summary(area, item, now);
+        if matches!(area, Area::Schedules | Area::Environments) {
+            let searchable = format!("{} {}", title, field(&item["spec"], "id")).to_lowercase();
+            if !filter.split_whitespace().all(|s| {
+                searchable.contains(s)
+                    || status
+                        .split_whitespace()
+                        .any(|word| word.eq_ignore_ascii_case(s))
+            }) {
+                continue;
+            }
+        }
+        let label = clip(&join(&[&title, &status]), 320);
+        let mut lines = vec![label.clone()];
+        details(area, item, &mut lines);
+        entries.push(Entry { label, lines });
+    }
+    let foot = if !page["next_cursor"].is_null() || !page["next_offset"].is_null() {
+        "More results available. Narrow the search.".into()
+    } else if area == Area::Schedules && items.len() == 200 {
+        let after = shell_arg(field(&items[199]["spec"], "id"));
+        format!(
+            "First 200 tasks only · {} schedules list --after={after}",
+            crate::command_name()
+        )
+    } else if entries.is_empty() {
+        if query.is_empty() {
+            "No entries yet.".into()
+        } else {
+            "No matches.".into()
+        }
+    } else {
+        let next = match area {
+            Area::Knowledge => "knowledge library --help",
+            Area::Extensions => "session extensions --help",
+            Area::Environments => "exec environments --help",
+            Area::Schedules => "schedules --help",
+        };
+        format!("Shell · {} {next}", crate::command_name())
+    };
+    Ok(Catalog {
+        intro: source.into(),
+        entries,
+        foot,
+    })
+}
+
+fn join(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .copied()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn summary(area: Area, item: &Value, now: u64) -> (String, String) {
+    match area {
+        Area::Knowledge => {
+            let title = item["title"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| field(&item["ref"], "object_id"));
+            (join(&[title, field(item, "kind")]), String::new())
+        }
+        Area::Extensions => {
+            let title = item["display_name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| field(item, "capability_name"));
+            (
+                join(&[title, field(item, "capability_kind")]),
+                field(item, "content_status").to_owned(),
+            )
+        }
+        Area::Environments => {
+            let state = if item["enabled"] == false {
+                "disabled"
+            } else if item["available"] == true {
+                "available"
+            } else {
+                "unavailable"
+            };
+            (
+                join(&[
+                    field(&item["reference"], "id"),
+                    field(&item["reference"], "version"),
+                    field(item, "kind"),
+                    field(item, "backend_id"),
+                ]),
+                state.into(),
+            )
+        }
+        Area::Schedules => {
+            let spec = &item["spec"];
+            let state: String = if spec["enabled"] == false {
+                "disabled".into()
+            } else if let Some(due) = item["next_due_ms"].as_u64() {
+                if due <= now {
+                    "due".into()
+                } else {
+                    format!("in {}", interval(due - now))
+                }
+            } else {
+                "no next run".into()
+            };
+            (
+                join(&[
+                    field(spec, "title"),
+                    field(spec, "session_id"),
+                    field(&spec["trigger"], "kind"),
+                ]),
+                state,
+            )
+        }
+    }
+}
+
+fn interval(ms: u64) -> String {
+    match ms {
+        0..=999 => format!("{ms}ms"),
+        1000..=59999 => format!("{}s", ms / 1000),
+        60000..=3599999 => format!("{}m", ms / 60000),
+        _ => format!("{}h {:02}m", ms / 3600000, ms / 60000 % 60),
+    }
+}
+
+// Deliberately project display fields. Never dump a package token, execution
+// settings, scheduler payload or signed source URL into the transcript.
+fn details(area: Area, item: &Value, lines: &mut Vec<String>) {
+    let mut add = |label: &str, text: &str| {
+        if !text.is_empty() {
+            lines.push(format!("{label}  {}", clip(text, 1200)));
+        }
+    };
+    match area {
+        Area::Knowledge => {
+            for (label, key) in [("Excerpt", "excerpt"), ("Summary", "summary")] {
+                add(label, field(item, key));
+            }
+            if let Some(tags) = item["library"]["labels"].as_array() {
+                add(
+                    "Labels",
+                    &tags
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+            }
+            add("Object", field(&item["ref"], "object_id"));
+            add("Version", field(&item["ref"], "version_id"));
+        }
+        Area::Extensions => {
+            add("Package", field(&item["ref"], "name"));
+            add("Capability", field(item, "capability_name"));
+            add("Description", field(item, "description"));
+            add("Entry", field(item, "entrypoint"));
+        }
+        Area::Environments => {
+            let binding = &item["binding"];
+            add("Program", field(binding, "resolved_program"));
+            add("Python", field(binding, "python"));
+            add("Working directory", field(binding, "writable_root"));
+        }
+        Area::Schedules => {
+            let spec = &item["spec"];
+            let trigger = &spec["trigger"];
+            let target = &spec["target"];
+            add("Task", field(spec, "id"));
+            add("Project", field(&spec["scope"], "project_id"));
+            add(
+                "Action",
+                &join(&[field(target, "kind"), field(target, "operation")]),
+            );
+            if let Some(ms) = trigger["every_ms"].as_u64() {
+                add("Every", &interval(ms));
+            }
+            if let (Some(hour), Some(minute)) =
+                (trigger["hour"].as_u64(), trigger["minute"].as_u64())
+            {
+                add(
+                    "Time",
+                    &format!("{hour:02}:{minute:02} {}", field(trigger, "timezone")),
+                );
+                let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+                if let Some(weekdays) = trigger["weekdays"].as_array() {
+                    let names = weekdays
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .filter_map(|v| days.get(v.checked_sub(1)? as usize).copied())
+                        .collect::<Vec<_>>();
+                    add("Days", &names.join(", "));
+                }
+            }
+            add(
+                "Shell",
+                &format!(
+                    "{} schedules history {}",
+                    crate::command_name(),
+                    shell_arg(field(spec, "id"))
+                ),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_keeps_details_with_the_original_result() {
+        let result = json!({"items":[{"title":"A"},{"title":"光谱","excerpt":"data","ref":{"object_id":"O2"}}]});
+        let catalog = render(&result, Area::Knowledge, "? 激光").unwrap();
+        assert_eq!(catalog.entries.len(), 2);
+        assert_eq!(catalog.entries[1].label, "光谱");
+        let lines = catalog.entries[1].lines.join("\n");
+        assert!(lines.contains("光谱") && lines.contains("data") && lines.contains("O2"));
+    }
+
+    #[test]
+    fn environment_details_follow_the_visible_results() {
+        let result = json!([{"reference":{"id":"other"}},{"reference":{"id":"Lab","version":"3"},
+            "enabled":false,"available":true,"binding":{"python":"/opt/py","secret":"hidden"}}]);
+        let catalog = render(&result, Area::Environments, "lab").unwrap();
+        assert_eq!(catalog.entries.len(), 1);
+        let lines = catalog.entries[0].lines.join("\n");
+        assert!(lines.contains("Lab") && lines.contains("disabled") && lines.contains("/opt/py"));
+        assert!(!lines.contains("hidden"));
+        assert!(render(&result, Area::Environments, "available")
+            .unwrap()
+            .entries
+            .is_empty());
+        assert_eq!(
+            render(&result, Area::Environments, "unavailable")
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn summaries_do_not_echo_configuration() {
+        let schedule = json!([{"spec":{"id":"S","title":"每日","enabled":true,
+            "trigger":{"kind":"calendar","hour":8,"minute":5,"weekdays":[1,7],"timezone":"Asia/Shanghai"},
+            "target":{"operation":"message","payload":"hidden"}}}]);
+        let lines = render(&schedule, Area::Schedules, "每日").unwrap().entries[0]
+            .lines
+            .join("\n");
+        assert!(lines.contains("08:05 Asia/Shanghai") && lines.contains("Mon, Sun"));
+        assert!(!lines.contains("hidden"));
+        let extensions =
+            json!({"items":[{"display_name":"Compute","token":"hidden","entrypoint":"start"}]});
+        let lines = render(&extensions, Area::Extensions, "").unwrap().entries[0]
+            .lines
+            .join("\n");
+        assert!(lines.contains("Compute") && lines.contains("start") && !lines.contains("hidden"));
+    }
+}

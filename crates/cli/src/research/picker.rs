@@ -1,13 +1,15 @@
 use super::{
+    chat::console::projects::{self, Item},
     display, field,
+    scope::ScopeArgs,
     terminal::{clip, paint, Tone},
     ResearchApi, Result,
 };
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute, queue,
     style::{Attribute, SetAttribute},
@@ -24,6 +26,7 @@ impl Drop for Screen {
             io::stdout(),
             SetAttribute(Attribute::Reset),
             DisableBracketedPaste,
+            DisableMouseCapture,
             Show,
             LeaveAlternateScreen
         );
@@ -64,6 +67,7 @@ fn filter_line(query: &str, width: u16) -> String {
 
 fn page(
     api: &ResearchApi,
+    scope: &[(&str, String)],
     cursor: Option<String>,
     studies: &mut Vec<Study>,
 ) -> Result<Option<String>> {
@@ -73,6 +77,7 @@ fn page(
         ("limit", "100".into()),
         ("page", "1".into()),
     ];
+    params.extend_from_slice(scope);
     if let Some(cursor) = cursor {
         params.push(("cursor", cursor));
     }
@@ -118,6 +123,7 @@ fn render(
     more: bool,
     selected: usize,
     query: &str,
+    projects: bool,
 ) -> io::Result<usize> {
     use Tone::*;
     let (cols, height) = display::terminal_size();
@@ -138,7 +144,17 @@ fn render(
     queue!(frame, Clear(ClearType::All))?;
     let mut line = |x, y, w, text: &str, tone| cell(&mut frame, x + pad, y, w, text, tone);
     if header > 0 {
-        line(0, 0, width, "Resume session", Title)?;
+        line(
+            0,
+            0,
+            width,
+            if projects {
+                "Choose project"
+            } else {
+                "Resume session"
+            },
+            Title,
+        )?;
         if width >= 24 && total > 0 {
             let tally = format!(
                 "{} of {total}{}",
@@ -150,7 +166,9 @@ fn render(
     }
     if filter > 0 {
         if query.is_empty() {
-            let hint = if width >= 32 {
+            let hint = if projects {
+                "Filter: Type a title or ID"
+            } else if width >= 32 {
                 "Filter: Type a title, goal or ID"
             } else {
                 "Type to filter"
@@ -161,7 +179,9 @@ fn render(
         }
     }
     if visible.is_empty() {
-        let message = if total == 0 {
+        let message = if projects {
+            "No matching projects. Ctrl+N creates one with this title."
+        } else if total == 0 {
             "No sessions to resume."
         } else {
             "No matching sessions"
@@ -218,7 +238,9 @@ fn render(
         line(0, footer, width, &text, Normal)?;
     }
     if keys > 0 {
-        let mut hint = if total == 0 {
+        let mut hint = if projects {
+            "↑↓ Move   Enter Select   Type title then Ctrl+N to create   Esc Back".into()
+        } else if total == 0 {
             "Esc Back".to_owned()
         } else {
             let extra = if more {
@@ -231,7 +253,9 @@ fn render(
             format!("↑↓ Move   Enter Open   Esc Back{extra}")
         };
         if hint.width() > usize::from(width) {
-            hint = if more {
+            hint = if projects {
+                "↑↓  Enter  Ctrl+N New  Esc"
+            } else if more {
                 "Esc  ↑↓  ↵  Tab Older"
             } else {
                 "Esc  ↑↓  ↵ Open"
@@ -247,6 +271,45 @@ fn render(
 }
 
 pub(super) fn select(api: &ResearchApi) -> Result<Option<String>> {
+    select_session(api, &[])
+}
+
+pub(super) fn select_project(api: &ResearchApi, scope: &ScopeArgs) -> Result<Option<Item>> {
+    let mut items = projects::projects(api, scope)?;
+    if api.shared.is_some() {
+        return Ok(items.pop());
+    }
+    items.insert(
+        0,
+        Item {
+            id: String::new(),
+            label: "No project".into(),
+        },
+    );
+    let rows = items
+        .iter()
+        .map(|item| Study {
+            id: item.id.clone(),
+            subject: item.label.clone(),
+            search: format!("{}\n{}", item.id, item.label).to_lowercase(),
+            status: if item.id == scope.project.as_deref().unwrap_or_default() {
+                "Selected".into()
+            } else {
+                String::new()
+            },
+        })
+        .collect();
+    match choose(api, &[], rows, None, true)? {
+        Selection::Project(title) => Ok(Some(projects::create(api, &title, scope)?)),
+        Selection::Open(id) => Ok(items.into_iter().find(|item| item.id == id)),
+        Selection::Back => Ok(None),
+    }
+}
+
+pub(super) fn select_session(
+    api: &ResearchApi,
+    scope: &[(&str, String)],
+) -> Result<Option<String>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(
             "The session picker needs a terminal. Use sessions --json and resume --session ID."
@@ -254,17 +317,40 @@ pub(super) fn select(api: &ResearchApi) -> Result<Option<String>> {
         );
     }
     let mut studies = Vec::new();
-    let mut more = page(api, None, &mut studies)?;
+    let more = page(api, scope, None, &mut studies)?;
+    Ok(match choose(api, scope, studies, more, false)? {
+        Selection::Open(id) => Some(id),
+        _ => None,
+    })
+}
+
+enum Selection {
+    Open(String),
+    Project(String),
+    Back,
+}
+
+fn choose(
+    api: &ResearchApi,
+    scope: &[(&str, String)],
+    mut studies: Vec<Study>,
+    mut more: Option<String>,
+    projects: bool,
+) -> Result<Selection> {
     terminal::enable_raw_mode()?;
     let _screen = Screen;
     execute!(
         io::stdout(),
         EnterAlternateScreen,
         Hide,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        EnableMouseCapture
     )?;
     let mut query = String::new();
-    let mut selected = 0usize;
+    let mut selected = studies
+        .iter()
+        .position(|row| projects && row.status == "Selected")
+        .unwrap_or(0);
     loop {
         let needle = phrase(&query).to_lowercase();
         let matches: Vec<_> = studies
@@ -272,17 +358,24 @@ pub(super) fn select(api: &ResearchApi) -> Result<Option<String>> {
             .filter(|study| study.search.contains(&needle))
             .collect();
         let last = matches.len().saturating_sub(1);
-        let count = render(&matches, studies.len(), more.is_some(), selected, &query)?;
+        let count = render(
+            &matches,
+            studies.len(),
+            more.is_some(),
+            selected,
+            &query,
+            projects,
+        )?;
         match event::read()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {
-                    KeyCode::Esc => return Ok(None),
-                    KeyCode::Char('c') if ctrl => return Ok(None),
-                    KeyCode::Enter if studies.is_empty() => return Ok(None),
+                    KeyCode::Esc => return Ok(Selection::Back),
+                    KeyCode::Char('c') if ctrl => return Ok(Selection::Back),
+                    KeyCode::Enter if studies.is_empty() => return Ok(Selection::Back),
                     KeyCode::Enter => {
                         if let Some(study) = matches.get(selected) {
-                            return Ok(Some(study.id.clone()));
+                            return Ok(Selection::Open(study.id.clone()));
                         }
                     }
                     KeyCode::Up => selected = selected.saturating_sub(1),
@@ -291,7 +384,10 @@ pub(super) fn select(api: &ResearchApi) -> Result<Option<String>> {
                     KeyCode::PageDown => selected = (selected + count).min(last),
                     KeyCode::Home => selected = 0,
                     KeyCode::End => selected = last,
-                    KeyCode::Tab if more.is_some() => more = page(api, more, &mut studies)?,
+                    KeyCode::Tab if more.is_some() => more = page(api, scope, more, &mut studies)?,
+                    KeyCode::Char('n') if ctrl && projects && !query.trim().is_empty() => {
+                        return Ok(Selection::Project(query))
+                    }
                     KeyCode::Char('u') if ctrl => {
                         query.clear();
                         selected = 0;
@@ -307,6 +403,11 @@ pub(super) fn select(api: &ResearchApi) -> Result<Option<String>> {
                     _ => (),
                 }
             }
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => selected = selected.saturating_sub(3),
+                MouseEventKind::ScrollDown => selected = (selected + 3).min(last),
+                _ => (),
+            },
             Event::Paste(text) => {
                 query.push_str(&phrase(&text));
                 selected = 0;
