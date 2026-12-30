@@ -126,6 +126,7 @@ pub(super) enum Action {
 struct Editor {
     chars: Vec<char>,
     cursor: usize,
+    unconfirmed: Option<Question>,
 }
 impl Editor {
     fn text(&self) -> String {
@@ -147,7 +148,10 @@ impl Editor {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            Char('u') if ctrl => *self = Self::default(),
+            Char('u') if ctrl => {
+                self.chars.clear();
+                self.cursor = 0;
+            }
             Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.chars.insert(self.cursor, ch);
                 self.cursor += 1;
@@ -242,7 +246,7 @@ type Response = mpsc::Receiver<std::result::Result<Data, String>>;
 
 pub(super) struct ObserverDraft {
     editor: Editor,
-    question: Option<Question>,
+    other: Option<Editor>,
     submission: Option<Response>,
 }
 
@@ -263,7 +267,7 @@ struct Page {
     query: String,
     notice: String,
     pending: Option<Response>,
-    question: Option<Question>,
+    other: Option<Editor>,
     creation: Option<projects::Creation>,
     submitting: bool,
     older: Option<u64>,
@@ -283,18 +287,26 @@ impl Page {
         Some(Request::Stop(id))
     }
 
+    fn swap_draft(&mut self) {
+        let mut other = self.other.take().unwrap_or_default();
+        std::mem::swap(&mut self.editor, &mut other);
+        self.other = (!other.chars.is_empty()).then_some(other);
+    }
+
     fn question(&mut self, text: String) -> Question {
-        // A lost response leaves the original question eligible for server-side replay.
-        if let Some(previous) = &self.question {
-            if previous.text == text {
-                return previous.clone();
-            }
-        }
-        let question = Question {
-            text,
-            command_id: crate::id(None),
-        };
-        self.question = Some(question.clone());
+        // A lost reply can leave two drafts. The retry ID travels with the
+        // original question, even when the user edits the next one first.
+        let question = self
+            .editor
+            .unconfirmed
+            .take()
+            .filter(|q| q.text == text)
+            .unwrap_or_else(|| Question {
+                text,
+                command_id: crate::id(None),
+            });
+        self.editor.unconfirmed = Some(question.clone());
+        self.swap_draft();
         question
     }
 
@@ -437,20 +449,24 @@ impl Desk {
     }
     pub(super) fn take_observer(&mut self) -> Option<ObserverDraft> {
         let page = self.pages.remove(&Observer)?;
-        if page.editor.chars.is_empty() && page.question.is_none() && !page.submitting {
+        if page.editor.chars.is_empty()
+            && page.editor.unconfirmed.is_none()
+            && page.other.is_none()
+            && !page.submitting
+        {
             return None;
         }
         // Keep in-flight writes with this study. A read is refreshed on re-entry.
         Some(ObserverDraft {
             editor: page.editor,
-            question: page.question,
+            other: page.other,
             submission: if page.submitting { page.pending } else { None },
         })
     }
     pub(super) fn restore_observer(&mut self, draft: ObserverDraft) {
         let page = self.pages.entry(Observer).or_default();
         page.editor = draft.editor;
-        page.question = draft.question;
+        page.other = draft.other;
         page.submitting = draft.submission.is_some();
         page.pending = draft.submission;
     }
@@ -573,10 +589,13 @@ impl Desk {
             Err(_) => Err("View closed before returning data.".to_owned()),
         };
         page.pending = None;
-        page.submitting = false;
+        let submitted = std::mem::take(&mut page.submitting);
         page.notice.clear();
         match data {
             Err(e) => {
+                if submitted && page.editor.chars.is_empty() && page.other.is_some() {
+                    page.swap_draft();
+                }
                 page.notice = e;
                 page.next_poll = None;
             }
@@ -612,8 +631,7 @@ impl Desk {
             }
             Ok(result @ (Data::Sent | Data::Stopped)) => {
                 if matches!(result, Data::Sent) {
-                    page.editor = Editor::default();
-                    page.question = None;
+                    page.other = None;
                 }
                 page.running_id = None;
                 page.before = None;
@@ -633,7 +651,7 @@ impl Desk {
             return;
         }
         let page = self.pages.entry(place).or_default();
-        if !page.submitting && page.detail.is_none() {
+        if (place == Observer || !page.submitting) && page.detail.is_none() {
             page.editor.insert(text);
             if place.list() {
                 page.position = 0;
@@ -682,7 +700,10 @@ impl Desk {
                     self.start(place, request);
                 }
             }
-            _ if page.submitting => {}
+            _ if page.submitting && place != Observer => {}
+            Char('p') if ctrl && place == Observer && !page.submitting && page.other.is_some() => {
+                page.swap_draft();
+            }
             Char('r') if ctrl && place != Chooser => self.start(place, Request::Read),
             Char('n') if ctrl && place == Projects && self.api.shared.is_none() => {
                 page.creation.get_or_insert_default();
@@ -710,6 +731,7 @@ impl Desk {
             Enter if place == Observer && key.modifiers.contains(KeyModifiers::ALT) => {
                 page.editor.insert("\n")
             }
+            Enter if place == Progress => return Some(Action::Show(Observer)),
             Enter if page.pending.is_some() => {
                 page.notice = "Loading. Press Enter again when ready.".into();
             }
@@ -747,7 +769,6 @@ impl Desk {
                     self.start(place, Request::Ask(question));
                 }
             }
-            Enter if place == Progress => return Some(Action::Show(Observer)),
             Enter if place.area().is_some() => {
                 let query = page.editor.text();
                 if page.query == query && page.notice.is_empty() {
@@ -905,7 +926,11 @@ impl Desk {
             ),
             Progress => ("", "", "Enter ask Copilot   Ctrl+R refresh   Esc chat"),
             Observer => {
-                let hint = if p.before.is_some() {
+                let hint = if p.submitting {
+                    "Editing next question   Esc chat"
+                } else if p.other.is_some() {
+                    "Ctrl+P switch drafts   Ctrl+R refresh   Esc chat"
+                } else if p.before.is_some() {
                     "Ctrl+L latest   Ctrl+O older   Esc chat"
                 } else if p.running_id.is_some() {
                     "Ctrl+T stop this reply   Esc chat"
@@ -935,7 +960,7 @@ impl Desk {
             let (input, (col, row)) =
                 p.editor
                     .render(name, placeholder, w, if h > 12 { 3 } else { 1 });
-            if !p.submitting {
+            if place == Observer || !p.submitting {
                 cursor = Some((col, rows.len() + row));
             }
             rows.extend(input);
@@ -1031,6 +1056,27 @@ mod tests {
     }
 
     #[test]
+    fn progress_does_not_hold_the_observer_editor_while_loading() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let mut desk = Desk::new(&api, &serde_json::json!({"id": "A"}));
+        let (tx, rx) = mpsc::channel();
+        desk.pages.entry(Progress).or_default().pending = Some(rx);
+        assert!(matches!(
+            desk.key(Progress, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(Action::Show(Observer))
+        ));
+        desk.paste(Observer, "new question");
+        tx.send(Ok(Data::Lines(vec!["earlier report".into()])))
+            .unwrap();
+        assert!(desk.poll(Progress));
+        assert_eq!(desk.pages[&Observer].editor.text(), "new question");
+        assert_eq!(desk.pages[&Progress].lines, ["earlier report"]);
+    }
+
+    #[test]
     fn switching_preserves_the_observer_draft_and_unconfirmed_send() {
         let api = ResearchApi::new(
             &reqwest::blocking::Client::new(),
@@ -1057,6 +1103,49 @@ mod tests {
             page.question(page.editor.text()).command_id,
             sent.command_id
         );
-        assert_ne!(page.question("新问题".into()).command_id, sent.command_id);
+        page.swap_draft();
+        page.editor.insert("新问题");
+        assert_ne!(
+            page.question(page.editor.text()).command_id,
+            sent.command_id
+        );
+    }
+
+    #[test]
+    fn lost_reply_keeps_the_next_draft_and_the_original_retry_id() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let session = serde_json::json!({"id": "A"});
+        let mut desk = Desk::new(&api, &session);
+        desk.paste(Observer, "first");
+        let page = desk.pages.get_mut(&Observer).unwrap();
+        let sent = page.question(page.editor.text());
+        let (tx, rx) = mpsc::channel();
+        page.pending = Some(rx);
+        page.submitting = true;
+        desk.paste(Observer, "next ");
+        desk.key(
+            Observer,
+            KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::NONE),
+        );
+        desk.key(Observer, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let mut reopened = Desk::new(&api, &session);
+        reopened.restore_observer(desk.take_observer().unwrap());
+        tx.send(Err("reply lost".into())).unwrap();
+        assert!(reopened.poll(Observer));
+        assert_eq!(reopened.pages[&Observer].editor.text(), "next Q");
+        reopened.key(
+            Observer,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        );
+        let page = reopened.pages.get_mut(&Observer).unwrap();
+        assert_eq!(page.editor.text(), "first");
+        assert_eq!(
+            page.question(page.editor.text()).command_id,
+            sent.command_id
+        );
+        assert_eq!(page.editor.text(), "next Q");
     }
 }
