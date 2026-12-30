@@ -69,7 +69,10 @@ fn load(files: &SessionFiles, path: &str, file: bool) -> Result<Content> {
         return Ok(Content::Notice("Empty file".into()));
     }
     let Some(text) = super::super::views::chunk_text(&chunk) else {
-        return Ok(Content::Notice(format!("Binary file · {}", size(chunk.total_bytes))));
+        return Ok(Content::Notice(format!(
+            "Binary file · {}",
+            size(chunk.total_bytes)
+        )));
     };
     Ok(Content::Text {
         chars: display::plain(text).replace('\t', "    ").chars().collect(),
@@ -116,14 +119,9 @@ impl Browser {
     pub(super) fn new(
         api: ResearchApi,
         session: &Value,
-        results: bool,
+        root: FileRoot,
         initial: Option<&str>,
     ) -> Self {
-        let root = if results {
-            FileRoot::Results
-        } else {
-            FileRoot::Session
-        };
         let mut page = Page::new(String::new(), false);
         let files = match SessionFiles::new(api, session, root) {
             Ok(files) => Some(files),
@@ -196,8 +194,14 @@ impl Browser {
             .filter(|entry| matches!(entry.kind, EntryKind::Directory | EntryKind::File))
     }
 
-    pub(super) fn plotting(&self) -> bool {
-        self.page.plotting
+    pub(super) fn up(&mut self) -> bool {
+        let Some(parent) = self.parents.pop() else {
+            return false;
+        };
+        self.pending = None;
+        self.page = parent;
+        self.refresh();
+        true
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> bool {
@@ -231,11 +235,7 @@ impl Browser {
             KeyCode::PageUp => at.saturating_sub(self.height),
             KeyCode::PageDown => (at + self.height).min(limit),
             KeyCode::Backspace => {
-                if let Some(page) = self.parents.pop() {
-                    self.pending = None;
-                    self.page = page;
-                    self.refresh();
-                }
+                self.up();
                 return true;
             }
             KeyCode::Enter => {
@@ -272,12 +272,8 @@ impl Browser {
             |files| files.path(&self.page.path),
         );
         if height >= 3 && !path.is_empty() {
-            let label = if path.width() > width {
-                format!("…/{}", path.rsplit('/').next().unwrap_or_default())
-            } else {
-                path
-            };
-            rows.push(paint(Tone::Title, clip(&label, width)));
+            let label = if path == "." { "Workspace" } else { &path };
+            rows.push(paint(Tone::Title, breadcrumb(label, width)));
         }
         self.height = (height - rows.len()).saturating_sub(1).max(1);
         let mut toggle = "";
@@ -352,7 +348,11 @@ impl Browser {
                 }
                 if count == 0 {
                     if let Some(files) = &self.files {
-                        for line in files.empty_folder(&self.page.path).lines().take(self.height) {
+                        for line in files
+                            .empty_folder(&self.page.path)
+                            .lines()
+                            .take(self.height)
+                        {
                             rows.push(paint(Tone::Muted, clip(line, width)));
                         }
                     }
@@ -416,7 +416,23 @@ impl Browser {
     }
 }
 
+fn breadcrumb(path: &str, width: usize) -> String {
+    if path.width() <= width {
+        return clip(path, width);
+    }
+    let mut tail = path;
+    while let Some((_, child)) = tail.split_once('/') {
+        tail = child;
+        if tail.width() + 2 <= width {
+            break;
+        }
+    }
+    clip(&format!("…/{tail}"), width)
+}
+
 fn entry_row(entry: &DirectoryEntry, width: usize, selected: bool) -> String {
+    // Keep file names and sizes together even on a wide monitor.
+    let width = width.min(86);
     let marker = if selected { "›" } else { " " };
     let mut label = format!("{marker} {}", name(entry));
     let detail = match entry.kind {
@@ -549,15 +565,29 @@ mod tests {
 
 #[test]
 fn steps_follow_their_numbers_and_other_folders_keep_their_order() {
-    let mut entries = ["Activity", "Step_100", "Step-000003", "Step_2", "Step_0", "goals"]
-        .map(|path| DirectoryEntry {
-            path: format!("trace/{path}"),
-            kind: EntryKind::Directory,
-            size_bytes: 0,
-        });
+    let mut entries = [
+        "Activity",
+        "Step_100",
+        "Step-000003",
+        "Step_2",
+        "Step_0",
+        "goals",
+    ]
+    .map(|path| DirectoryEntry {
+        path: format!("trace/{path}"),
+        kind: EntryKind::Directory,
+        size_bytes: 0,
+    });
     entries.sort_by_key(folder_order);
     assert_eq!(
         entries.each_ref().map(name),
-        ["Step_0", "Step_2", "Step-000003", "Step_100", "Activity", "goals"]
+        [
+            "Step_0",
+            "Step_2",
+            "Step-000003",
+            "Step_100",
+            "Activity",
+            "goals"
+        ]
     );
 }

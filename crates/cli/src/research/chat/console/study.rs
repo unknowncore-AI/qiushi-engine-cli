@@ -1,5 +1,5 @@
 use super::super::{display, field, Value};
-use super::{clip, paint, Tone, View};
+use super::{clip, paint, status::token_usage, Tone, View};
 use std::cell::{Ref, RefCell};
 
 #[derive(Default)]
@@ -99,17 +99,26 @@ impl Study {
             }
         }
 
-        self.recent_files(snapshot);
         self.steps(snapshot);
+        self.recent_files(snapshot);
         let model = field(&snapshot["model"], "model");
-        let tokens = display::token_usage(snapshot);
-        if !model.is_empty() || tokens.is_some() {
-            self.section(if model.is_empty() { "Usage" } else { "Model" });
+        let (tokens, details) = token_usage(snapshot, false);
+        if !model.is_empty() || !tokens.is_empty() || !details.is_empty() {
+            self.section(if model.is_empty() {
+                "Usage"
+            } else {
+                "Model & usage"
+            });
             if !model.is_empty() {
-                self.lines.push((Tone::Normal, model.to_owned(), 1));
+                self.lines
+                    .push((Tone::Normal, model.to_owned(), usize::MAX));
             }
-            if let Some(text) = tokens {
-                self.lines.push((Tone::Muted, text, usize::MAX));
+            if !tokens.is_empty() {
+                self.lines.push((Tone::Normal, tokens, usize::MAX));
+            }
+            if !details.is_empty() {
+                self.lines
+                    .push((Tone::Muted, details.join("   "), usize::MAX));
             }
         }
     }
@@ -182,16 +191,16 @@ impl Study {
         }
         let used = budget["steps_used"].as_u64().unwrap_or(steps.len() as u64);
         self.section(match limit {
-            _ if used == 0 && preparation => "Research steps".to_owned(),
-            Some(max) => format!("Steps   {used} / {max} used"),
-            None => format!("Steps   {used} used"),
+            Some(max) => format!("Research steps   {used} / {max}"),
+            None => "Research steps".to_owned(),
         });
         let messages = items(&snapshot["conversation"]);
         for step in steps.iter().rev() {
             let (tone, mark) = match field(step, "status") {
-                "committed" => (Tone::Accent, "✓"),
-                "needs_attention" | "failed" => (Tone::Star, "!"),
+                "committed" => (Tone::Success, "✓"),
+                "needs_attention" | "failed" | "waiting_for_human" => (Tone::Star, "!"),
                 "cancelled" => (Tone::Muted, "×"),
+                "running" | "prepared" => (Tone::Accent, "●"),
                 _ => (Tone::Muted, "·"),
             };
             let actor = display::actor(field(step, "role"));
@@ -199,17 +208,26 @@ impl Study {
             if let Some(phase) = step["phase"].as_str().filter(|s| !s.is_empty()) {
                 label.push_str(&format!(" · {phase}"));
             }
-            if let Some(ms) = step["model_queue_ms"].as_u64().filter(|&ms| ms > 0) {
-                label.push_str(&format!(" · model queue {ms} ms"));
-            }
             self.lines.push((tone, label, 1));
+            let mut activity = Vec::new();
+            for (key, label) in [("turn_count", "turn"), ("tool_count", "tool call")] {
+                if let Some(n) = step[key].as_u64().filter(|&n| n > 0) {
+                    activity.push(format!("{n} {label}{}", if n == 1 { "" } else { "s" }));
+                }
+            }
+            if let Some(ms) = step["model_queue_ms"].as_u64().filter(|&ms| ms > 0) {
+                activity.push(format!("model queue {ms} ms"));
+            }
+            if !activity.is_empty() {
+                self.lines.push((Tone::Muted, activity.join(" · "), 2));
+            }
             if let Some(text) = step_text(step, messages) {
                 self.excerpt(text, 2);
             }
         }
         if preparation {
             self.lines
-                .push((Tone::Normal, "  Step 0  Spirit · Preparation".into(), 1));
+                .push((Tone::Normal, "○ Step 0  Spirit · Preparation".into(), 1));
             if let Some(text) = messages
                 .iter()
                 .rev()

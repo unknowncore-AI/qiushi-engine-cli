@@ -25,34 +25,35 @@ for nm in range(1480, 1581):
     b = math.exp(-0.5 * ((nm - 1527.1) / 6.0) ** 2)
     TABLE.append(f"{nm},{a:.5f},{b:.5f}")
 FILES = {
+    "Knowledge/校准说明.md": "参考峰位取同一校准片的重复测量值。",
     FILE: "\n".join(TABLE) + "\n",
     ROOT + "/notes/说明.md": "这是一组生成的演示数据。\nF4 打开结果目录，回车查看曲线，p 切换数值。\n",
 }
 HISTORY = """从这里开始上翻。示例用两条高斯曲线演示长文本、中文文件名和结果预览。
 波长 nm    样品 A     样品 B
 """ + "\n".join(row.replace(",", "      ") for row in TABLE[1::2])
-ANSWER = """## 样品对照  ·  本地演示
+ANSWER = """## 两组峰位相差 2.8 nm
 
-**结论：** 两个峰的中心相差约 2.8 nm。现有示例缺少样品 B 的第三次重复测量，还无法判断差异是否来自仪器漂移。
+样品 B 的峰向长波方向移动。**还不能归因于材料差异**，两组测量之间缺少校准记录。
 
-峰位       A   1524.3 nm      B   1527.1 nm
-重复数     A        3 次      B        2 次
+| 样品 | 拟合峰位 | 已测次数 | 下一步 |
+| :--- | ---: | ---: | :--- |
+| 样品 A | 1524.3 nm | 3 | 保留原始读数 |
+| 样品 B | 1527.1 nm | 2 | 补测一次 |
 
-[测量表](workspace:///Sessions/DEMO01/deliverables/%E6%B5%8B%E9%87%8F%20B.csv)
+### 复测建议
 
-## 试一试
+- 在同一套仪器上交替测量 A 和 B。
+- 每轮前后测量校准片，把参考峰写入 `reference.csv`。
 
-滚轮或 ↑↓ 回看上方测量数据，End 返回这里。
-按 → 查看研究轨迹，再按 → 单独提问。Esc 回到研究会话。
-F1 切换项目、会话和资源。F4 后按 Enter 查看曲线，F6 检查工具调用。
-
-演示数据和观测回复由本地生成。输入 /exit 退出。"""
+[查看测量数据](workspace:///Sessions/DEMO01/deliverables/%E6%B5%8B%E9%87%8F%20B.csv)"""
 
 
 def seed():
     study = projects.create(GOAL, "spectra", TITLE, "running")
     projects.message(study, "SessionSpirit", HISTORY)
     projects.message(study, "SessionSpirit", "两组数据的采样区间一致。先比较峰位，再检查仪器漂移。")
+    projects.message(study, "human", "先列出两组峰位和测量次数，再说明还缺什么。")["human_user_id"] = "local"
     projects.message(study, "Agent1", ANSWER)
     study.update(
         steps=[dict(id="step-1", ordinal=1, status="running", role="Agent1", run_id="demo",
@@ -60,7 +61,11 @@ def seed():
                     outputs=dict(files=[dict(path=FILE, mode="current")]))],
         runs=[dict(id="prep", purpose="initial_dialogue", actor="SessionSpirit",
                    status="completed", location=dict(initial=True))],
-        budget={"known_tokens_used": 18320},
+        budget={"known_tokens_used": 18320, "steps_used": 1},
+        usage=dict(total_tokens=18320, input_tokens=16400, output_tokens=1920,
+                   known_total_tokens=18320, known_input_tokens=16400,
+                   known_output_tokens=1920, known_cache_read_tokens=12288,
+                   known_cache_write_tokens=0),
         main_run=dict(id="demo", actor="Agent1", status="running", kind="core",
                       phase="Explore", step_number=1),
     )
@@ -70,10 +75,11 @@ def seed():
 
 def listing(folder):
     contents = {}
+    prefix = "" if folder == "." else folder + "/"
     for path, text in FILES.items():
-        if path.startswith(folder + "/"):
-            relative = path[len(folder) + 1:]
-            child = folder + "/" + relative.split("/")[0]
+        if path.startswith(prefix):
+            relative = path[len(prefix):]
+            child = prefix + relative.split("/")[0]
             directory = "/" in relative
             contents[child] = dict(path=child, kind="directory" if directory else "file",
                                    size_bytes=0 if directory else len(text.encode()))
@@ -163,6 +169,9 @@ def main():
         host = f"http://127.0.0.1:{server.server_port}"
         env = dict(HOME=tmp, PATH=os.environ.get("PATH", "/usr/bin:/bin"), LANG="C.UTF-8",
                    TERM=os.environ.get("TERM", "xterm-256color"))
+        for name in ("NO_COLOR", "COLORFGBG", "COLORTERM"):
+            if name in os.environ:
+                env[name] = os.environ[name]
         try:
             return subprocess.call([str(binary), "--host", host, "chat", "--session", SESSION],
                                    cwd=tmp, env=env)

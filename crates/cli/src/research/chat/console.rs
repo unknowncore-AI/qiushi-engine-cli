@@ -6,6 +6,7 @@ mod plot;
 pub(in crate::research) mod projects;
 mod resources;
 mod side;
+mod status;
 mod study;
 mod trace;
 mod transcript;
@@ -552,7 +553,7 @@ impl Console {
             "Enter the research objective"
         } else {
             self.form.as_ref().map_or(
-                "Send a message or type / for commands",
+                "Message the research team   / commands",
                 super::form::Form::hint,
             )
         };
@@ -573,7 +574,7 @@ impl Console {
         let rules = usize::from(lines >= 6 && width >= 18);
         let available = lines - footer - (if home { 2 } else { 1 }) * rules;
         let body = if self.workspace.is_some() {
-            (lines / 3).min(4).min(available.saturating_sub(1))
+            (lines / 2).min(6).min(available.saturating_sub(1))
         } else {
             0
         };
@@ -608,10 +609,14 @@ impl Console {
         );
         let end = (view.top + height).min(view.rows.len());
         let visible = end - view.top;
-        let rule = paint(Tone::Muted, "─".repeat(width));
         if let Some(workspace) = &mut self.workspace {
             let scrolled = workspace.transcript.scrolled();
             let mut bottom = menu;
+            let regular = bottom.is_empty()
+                && self.editing.is_none()
+                && self.form.is_none()
+                && self.saved.is_none()
+                && view.rows.len() == visible;
             let hint = if !bottom.is_empty() {
                 let keys = if width >= 58 {
                     "↑↓ select   Enter choose   Tab complete   Esc close"
@@ -626,40 +631,56 @@ impl Console {
             } else if self.saved.is_some() && !workspace.focused() {
                 "Esc back to draft".to_owned()
             } else {
-                workspace.hint(width).to_owned()
+                workspace
+                    .hint(if regular {
+                        width.saturating_sub(prefix + 32)
+                    } else {
+                        width
+                    })
+                    .to_owned()
             };
-            if rules != 0 {
-                bottom.push(rule);
+            if lines >= 14 && bottom.is_empty() {
+                bottom.push(String::new());
             }
             let caret = bottom.len() + view.row - view.top;
             let column = prefix + width_of(&self.text[view.rows[view.row].start..self.cursor]);
             for (i, row) in view.rows[view.top..end].iter().enumerate() {
-                let label = if i == 0 {
-                    paint(
-                        if workspace.focused() {
-                            Tone::Muted
+                let indent = " ".repeat(prefix);
+                let label = if i == 0 { prompt } else { &indent };
+                let empty = self.text.is_empty();
+                let input = if empty && regular {
+                    use unicode_width::UnicodeWidthStr;
+                    let room = width.saturating_sub(prefix);
+                    let prompt = if scrolled {
+                        if room >= 37 {
+                            "End latest   ↑↓ scroll   PgUp PgDn"
                         } else {
-                            Tone::Accent
-                        },
-                        prompt,
-                    )
+                            "End latest   ↑↓ scroll"
+                        }
+                    } else if room >= 31 {
+                        "Message the team   / commands"
+                    } else {
+                        "Message   /"
+                    };
+                    if !scrolled && prompt.width() + hint.width() + 4 <= room {
+                        let gap = " ".repeat(room - prompt.width() - hint.width() - 2);
+                        format!("{prompt}{gap}{hint}")
+                    } else {
+                        prompt.to_owned()
+                    }
+                } else if empty {
+                    placeholder.to_owned()
                 } else {
-                    " ".repeat(prefix)
+                    self.text[row.clone()]
+                        .iter()
+                        .collect::<String>()
+                        .replace('\t', "⇥")
                 };
-                let input = if self.text.is_empty() {
-                    paint(Tone::Muted, clip(placeholder, width.saturating_sub(prefix)))
-                } else {
-                    clip(
-                        &self.text[row.clone()]
-                            .iter()
-                            .collect::<String>()
-                            .replace('\t', "⇥"),
-                        width.saturating_sub(prefix),
-                    )
-                };
-                bottom.push(format!("{label}{input}"));
+                bottom.push(crate::research::terminal::composer(
+                    label, &input, width, empty,
+                ));
             }
-            if footer != 0 {
+            if footer != 0 && !regular {
                 let count = if view.rows.len() > visible {
                     format!("{}/{}  ", view.row + 1, view.rows.len())
                 } else {
@@ -677,6 +698,7 @@ impl Console {
             self.dirty = scrolled != workspace.transcript.scrolled();
             return Ok(());
         }
+        let rule = paint(Tone::Muted, "─".repeat(width));
         if let Some(welcome) = &self.home {
             let start = available - menu.len() - visible;
             let notes = if menu.is_empty() {

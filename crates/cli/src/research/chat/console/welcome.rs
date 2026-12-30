@@ -15,7 +15,7 @@ struct Recent {
     state: String,
 }
 
-fn summary(status: &str) -> &str {
+pub(super) fn summary(status: &str) -> &str {
     match status.split(" · ").next().unwrap_or_default() {
         "Research complete" => "Complete",
         "Research in progress" => "Running",

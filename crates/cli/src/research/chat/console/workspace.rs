@@ -1,9 +1,10 @@
-use super::super::{display, field, Navigation, ResearchApi, Value};
+use super::super::{field, Navigation, ResearchApi, Value};
 use super::{
     browser::Browser,
     clip,
     desk::{Action, Desk, Place, MAIN},
     paint,
+    status::Status,
     study::Study,
     trace::Trace,
     transcript::Transcript,
@@ -16,16 +17,15 @@ use crossterm::{
     terminal::{Clear, ClearType},
 };
 use std::io::{self, Write};
-use unicode_width::UnicodeWidthStr;
+
+use super::super::views::FileRoot;
 use Place::*;
 
 /// All views share one session snapshot. Only Chat edits the main draft.
 pub(super) struct Workspace {
     api: ResearchApi,
     roots: Value,
-    title: String,
-    issue: String,
-    usage: String,
+    status: Status,
     pub transcript: Transcript,
     study: Study,
     trace: Option<Trace>,
@@ -34,6 +34,8 @@ pub(super) struct Workspace {
     place: Place,
     pub(super) desk: Desk,
     files: Option<Browser>,
+    personal: Option<Browser>,
+    show_personal: bool,
     results: Option<Browser>,
     previous: Vec<String>,
     pub resume: String,
@@ -47,9 +49,7 @@ impl Workspace {
         Self {
             api: api.clone(),
             roots,
-            title: headline(session),
-            issue: issue_hint(session),
-            usage: statistics(session),
+            status: Status::new(session),
             transcript: Transcript::open(session),
             study: Study::new(session),
             trace: None,
@@ -58,6 +58,8 @@ impl Workspace {
             place: Chat,
             desk: Desk::new(api, session),
             files: None,
+            personal: None,
+            show_personal: false,
             results: None,
             previous: Vec::new(),
             resume,
@@ -74,14 +76,14 @@ impl Workspace {
             self.roots["working_directory"] = session["working_directory"].clone();
             self.roots["session_directory"] = session["session_directory"].clone();
             self.files = None;
+            self.personal = None;
+            self.show_personal = false;
             self.results = None;
             if matches!(self.place, Files | Results) {
                 self.select(self.place);
             }
         }
-        self.title = headline(session);
-        self.issue = issue_hint(session);
-        self.usage = statistics(session);
+        self.status = Status::new(session);
         self.study.update(session);
     }
     pub(super) fn answer_id(&self) -> Option<&str> {
@@ -90,6 +92,7 @@ impl Workspace {
     pub(super) fn poll(&mut self) -> bool {
         match self.place {
             Calls => self.trace.as_mut().is_some_and(Trace::poll),
+            Files if self.show_personal => self.personal.as_mut().is_some_and(Browser::poll),
             Files => self.files.as_mut().is_some_and(Browser::poll),
             Results => self.results.as_mut().is_some_and(Browser::poll),
             p => self.desk.poll(p),
@@ -104,20 +107,17 @@ impl Workspace {
                 }
             }
             Files | Results => {
-                let browser = if place == Files {
-                    &mut self.files
+                let (browser, root) = if place == Results {
+                    (&mut self.results, FileRoot::Results)
+                } else if self.show_personal {
+                    (&mut self.personal, FileRoot::Personal)
                 } else {
-                    &mut self.results
+                    (&mut self.files, FileRoot::Session)
                 };
                 if let Some(browser) = browser {
                     browser.refresh();
                 } else {
-                    *browser = Some(Browser::new(
-                        self.api.clone(),
-                        &self.roots,
-                        place == Results,
-                        None,
-                    ));
+                    *browser = Some(Browser::new(self.api.clone(), &self.roots, root, None));
                 }
             }
             _ => self.desk.enter(place, old),
@@ -128,7 +128,7 @@ impl Workspace {
         self.results = Some(Browser::new(
             self.api.clone(),
             &self.roots,
-            true,
+            FileRoot::Results,
             Some(path),
         ));
     }
@@ -237,7 +237,17 @@ impl Workspace {
                     self.navigate(action);
                 }
             }
-            Esc if self.focused() => self.select(Chat),
+            Char('w' | 'W')
+                if self.place == Files
+                    && self.api.shared.is_none()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.show_personal = !self.show_personal;
+                self.select(Files);
+            }
+            Esc if self.place == Study => self.select(Chat),
             _ if self.place == Study => match key.code {
                 Enter => self.select(Calls),
                 Char('/') => {
@@ -247,13 +257,21 @@ impl Workspace {
                 _ => self.move_study(key.code, 1),
             },
             _ if matches!(self.place, Files | Results) => {
-                let browser = if self.place == Files {
-                    &mut self.files
-                } else {
+                let browser = if self.place == Results {
                     &mut self.results
+                } else if self.show_personal {
+                    &mut self.personal
+                } else {
+                    &mut self.files
                 };
                 if let Some(view) = browser {
-                    view.key(key);
+                    if key.code == Esc {
+                        if !view.up() {
+                            self.select(Chat);
+                        }
+                    } else {
+                        view.key(key);
+                    }
                 }
             }
             PageUp | PageDown => self.transcript.page(key.code == PageUp),
@@ -262,79 +280,15 @@ impl Workspace {
         }
         true
     }
-    fn header(&self, width: usize, status: &str) -> Vec<String> {
-        let id = clip(field(&self.roots, "id"), width.min(20));
-        let brand = crate::PRODUCT;
-        let badge = if brand.width() + id.width() + 2 <= width {
-            format!(
-                "{}  {}",
-                paint(Tone::Title, brand),
-                paint(Tone::Accent, &id)
-            )
-        } else {
-            paint(Tone::Title, &id)
-        };
-        let used = if brand.width() + id.width() + 2 <= width {
-            brand.width() + id.width() + 2
-        } else {
-            id.width()
-        };
-        let title = if width > used + 5 {
-            format!("   {}", clip(&self.title, width - used - 3))
-        } else {
-            String::new()
-        };
-        let status = status
-            .strip_suffix(" · Ready for your next message")
-            .unwrap_or(status);
-        let needs = status.contains("needs attention");
-        let status = if status.ends_with(" · /retry-step") {
-            clip(&super::compact_inline_status(status, width), width)
-        } else if needs {
-            attention_status(status, &self.issue, width)
-        } else {
-            if status.width() > width && status.starts_with("Research in progress · ") {
-                let parts: Vec<_> = status.split(" · ").collect();
-                let mut compact = vec!["Running"];
-                if let Some(step) = parts.iter().find(|p| p.starts_with("Step ")) {
-                    compact.push(*step);
-                }
-                if let Some(last) = parts.last().filter(|p| !p.starts_with("Step ")) {
-                    compact.push(*last);
-                }
-                clip(&compact.join(" · "), width)
-            } else {
-                clip(status, width)
-            }
-        };
-        let tone = if needs
-            || status.starts_with("Waiting for your")
-            || status.starts_with("Reconnecting")
-            || status.ends_with("/retry-step")
-        {
-            Tone::Star
-        } else if status == "Research complete" {
-            Tone::Success
-        } else {
-            Tone::Accent
-        };
-        let mut line = paint(tone, &status);
-        let room = width.saturating_sub(status.width());
-        if !self.usage.is_empty() && room >= self.usage.width() + 2 {
-            line.push_str(&" ".repeat(room - self.usage.width()));
-            line.push_str(&paint(Tone::Muted, &self.usage));
-        }
-        vec![badge + &title, line]
-    }
     pub(super) fn hint(&self, width: usize) -> &'static str {
         if self.transcript.scrolled() {
             "End latest   ↑↓ scroll   PgUp PgDn page"
-        } else if width >= 78 {
-            "← → views   F1 all   ↑↓ scroll   F6 tools   / commands   Ctrl+P drafts"
-        } else if width >= 43 {
-            "← → views   F1 all   ↑↓ scroll   / help"
+        } else if width >= 61 {
+            "← → views   F1 all   F5 activity   F6 tools   F7 Copilot"
+        } else if width >= 36 {
+            "← → views   F1 all   F6 tools"
         } else {
-            "F1 views   ↑↓ scroll   / help"
+            "F1 views"
         }
     }
     fn tabs(&self, width: usize) -> String {
@@ -343,17 +297,14 @@ impl Workspace {
         for place in MAIN {
             let label = place.label();
             if used + label.len() + 2 > width || !MAIN.contains(&self.place) {
-                return paint(Tone::Title, clip(self.place.label(), width));
+                return paint(Tone::Brand, clip(self.place.label(), width));
             }
             used += label.len() + 2;
-            text.push_str(&paint(
-                if *place == self.place {
-                    Tone::Selected
-                } else {
-                    Tone::Muted
-                },
-                format!(" {label} "),
-            ));
+            if *place == self.place {
+                text.push_str(&paint(Tone::Brand, format!("›{label} ")));
+            } else {
+                text.push_str(&paint(Tone::Muted, format!(" {label} ")));
+            }
         }
         if used + 10 <= width {
             text.push_str(&paint(Tone::Muted, "   F1 All"));
@@ -369,6 +320,7 @@ impl Workspace {
                 self.offset = self.offset.min(total.saturating_sub(height));
                 self.study.rows(width, height, self.offset)
             }
+            Files if self.show_personal => self.personal.as_mut().unwrap().rows(width, height),
             Files => self.files.as_mut().unwrap().rows(width, height),
             Results => self.results.as_mut().unwrap().rows(width, height),
             Calls => self.trace.as_mut().unwrap().rows(width, height),
@@ -390,14 +342,17 @@ impl Workspace {
             _ => {
                 let hint = match self.place {
                     Calls => self.trace.as_ref().unwrap().hint(width),
+                    Study if w < 49 => "Enter tools   ↑↓ scroll   Esc chat",
                     Study => "Enter tools   ↑↓ scroll   ← → views   Esc chat",
-                    Files if self.files.as_ref().is_some_and(Browser::plotting) => {
-                        "↑↓ point   [ ] series   p data   Backspace up   Esc chat"
+                    Files if self.show_personal && w < 49 => "Workspace   W session   Esc back",
+                    Files if self.show_personal => "Workspace   W session   Esc back   ← → views",
+                    Files if self.api.shared.is_none() && w < 49 => {
+                        "Session   W workspace   Esc back"
                     }
-                    Results if self.results.as_ref().is_some_and(Browser::plotting) => {
-                        "↑↓ point   [ ] series   p data   Backspace up   Esc chat"
+                    Files if self.api.shared.is_none() => {
+                        "Session   W workspace   Esc back   ← → views"
                     }
-                    _ => "Enter open   ↑↓ move   Backspace up   ← → views   Esc chat",
+                    _ => "Esc back   ← → views",
                 };
                 (
                     vec![paint(Tone::Muted, clip(&format!("  {hint}"), w))],
@@ -405,33 +360,28 @@ impl Workspace {
                 )
             }
         };
-        let h = height.saturating_sub(bottom.len());
         let pad = usize::from(w >= 12);
         let inner = w - 2 * pad;
         let margin = " ".repeat(pad);
+        let remaining = height.saturating_sub(bottom.len());
+        let show_status = remaining >= 4;
+        let h = remaining - usize::from(show_status);
         let mut frame = Vec::with_capacity(height);
-        if h >= 3 {
-            frame.extend(
-                self.header(inner, status)
-                    .into_iter()
-                    .map(|s| format!("{margin}{s}")),
-            );
+        if h >= 2 {
+            frame.push(format!("{margin}{}", self.status.header(inner)));
         }
-        if h > 5 {
-            let label = if let Some(route) = &self.api.shared {
-                clip(&format!("─ Shared {}/{} ", route.owner, route.project), w)
-            } else {
-                String::new()
-            };
-            frame.push(paint(
-                Tone::Muted,
-                format!("{label}{}", "─".repeat(w.saturating_sub(label.width()))),
-            ));
-        }
-        if self.focused() && h >= 5 {
+        let scope = self.api.shared.as_ref().filter(|_| h >= 4).map(|route| {
+            let label = format!("Shared  {}/{}", route.owner, route.project);
+            format!("{margin}{}", paint(Tone::Muted, clip(&label, inner)))
+        });
+        let body_end = h - usize::from(scope.is_some());
+        if self.focused() && h >= 4 {
             frame.push(format!("{margin}{}", self.tabs(inner)));
         }
-        let body = h.saturating_sub(frame.len());
+        if h >= 13 {
+            frame.push(String::new());
+        }
+        let body = body_end.saturating_sub(frame.len());
         if body > 0 {
             frame.extend(
                 self.body(inner, body)
@@ -440,8 +390,12 @@ impl Workspace {
                     .map(|s| format!("{margin}{s}")),
             );
         }
-        frame.resize(h, String::new());
+        frame.resize(body_end, String::new());
+        frame.extend(scope);
         frame.extend(bottom);
+        if show_status {
+            frame.push(format!("{margin}{}", self.status.footer(inner, status)));
+        }
         let mut out = Vec::new();
         queue!(out, Hide)?;
         if self.previous.is_empty() {
@@ -464,84 +418,6 @@ impl Workspace {
         Ok(())
     }
 }
-fn headline(session: &Value) -> String {
-    let subject = display::subject(session);
-    let goal = field(session, "goal").trim();
-    if field(session, "title").is_empty()
-        || goal.is_empty()
-        || goal.starts_with(subject.trim_end_matches('…'))
-    {
-        return subject;
-    }
-    let brief = goal
-        .lines()
-        .map(str::trim)
-        .find(|s| !s.is_empty() && !s.starts_with('#'))
-        .unwrap_or("");
-    if brief.is_empty() || brief == subject {
-        return subject;
-    }
-    format!("{}  ·  {}", subject, clip(&display::plain(brief), 128))
-}
-
-fn statistics(s: &Value) -> String {
-    let count = display::active_runs(s).count();
-    let mut parts = vec![];
-    if count > 1 {
-        parts.push(format!("{count} active"));
-    }
-    if let Some(usage) = display::token_usage(s) {
-        parts.push(usage);
-    }
-    parts.join(" · ")
-}
-
-fn issue_hint(session: &Value) -> String {
-    let main = &session["main_run"];
-    let code = main["delivery_error"]["code"]
-        .as_str()
-        .or_else(|| main["error"]["code"].as_str())
-        .or_else(|| main["error_code"].as_str())
-        .unwrap_or_default();
-    clip(&code.replace('_', " "), 36)
-}
-
-fn attention_status(status: &str, issue: &str, room: usize) -> String {
-    let cause = if issue.is_empty() {
-        status.strip_prefix("Research ").unwrap_or(status)
-    } else {
-        issue
-    };
-    let detail = if issue.is_empty() {
-        format!("{status} · /status")
-    } else {
-        format!("{status} · {issue} · /status")
-    };
-    if detail.width() <= room {
-        detail
-    } else if room >= 14 {
-        format!("{} · /status", clip(cause, room - " · /status".width()))
-    } else {
-        "/status".to_owned()
-    }
-}
-
-#[test]
-fn small_headers_keep_the_action_and_never_invent_a_cause() {
-    let state = "Research needs attention";
-    assert_eq!(
-        attention_status(state, "rate limited", 30),
-        "rate limited · /status"
-    );
-    assert_eq!(attention_status(state, "", 30), "needs attention · /status");
-    assert_eq!(attention_status(state, "", 10), "/status");
-    let issue = issue_hint(&serde_json::json!({"main_run":{"error":{"code":"invalid_request"}}}));
-    assert_eq!(
-        attention_status(state, &issue, 90),
-        "Research needs attention · invalid request · /status"
-    );
-}
-
 #[test]
 fn views_leave_editing_and_the_main_route_alone() {
     let api = ResearchApi::new(
@@ -570,6 +446,8 @@ fn views_leave_editing_and_the_main_route_alone() {
     assert!(
         matches!(w.navigation.take(), Some(Navigation::New(scope, None)) if scope.project_id.is_none())
     );
-    let title = w.header(40, "Research in progress · Step 1 · Explore · Orchestrator");
-    assert!(title[1].contains("Step 1") && title[1].contains("Orchestrator"));
+    let title = w
+        .status
+        .footer(40, "Research in progress · Step 1 · Explore · Orchestrator");
+    assert!(title.contains("Step 1") && title.contains("Orchestrator"));
 }
