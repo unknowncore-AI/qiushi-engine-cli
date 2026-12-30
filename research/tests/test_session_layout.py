@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
@@ -67,8 +68,15 @@ class SessionLayoutTests(unittest.TestCase):
 
                 first = admit(2)
                 directory = trace_files._native_directory(service, first, 1)
-                self.assertEqual(directory, session["session_directory"] + "/trace/Activity/Memory-Progress-01")
+                self.assertEqual(directory, session["session_directory"] + "/trace/Activity/Progress_1")
                 self.assertEqual(directory, trace_files._native_directory(service, admit(4), 1))
+                for actor, label in (("SessionSpirit", "Spirit"), ("Copilot", "Copilot"), ("Agent1", "Agent1")):
+                    run = {**first, "actor": actor, "run_ordinal": 15}
+                    self.assertEqual(trace_files._native_directory(service, run, 9),
+                                     session["session_directory"] + f"/trace/Activity/{label}_15")
+                first.pop("layout")  # Previously admitted, still awaiting the first acknowledgement.
+                directory = session["session_directory"] + "/trace/Activity/Memory-Progress-01"
+                self.assertEqual(trace_files._native_directory(service, first, 1), directory)
                 without_ordinal = {k: v for k, v in first.items() if k != "run_ordinal"}
                 self.assertEqual(
                     trace_files._native_directory(service, without_ordinal, 7),
@@ -112,3 +120,65 @@ class SessionLayoutTests(unittest.TestCase):
                 self.assertIn("/Inherited/S0000SRC/Session/", resume(source_session_id="S0000SRC"))
             finally:
                 db.close()
+
+    def test_compact_export_replay_reads_only_the_event_tail(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        db = connect(Path(root) / "research.sqlite")
+        self.addCleanup(db.close)
+        written, reads, events = {}, [], []
+        large = "Long input" * 20000
+
+        def event(kind, **data):
+            events.append({"run_id": "spirit", "seq": len(events) + 1, "kind": kind, "data": data})
+
+        def tail(run, after):
+            reads.append((run, after))
+            return events[after:]
+
+        gateway = SimpleNamespace(events=tail, write_text=written.__setitem__, read_text=written.__getitem__)
+        service = ResearchService(db, gateway)
+        session = service.create_session("Study", scope={"user_id": "u", "workspace_id": "w"},
+            workspace_root=root, model={"model": "test"}, sync_instruction_files=False)
+        path = session["session_directory"] + "/trace/Activity/Spirit_1/"
+
+        def export(**options):
+            command = trace_files.enqueue_native(service, run_id="spirit", actor="SessionSpirit",
+                through_event=len(events), target_session_id=session["id"], **options)
+            self.assertEqual(trace_files.advance(service, command)["state"], "done")
+            payload = service.store.one("SELECT payload FROM research_outbox WHERE command_id=:id", {"id": command})
+            self.assertNotIn(large, payload["payload"])
+            return json.loads(payload["payload"])["projection"]
+
+        event("created", spec={"messages": [{"role": "user", "content": [{"type": "text", "text": large}]}]})
+        event("turn_started", turn_count=0, turn_id="a", attempt_id="first")
+        event("model_delta", text_delta="Partial")
+        export()
+        self.assertIn("Partial", written[path + "Turn_0.md"])
+        event("model_attempt_failed")
+        event("turn_started", turn_count=0, turn_id="a", attempt_id="again")
+        event("message_added", message={"role": "assistant", "content": [],
+              "tool_calls": [{"name": "read", "tool_call_id": "source", "arguments": {"text": large}}]})
+        event("tool_completed", result={"tool_call_id": "source", "content": [{"type": "text", "text": large}]})
+        event("context_changed", context_version=1, message_count=42)
+        event("message_added", message={"role": "user", "content": [{"type": "text", "text": "Compare"}]})
+        event("turn_started", turn_count=10, turn_id="b", attempt_id="last")
+        event("message_added", message={"role": "assistant", "content": [{"type": "text", "text": "Done"}]})
+        event("completed")
+        projection = export()
+        self.assertEqual(reads, [("spirit", 0), ("spirit", 3)])
+        self.assertEqual(set(written), {path + x for x in ("Turn_0.md", "Turn_10.md")})
+        self.assertEqual(projection["inputs"], [{"role": "user", "event": 9}])
+        self.assertNotIn(large, "".join(written.values()))
+        self.assertIn("Partial", written[path + "Turn_0.md"])
+        self.assertIn("read · completed", written[path + "Turn_0.md"])
+        self.assertIn("Done", written[path + "Turn_10.md"])
+        self.assertEqual(projection["pages"], {})
+        self.assertEqual(projection["tools"]["source"]["output_event"], 7)
+        self.assertEqual(projection["context_event"], 8)
+        self.assertEqual(projection["actor"], "SessionSpirit")
+        self.assertEqual(export(), projection)
+        self.assertEqual(len(reads), 2)
+        previous = written.copy()
+        export(rebuild_id="rebuild")
+        self.assertEqual(reads[-1], ("spirit", 0))
+        self.assertEqual(written, previous)
