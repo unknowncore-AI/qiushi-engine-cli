@@ -82,7 +82,7 @@ struct Message {
 pub(super) fn reply(text: &str, width: usize, out: &mut Vec<String>) {
     let mut message = Message::default();
     message.append(text);
-    markdown::answer(&message.text, 0, width, &mut message.rows);
+    markdown::answer(&message.text, 0, width, true, &mut message.rows);
     out.extend(message.rows.iter().map(|r| message.render(r, width)));
 }
 
@@ -120,7 +120,7 @@ impl Message {
         msg
     }
 
-    fn layout(&mut self, width: usize) {
+    fn layout(&mut self, width: usize, expanded: bool) {
         let human = self.kind == Kind::Human;
         let indent = if human && width >= 6 { 2 } else { 0 };
         let mut view = View::default();
@@ -145,7 +145,7 @@ impl Message {
             }
         }
         if self.run.is_none() && matches!(self.kind, Kind::Answer | Kind::Files) {
-            markdown::answer(&self.text[start..], start, width, &mut self.rows);
+            markdown::answer(&self.text[start..], start, width, expanded, &mut self.rows);
         } else {
             view.layout(&self.text[start..], 0, width - indent, 1);
             for row in view.rows {
@@ -301,6 +301,16 @@ impl Transcript {
 
     pub(super) fn toggle_tools(&mut self) {
         self.expanded = !self.expanded;
+        for message in &mut self.messages {
+            if matches!(message.kind, Kind::Answer | Kind::Files)
+                && message
+                    .text
+                    .windows(6)
+                    .any(|w| w == ['F', 'i', 'l', 'e', ' ', '('])
+            {
+                message.dirty = true;
+            }
+        }
         self.dirty = true;
     }
 
@@ -421,7 +431,7 @@ impl Transcript {
                 message.rows.clear();
             }
             if message.rows.is_empty() || message.dirty {
-                message.layout(width);
+                message.layout(width, self.expanded);
             }
             if let Some((i, ch)) = offset {
                 let row = if ch == usize::MAX {
@@ -702,7 +712,11 @@ fn roles_are_local_to_a_turn_and_code_and_human_input_stay_literal() {
     assert!(text.contains("答复\n• 含有字段") && text.contains("│ **raw**"));
     assert!(!text.contains("~~~") && !text.contains("## 答复"));
     assert_eq!(text.matches("current").count(), 1);
-    assert!(text.contains("snapshot old") && text.matches("data/").count() == 3);
+    assert!(
+        text.contains("snapshot")
+            && !text.contains("snapshot old")
+            && text.matches("data/").count() == 3
+    );
 }
 
 #[test]
@@ -719,4 +733,18 @@ fn compact_cells_and_paths_wrap_without_splitting_a_measurement() {
     let lines = link.wrap(39);
     assert_eq!(lines.len(), 2);
     assert!(visible(&lines[1].text).contains("deliverables/测量 B.csv"));
+}
+
+#[test]
+fn compact_file_groups_expand_without_mixing_sources_or_exposing_storage_keys() {
+    let mut log = Transcript::default();
+    log.push("Spirit\nReady.\nFile (snapshot key-one): a.pdf\nFile (snapshot key-one): b.md\nFile (snapshot key-one): c.csv\nFile (snapshot key-one): d.py\nFile (snapshot key-two): other.csv\nFile (snapshot): separate.csv\nFile (current): now.csv");
+    for expanded in [false, true, false] {
+        let text = visible(&log.rows(60, 80).join("\n"));
+        assert_eq!(text.contains("d.py"), expanded);
+        assert_eq!(text.contains("+2 more  F5 expand"), !expanded);
+        assert!(text.contains("a.pdf") && text.contains("other.csv") && text.contains("now.csv"));
+        assert!(text.contains("separate.csv") && !text.contains("key-"));
+        log.toggle_tools();
+    }
 }

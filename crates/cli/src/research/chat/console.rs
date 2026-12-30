@@ -19,7 +19,7 @@ use crossterm::{
     cursor::{MoveTo, MoveToColumn, MoveUp},
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode,
-        KeyEventKind, KeyModifiers, MouseEventKind,
+        KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute, queue,
     terminal::{self, Clear, ClearType, LeaveAlternateScreen},
@@ -121,11 +121,16 @@ impl View {
         } else {
             self.row + 1
         };
-        let row = self.rows.get(target)?;
+        self.rows.get(target)?;
         let start = self.rows[self.row].start;
         let goal = *self
             .column
             .get_or_insert_with(|| width_of(&text[start..cursor]));
+        self.at_column(text, target, goal)
+    }
+
+    fn at_column(&self, text: &[char], target: usize, goal: usize) -> Option<usize> {
+        let row = self.rows.get(target)?;
         let mut used = 0;
         let mut next = row.start;
         while next < row.end && used + cells(text[next]) <= goal {
@@ -218,6 +223,47 @@ struct Recall {
     draft: (Vec<char>, usize),
 }
 
+impl Recall {
+    fn navigate(
+        history: &[String],
+        position: &mut Option<Recall>,
+        text: &mut Vec<char>,
+        cursor: &mut usize,
+        older: bool,
+        messages_only: bool,
+    ) {
+        let index = position.as_ref().map_or(history.len(), |r| r.index);
+        let include = |&i: &usize| {
+            let text = &history[i];
+            !messages_only || !text.starts_with('/') || text.starts_with("//")
+        };
+        let next = if older {
+            let Some(next) = (0..index).rev().find(include) else {
+                return;
+            };
+            next
+        } else if position.is_some() {
+            (index + 1..history.len())
+                .find(include)
+                .unwrap_or(history.len())
+        } else {
+            return;
+        };
+        if let Some(entry) = history.get(next) {
+            let recall = position.get_or_insert_with(|| Recall {
+                index: next,
+                draft: (std::mem::take(text), *cursor),
+            });
+            recall.index = next;
+            text.clear();
+            text.extend(entry.chars());
+            *cursor = text.len();
+        } else if let Some(recall) = position.take() {
+            (*text, *cursor) = recall.draft;
+        }
+    }
+}
+
 #[derive(Default)]
 struct SavedDraft {
     text: Vec<char>,
@@ -228,8 +274,8 @@ struct SavedDraft {
 
 pub(super) struct SessionDraft {
     observer: Option<desk::ObserverDraft>,
-    text: Vec<char>,
-    cursor: usize,
+    draft: SavedDraft,
+    history: Vec<String>,
     to: Option<String>,
 }
 #[derive(Default)]
@@ -241,7 +287,7 @@ pub(super) struct Console {
     prompt: String,
     status: String,
     dirty: bool,
-    history: Vec<Vec<char>>,
+    history: Vec<String>,
     recall: Option<Recall>,
     view: View,
     live: Option<(String, usize)>,
@@ -339,21 +385,67 @@ impl Console {
         Some(next)
     }
     pub(super) fn restore_session(&mut self, draft: SessionDraft, to: &mut Option<String>) {
-        self.text = draft.text;
-        self.cursor = draft.cursor;
+        self.history = draft.history;
+        self.saved = Some(draft.draft);
+        self.restore_draft();
         *to = draft.to;
         if let (Some(work), Some(observer)) = (&mut self.workspace, draft.observer) {
             work.desk.restore_observer(observer);
         }
     }
+    // Use the already loaded conversation on first open. A shared project can
+    // contain other researchers' prompts, so only recall local input there.
+    pub(super) fn seed_history(&mut self, session: &Value) {
+        let owner = &session["scope"]["user_id"];
+        let prompts = session["conversation"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter(|m| {
+                m["actor"] == "human"
+                    && matches!(
+                        m["kind"].as_str(),
+                        Some("communication" | "response" | "original_goal")
+                    )
+                    && (m["human_user_id"].is_null()
+                        || m["human_user_id"] == "local"
+                        || &m["human_user_id"] == owner)
+            })
+            .filter_map(|m| {
+                let [block] = m["content"].as_array()?.as_slice() else {
+                    return None;
+                };
+                if block["type"] != "text" {
+                    return None;
+                }
+                let mut text = display::plain(block["text"].as_str()?);
+                if text.trim().is_empty() {
+                    return None;
+                }
+                // A literal path must not turn into a command on Enter.
+                if text.starts_with('/') {
+                    text.insert(0, '/');
+                }
+                Some(text)
+            });
+        self.history = prompts.take(100).collect();
+        self.history.reverse();
+    }
+
     pub(super) fn session_draft(&mut self, to: Option<String>) -> SessionDraft {
         if self.saved.is_some() {
             self.restore_draft();
         }
         SessionDraft {
             observer: self.workspace.as_mut().and_then(|w| w.desk.take_observer()),
-            text: std::mem::take(&mut self.text),
-            cursor: self.cursor,
+            draft: SavedDraft {
+                text: std::mem::take(&mut self.text),
+                cursor: self.cursor,
+                recall: self.recall.take(),
+                menu: std::mem::take(&mut self.menu),
+            },
+            history: std::mem::take(&mut self.history),
             to,
         }
     }
@@ -611,6 +703,7 @@ impl Console {
         let visible = end - view.top;
         if let Some(workspace) = &mut self.workspace {
             let scrolled = workspace.transcript.scrolled();
+            let reading = workspace.reading();
             let mut bottom = menu;
             let regular = bottom.is_empty()
                 && self.editing.is_none()
@@ -640,9 +733,15 @@ impl Console {
                     .to_owned()
             };
             if lines >= 14 && bottom.is_empty() {
-                bottom.push(String::new());
+                // Keep the editor under the pointer when switching focus.
+                bottom.push(if reading && regular && !self.text.is_empty() {
+                    paint(Tone::Muted, clip(&format!("  {hint}"), width))
+                } else {
+                    String::new()
+                });
             }
-            let caret = bottom.len() + view.row - view.top;
+            let input_top = bottom.len();
+            let caret = input_top + view.row - view.top;
             let column = prefix + width_of(&self.text[view.rows[view.row].start..self.cursor]);
             for (i, row) in view.rows[view.top..end].iter().enumerate() {
                 let indent = " ".repeat(prefix);
@@ -651,18 +750,16 @@ impl Console {
                 let input = if empty && regular {
                     use unicode_width::UnicodeWidthStr;
                     let room = width.saturating_sub(prefix);
-                    let prompt = if scrolled {
-                        if room >= 37 {
-                            "End latest   ↑↓ scroll   PgUp PgDn"
-                        } else {
-                            "End latest   ↑↓ scroll"
-                        }
+                    let prompt = if reading {
+                        "↑↓ scroll   Esc edit   End latest"
+                    } else if scrolled {
+                        "End latest   ↑↓ history"
                     } else if room >= 31 {
                         "Message the team   / commands"
                     } else {
                         "Message   /"
                     };
-                    if !scrolled && prompt.width() + hint.width() + 4 <= room {
+                    if !reading && !scrolled && prompt.width() + hint.width() + 4 <= room {
                         let gap = " ".repeat(room - prompt.width() - hint.width() - 2);
                         format!("{prompt}{gap}{hint}")
                     } else {
@@ -694,6 +791,7 @@ impl Console {
                 &self.status,
                 bottom,
                 (column.min(width), caret),
+                (input_top..input_top + visible, prefix),
             )?;
             self.dirty = scrolled != workspace.transcript.scrolled();
             return Ok(());
@@ -850,25 +948,21 @@ impl Console {
     }
 
     fn history(&mut self, older: bool) {
+        self.recall_input(older, false);
+    }
+
+    fn recall_input(&mut self, older: bool, messages_only: bool) {
         if self.editing.is_some() || self.form.is_some() {
             return;
         }
-        let index = self.recall.as_ref().map_or(self.history.len(), |r| r.index);
-        if older && index == 0 || !older && self.recall.is_none() {
-            return;
-        }
-        let next = if older { index - 1 } else { index + 1 };
-        if let Some(entry) = self.history.get(next) {
-            let recall = self.recall.get_or_insert_with(|| Recall {
-                index: next,
-                draft: (std::mem::take(&mut self.text), self.cursor),
-            });
-            recall.index = next;
-            self.text.clone_from(entry);
-            self.cursor = self.text.len();
-        } else if let Some(recall) = self.recall.take() {
-            (self.text, self.cursor) = recall.draft;
-        }
+        Recall::navigate(
+            &self.history,
+            &mut self.recall,
+            &mut self.text,
+            &mut self.cursor,
+            older,
+            messages_only,
+        );
         self.view.column = None;
     }
 
@@ -1011,7 +1105,12 @@ impl Console {
             return None;
         }
         if !line.trim().is_empty() {
-            self.history.push(std::mem::take(&mut self.text));
+            if !line.starts_with('/') || line.starts_with("//") {
+                if let Some(w) = &mut self.workspace {
+                    w.transcript.latest();
+                }
+            }
+            self.history.push(line.clone());
         }
         self.restore_draft();
         if self.history.len() > 100 {
@@ -1043,7 +1142,11 @@ impl Console {
         }))? {
             return Ok(Input::Waiting);
         }
-        match event::read()? {
+        self.handle(event::read()?)
+    }
+
+    fn handle(&mut self, event: Event) -> Result<Input> {
+        match event {
             Event::Resize(_, _) => {
                 if let Some(w) = &mut self.workspace {
                     w.resize();
@@ -1059,12 +1162,22 @@ impl Console {
             }
             Event::Mouse(mouse) => {
                 if let Some(w) = &mut self.workspace {
-                    let older = match mouse.kind {
-                        MouseEventKind::ScrollUp => true,
-                        MouseEventKind::ScrollDown => false,
+                    let col = usize::from(mouse.column);
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => w.wheel(col, true),
+                        MouseEventKind::ScrollDown => w.wheel(col, false),
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            if let Some((row, column)) = w.click(usize::from(mouse.row), col) {
+                                if let Some(cursor) =
+                                    self.view.at_column(&self.text, self.view.top + row, column)
+                                {
+                                    self.cursor = cursor;
+                                }
+                            }
+                            self.view.column = None;
+                        }
                         _ => return Ok(Input::Waiting),
-                    };
-                    w.wheel(usize::from(mouse.column), older);
+                    }
                     self.dirty = true;
                 }
             }
@@ -1137,6 +1250,15 @@ impl Console {
                         self.menu.hidden = true;
                         return Ok(Input::Waiting);
                     }
+                    KeyCode::Esc
+                        if self
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|w| w.transcript.scrolled()) =>
+                    {
+                        self.workspace.as_mut().unwrap().transcript.latest();
+                        return Ok(Input::Waiting);
+                    }
                     KeyCode::Up | KeyCode::Down if !options.is_empty() => {
                         let delta = if key.code == KeyCode::Up {
                             options.len() - 1
@@ -1147,7 +1269,10 @@ impl Console {
                         return Ok(Input::Waiting);
                     }
                     KeyCode::Tab | KeyCode::Enter
-                        if !options.is_empty() && !alt && self.cursor == self.text.len() =>
+                        if !options.is_empty()
+                            && !alt
+                            && !key.modifiers.contains(KeyModifiers::SHIFT)
+                            && self.cursor == self.text.len() =>
                     {
                         let choice = options[self.menu.index].0;
                         let complete = choice.trim_end().chars().eq(self.text.iter().copied());
@@ -1176,7 +1301,7 @@ impl Console {
                     KeyCode::Char('d') if control && self.text.is_empty() => {
                         return Ok(Input::Exit)
                     }
-                    KeyCode::Enter if alt => {
+                    KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
                         self.text.insert(self.cursor, '\n');
                         self.cursor += 1;
                     }
@@ -1240,21 +1365,10 @@ impl Console {
                     }
                     KeyCode::Up | KeyCode::Down => {
                         let up = key.code == KeyCode::Up;
-                        if self.text.is_empty()
-                            && self.form.is_none()
-                            && self.editing.is_none()
-                            && key.modifiers.is_empty()
-                            && self.recall.is_none()
-                        {
-                            if let Some(w) = &mut self.workspace {
-                                w.transcript.scroll(up, 1);
-                                return Ok(Input::Waiting);
-                            }
-                        }
                         if let Some(cursor) = self.view.vertical(&self.text, self.cursor, up) {
                             self.cursor = cursor;
                         } else {
-                            self.history(up);
+                            self.recall_input(up, self.workspace.is_some() && self.saved.is_none());
                         }
                     }
                     KeyCode::Char(ch) if !control && !ch.is_control() => {
@@ -1340,6 +1454,64 @@ fn compact_inline_status(status: &str, max_width: usize) -> String {
 mod tests {
     use super::*;
 
+    fn chat() -> Console {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let mut console = Console::default();
+        console.workspace = Some(Workspace::new(&api, &Value::Null, String::new()));
+        console
+    }
+
+    fn key(console: &mut Console, code: KeyCode) -> Input {
+        console.view.layout(&console.text, console.cursor, 24, 4);
+        console.handle(Event::Key(code.into())).unwrap()
+    }
+
+    #[test]
+    fn recalling_a_prompt_skips_commands_and_send_follows_the_latest() {
+        let mut c = chat();
+        c.seed_history(&serde_json::json!({"scope":{"user_id":"M"}, "conversation":[
+            {"actor":"human","kind":"communication","human_user_id":"M","content":[{"type":"text","text":"/trial"}]},
+            {"actor":"human","kind":"communication","human_user_id":"Q","content":[{"type":"text","text":"other"}]},
+            {"actor":"human","kind":"decision_reply","content":[{"type":"text","text":"yes"}]},
+            {"actor":"Agent1","kind":"response","content":[{"type":"text","text":"answer"}]}
+        ]}));
+        c.history.push("/help".into());
+        let log = &mut c.workspace.as_mut().unwrap().transcript;
+        log.push(&"long reply\n".repeat(40));
+        log.rows(40, 5);
+        key(&mut c, KeyCode::PageUp);
+        key(&mut c, KeyCode::Up);
+        assert_eq!(c.text.iter().collect::<String>(), "//trial");
+        assert!(c.workspace.as_ref().unwrap().transcript.scrolled());
+        key(&mut c, KeyCode::Char('2'));
+        assert!(matches!(key(&mut c, KeyCode::Enter), Input::Line(s) if s == "//trial2"));
+        assert!(!c.workspace.as_ref().unwrap().transcript.scrolled());
+        key(&mut c, KeyCode::Up);
+        assert_eq!(c.text.iter().collect::<String>(), "//trial2");
+    }
+
+    #[test]
+    fn recall_and_multiline_caret_survive_switching_sessions() {
+        let mut first = chat();
+        first.history.push("之前".into());
+        first.handle(Event::Paste("稿件\n图表".into())).unwrap();
+        key(&mut first, KeyCode::Up);
+        assert_eq!(first.cursor, 2);
+        key(&mut first, KeyCode::Up);
+        assert_eq!(first.text.iter().collect::<String>(), "之前");
+        let draft = first.session_draft(None);
+        let mut second = chat();
+        key(&mut second, KeyCode::Up);
+        assert!(second.text.is_empty());
+        first.restore_session(draft, &mut None);
+        key(&mut first, KeyCode::Down);
+        assert_eq!(first.text.iter().collect::<String>(), "稿件\n图表");
+        assert_eq!(first.cursor, 2);
+    }
+
     #[test]
     fn objective_edits_preserve_a_draft_and_never_become_chat_or_resume() {
         let mut console = Console::default();
@@ -1369,7 +1541,7 @@ mod tests {
     #[test]
     fn command_recall_does_not_replace_the_draft_or_its_history_position() {
         let mut console = Console::default();
-        console.history.push("/status".chars().collect());
+        console.history.push("/status".into());
         console.text = "原稿 draft".chars().collect();
         console.cursor = 2;
         for in_history in [false, true] {

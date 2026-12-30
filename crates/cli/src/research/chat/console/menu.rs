@@ -41,7 +41,7 @@ const CHAT: &[Entry] = &[
     ("/goal", "Read the full research objective"),
     ("/revise", "Edit the current research objective"),
     ("/steps", "Review recent steps"),
-    ("/activity", "Expand or fold completed tools (F5)"),
+    ("/activity", "Expand or fold tools and file lists (F5)"),
     ("/decisions", "See questions awaiting your answer"),
     ("/results", "Open the results browser"),
     ("/outputs", "List or read a file (/outputs 2 1 [current])"),

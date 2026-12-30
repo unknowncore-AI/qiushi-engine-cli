@@ -46,10 +46,11 @@ impl Layout<'_> {
 
 pub(super) fn file(line: &str) -> Option<(&str, &str)> {
     let (version, path) = line.strip_prefix("File (")?.split_once("): ")?;
-    (version == "current" || version.starts_with("snapshot ")).then_some((version, path))
+    (matches!(version, "current" | "snapshot") || version.starts_with("snapshot "))
+        .then_some((version, path))
 }
 
-fn files(lines: &[Line], version: &str, out: &mut Layout<'_>) -> usize {
+fn files(lines: &[Line], version: &str, expanded: bool, out: &mut Layout<'_>) -> usize {
     let paths: Vec<_> = lines
         .iter()
         .map_while(|line| {
@@ -61,10 +62,22 @@ fn files(lines: &[Line], version: &str, out: &mut Layout<'_>) -> usize {
     let count = paths.len();
     let noun = if count == 1 { "file" } else { "files" };
     let mut heading = Inline::literal(&format!("{count} {noun}"), Tone::Title);
-    heading.push(&format!("  ·  {version}"), Tone::Muted);
+    let label = if version == "current" {
+        "current"
+    } else {
+        "snapshot"
+    };
+    heading.push(&format!("  ·  {label}"), Tone::Muted);
+    let shown = if !expanded && count > 3 { 2 } else { count };
+    if shown < count {
+        heading.push(
+            &format!("  ·  +{} more  F5 expand", count - shown),
+            Tone::Muted,
+        );
+    }
     out.block(lines[0].at, "", heading);
-    for (i, (start, path)) in paths.into_iter().enumerate() {
-        let branch = if i + 1 == count { "└─ " } else { "├─ " };
+    for (i, (start, path)) in paths.into_iter().take(shown).enumerate() {
+        let branch = if i + 1 == shown { "└─ " } else { "├─ " };
         out.block(
             start + version.chars().count() + 9,
             branch,
@@ -74,7 +87,13 @@ fn files(lines: &[Line], version: &str, out: &mut Layout<'_>) -> usize {
     count
 }
 
-pub(super) fn answer(source: &[char], mut at: usize, width: usize, rows: &mut Vec<Row>) {
+pub(super) fn answer(
+    source: &[char],
+    mut at: usize,
+    width: usize,
+    expanded: bool,
+    rows: &mut Vec<Row>,
+) {
     let lines: Vec<_> = source
         .split(|&ch| ch == '\n')
         .map(|chars| {
@@ -108,7 +127,7 @@ pub(super) fn answer(source: &[char], mut at: usize, width: usize, rows: &mut Ve
                 out.block(at, "╭─ ", Inline::literal(info.trim(), Tone::Accent));
             }
         } else if let Some((version, _)) = file(text) {
-            i += files(&lines[i..], version, &mut out);
+            i += files(&lines[i..], version, expanded, &mut out);
             continue;
         } else if let Some(count) = table::render(&lines[i..], &mut out) {
             i += count;

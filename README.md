@@ -128,7 +128,7 @@ qiushi resume --pick
 | `/new` · `/switch` | Start another study or open the study picker. The previous session keeps its state. |
 | `/to ` | Select Spirit, a Core agent or the default route with ↑ ↓ and Enter |
 | `/trace` · `/tool N` | List saved calls across runs and inspect one outcome, including after reconnecting |
-| **F5** · `/activity` | Expand or fold earlier successful tool calls in the live conversation |
+| **F5** · `/activity` | Expand or fold completed calls and file lists |
 | **F2** · **F3** · **F4** | Open Trajectory, Files or Results |
 | **F1** or **Tab** · **Esc** | Find any view or return to the conversation |
 | **←** **→** | Move between conversation, trajectory, observer, progress, files and results when the input is empty |
@@ -143,7 +143,9 @@ Open a result directly with `qiushi chat --session "$ID" --result scattering.csv
 
 **Files** and **Results** plot complete CSV and TSV tables up to 64 KiB. For curves, put increasing x values in the first column and a series in each remaining column. For a field map, put `y/x` in the first cell and evenly spaced coordinates along the top and left edges. Leave masked cells empty. Press **[ ]** to change columns and **p** to switch between the plot and the corresponding data row. Press **b** for curves in fonts without Braille characters. Larger files and small panes open as text.
 
-The conversation shows live tool activity alongside replies. A running call (›) updates in place with its outcome. F5 expands grouped successes (✓). Failures (!) and waits (…) stay separate. Chat uses the full terminal. The top line shows the product, study ID and current goal. The bottom line shows the run state and available token counts. Press F2 for the full goal and exact counts, including input, output, cache reads and cache writes when reported. A plus sign marks a partial count. A dash means no value was reported. Completed replies format headings, code, links and tables. Your own text stays literal. The trajectory shows the objective, active work, decisions and recent steps. Open a view with F1, type to filter, then press Enter. Esc takes you back. Each study keeps its main draft, recipient and Copilot draft while this client is open.
+The conversation shows live tool activity alongside replies. A running call (›) updates in place with its outcome. F5 expands grouped successes (✓) and long file lists. Failures (!) and waits (…) stay separate. Chat uses the full terminal. The trajectory shows decisions, active work, recent steps and changes to the objective. Open a view with F1, type to filter, then press Enter. Esc takes you back. Each study keeps its main draft, recipient and Copilot draft while this client is open.
+
+New trace folders use names like `Step_2` and `Spirit_3`. Open `Turn_1.md` to read a turn, F6 for tool details and F8 for progress. The current summary stays in `memory/Progress.md`. The service keeps earlier progress and the original inputs. Existing files stay at their old paths.
 
 Use F7 to ask Copilot a question separately from the main conversation. Ctrl+T stops only the current Copilot reply. F8 shows the saved progress report. Press Enter there to ask a follow-up in Observer.
 
@@ -186,7 +188,7 @@ JSON
 
 Use a file path instead of `-` to read the array from disk. Plain-text answers stay plain text, including when they contain JSON.
 
-**Ctrl+P** and **Ctrl+N** recall earlier inputs. Start a message with `//` to send a literal leading slash. With an empty prompt, ↑ and ↓ scroll the conversation. The wheel scrolls the view under the pointer. End follows new messages again. Type `/` for common commands, keep typing to filter and press Tab to complete. Use `/help` for the full list. For native terminal selection and scrollback, use `qiushi chat --session ID --inline`.
+In Chat and Copilot, ↑ and ↓ move within a multiline draft. At its first or last line they recall earlier messages or restore the draft. Ctrl+P and Ctrl+N include commands in Chat. Click the conversation to scroll with ↑ and ↓. Click the prompt, press Esc or start typing to edit again. The wheel and PgUp/PgDn work without changing the draft. End returns to the latest message. In Chat, start with `//` to send a literal leading slash. F5 expands grouped tools and long file lists. Type `/` for common commands, keep typing to filter and press Tab to complete. Use `/help` for the full list. For native terminal selection and scrollback, use `qiushi chat --session ID --inline`.
 
 </details>
 
@@ -296,7 +298,7 @@ Research/
 └── Universe/
 ```
 
-F3 or `/files` opens the study root. In a personal session, press W in the F3 file list to switch between the session and the workspace served by the Host. Each keeps its own location. Shared sessions stay within their assigned scope. `/files scripts` lists the scripts in the working directory. F4 opens the deliverables folder. Use `/outputs` to list the latest completed step’s files, even if the closing message had no attachments. Use `/outputs 2` for step 2 or `/history` for files attached to messages, including preparation before step 1. A snapshot path belongs to the snapshot ID above it. Current files can change.
+F3 or `/files` opens the study root. `/files scripts` lists the scripts in the working directory. F4 opens the deliverables folder. Use `/outputs` to list the latest completed step’s files, even if the closing message had no attachments. Use `/outputs 2` for step 2 or `/history` for files attached to messages, including preparation before step 1. A snapshot path belongs to the snapshot ID above it. Current files can change.
 
 To read a text result in chat, list its step with `/outputs 2` and enter `/outputs 2 1` for file 1. A **snapshot** shows the saved version. Where the path is available, use `/outputs 2 1 current` to open the current file separately. A **current** entry reads the live file. The preview shows up to 64 KiB of UTF-8 text. A missing snapshot returns an error even if a file still exists at the original path.
 

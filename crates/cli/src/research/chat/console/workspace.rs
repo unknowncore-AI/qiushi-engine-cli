@@ -32,6 +32,10 @@ pub(super) struct Workspace {
     offset: usize,
     page: usize,
     place: Place,
+    reading: bool,
+    body_rows: std::ops::Range<usize>,
+    input_rows: std::ops::Range<usize>,
+    input_indent: usize,
     pub(super) desk: Desk,
     files: Option<Browser>,
     personal: Option<Browser>,
@@ -56,6 +60,10 @@ impl Workspace {
             offset: 0,
             page: 1,
             place: Chat,
+            reading: false,
+            body_rows: 0..0,
+            input_rows: 0..0,
+            input_indent: 0,
             desk: Desk::new(api, session),
             files: None,
             personal: None,
@@ -99,6 +107,7 @@ impl Workspace {
         }
     }
     pub(super) fn select(&mut self, place: Place) {
+        self.reading = false;
         let old = std::mem::replace(&mut self.place, place);
         match place {
             Calls => {
@@ -145,7 +154,31 @@ impl Workspace {
     pub(super) fn resize(&mut self) {
         self.previous.clear();
     }
+    pub(super) fn reading(&self) -> bool {
+        self.reading
+    }
+
+    // Hit-test the rendered rows. The command list, footer and blank separator
+    // do not belong to either the transcript or the editor.
+    pub(super) fn click(&mut self, row: usize, column: usize) -> Option<(usize, usize)> {
+        if matches!(self.place, Chat | Observer) {
+            if self.body_rows.contains(&row) {
+                self.reading = true;
+            } else if self.input_rows.contains(&row) {
+                self.reading = false;
+                let line = row - self.input_rows.start;
+                if self.place == Observer {
+                    self.desk.click_observer(line, column);
+                } else {
+                    return Some((line, column.saturating_sub(self.input_indent)));
+                }
+            }
+        }
+        None
+    }
+
     pub(super) fn paste(&mut self, text: &str) -> bool {
+        self.reading = false;
         if self.place.auxiliary() {
             self.desk.paste(self.place, text);
         }
@@ -197,6 +230,31 @@ impl Workspace {
     pub(super) fn key(&mut self, key: KeyEvent, editing: bool) -> bool {
         use KeyCode::*;
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.reading {
+            match key.code {
+                Up | Down => {
+                    if self.place == Chat {
+                        self.transcript.scroll(key.code == Up, 1);
+                    } else {
+                        self.desk.scroll(self.place, key.code);
+                    }
+                    return true;
+                }
+                End | Esc => {
+                    self.reading = false;
+                    if key.code == End {
+                        if self.place == Chat {
+                            self.transcript.latest();
+                        } else {
+                            self.desk.scroll(self.place, End);
+                        }
+                    }
+                    return true;
+                }
+                PageUp | PageDown => {}
+                _ => self.reading = false,
+            }
+        }
         let arrows = key.modifiers.is_empty()
             && !self.desk.has_text(self.place)
             && (self.focused() || !editing);
@@ -281,12 +339,14 @@ impl Workspace {
         true
     }
     pub(super) fn hint(&self, width: usize) -> &'static str {
-        if self.transcript.scrolled() {
-            "End latest   ↑↓ scroll   PgUp PgDn page"
-        } else if width >= 61 {
-            "← → views   F1 all   F5 activity   F6 tools   F7 Copilot"
-        } else if width >= 36 {
-            "← → views   F1 all   F6 tools"
+        if self.reading {
+            "↑↓ scroll   Esc edit   End latest"
+        } else if width >= 60 {
+            "↑↓ history   PgUp PgDn scroll   ← → views   F1 all"
+        } else if width >= 34 {
+            "↑↓ history   ← → views   F1 all"
+        } else if width >= 21 {
+            "↑↓ history   F1 views"
         } else {
             "F1 views"
         }
@@ -334,11 +394,12 @@ impl Workspace {
         status: &str,
         bottom: Vec<String>,
         cursor: (usize, usize),
+        input: (std::ops::Range<usize>, usize),
     ) -> io::Result<()> {
         let w = width.saturating_sub(1).max(1);
         let (bottom, cursor) = match self.place {
             Chat => (bottom, Some(cursor)),
-            p if p.auxiliary() => self.desk.bottom(p, w, height),
+            p if p.auxiliary() => self.desk.bottom(p, w, height, self.reading),
             _ => {
                 let hint = match self.place {
                     Calls => self.trace.as_ref().unwrap().hint(width),
@@ -381,7 +442,14 @@ impl Workspace {
         if h >= 13 {
             frame.push(String::new());
         }
-        let body = body_end.saturating_sub(frame.len());
+        self.body_rows = frame.len()..body_end;
+        self.input_indent = input.1;
+        self.input_rows = match self.place {
+            Chat => h + input.0.start..h + input.0.end,
+            Observer if cursor.is_some() => h..h + bottom.len().saturating_sub(1),
+            _ => 0..0,
+        };
+        let body = self.body_rows.len();
         if body > 0 {
             frame.extend(
                 self.body(inner, body)
@@ -408,7 +476,7 @@ impl Workspace {
             queue!(out, MoveTo(0, i as u16), Clear(ClearType::CurrentLine))?;
             out.extend_from_slice(row.as_bytes());
         }
-        if let Some((x, y)) = cursor.filter(|(_, y)| h + y < height) {
+        if let Some((x, y)) = cursor.filter(|(_, y)| !self.reading && h + y < height) {
             queue!(out, MoveTo(x as u16, (h + y) as u16), Show)?;
         }
         let mut stdout = io::stdout().lock();
@@ -418,6 +486,30 @@ impl Workspace {
         Ok(())
     }
 }
+#[test]
+fn clicks_select_the_transcript_or_the_visible_editor_rows() {
+    let api = ResearchApi::new(
+        &reqwest::blocking::Client::new(),
+        &"http://localhost/".parse().unwrap(),
+    );
+    let mut w = Workspace::new(&api, &Value::Null, String::new());
+    w.body_rows = 1..6;
+    w.input_rows = 7..9;
+    w.input_indent = 5;
+    w.transcript.push(&"long message\n".repeat(20));
+    w.transcript.rows(30, 5);
+    assert!(!w.key(KeyCode::Up.into(), false));
+    assert_eq!(w.click(4, 12), None);
+    assert!(w.key(KeyCode::Up.into(), true));
+    assert!(w.transcript.scrolled());
+    assert_eq!(w.click(8, 10), Some((1, 5)));
+    assert!(!w.key(KeyCode::Up.into(), false));
+    assert!(w.transcript.scrolled());
+    w.click(4, 12);
+    assert!(!w.key(KeyCode::Char('z').into(), true));
+    assert!(!w.reading());
+}
+
 #[test]
 fn views_leave_editing_and_the_main_route_alone() {
     let api = ResearchApi::new(

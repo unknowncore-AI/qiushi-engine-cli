@@ -73,6 +73,8 @@ impl Study {
         }
 
         self.activity(snapshot);
+        self.steps(snapshot);
+        self.recent_files(snapshot);
         let goal = field(snapshot, "goal").trim();
         if !goal.is_empty() {
             let original = field(snapshot, "original_goal").trim();
@@ -93,33 +95,22 @@ impl Study {
                 }
                 self.lines
                     .push((Tone::Muted, "/goal · full text".into(), 1));
-            } else {
+            } else if self.lines.is_empty() {
                 self.section("Objective");
                 self.excerpt(goal, 3);
             }
         }
 
-        self.steps(snapshot);
-        self.recent_files(snapshot);
         let model = field(&snapshot["model"], "model");
         let (tokens, details) = token_usage(snapshot, false);
-        if !model.is_empty() || !tokens.is_empty() || !details.is_empty() {
-            self.section(if model.is_empty() {
-                "Usage"
-            } else {
-                "Model & usage"
-            });
-            if !model.is_empty() {
-                self.lines
-                    .push((Tone::Normal, model.to_owned(), usize::MAX));
-            }
-            if !tokens.is_empty() {
-                self.lines.push((Tone::Normal, tokens, usize::MAX));
-            }
-            if !details.is_empty() {
-                self.lines
-                    .push((Tone::Muted, details.join("   "), usize::MAX));
-            }
+        let detail = [model.to_owned(), tokens, details.join("   ")]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("   ");
+        if !detail.is_empty() {
+            self.lines.push((Tone::Muted, String::new(), 1));
+            self.lines.push((Tone::Muted, detail, usize::MAX));
         }
     }
 

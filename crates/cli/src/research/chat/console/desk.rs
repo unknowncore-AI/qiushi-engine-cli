@@ -127,12 +127,17 @@ pub(super) enum Action {
 struct Editor {
     chars: Vec<char>,
     cursor: usize,
+    view: View,
+    indent: usize,
+    questions: Vec<String>,
+    recall: Option<super::Recall>,
 }
 impl Editor {
     fn text(&self) -> String {
         self.chars.iter().collect()
     }
     fn insert(&mut self, s: &str) {
+        self.view.column = None;
         let s: Vec<_> = s
             .replace("\r\n", "\n")
             .replace('\r', "\n")
@@ -145,6 +150,7 @@ impl Editor {
         self.cursor += n;
     }
     fn edit(&mut self, key: KeyEvent) -> bool {
+        self.view.column = None;
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -172,8 +178,36 @@ impl Editor {
         }
         true
     }
+    fn recall_question(&mut self, lines: &[(Tone, String)], older: bool) {
+        if let Some(cursor) = self.view.vertical(&self.chars, self.cursor, older) {
+            self.cursor = cursor;
+            return;
+        }
+        // Freeze this user's visible questions only during recall. Background
+        // refreshes and switching studies must not move the draft underneath it.
+        if self.recall.is_none() && older {
+            self.questions = lines
+                .iter()
+                .filter(|(tone, _)| matches!(tone, Tone::Question))
+                .map(|(_, text)| text.clone())
+                .collect();
+        }
+        super::Recall::navigate(
+            &self.questions,
+            &mut self.recall,
+            &mut self.chars,
+            &mut self.cursor,
+            older,
+            false,
+        );
+        self.view.column = None;
+        if self.recall.is_none() {
+            self.questions.clear();
+        }
+    }
+
     fn render(
-        &self,
+        &mut self,
         prompt: &str,
         placeholder: &str,
         width: usize,
@@ -187,7 +221,8 @@ impl Editor {
             ""
         };
         let room = width.saturating_sub(prompt.width()).max(1);
-        let mut view = View::default();
+        self.indent = prompt.width();
+        let view = &mut self.view;
         view.layout(
             &self.chars,
             self.cursor,
@@ -270,6 +305,23 @@ struct Page {
     follow: bool,
 }
 impl Page {
+    fn ask_request(&mut self) -> Option<Request> {
+        if self.submitting {
+            return None;
+        }
+        if self.running_id.is_some() || self.before.is_some() || self.next_poll.is_some() {
+            self.notice = "Read the latest answer before asking again.".into();
+            return None;
+        }
+        let text = self.editor.text();
+        if text.trim().is_empty() {
+            return None;
+        }
+        // Supersede only a refresh GET. A late read must not hide the send.
+        self.pending = None;
+        Some(Request::Ask(self.question(text)))
+    }
+
     fn stop_request(&mut self) -> Option<Request> {
         if self.submitting || self.before.is_some() {
             return None;
@@ -554,7 +606,11 @@ impl Desk {
     }
     pub(super) fn take_observer(&mut self) -> Option<ObserverDraft> {
         let page = self.pages.remove(&Observer)?;
-        if page.editor.chars.is_empty() && page.question.is_none() && !page.submitting {
+        if page.editor.chars.is_empty()
+            && page.editor.recall.is_none()
+            && page.question.is_none()
+            && !page.submitting
+        {
             return None;
         }
         // Keep in-flight writes with this study. A read is refreshed on re-entry.
@@ -748,6 +804,21 @@ impl Desk {
             }
         }
     }
+    pub(super) fn click_observer(&mut self, row: usize, column: usize) {
+        let Some(page) = self.pages.get_mut(&Observer) else {
+            return;
+        };
+        let editor = &mut page.editor;
+        if let Some(cursor) = editor.view.at_column(
+            &editor.chars,
+            editor.view.top + row,
+            column.saturating_sub(editor.indent),
+        ) {
+            editor.cursor = cursor;
+            editor.view.column = None;
+        }
+    }
+
     pub(super) fn scroll(&mut self, place: Place, key: KeyCode) {
         self.pages.entry(place).or_default().scroll(key, place);
     }
@@ -776,6 +847,9 @@ impl Desk {
                 } else {
                     Chat
                 }))
+            }
+            Up | Down if place == Observer && !page.submitting => {
+                page.editor.recall_question(&page.lines, key.code == Up);
             }
             Up | Down | PageUp | PageDown => page.scroll(key.code, place),
             Home | End if page.editor.chars.is_empty() => page.scroll(key.code, place),
@@ -809,10 +883,15 @@ impl Desk {
                 page.follow = true;
                 self.start(place, Request::Read);
             }
-            Enter if place == Observer && key.modifiers.contains(KeyModifiers::ALT) => {
+            Enter
+                if place == Observer
+                    && key
+                        .modifiers
+                        .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+            {
                 page.editor.insert("\n")
             }
-            Enter if page.pending.is_some() => {
+            Enter if page.pending.is_some() && place != Observer => {
                 page.notice = "Loading. Press Enter again when ready.".into();
             }
             Enter if page.creating => {
@@ -840,12 +919,8 @@ impl Desk {
                 });
             }
             Enter if place == Observer => {
-                let q = page.editor.text();
-                if page.running_id.is_some() || page.before.is_some() || page.next_poll.is_some() {
-                    page.notice = "Read the latest answer before asking again.".into();
-                } else if !q.trim().is_empty() {
-                    let question = page.question(q);
-                    self.start(place, Request::Ask(question));
+                if let Some(request) = page.ask_request() {
+                    self.start(place, request);
                 }
             }
             Enter if place == Progress => return Some(Action::Show(Observer)),
@@ -964,6 +1039,7 @@ impl Desk {
         place: Place,
         w: usize,
         h: usize,
+        reading: bool,
     ) -> (Vec<String>, Option<(usize, usize)>) {
         let p = self.pages.entry(place).or_default();
         if p.detail.is_some() {
@@ -1011,7 +1087,9 @@ impl Desk {
                 },
             ),
             Observer => {
-                let hint = if p.before.is_some() {
+                let hint = if reading {
+                    "↑↓ scroll   Esc edit   End latest"
+                } else if p.before.is_some() {
                     "Ctrl+L latest   Ctrl+O older   Esc chat"
                 } else if p.running_id.is_some() {
                     "Ctrl+T stop this reply   Esc chat"
@@ -1020,7 +1098,7 @@ impl Desk {
                 } else if p.older.is_some() {
                     "Enter ask   Ctrl+O older   Ctrl+R refresh   Esc chat"
                 } else {
-                    "Enter ask   Ctrl+R refresh   Esc chat"
+                    "Enter ask   ↑↓ history   Ctrl+R refresh   Esc chat"
                 };
                 (" Copilot › ", "Ask about this study", hint)
             }
@@ -1059,6 +1137,43 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_recalls_only_questions_and_restores_the_multiline_draft() {
+        let mut editor = Editor::default();
+        editor.insert("样本\n第二行");
+        let history = vec![
+            (Tone::Question, "原问题".into()),
+            (Tone::Reply, "回答".into()),
+        ];
+        let _ = editor.render("Ask ", "", 40, 3);
+        editor.recall_question(&history, true);
+        assert_eq!(editor.cursor, 2);
+        let _ = editor.render("Ask ", "", 40, 3);
+        editor.recall_question(&history, true);
+        assert_eq!(editor.text(), "原问题");
+        editor.insert("？");
+        let _ = editor.render("Ask ", "", 40, 3);
+        editor.recall_question(&[], false);
+        assert_eq!(editor.text(), "样本\n第二行");
+        assert_eq!(editor.cursor, 2);
+    }
+
+    #[test]
+    fn asking_supersedes_a_refresh_but_never_an_in_flight_write() {
+        let (tx, rx) = mpsc::channel();
+        let mut page = Page {
+            pending: Some(rx),
+            submitting: true,
+            ..Default::default()
+        };
+        page.editor.insert("问题");
+        assert!(page.ask_request().is_none());
+        assert!(page.pending.is_some());
+        page.submitting = false;
+        assert!(matches!(page.ask_request(), Some(Request::Ask(q)) if q.text == "问题"));
+        assert!(tx.send(Err("late refresh".into())).is_err());
+    }
 
     #[test]
     fn stop_targets_the_displayed_answer_even_while_polling() {

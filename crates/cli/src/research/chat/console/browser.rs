@@ -39,15 +39,31 @@ fn name(entry: &DirectoryEntry) -> &str {
     entry.path.rsplit('/').next().unwrap_or_default()
 }
 
-fn folder_order(entry: &DirectoryEntry) -> (bool, u64) {
-    if entry.kind != EntryKind::Directory {
-        return (true, 0);
-    }
-    let step = name(entry)
-        .strip_prefix("Step_")
-        .or_else(|| name(entry).strip_prefix("Step-"))
-        .and_then(|n| n.parse().ok());
-    (false, step.unwrap_or(u64::MAX))
+// Compare numeric suffixes without renaming anything on disk. Group old and
+// new trace names together, including when a session spans an upgrade.
+fn folder_order(entry: &DirectoryEntry) -> (bool, bool, &str, u64, &str) {
+    let filename = name(entry);
+    let stem = filename.split_once('.').map_or(filename, |(s, _)| s);
+    let numbered = stem
+        .rsplit_once(['_', '-'])
+        .and_then(|(label, n)| n.parse::<u64>().ok().map(|n| (label, n)));
+    let (label, index) = numbered.unwrap_or((filename, 0));
+    let label = match label {
+        "SessionSpirit" => "Spirit",
+        "Memory-Progress" => "Progress",
+        _ => label,
+    };
+    (
+        entry.kind != EntryKind::Directory,
+        !(numbered.is_some() && label == "Step"),
+        label,
+        index,
+        filename,
+    )
+}
+
+fn order_entries(entries: &mut [DirectoryEntry]) {
+    entries.sort_by(|a, b| folder_order(a).cmp(&folder_order(b)));
 }
 
 fn size(bytes: u64) -> String {
@@ -61,7 +77,7 @@ fn size(bytes: u64) -> String {
 fn load(files: &SessionFiles, path: &str, file: bool) -> Result<Content> {
     if !file {
         let mut listing = files.list(path, 10_000)?;
-        listing.entries.sort_by_key(folder_order);
+        order_entries(&mut listing.entries);
         return Ok(Content::Folder(listing));
     }
     let chunk = files.read(path)?;
@@ -578,7 +594,7 @@ fn steps_follow_their_numbers_and_other_folders_keep_their_order() {
         kind: EntryKind::Directory,
         size_bytes: 0,
     });
-    entries.sort_by_key(folder_order);
+    order_entries(&mut entries);
     assert_eq!(
         entries.each_ref().map(name),
         [
@@ -588,6 +604,39 @@ fn steps_follow_their_numbers_and_other_folders_keep_their_order() {
             "Step_100",
             "Activity",
             "goals"
+        ]
+    );
+}
+
+#[test]
+fn activity_and_turns_sort_by_number_across_layouts() {
+    let mut entries = [
+        "Spirit_10",
+        "SessionSpirit-03",
+        "Turn_10.md",
+        "Turn-000002.md",
+        "Spirit_1",
+        "Turn_9.md",
+    ]
+    .map(|path| DirectoryEntry {
+        path: format!("trace/Activity/{path}"),
+        kind: if path.ends_with(".md") {
+            EntryKind::File
+        } else {
+            EntryKind::Directory
+        },
+        size_bytes: 0,
+    });
+    order_entries(&mut entries);
+    assert_eq!(
+        entries.each_ref().map(name),
+        [
+            "Spirit_1",
+            "SessionSpirit-03",
+            "Spirit_10",
+            "Turn-000002.md",
+            "Turn_9.md",
+            "Turn_10.md"
         ]
     );
 }
