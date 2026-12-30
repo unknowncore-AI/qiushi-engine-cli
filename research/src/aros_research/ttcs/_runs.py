@@ -408,7 +408,7 @@ class RunBindings:
         receipts.sort(key=lambda event: event["seq"])
         return through, receipts
 
-    def refresh(self, owner: str, *, on_snapshot=None, observation_key=None) -> dict[str, dict]:
+    def refresh(self, owner: str, *, on_snapshot=None, observation_key=None, skip_unchanged_active=False) -> dict[str, dict]:
         self.flush(owner)
         unchanged_waits = {}
         observer = (observation_key if observation_key is not None else "callback") if on_snapshot is not None else None
@@ -419,7 +419,10 @@ class RunBindings:
         for row in rows:
             control = json.loads(row["control_data"])
             observed = control.get("observed")
-            if (observed and observed["status"] == "waiting" and observed["waiting_reason"] == "model_error"
+            # A long model call can span many polls. Only skip work already
+            # delivered to this observer, with no new events or tool requests.
+            if (observed and ((observed["status"] == "waiting" and observed["waiting_reason"] == "model_error")
+                              or (skip_unchanged_active and observed["status"] in {"ready", "running"}))
                     and observed.get("observer") == observer
                     and row["cursor"] >= observed["last_event_seq"]):
                 state = self.gateway.state(row["run_id"])

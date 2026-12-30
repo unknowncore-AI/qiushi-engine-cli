@@ -66,7 +66,7 @@ def control(application, research, session_id, action, command_id, *, loop_id=_C
                                  command_id="support-cancel:" + digest([command_id, work["id"]]))
                     cancelled.append(work["task_id"])
                     continue
-                task = owner.get(work["task_id"])
+                task = owner.status(work["task_id"])
                 if (task["parent"].get("session_id"), task["parent"].get("loop_id")) != (session_id, work["loop_id"]):
                     raise ValueError("TTCS task differs from its registered Session/Loop")
                 check()
@@ -82,15 +82,18 @@ def control(application, research, session_id, action, command_id, *, loop_id=_C
 
 def sync_ttcs(research, owner, task_id):
     """Worker entry: a Session pause holds preparation without changing task control."""
-    task = owner.get(task_id)
-    session_id = task["parent"].get("session_id")
+    parent = owner.identity(task_id)["parent"]
+    session_id = parent.get("session_id")
     if not session_id:
-        return owner.sync(task_id, prepare=True)
+        return owner.sync(task_id, prepare=True, status_only=True)
     if research.db.in_transaction:
         raise RuntimeError("Support synchronization must run outside a Research SQL transaction")
     with coordinate(research, session_id) as check:
-        session = research.store.require("research_sessions", session_id)
-        loop_id = task["parent"].get("loop_id")
+        session = research.store.one("SELECT paused,cancelled,current_loop FROM research_sessions WHERE id=:id",
+                                     {"id": session_id})
+        if session is None:
+            raise KeyError(session_id)
+        loop_id = parent.get("loop_id")
         if loop_id is None:
             from .preparatory_work import first_loop
             if first_loop(research, session_id, session["current_loop"]):
@@ -104,14 +107,14 @@ def sync_ttcs(research, owner, task_id):
             from .support_parent import MAIN_WORK
             cancelled = bool(research.store.one(f"""SELECT w.id FROM research_support_work w
                 WHERE w.kind='ttcs' AND w.task_id=:task AND NOT ({MAIN_WORK})""", {"task": task_id})) or cancelled
-        if cancelled and not task["terminal"]:
+        if cancelled and not (task := owner.status(task_id))["terminal"]:
             work = research.store.one("SELECT * FROM research_support_work WHERE kind='ttcs' AND task_id=:task",
                                       {"task": task_id})
-            if not work or (work["session_id"], work["loop_id"]) != (session_id, task["parent"].get("loop_id")):
+            if not work or (work["session_id"], work["loop_id"]) != (session_id, parent.get("loop_id")):
                 return task
             check()
             owner.control(task_id, "cancel", "support-owner-cancel:" + work["id"])
         elif session["paused"] or interrupted(research, session_id):
-            return task
+            return owner.status(task_id)
         check()
-        return owner.sync(task_id, prepare=True)
+        return owner.sync(task_id, prepare=True, status_only=True)

@@ -154,3 +154,61 @@ class ResumptionTests(TestCase):
         self.resume(spec, 3, 9)
         self.assertIsNone(support_results.wait_notice(self.service, main, "knowledge", "calibration"))
         self.assertFalse(support_results.ready(self.service, self.sid, None))
+
+
+class DelegatedPollingTests(TestCase):
+    def test_unchanged_wait_keeps_saved_error_and_resumed_tool_delivery(self):
+        from aros_research.api import ResearchApplication
+        from aros_research.support_api import SupportAPI
+        from aros_research.ttcs import BranchSpec
+        from aros_research.worker import ResearchWorker
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        gateway = Mock(spec=["create", "state", "get", "pending_tools", "events", "tool_result"])
+        app = ResearchApplication(root, gateway)
+        worker = ResearchWorker(app)
+        self.addCleanup(worker.close)
+        saved = {"revision": 1, "status": "waiting", "waiting_reason": "model_error",
+                 "error": {"message": "provider busy"}, "messages": [], "last_event_seq": 0}
+
+        def create(spec, *args, **kwargs):
+            saved["spec"] = spec
+            return saved
+
+        gateway.create.side_effect = create
+        gateway.events.return_value = []
+        gateway.pending_tools.return_value = []
+        gateway.get.return_value = saved
+        owner = SupportAPI(app).ttcs()
+        tool = {"name": "inspect", "description": "Read the sample", "input_schema": {"type": "object"}}
+        task = owner.submit("samples", goal="Inspect the samples", scope={"user_id": "u", "workspace_id": "lab"},
+                            workspace_root=str(root), branches=[
+                                BranchSpec("a", "Reviewer", {"model": "fixture"}, [tool], external_tools=["inspect"])])
+        ident = task["runs"][0]["run_id"]
+        gateway.state.return_value = {"run_id": ident, **saved}
+        with patch.object(TTCSService, "get", side_effect=AssertionError("Polling opened full results")):
+            worker._advance_support("ttcs", "samples")
+            gateway.get.reset_mock()
+            worker._advance_support("ttcs", "samples")
+            gateway.get.assert_not_called()
+        self.assertEqual(owner.status("samples")["runs"][0]["waiting_reason"], "model_error")
+        self.assertEqual(owner.sync("samples")["branches"][0]["error"], saved["error"])
+
+        saved.update(revision=2, status="running", waiting_reason=None, error=None)
+        gateway.state.return_value = {"run_id": ident, **saved}
+        worker._advance_support("ttcs", "samples")
+        self.assertEqual(owner.status("samples")["runs"][0]["status"], "running")
+        gateway.get.reset_mock()
+        worker._advance_support("ttcs", "samples")
+        gateway.get.assert_not_called()
+
+        call = {"name": "inspect", "tool_call_id": "sample", "arguments": {}}
+        saved.update(revision=3, status="waiting", waiting_reason="external_tools",
+                     messages=[{"role": "assistant", "content": [], "tool_calls": [call]}])
+        gateway.state.return_value = {"run_id": ident, **saved}
+        gateway.pending_tools.return_value = [call]
+        handler = Mock(return_value={"tool_call_id": "sample", "content": []})
+        with patch.object(app, "tool_handlers", return_value={"inspect": handler}):
+            worker._advance_support("ttcs", "samples")
+        handler.assert_called_once_with(saved, call)
+        gateway.tool_result.assert_called_once()

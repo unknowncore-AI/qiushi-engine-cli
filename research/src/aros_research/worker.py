@@ -799,25 +799,34 @@ class ResearchWorker:
                 service.close()
             return
         service = api.ttcs() if kind == "ttcs" else api.dreaming()
-        if kind == "ttcs":
-            from .support_controls import sync_ttcs
-            with self.application.service() as research:
-                work = sync_ttcs(research, service, ident)
-        else:
+        if kind != "ttcs":
             work = service.sync(ident)
-        runs = work["runs"] if kind == "ttcs" else [work["run"]]
         with self.application.service() as research:
-            delivery = ExternalTools(self.application.gateway, self.application.tool_handlers(research), state_path=research.db.target)
+            if kind == "ttcs":
+                from .support_controls import sync_ttcs
+                work = sync_ttcs(research, service, ident)
+            runs = work["runs"] if kind == "ttcs" else [work["run"]]
+            delivery = None
             for run in runs:
                 if run is None or not run.get("run_id") or run["status"] == "pending":
                     continue
-                if kind == "ttcs" and run["status"] in {"completed", "failed", "cancelled"}:
-                    continue
+                admitted = None
+                if kind == "ttcs":
+                    if run["status"] in {"completed", "failed", "cancelled"}:
+                        continue
+                    # sync_ttcs already reports new snapshots to Research. Reopen
+                    # a transcript only when a tool needs the live call context.
+                    admitted = self.application.gateway.pending_tools(run["run_id"])
+                    if not admitted:
+                        continue
+                if delivery is None:
+                    delivery = ExternalTools(self.application.gateway, self.application.tool_handlers(research),
+                                             state_path=research.db.target)
                 current = self.application.gateway.get(run["run_id"])
                 actor = "TTCS/" + run["role"] if kind == "ttcs" else "Dreaming"
                 if current["spec"]["domain"].get("session_id"):
                     research.observe_related_run(current, actor=actor)
-                delivery.advance(current, observations=tool_failures(
+                delivery.advance(current, admitted_calls=admitted, observations=tool_failures(
                     self.application.data_dir, self.application.storage, current, actor))
             if kind == "ttcs" and work["terminal"] and all(item.get("events_complete") for item in work["runs"]):
                 from .support_results import publish_ttcs

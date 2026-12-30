@@ -245,17 +245,19 @@ class TTCSService:
                          for item in projections],
                 "usage": usage_sum([branch["usage"] for branch in outcomes if branch.get("run_id")])}
 
-    def sync(self, task_id: str, *, prepare: bool = False) -> dict:
+    def sync(self, task_id: str, *, prepare: bool = False, status_only: bool = False) -> dict:
+        """Deliver observations and advance work. Pollers can omit the saved result bodies."""
         task = self.status(task_id)
         self.runs.refresh("ttcs:" + task_id, on_snapshot=lambda branch_id, snapshot: self._observed(task, branch_id, snapshot),
-                          observation_key="files,research" if self.on_run_observed is not None else "files")
+                          observation_key="files,research" if self.on_run_observed is not None else "files",
+                          skip_unchanged_active=status_only)
         if self.material_work.exists(task_id):
             if prepare:
                 self.material_work.prepare(task_id)
                 self.material_work.advance(task_id)
         elif task["integration"] and not task["integration"].get("run_id"):
             self._integrate(task_id)
-        return self.get(task_id)
+        return self.status(task_id) if status_only else self.get(task_id)
 
     def _observed(self, task, branch_id, snapshot):
         # A worker can reserve new physical Runs after sync reads the task.
