@@ -475,7 +475,7 @@ class ResearchApplication:
                         return conversation_outline(service, session_id,
                             before=int(query["before"][0]) if "before" in query else None,
                             limit=int(query.get("limit", ["80"])[0]))
-                    return conversation(service, session_id,
+                    page = conversation(service, session_id,
                                         before=int(query["before"][0]) if "before" in query else None,
                                         after=int(query["after"][0]) if "after" in query else None,
                                         message_ids=query.get("message_ids"),
@@ -484,6 +484,12 @@ class ResearchApplication:
                                         include_selections=query.get("include_selections") == ["true"],
                                         query=query.get("query", [None])[0],
                                         limit=int(query.get("limit", ["80"])[0]))
+                    # Older clients decode message outputs with a strict schema.
+                    if query.get("file_errors") != ["1"]:
+                        for item in page["items"]:
+                            if item.get("outputs"):
+                                item["outputs"].pop("file_errors", None)
+                    return page
                 if action == "mode" and method in {"GET", "POST"}:
                     from .core.modes import read, revise, view
                     if method == "POST":
