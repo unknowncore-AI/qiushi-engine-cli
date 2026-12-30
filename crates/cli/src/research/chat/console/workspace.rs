@@ -265,6 +265,10 @@ impl Workspace {
                     self.navigate(action);
                 }
             }
+            Char('/') if !editing && matches!(self.place, Files | Results) => {
+                self.select(Chat);
+                return false;
+            }
             Char('s') if self.place == Results && key.modifiers.is_empty() => {
                 if self.publications.take().is_none() {
                     self.publications = Some(Publications::open(&self.api, &self.roots));
@@ -452,10 +456,8 @@ impl Workspace {
                     Results if self.publications.is_some() => {
                         self.publications.as_ref().unwrap().hint()
                     }
-                    Results if w < 55 => "Current folder · s step files · Esc",
-                    Results => "Current folder   s step files   ← → views   Esc chat",
-                    Files if w < 55 => "Current files   ↑↓ move   Esc chat",
-                    Files => "Current files   ↑↓ move   ← → views   Esc chat",
+                    Results => self.results.as_ref().unwrap().hint(true, w),
+                    Files => self.files.as_ref().unwrap().hint(false, w),
                     _ => unreachable!(),
                 };
                 (

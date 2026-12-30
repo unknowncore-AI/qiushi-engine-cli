@@ -141,7 +141,9 @@ qiushi resume --pick
 
 Open a result directly with `qiushi chat --session "$ID" --result scattering.csv`. Paths are relative to the study’s results directory.
 
-**Files** and **Results** plot complete CSV and TSV tables up to 64 KiB. For curves, put increasing x values in the first column and a series in each remaining column. For a field map, put `y/x` in the first cell and evenly spaced coordinates along the top and left edges. Leave masked cells empty. Press **[ ]** to change columns and **p** to switch between the plot and the corresponding data row. Press **b** for curves in fonts without Braille characters. Larger files and small panes open as text.
+**Files** and **Results** plot complete CSV and TSV tables up to 64 KiB. For curves, put increasing x values in the first column and a series in each remaining column. For a field map, put `y/x` in the first cell and evenly spaced coordinates along the top and left edges. Leave masked cells empty. Press **[ ]** to select a series and **p** to see the data at the selected point. Press **b** for curves in fonts without Braille characters.
+
+For CSV and TSV files, t switches between a table and the original text. Use [ and ] to scroll across columns. When a plot is available, p switches between the plot and its data. A truncated preview skips the last incomplete record in the table. Open the text to see the entire preview.
 
 The conversation shows live tool activity alongside replies. A running call (›) updates in place with its outcome. F5 expands grouped successes (✓). Failures (!) and waits (…) stay separate. Chat uses the full terminal. The trajectory shows the objective, active work, decisions and recent steps. Press F1 or Tab, filter views in English or Chinese and press Enter. Scroll to the top of Chat to load older messages. Esc takes you back. Each study keeps its main draft, recipient and Copilot draft while this client is open.
 
