@@ -95,7 +95,7 @@ pub(super) fn render(lines: &[Line], out: &mut Layout<'_>) -> Option<usize> {
             || data[0]
                 .1
                 .iter()
-                .any(|s| Inline::parse(s, Tone::Heading).width() > out.width);
+                .any(|s| Inline::parse(s, Tone::Title).width() > out.width);
         let skip = usize::from(!numbered);
         for (i, (at, values)) in data.iter().enumerate().skip(skip) {
             if i > skip {
@@ -123,7 +123,7 @@ pub(super) fn render(lines: &[Line], out: &mut Layout<'_>) -> Option<usize> {
         row.resize(cols, "");
         let mut cells = Vec::new();
         for (value, size) in row.into_iter().zip(&mut sizes) {
-            let tone = if i == 0 { Tone::Heading } else { Tone::Normal };
+            let tone = if i == 0 { Tone::Title } else { Tone::Normal };
             let text = Inline::parse(value, tone);
             *size = (*size).max(text.width());
             cells.push(text);

@@ -172,24 +172,6 @@ fn line_for_char_offset(chars: &[char], offset: usize) -> usize {
         .count()
 }
 
-fn layout_notice(text: &str, width: usize) -> Vec<String> {
-    let chars: Vec<char> = display::plain(text).replace('\t', "    ").chars().collect();
-    if chars.is_empty() {
-        return Vec::new();
-    }
-    let mut view = View::default();
-    view.layout(&chars, 0, width.max(1), 1);
-    view.rows
-        .into_iter()
-        .map(|r| {
-            paint(
-                Tone::Muted,
-                clip(&chars[r].iter().collect::<String>(), width),
-            )
-        })
-        .collect()
-}
-
 impl Page {
     fn new(path: String, file: bool) -> Self {
         Self {
@@ -567,7 +549,7 @@ impl Browser {
             }
         }
         let notice = match &self.page.content {
-            Content::Notice(text) => layout_notice(text, width),
+            Content::Notice(text) => View::notice(text, width, Tone::Muted),
             _ => Vec::new(),
         };
         self.page.notice_rows = notice.len();

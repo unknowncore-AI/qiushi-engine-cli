@@ -141,7 +141,7 @@ impl Menu {
                 if width < 32 {
                     return paint(tone, clip(key.trim_end(), width));
                 }
-                let explanation = clip(description, width.saturating_sub(key.len()));
+                let explanation = clip(description, width.saturating_sub(key.chars().count()));
                 if active {
                     paint(tone, format!("{key}{explanation}"))
                 } else {

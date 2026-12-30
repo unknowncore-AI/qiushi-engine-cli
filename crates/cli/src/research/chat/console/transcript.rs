@@ -153,7 +153,7 @@ impl Message {
         }
         if let Some(stream) = &mut self.run {
             if matches!(self.kind, Kind::Answer { .. }) {
-                start = stream.layout(&self.text, start, width, &mut self.rows);
+                start = stream.layout(&self.text, fresh.then_some(start), width, &mut self.rows);
                 if start == self.text.len() {
                     self.dirty = false;
                     return;
@@ -601,7 +601,7 @@ impl Transcript {
         let message = &self.messages[index];
         if !matches!(message.kind, Kind::Answer { .. } | Kind::Human)
             || top == message.start
-            || top + 2 >= message.start + message.rows.len()
+            || top >= message.start + message.rows.len()
         {
             return None;
         }

@@ -109,11 +109,11 @@ impl Stream {
     pub fn layout(
         &mut self,
         text: &[char],
-        start: usize,
+        start: Option<usize>,
         width: usize,
         rows: &mut Vec<Row>,
     ) -> usize {
-        if start != 0 {
+        if let Some(start) = start {
             self.block = start;
             self.scanned = start;
             self.line = start;
@@ -197,9 +197,9 @@ pub(super) fn answer(source: &[char], mut at: usize, width: usize, rows: &mut Ve
         } else if let Some(title) = s.trim_start_matches('#').strip_prefix(' ') {
             out.gap(at);
             let tone = if s.starts_with("###") {
-                Tone::Title
+                Tone::Accent
             } else {
-                Tone::Heading
+                Tone::Title
             };
             out.block(at, "", Inline::parse(title, tone));
         } else if s == "---" || s == "***" || s == "___" {

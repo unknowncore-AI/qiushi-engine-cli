@@ -346,7 +346,8 @@ impl Workspace {
             " Message"
         };
         for keys in [
-            "← → views   F1 all   F6 tools   F7 Copilot",
+            "↑↓ scroll   ← → views   F1 all   F6 tools   F7 Copilot",
+            "↑↓ scroll   ← → views   F1 all",
             "← → views   F1 all",
             "F1 views",
             "F1",
