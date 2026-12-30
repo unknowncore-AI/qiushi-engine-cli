@@ -329,6 +329,7 @@ impl Host {
                 post(executions::start).get(executions::list),
             )
             .route("/v1/workspace/snapshots", post(executions::snapshot))
+            .route("/v1/workspace/snapshots/inspect", post(executions::inspect_snapshot))
             .route(
                 "/v1/workspace/snapshots/{id}/restore",
                 post(executions::restore_snapshot),

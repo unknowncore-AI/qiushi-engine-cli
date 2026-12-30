@@ -9,7 +9,7 @@ pub(crate) use purge::SnapshotPurgePlan;
 use crate::{process::now, storage, ExecutionError, LocalExecutor, Result, Workspace};
 use cap_std::fs::{Dir, Metadata, OpenOptions};
 use aros_protocol::{
-    WorkspaceSnapshot, WorkspaceSnapshotRequest, WorkspaceSnapshotRestore,
+    SnapshotInspection, WorkspaceSnapshot, WorkspaceSnapshotRequest, WorkspaceSnapshotRestore,
     WorkspaceSnapshotRestoreRequest,
 };
 use serde::{Deserialize, Serialize};
@@ -99,13 +99,24 @@ impl LocalExecutor {
     /// read fail the capture; this is not a filesystem-wide freeze operation.
     /// Exclusions are explicit glob patterns relative to the captured directory.
     pub fn snapshot(&self, request: &WorkspaceSnapshotRequest) -> Result<WorkspaceSnapshot> {
+        Ok(self.inspect_snapshot(request, Vec::new())?.snapshot)
+    }
+
+    /// The requested paths are a view of a capture, not part of its identity.
+    /// A replay can inspect different paths without capturing the live tree again.
+    pub fn inspect_snapshot(
+        &self,
+        request: &WorkspaceSnapshotRequest,
+        paths: Vec<String>,
+    ) -> Result<SnapshotInspection> {
         let command = self.snapshot_command("capture", request.command_id.as_deref(), request)?;
         if let Some((path, _, _)) = &command {
             if let Some(record) = read_record::<WorkspaceSnapshot>(path)? {
-                return Ok(record.result);
+                let files = self.inspect_saved(&record.result.snapshot_id, paths);
+                return Ok(SnapshotInspection { snapshot: record.result, files });
             }
         }
-        let result = self.capture_snapshot(request)?;
+        let result = self.capture_snapshot(request, paths)?;
         if let Some((path, _command_lock, hash)) = command {
             storage::write_json(
                 &path,
@@ -113,13 +124,17 @@ impl LocalExecutor {
                     payload: hash,
                     published: true,
                     publication_identity: None,
-                    result: result.clone(),
+                    result: &result.snapshot,
                 },
             )?;
         }
         Ok(result)
     }
-    fn capture_snapshot(&self, request: &WorkspaceSnapshotRequest) -> Result<WorkspaceSnapshot> {
+    fn capture_snapshot(
+        &self,
+        request: &WorkspaceSnapshotRequest,
+        paths: Vec<String>,
+    ) -> Result<SnapshotInspection> {
         let _store_lock = self.snapshot_store_lock(false)?;
         let scope = self.workspace.resolve_existing(&request.relative_path)?;
         let directory = self.workspace.open_directory(&scope)?;
@@ -188,7 +203,11 @@ impl LocalExecutor {
             &result,
         )?;
         candidates.remember(&snapshot_id);
-        Ok(result)
+        let files = view::inspect_files(&store, paths, |name| {
+            manifest.entries.binary_search_by(|entry| entry.path.as_str().cmp(name))
+                .ok().map(|index| &manifest.entries[index])
+        });
+        Ok(SnapshotInspection { snapshot: result, files })
     }
 
     /// Verify every retained blob before publishing a new tree. Links retain
