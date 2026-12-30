@@ -35,11 +35,13 @@ def _ttcs(owner, research, work, blocked, publish_results, blockers):
                             {"owner": "ttcs:" + work["task_id"]}).fetchone()
     if queued:
         return "pending_commands", None
-    if not publish_results:
-        from .ttcs.results import collection_key
-        _, source = collection_key(task, "research-support", complete=True)
-        result = research.store.one("""SELECT id FROM research_support_results
-            WHERE work_id=:work AND source_version=:source""", {"work": work["id"], "source": source})
+    # Complete collections are frozen per branch and Run set. A follow-up
+    # changes this key. A repeated End check needs only the existing result ID.
+    from .ttcs.results import collection_key
+    _, source = collection_key(task, "research-support", complete=True)
+    result = research.store.one("""SELECT id FROM research_support_results
+        WHERE work_id=:work AND source_version=:source""", {"work": work["id"], "source": source})
+    if result or not publish_results:
         return task["status"], result["id"] if result else None
     try:
         # A fully observed terminal graph has no work for collect's sync to run.

@@ -56,6 +56,65 @@ class ResumptionTests(TestCase):
                      job=json.dumps({"receipt": {"turn_count": turns, "context_version": revision}})))
         recovery._finish_resume(recovery._row(request), {"spec": spec, "revision": revision, "status": "ready"})
 
+    def test_pause_withholds_new_tools_and_keeps_a_finished_result_collectable(self):
+        from aros_research.support_controls import sync_ttcs
+
+        with self.service.store.transaction(self.sid):
+            self.service.db.execute("UPDATE research_sessions SET paused=1 WHERE id=:id", {"id": self.sid})
+        owner = Mock(spec=TTCSService)
+        owner.identity.return_value = {"parent": {"session_id": self.sid}}
+        owner.status.return_value = {"terminal": False, "runs": [{"status": "waiting", "waiting_reason": "external_tools"}]}
+        self.assertIsNone(sync_ttcs(self.service, owner, "review"))
+        owner.status.return_value = {"terminal": True, "runs": [{"status": "completed", "events_complete": True}]}
+        self.assertEqual(sync_ttcs(self.service, owner, "review"), owner.status.return_value)
+        owner.sync.assert_not_called()
+
+    def test_idle_poll_yields_to_control_and_still_retires_cancelled_loops(self):
+        from aros_research.core.loops import create
+        from aros_research.loop_work import coordinate
+        from aros_research.support_controls import sync_ttcs
+
+        loop = self.service.start_loop(self.sid, include_snapshot=False)["current_loop"]
+        work = support_results.register(self.service, "ttcs", "review", session_id=self.sid, loop_id=loop)
+        owner = Mock(spec=TTCSService)
+        owner.identity.return_value = {"parent": {"session_id": self.sid, "loop_id": loop}}
+        owner.status.return_value = {"terminal": False}
+        owner.poll_is_current.return_value = True
+        with patch("aros_research.support_controls.coordinate", side_effect=AssertionError("idle child took lock")):
+            self.assertIsNone(sync_ttcs(self.service, owner, "review"))
+        with self.service.store.transaction(self.sid):
+            self.service.store.enqueue(self.sid, None, "domain_interruption", {}, "interrupt")
+        self.assertIsNone(sync_ttcs(self.service, owner, "review"))
+        owner.sync.assert_not_called()
+        with coordinate(self.service, self.sid), self.service.store.transaction(self.sid):
+            self.service.db.execute("UPDATE research_outbox SET state='done' WHERE command_id='interrupt'")
+            self.service.db.execute("UPDATE research_loops SET status='cancelled' WHERE id=:id", {"id": loop})
+            session = self.service.store.require("research_sessions", self.sid)
+            create(self.service, session, mode=session["mode"], max_steps=1, stage="research")
+        owner.sync.return_value = {"terminal": True, "status": "cancelled"}
+        self.assertEqual(sync_ttcs(self.service, owner, "review"), owner.sync.return_value)
+        owner.poll_is_current.assert_called_once_with("review")
+        owner.control.assert_called_once_with("review", "cancel", "support-owner-cancel:" + work["id"])
+
+    def test_end_reuses_the_delivered_result_until_more_work_finishes(self):
+        from aros_research.support_lifecycle import _ttcs
+        from aros_research.ttcs import NotReady
+        from aros_research.ttcs.results import collection_key
+
+        work = support_results.register(self.service, "ttcs", "review", session_id=self.sid)
+        outcome = {"branch_id": "check", "run_id": "first", "events_complete": True}
+        task = {"task_id": "review", "parent": {"session_id": self.sid}, "status": "completed", "terminal": True,
+                "branches": [outcome], "runs": [outcome], "integration": None}
+        _, source = collection_key(task, "research-support", complete=True)
+        delivered = support_results.publish(self.service, "ttcs", "review", {"content": []}, source_version=source)
+        with patch.object(self.ttcs, "status", return_value=task), patch.object(
+                self.ttcs, "collect", side_effect=NotReady) as collect:
+            self.assertEqual(_ttcs(self.ttcs, self.service, work, [], True, None), ("completed", delivered["id"]))
+            collect.assert_not_called()
+            task["runs"].append({**outcome, "run_id": "second"})
+            self.assertEqual(_ttcs(self.ttcs, self.service, work, [], True, None), ("awaiting_collection", None))
+            collect.assert_called_once_with("review", "research-support")
+
     def test_distinct_work_across_branches_notifies_once_without_completing(self):
         a = self.branch("review", "baseline")
         b = self.branch("review", "adjusted")
@@ -191,6 +250,8 @@ class DelegatedPollingTests(TestCase):
             gateway.get.reset_mock()
             worker._advance_support("ttcs", "samples")
             gateway.get.assert_not_called()
+        self.assertTrue(owner.poll_is_current("samples"))
+        self.assertFalse(TTCSService(owner.path, gateway).poll_is_current("samples"))
         self.assertEqual(owner.status("samples")["runs"][0]["waiting_reason"], "model_error")
         self.assertEqual(owner.sync("samples")["branches"][0]["error"], saved["error"])
 
@@ -202,11 +263,19 @@ class DelegatedPollingTests(TestCase):
         worker._advance_support("ttcs", "samples")
         gateway.get.assert_not_called()
 
+        self.assertTrue(owner.poll_is_current("samples"))
+        for key, value in (("revision", 3), ("last_event_seq", 1), ("stream_after_seq", 1),
+                           ("status", "cancelled"), ("waiting_reason", "external_tools"),
+                           ("domain_status", "paused"), ("domain_status", "cancelled"),
+                           ("interruption", {"code": "test"})):
+            with self.subTest(field=key), patch.dict(gateway.state.return_value, {key: value}):
+                self.assertFalse(owner.poll_is_current("samples"))
         call = {"name": "inspect", "tool_call_id": "sample", "arguments": {}}
+        gateway.pending_tools.return_value = [call]
+        self.assertFalse(owner.poll_is_current("samples"))
         saved.update(revision=3, status="waiting", waiting_reason="external_tools",
                      messages=[{"role": "assistant", "content": [], "tool_calls": [call]}])
         gateway.state.return_value = {"run_id": ident, **saved}
-        gateway.pending_tools.return_value = [call]
         handler = Mock(return_value={"tool_call_id": "sample", "content": []})
         with patch.object(app, "tool_handlers", return_value={"inspect": handler}):
             worker._advance_support("ttcs", "samples")

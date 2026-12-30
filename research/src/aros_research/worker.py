@@ -120,12 +120,12 @@ class ResearchWorker:
 
     def _run(self):
         sources = self._discovery_sources()
-        # Keep periodic reads within the reusable connection pool. Reserve an
-        # independent slot for explicit wakeups even when all readers are busy.
+        # Leave half the SQLite connections for Session and background work.
+        # Explicit wakeups retain an independent slot when all scans are busy.
         storage = getattr(self.application, "storage", None)
         scans = len(sources)
         if storage is not None:
-            scans = min(scans, POSTGRES_POOL_SIZE if storage.kind == "postgres" else SQLITE_POOL_SIZE)
+            scans = min(scans, POSTGRES_POOL_SIZE if storage.kind == "postgres" else max(1, SQLITE_POOL_SIZE // 2))
         self.capacity.update(discovery=scans, requests=1)
         self.discovery_pool = ThreadPoolExecutor(max_workers=min(len(sources), scans + 1),
                                                  thread_name_prefix="research-discovery")
@@ -805,6 +805,8 @@ class ResearchWorker:
             if kind == "ttcs":
                 from .support_controls import sync_ttcs
                 work = sync_ttcs(research, service, ident)
+                if work is None:
+                    return
             runs = work["runs"] if kind == "ttcs" else [work["run"]]
             delivery = None
             for run in runs:

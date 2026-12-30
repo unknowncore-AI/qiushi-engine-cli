@@ -88,12 +88,21 @@ def sync_ttcs(research, owner, task_id):
         return owner.sync(task_id, prepare=True, status_only=True)
     if research.db.in_transaction:
         raise RuntimeError("Support synchronization must run outside a Research SQL transaction")
+    loop_id = parent.get("loop_id")
+    # An unchanged child must not keep winning the Loop lock while its parent
+    # tries to consume a reply. All mutations still recheck control under lock.
+    if (loop_id and research.store.one("""SELECT 1 FROM research_sessions s
+            JOIN research_loops l ON l.session_id=s.id AND l.id=s.current_loop
+            WHERE s.id=:session AND s.cancelled=0 AND s.paused=0 AND l.id=:loop AND l.status='active'
+            AND NOT EXISTS (SELECT 1 FROM research_outbox WHERE session_id=:session
+                AND operation IN ('domain_control','domain_interruption') AND state IN ('pending','rejected'))""",
+            {"session": session_id, "loop": loop_id}) and owner.poll_is_current(task_id)):
+        return None
     with coordinate(research, session_id) as check:
         session = research.store.one("SELECT paused,cancelled,current_loop FROM research_sessions WHERE id=:id",
                                      {"id": session_id})
         if session is None:
             raise KeyError(session_id)
-        loop_id = parent.get("loop_id")
         if loop_id is None:
             from .preparatory_work import first_loop
             if first_loop(research, session_id, session["current_loop"]):
@@ -107,14 +116,17 @@ def sync_ttcs(research, owner, task_id):
             from .support_parent import MAIN_WORK
             cancelled = bool(research.store.one(f"""SELECT w.id FROM research_support_work w
                 WHERE w.kind='ttcs' AND w.task_id=:task AND NOT ({MAIN_WORK})""", {"task": task_id})) or cancelled
-        if cancelled and not (task := owner.status(task_id))["terminal"]:
+        if cancelled and not owner.status(task_id)["terminal"]:
             work = research.store.one("SELECT * FROM research_support_work WHERE kind='ttcs' AND task_id=:task",
                                       {"task": task_id})
             if not work or (work["session_id"], work["loop_id"]) != (session_id, parent.get("loop_id")):
-                return task
+                return None
             check()
             owner.control(task_id, "cancel", "support-owner-cancel:" + work["id"])
         elif session["paused"] or interrupted(research, session_id):
-            return owner.status(task_id)
+            # Keep completed results collectable, without admitting pending
+            # tool calls while the native pause is still in the outbox.
+            task = owner.status(task_id)
+            return task if task["terminal"] else None
         check()
         return owner.sync(task_id, prepare=True, status_only=True)
