@@ -35,6 +35,19 @@ pub(in crate::research) use welcome::Home;
 
 use super::super::terminal::{clip, paint, Tone};
 
+// Button tracking includes the wheel without streaming every pointer movement
+// over SSH. Windows consoles need the native event mode.
+pub(in crate::research) fn mouse_capture() -> impl crossterm::Command {
+    #[cfg(not(windows))]
+    {
+        crossterm::style::Print("\x1b[?1000h\x1b[?1006h")
+    }
+    #[cfg(windows)]
+    {
+        event::EnableMouseCapture
+    }
+}
+
 pub(super) enum Input {
     Waiting,
     Exit,
@@ -297,13 +310,11 @@ impl Console {
             workspace.open_result(path);
         }
         self.workspace = Some(workspace);
-        // Button tracking includes the wheel. Avoid streaming every pointer
-        // movement over SSH. Windows consoles need the native event mode.
-        #[cfg(not(windows))]
-        let mouse = crossterm::style::Print("\x1b[?1000h\x1b[?1006h");
-        #[cfg(windows)]
-        let mouse = event::EnableMouseCapture;
-        execute!(io::stdout(), terminal::EnterAlternateScreen, mouse)?;
+        execute!(
+            io::stdout(),
+            terminal::EnterAlternateScreen,
+            mouse_capture()
+        )?;
         Ok(true)
     }
 

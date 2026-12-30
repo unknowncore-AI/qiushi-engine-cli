@@ -1,5 +1,8 @@
 use super::{
-    chat::console::projects::{self, Item},
+    chat::console::{
+        mouse_capture,
+        projects::{self, Item},
+    },
     display, field,
     scope::ScopeArgs,
     terminal::{clip, paint, Tone},
@@ -8,8 +11,8 @@ use super::{
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode,
+        KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute, queue,
     style::{Attribute, SetAttribute},
@@ -348,7 +351,7 @@ fn choose(
         EnterAlternateScreen,
         Hide,
         EnableBracketedPaste,
-        EnableMouseCapture
+        mouse_capture()
     )?;
     let mut query = String::new();
     let mut selected = studies
