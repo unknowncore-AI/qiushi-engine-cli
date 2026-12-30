@@ -12,6 +12,29 @@ from aros_research.ttcs.materials import capture_file
 
 
 class OutputLocationTests(unittest.TestCase):
+    def test_inspection_uses_only_the_selected_capture_and_preserves_artifact_indices(self):
+        run = {"kind": "core", "id": "core", "spec": {"working_directory": "project/run"}}
+        record = {"artifacts": [{"path": "../work.csv"}, {"path": "table.csv"},
+                                {"path": "bad"}, {"uri": "workspace:///project/run/table.csv"}]}
+        capture = {"relative_path": "project/run", "command_id": "step-files:core"}
+
+        class Gateway:
+            def inspect_workspace_snapshot(self, root, command, paths):
+                self.received = root, command, paths
+                return ({"snapshot_id": "saved", "relative_path": "alias"},
+                        [{"path": p, "status": "unavailable" if p == "bad" else "file"} for p in paths])
+
+        gateway = Gateway()
+        saved = outputs.capture(gateway, run, record, capture)
+        self.assertEqual(gateway.received, ("project/run", "step-files:core", ["table.csv", "bad", "table.csv"]))
+        errors = saved.pop("file_errors")
+        result = outputs.authored(run, record, checkpoint={"workspace_capture": capture,
+                                  "workspace_snapshot": saved}, file_errors=errors)
+        self.assertEqual([(f["artifact_index"], f["mode"]) for f in result["files"]],
+                         [(0, "current"), (1, "snapshot"), (3, "snapshot")])
+        self.assertEqual(result["file_errors"], [{"artifact_index": 2, "path": "project/run/bad",
+                          "snapshot_id": "saved", "snapshot_path": "bad", "code": "unavailable"}])
+
     def test_next_main_gets_only_the_visible_publications_with_each_original_file_version(self):
         rows = [dict(id=mid, actor="Agent3", kind="response", recipient=recipient, content=[])
                 for mid, recipient in (("first", None), ("second", "Agent2"), ("other", "Agent4"))]

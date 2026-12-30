@@ -27,30 +27,71 @@ def visible_snapshot(snapshot, command, run_id):
 def visible_files(result, command, run_id):
     if not result or capture_matches(command, run_id):
         return result
-    return {**result, "files": [f for f in result.get("files", []) if f.get("mode") != "snapshot"]}
+    visible = {**result, "files": [f for f in result.get("files", []) if f.get("mode") != "snapshot"]}
+    visible.pop("file_errors", None)
+    return visible
 
 
-def authored(run, record, *, checkpoint=None):
-    """Keep declarations unchanged; source context is not proof of file existence."""
-    artifacts = record.get("artifacts")
-    if not isinstance(artifacts, list):
-        return None
+def _working_directory(run):
     spec = (run.get("snapshot") or {}).get("spec") or run["spec"]
     if isinstance(spec, str):
         spec = json.loads(spec)
+    return spec.get("working_directory", ".")
+
+
+def _files(artifacts, cwd):
+    for index, artifact in enumerate(artifacts):
+        path = _file_path(artifact, cwd)
+        if path not in (None, "."):
+            yield index, path
+
+
+def capture(gateway, run, record, request):
+    """Check only the declared members of this Run's capture, in declaration order."""
+    root, command = request["relative_path"], request["command_id"]
+    inspect = getattr(gateway, "inspect_workspace_snapshot", None)
+    if not inspect or not record.get("artifacts"):
+        return gateway.snapshot_workspace(root, command)
+    paths = [relative for _, path in _files(record["artifacts"], _working_directory(run))
+             if (relative := _snapshot_path(path, root)) is not None]
+    if not paths:
+        return gateway.snapshot_workspace(root, command)
+    snapshot, checks = inspect(root, command, paths)
+    if checks is None:
+        return snapshot
+    errors = {}
+    for path, check in zip(paths, checks, strict=True):
+        status = check["status"]
+        if check["path"] != path or status not in ("file", "missing", "not_file", "unavailable"):
+            raise ValueError("Unexpected workspace snapshot file check")
+        if status != "file":
+            errors[path] = status
+    return {**snapshot, "file_errors": errors} if errors else snapshot
+
+
+def authored(run, record, *, checkpoint=None, file_errors=None):
+    """Keep the authored references and distinguish checked failures from file bindings."""
+    artifacts = record.get("artifacts")
+    if not isinstance(artifacts, list):
+        return None
     saved = checkpoint or {}
     snapshot = saved.get("workspace_snapshot") if run["kind"] == "core" else None
     result = {
         "artifacts": deepcopy(artifacts),
         "source_run_id": run["id"],
-        "working_directory": spec.get("working_directory", "."),
+        "working_directory": _working_directory(run),
         "files": [],
     }
-    for index, artifact in enumerate(artifacts):
-        path = _file_path(artifact, result["working_directory"])
-        if path in (None, "."):
+    for index, path in _files(artifacts, result["working_directory"]):
+        snapshot_path = None
+        if snapshot and snapshot.get("snapshot_id"):
+            snapshot_path = _snapshot_path(path, (saved.get("workspace_capture") or {}).get("relative_path"),
+                                           snapshot.get("relative_path"))
+        if file_errors and snapshot_path in file_errors:
+            result.setdefault("file_errors", []).append({"artifact_index": index, "path": path,
+                "snapshot_id": snapshot["snapshot_id"], "snapshot_path": snapshot_path,
+                "code": file_errors[snapshot_path]})
             continue
-        snapshot_path = _snapshot_path(path, saved, snapshot)
         result["files"].append({"artifact_index": index, "path": path,
             "mode": "snapshot" if snapshot_path is not None else "current",
             "snapshot_id": snapshot["snapshot_id"] if snapshot_path is not None else None,
@@ -118,12 +159,9 @@ def _file_path(artifact, cwd):
         return None
 
 
-def _snapshot_path(path, checkpoint, snapshot):
-    if not snapshot or not snapshot.get("snapshot_id"):
-        return None
+def _snapshot_path(path, *roots):
     # Prefer the saved requested root: the Host's relative_path may canonicalize
     # a workspace alias. Both names refer to this existing capture, not live I/O.
-    roots = ((checkpoint.get("workspace_capture") or {}).get("relative_path"), snapshot.get("relative_path"))
     for root in roots:
         root = _path(root)
         if root is not None:
@@ -149,8 +187,14 @@ def reuse_association(service, message_id, outputs):
     if outputs is None or not outputs["artifacts"]:
         return True
     original = json.loads(saved["result"])
-    return (original["artifacts"] == outputs["artifacts"]
-            and [file["path"] for file in original["files"]] == [file["path"] for file in outputs["files"]])
+
+    def declared_paths(result):
+        # Reusing a publication retains its snapshot findings even when the
+        # citing Run can only address the working copy.
+        return {file["artifact_index"]: file["path"] for key in ("files", "file_errors")
+                for file in result.get(key, [])}
+
+    return original["artifacts"] == outputs["artifacts"] and declared_paths(original) == declared_paths(outputs)
 
 
 def messages(service, items):
@@ -167,7 +211,7 @@ def messages(service, items):
     # scalar per Run and leave the original publications untouched.
     runs = list({entry["source_run_id"] for entry in saved.values()
                  if entry and entry.get("source_run_id")
-                 and any(f.get("mode") == "snapshot" for f in entry.get("files", []))})
+                 and (entry.get("file_errors") or any(f.get("mode") == "snapshot" for f in entry.get("files", [])))})
     captures = {}
     for start in range(0, len(runs), 500):
         params = {f"r{i}": run for i, run in enumerate(runs[start:start + 500])}

@@ -257,13 +257,31 @@ class HttpHarnessClient:
         return self._workspace_snapshot("/v1/workspace/snapshots",
                                         {"relative_path": relative_path, "command_id": command_id})
 
+    def inspect_workspace_snapshot(self, relative_path, command_id, paths):
+        request = {"snapshot": {"relative_path": relative_path, "command_id": command_id}, "paths": paths}
+        try:
+            response = self._open("/v1/workspace/snapshots/inspect", request, stream=True)
+        except HarnessError as exc:
+            # Older Hosts have no inspection route. A stream error after
+            # admission belongs to the original command, even for a 404.
+            if exc.status not in (404, 405) or exc.error.get("code") != "http_error":
+                raise
+            return self.snapshot_workspace(relative_path, command_id), None
+        with response:
+            result = self._snapshot_receipt(response)
+        return result["snapshot"], result["files"]
+
     def _workspace_snapshot(self, path, payload):
-        from .loop_compat import metadata
         with self._open(path, payload, stream=True) as response:
-            if not response.headers.get("Content-Type", "").startswith("text/event-stream"):
-                return metadata(json.load(response))
-            for reference in sse_events(response):
-                return metadata(reference)
+            return self._snapshot_receipt(response)
+
+    @staticmethod
+    def _snapshot_receipt(response):
+        from .loop_compat import metadata
+        if not response.headers.get("Content-Type", "").startswith("text/event-stream"):
+            return metadata(json.load(response))
+        for reference in sse_events(response):
+            return metadata(reference)
         raise HarnessError(502, {"code": "snapshot_interrupted", "retryable": True,
                                 "message": "Workspace snapshot connection ended before its saved receipt arrived"})
 

@@ -1,10 +1,33 @@
 """A continued Step may finish more than one Run in the same directory."""
+import io
 import json
 from contextlib import nullcontext
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from aros_research import history
+from aros_research.client import HarnessError, HttpHarnessClient
+
+
+class InspectionTests(TestCase):
+    def test_only_a_missing_route_uses_the_original_snapshot_request(self):
+        client = HttpHarnessClient()
+        receipt = {"snapshot_id": "saved", "relative_path": "study"}
+        for status in (404, 405):
+            missing = HarnessError(status, {"code": "http_error"})
+            with patch.object(client, "_open", side_effect=missing), \
+                    patch.object(client, "snapshot_workspace", return_value=receipt) as original:
+                self.assertEqual(client.inspect_workspace_snapshot("study", "step-files:a", ["table"]),
+                                 (receipt, None))
+                original.assert_called_once_with("study", "step-files:a")
+        stream = io.BytesIO(b'event: stream_error\ndata: {"code":"http_error","details":{"http_status":404}}\n\n')
+        stream.headers = {"Content-Type": "text/event-stream"}
+        with patch.object(client, "_open", side_effect=[HarnessError(404, {"code": "not_found"}), stream]), \
+                patch.object(client, "snapshot_workspace") as original:
+            for _ in range(2):
+                with self.assertRaises(HarnessError):
+                    client.inspect_workspace_snapshot("study", "step-files:a", ["table"])
+            original.assert_not_called()
 
 
 class CaptureTests(TestCase):
@@ -20,7 +43,8 @@ class CaptureTests(TestCase):
         self.service._pending_decisions.return_value = False
         self.service.db.execute.side_effect = self.persist
         self.receipts = {}
-        for name in ("result_text", "parse_meta_trace", "capture_execution_environments", "file_lock"):
+        self.enterContext(patch.object(history, "read_record", return_value={}))
+        for name in ("result_text", "capture_execution_environments", "file_lock"):
             self.enterContext(patch.object(history, name, return_value=nullcontext()))
 
     def persist(self, sql, params):

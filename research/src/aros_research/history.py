@@ -7,12 +7,13 @@ from pathlib import PurePosixPath
 from sqlalchemy.exc import DataError
 
 from .client import HarnessError
-from .context.meta_trace import parse_meta_trace, result_text
+from .context.meta_trace import result_text
+from .core.closure import read_record
 from .core.decisions import freeze_answers
 from .core.store import encode, identity, now, validate_session_id
 from .core.session_ids import allocate_session_id
 from .database import migrate
-from .outputs import capture_matches
+from .outputs import capture_matches, capture as capture_outputs
 from .storage.locks import OperationBusy
 from .storage.sql import json_int, json_text
 from .trace_files import file_lock
@@ -87,7 +88,7 @@ def capture_run(service, run):
     if service._pending_decisions(run["session_id"]):
         return
     try:
-        parse_meta_trace(result_text(run["snapshot"]), step_id=step["ordinal"], actor=step["role"])
+        record = read_record(service, step, run, result_text(run["snapshot"]))
     except ValueError:
         return
     capture_execution_environments(service, run, step)
@@ -120,7 +121,7 @@ def capture_run(service, run):
         with ExitStack() as capture:
             with suppress(OperationBusy):
                 capture.enter_context(file_lock(service, run["session_id"], blocking=False))
-            reference = service.gateway.snapshot_workspace(request["relative_path"], request["command_id"])
+            reference = capture_outputs(service.gateway, run, record, request)
     except HarnessError as exc:
         if exc.error.get("code") != "snapshot_source_changed":
             raise

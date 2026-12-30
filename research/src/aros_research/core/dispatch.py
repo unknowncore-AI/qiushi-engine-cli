@@ -863,7 +863,7 @@ def _consume(service, run_id, *, retry_step_id=None):
                 if run["status"] != "completed":
                     raise ValueError(f"Run {run['status']}: {snapshot.get('error', {})}")
                 from .closure import read_record
-                record = read_record(service, step, run, output)
+                record = read_record(service, step, run, output, consume=True)
                 session = service.store.require("research_sessions", run["session_id"])
                 checkpoint = json.loads(service.store.require("research_steps", step["id"])["checkpoint"])
                 goal_application = None
@@ -912,7 +912,9 @@ def _consume(service, run_id, *, retry_step_id=None):
                 if "context_policy" in snapshot["spec"]:
                     checkpoint["context_policy"] = deepcopy(snapshot["spec"]["context_policy"])
                 frozen = service.store.one("SELECT reference FROM research_workspace_snapshots WHERE step_id=:step AND run_id=:run", {"step": step["id"], "run": run_id})
-                checkpoint["workspace_snapshot"] = json.loads(frozen["reference"]) if frozen else None
+                reference = json.loads(frozen["reference"]) if frozen else None
+                file_errors = reference.pop("file_errors", None) if reference else None
+                checkpoint["workspace_snapshot"] = reference
                 from aros_research.history import snapshot_working_directory
                 checkpoint["workspace_working_directory"] = snapshot_working_directory(
                     checkpoint, checkpoint["workspace_snapshot"], run["session_id"])
@@ -927,7 +929,7 @@ def _consume(service, run_id, *, retry_step_id=None):
                 checkpoint["role_models"] = configuration(service, run["session_id"])
                 from aros_research.outputs import authored
                 from aros_research.run_projection import step_projection
-                checkpoint["outputs"] = authored(run, record, checkpoint=checkpoint)
+                checkpoint["outputs"] = authored(run, record, checkpoint=checkpoint, file_errors=file_errors)
                 service.db.execute("""UPDATE research_steps SET status='committed',meta_trace=:trace,artifacts=:artifacts,
                     committed_at=:committed,checkpoint=:checkpoint,trace_record=:trace_record,error=NULL WHERE id=:id""",
                     {"trace": encode(record), "artifacts": encode(list(unique.values())), "committed": now(),

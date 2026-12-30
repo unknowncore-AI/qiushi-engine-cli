@@ -191,7 +191,9 @@ class CaptureProjectionTests(unittest.TestCase):
     def test_mismatched_files_are_not_offered_as_current_or_archived_results(self):
         service, sid, run, step, checkpoint = self.prepare_step()
         db = service.db
-        archived = {"source_run_id": run, "artifacts": [{"path": "temperature.csv"}],
+        archived = {"source_run_id": run, "artifacts": [{"path": "temperature.csv"}, {"path": "sensor.csv"}],
+                    "file_errors": [{"artifact_index": 1, "code": "missing", "snapshot_id": "files",
+                                     "path": "study/sensor.csv", "snapshot_path": "sensor.csv"}],
                     "files": [{"artifact_index": 0, "mode": "snapshot", "snapshot_id": "files",
                                "path": "temperature.csv", "snapshot_path": "temperature.csv"}]}
         with service.store.transaction(sid):
@@ -221,6 +223,7 @@ class CaptureProjectionTests(unittest.TestCase):
             for result in (published, full["outputs"], record["outputs"], full["checkpoint"]["outputs"]):
                 self.assertEqual(result["files"], expected)
                 self.assertEqual(result["artifacts"], archived["artifacts"])
+                self.assertEqual(result.get("file_errors"), archived["file_errors"] if expected else None)
             self.assertEqual(bool(full["checkpoint"]["workspace_snapshot"]), bool(expected))
             self.assertNotIn("capture_command", record)
             self.assertEqual(tools.step_record(service, sid, 1)["outputs"], expected)

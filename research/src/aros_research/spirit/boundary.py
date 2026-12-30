@@ -12,11 +12,13 @@ MAX_PROTOCOL_CORRECTIONS = 2
 
 # Only the current Loop's latest Step can precede the next admission. Imported
 # older Steps remain history rather than generating a backlog of model work.
-LATEST_STEP = """SELECT t.id,t.ordinal,t.role,t.phase,t.loop_id,t.meta_trace,c.status AS loop_status
+_LATEST_STEP = """SELECT t.id,t.ordinal,t.role,t.phase,t.loop_id,t.meta_trace,c.status AS loop_status{extra}
     FROM research_steps t JOIN research_sessions s ON s.id=t.session_id AND s.current_loop=t.loop_id
     JOIN research_loops c ON c.id=t.loop_id
     WHERE t.session_id=:session AND t.status='committed'
     ORDER BY t.ordinal DESC LIMIT 1"""
+LATEST_STEP = _LATEST_STEP.format(extra="")
+HANDOFF_STEP = _LATEST_STEP.format(extra=",t.run_id,t.trace_record")
 
 
 def current_step_sql(owner):
@@ -520,6 +522,18 @@ def _handoff_in_progress(service, session_id):
         LIMIT 1""", {"session": session_id})
 
 
+def _file_notice(step):
+    if not step["trace_record"]:
+        return ""
+    outputs = json.loads(step["trace_record"]).get("outputs") or {}
+    if not outputs.get("file_errors") or outputs.get("source_run_id") != step["run_id"]:
+        return ""
+    problems = [{"artifact_index": error["artifact_index"], "path": error["path"], "code": error["code"]}
+                for error in outputs["file_errors"]]
+    return ("These declarations did not yield readable files in this Step's snapshot "
+            "(paths relative to the workspace root, zero-based artifact indices).\n" + encode(problems) + "\n")
+
+
 def prepare(service, session_id):
     from aros_research.loop_work import coordinate
     from aros_research.core.dispatch import prepare_run, StepInput
@@ -542,7 +556,7 @@ def prepare(service, session_id):
     initial_jobs = pending(service, session_id)
     from .dialogue import _dialogue_source
     with service.db.transaction():
-        latest_step = service.store.one(LATEST_STEP, {"session": session_id})
+        latest_step = service.store.one(HANDOFF_STEP, {"session": session_id})
         if not latest_step or latest_step["id"] != step["id"] or _latest_run(service, step) != previous:
             return
         session = service.context_state(session_id)
@@ -560,7 +574,8 @@ def prepare(service, session_id):
         messages.append(text_message(f"spirit-boundary:{step['id']}", "user",
             f"Core Step {step['ordinal']} ({step['role']}, {step['phase']}) has committed its Meta-Trace. "
             "Read the research-history record above and the latest human input. "
-            "Finish this Step's strategic handoff so the next Core can proceed.\n" + reminder + handoff_contract()))
+            "Finish this Step's strategic handoff so the next Core can proceed.\n"
+            + _file_notice(latest_step) + reminder + handoff_contract()))
         checkpoint["after_step_id"] = step["id"]
         human = service.store.one("""SELECT seq FROM research_messages WHERE session_id=:session AND actor='human'
             AND (recipient IS NULL OR recipient='SessionSpirit') ORDER BY seq DESC LIMIT 1""", {"session": session_id})
