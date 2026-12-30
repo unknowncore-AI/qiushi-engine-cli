@@ -240,6 +240,10 @@ When a message stops the current research loop, `session wait --json` reports `"
 
 `session wait --json` reports the working directory in `working_directory` and the session’s delivery folder in `results_directory`. Either can be empty. Use `/files` to browse the session, `/outputs` to see files listed by a step, and `/history` for message attachments. A filename in a progress message alone does not publish a file.
 
+A completed loop can end with a message, files alone, or neither. Plain `session wait` marks the closing publication in the conversation and shows it separately if it has scrolled out of view. In JSON and the final JSONL record, `publication_message_id` identifies the selected message when available. Its attachments stay with it. If it is a text reply and the step published a separate dataset, use `/outputs` for the dataset. An `unresolved_publication` means the referenced message could not be confirmed.
+
+Use `--print` only to extract closing text. Without that text it exits nonzero and leaves standard output empty. Check `outcome` in the JSON summary before deciding to retry.
+
 If the selected step lists no files, `/outputs` can point to the nearest earlier step that did. For instance, enter `/outputs 3` to list Step 3 and `/outputs 3 1` to preview its first file. When the study finishes without a closing answer or outputs, `session wait --json` can return `previous_files_step`. The files stay with the original step. Older services omit this hint.
 
 If `session wait --json` reports `needs_attention` with `error.code=handoff_error`, inspect `error.message`, `error.details.step_id` and `run_id`. Open the same session with the supplied `chat_command` and enter `/retry-step` to retry the handoff. The committed step stays in place. A new handoff can call the model and use tools again.
@@ -381,6 +385,10 @@ supervisor_dir=$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)
 AROS_EXECUTION_SUPERVISOR="$supervisor_dir/aros-execution-supervisor" \
   cargo test --locked -p aros-harness --lib
 ```
+
+## Reporting a problem
+
+In a [GitHub issue](https://github.com/unknowncore-AI/qiushi-engine-cli/issues), include the CLI version, operating system, how you started the study and what you expected to see. A short example with synthetic data is often enough. For file problems, note whether you opened a saved snapshot or the current path. Remove keys, private paths, research data and identifying details from anything you share.
 
 ## Research and press
 

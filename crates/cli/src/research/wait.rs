@@ -117,6 +117,13 @@ fn publication_page(api: &ResearchApi, sid: &str, run: &str, reference: &str) ->
     )
 }
 
+fn select_message(result: &mut Value, id: &Value, text: Option<String>) {
+    result["answer"] = json!(text);
+    if id.is_string() {
+        result["publication_message_id"] = id.clone();
+    }
+}
+
 fn closing_message(messages: &Value, step: &Value, result: &mut Value) -> bool {
     let (Some(items), Some(id)) = (messages.as_array(), step["id"].as_str()) else {
         return false;
@@ -153,7 +160,7 @@ fn closing_message(messages: &Value, step: &Value, result: &mut Value) -> bool {
         if message.get("outputs").is_some() || message["source_run_id"] != step["run_id"] {
             set_outputs(result, &message["outputs"]);
         }
-        result["answer"] = json!(text);
+        select_message(result, &message["id"], text);
         return true;
     }
     false
@@ -202,12 +209,12 @@ fn core_source(item: &Value, record: &Value) -> bool {
     false
 }
 
-fn legacy_publication(messages: &Value, record: &Value, reference: &str) -> Option<String> {
+fn legacy_publication(messages: &Value, record: &Value, reference: &str) -> Option<(Value, String)> {
     let item = messages
         .as_array()?
         .iter()
         .find(|item| is_publication(item, record, reference) && core_source(item, record))?;
-    prose(item)
+    Some((item["id"].clone(), prose(item)?))
 }
 
 fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Value) -> Result<()> {
@@ -250,10 +257,9 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
             result["unresolved_publication"] = json!(message);
             return Ok(());
         }
-        result["answer"] = json!(prose(item));
-        if has_outputs(&item["outputs"]) {
-            set_outputs(result, &item["outputs"]);
-        }
+        // The handoff selected this message. Its attachments can differ from the step's.
+        select_message(result, &item["id"], prose(item));
+        set_outputs(result, &item["outputs"]);
         return Ok(());
     }
     if needs_owner && closing_message(recent, record, result) {
@@ -289,7 +295,7 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
     if let (Some(reference), Some(run)) = (reference.as_deref(), run) {
         let page = publication_page(api, sid, run, reference)?;
         let item = &page["items"][0];
-        let text = if let Some(applied) = page.get("publication_run_id") {
+        if let Some(applied) = page.get("publication_run_id") {
             if applied != run {
                 return Err("The publication lookup returned a different Run.".into());
             }
@@ -297,15 +303,12 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
                 result["unresolved_publication"] = json!(reference);
                 return Ok(());
             }
-            prose(item)
+            select_message(result, &item["id"], prose(item));
+        } else if let Some((id, text)) = from_legacy_page(&page["items"]).or(legacy) {
+            select_message(result, &id, Some(text));
         } else {
-            let text = from_legacy_page(&page["items"]).or(legacy);
-            if text.is_none() {
-                result["unresolved_publication"] = json!(reference);
-            }
-            text
-        };
-        result["answer"] = json!(text);
+            result["unresolved_publication"] = json!(reference);
+        }
     } else if let Some(note) = record["trace"].get("last_communication") {
         result["last_communication"] = note.clone();
     }
@@ -654,7 +657,9 @@ pub(super) fn finish(
         if result == "completed" {
             let data = summary(api, &session).map_err(resume)?;
             let text = data["answer"].as_str().ok_or_else(|| {
-                if has_outputs(&data["outputs"]) {
+                if data["unresolved_publication"].is_string() {
+                    format!("The closing message could not be resolved. Inspect {command} session history {id}.")
+                } else if has_outputs(&data["outputs"]) {
                     format!(
                         "No closing text was recorded. Inspect the published outputs with {command} session wait {id} --json \
                          or read the conversation with {command} session history {id}."
@@ -793,22 +798,30 @@ pub(super) fn report(
     if json {
         return print(&summary(api, session)?, true, |_| String::new());
     }
-    let completed = conversation && session["steps"].as_array().is_some_and(|steps| steps.len() > 1)
-        && outcome(session) == Some("completed");
+    let completed = conversation && outcome(session) == Some("completed");
     let result = completed.then(|| summary(api, session)).transpose()?;
     print(session, false, |s| {
         let status = api.conversation_status(s);
         if conversation {
             let command = api.command_prefix();
-            let mut text = display::session_with_status(s, &status, &command);
+            let mut text = display::session_text(s, &status, false, &command, result.as_ref());
             if let Some(data) = result {
                 let id = super::routing::shell_arg(field(s, "id"));
+                if data["unresolved_publication"].is_string() {
+                    text.push_str("\n\nThe closing message could not be resolved.");
+                } else if data["answer"].is_null() {
+                    text.push_str(if has_outputs(&data["outputs"]) {
+                        "\n\nOutputs recorded without a closing answer."
+                    } else {
+                        "\n\nNo closing answer or outputs recorded for this step."
+                    });
+                }
                 append_previous_files(&mut text, &data, &command, &id);
             }
             text
         } else {
             let results = display::results_directory(s)
-                .map(|p| format!("Results: {}", display::plain(&p)))
+                .map(|p| format!("Results folder: {}", display::plain(&p)))
                 .unwrap_or_default();
             [
                 status,
@@ -1158,8 +1171,8 @@ mod tests {
             "source_run_id":"first","id":"published","active_number":1,"content":[{"type":"text","text":"Final"}]}]);
         for reference in ["1", "published"] {
             assert_eq!(
-                legacy_publication(&messages, &record, reference).as_deref(),
-                Some("Final")
+                legacy_publication(&messages, &record, reference),
+                Some((json!("published"), "Final".to_owned()))
             );
             for field in ["session_id", "step_id", "actor", "kind", "source_run_id"] {
                 let mut other = messages.clone();

@@ -861,14 +861,20 @@ pub(super) fn usage(session: &Value) -> String {
 }
 
 pub(super) fn session_with_status(session: &Value, status: &str, command: &str) -> String {
-    session_text(session, status, false, command)
+    session_text(session, status, false, command, None)
 }
 
 pub(super) fn opening(session: &Value, status: &str, command: &str) -> String {
-    session_text(session, status, true, command)
+    session_text(session, status, true, command, None)
 }
 
-fn session_text(session: &Value, status: &str, recent: bool, command: &str) -> String {
+pub(super) fn session_text(
+    session: &Value,
+    status: &str,
+    recent: bool,
+    command: &str,
+    result: Option<&Value>,
+) -> String {
     let goal = field(session, "goal").trim();
     let mut text = status.to_owned();
     if session["archived"] == true {
@@ -895,7 +901,7 @@ fn session_text(session: &Value, status: &str, recent: bool, command: &str) -> S
         text.push_str(&format!("\nWorking files: {}", plain(directory)));
     }
     if let Some(path) = results_directory(session) {
-        text.push_str(&format!("\nResults: {}", plain(&path)));
+        text.push_str(&format!("\nResults folder: {}", plain(&path)));
     }
     let messages = session["conversation"]
         .as_array()
@@ -909,6 +915,8 @@ fn session_text(session: &Value, status: &str, recent: bool, command: &str) -> S
     } else {
         0
     };
+    let publication = result.and_then(|r| r["publication_message_id"].as_str());
+    let mut shown = false;
     for item in &messages[start..] {
         if (recent && item["kind"] == "original_goal") || pending_message(session, item) {
             continue;
@@ -921,7 +929,19 @@ fn session_text(session: &Value, status: &str, recent: bool, command: &str) -> S
         let rendered = render_message(item, repeated_goal, &session["decisions"]);
         if !rendered.is_empty() {
             text.push_str("\n\n");
+            if publication.is_some_and(|id| item["id"] == id) {
+                text.push_str("Closing publication · ");
+                shown = true;
+            }
             text.push_str(&rendered);
+        }
+    }
+    if let Some(data) = result.filter(|_| !shown) {
+        if let Some(answer) = data["answer"].as_str() {
+            text.push_str(&format!("\n\nClosing answer\n{}", plain(answer)));
+        }
+        for file in published_files(data) {
+            text.push_str(&format!("\n{file}"));
         }
     }
     if recent
