@@ -12,7 +12,9 @@ enum Kind {
     Literal,
     Notice,
     Human,
-    Answer,
+    Answer {
+        spirit: bool,
+    },
     Files,
 }
 
@@ -43,7 +45,12 @@ fn speaker(line: &str) -> Option<(Kind, String)> {
             } else {
                 ""
             };
-            return Some((Kind::Answer, format!("{mark} {actor}{optional}{suffix}")));
+            return Some((
+                Kind::Answer {
+                    spirit: actor == "Spirit",
+                },
+                format!("{mark} {actor}{optional}{suffix}"),
+            ));
         }
     };
     Some((Kind::Human, format!("› {label}")))
@@ -70,7 +77,7 @@ struct Tool {
 #[derive(Default)]
 struct Message {
     tool: Option<Tool>,
-    run: Option<String>,
+    run: Option<Box<markdown::Stream>>,
     text: Vec<char>,
     kind: Kind,
     rows: Vec<Row>,
@@ -125,17 +132,17 @@ impl Message {
         let indent = if human && width >= 6 { 2 } else { 0 };
         let mut view = View::default();
         let mut start = 0;
-        if self.run.is_some() && !self.rows.is_empty() {
-            // Only the last wrapped row changes when another delta arrives.
-            start = self.rows.pop().unwrap().0.start;
-        } else {
+        let fresh = self.run.is_none() || self.rows.is_empty();
+        if fresh {
             self.rows.clear();
-            if matches!(self.kind, Kind::Human | Kind::Answer) {
+            if matches!(self.kind, Kind::Human | Kind::Answer { .. }) {
                 let end = self.text.iter().position(|&c| c == '\n').unwrap();
                 view.layout(&self.text[..end], 0, width, 1);
                 for row in view.rows.drain(..) {
                     let style = if human {
                         Style::Human(0)
+                    } else if matches!(self.kind, Kind::Answer { spirit: false }) {
+                        Style::Text(Tone::Heading)
                     } else {
                         Style::Text(Tone::Brand)
                     };
@@ -144,7 +151,18 @@ impl Message {
                 start = end + 1;
             }
         }
-        if self.run.is_none() && matches!(self.kind, Kind::Answer | Kind::Files) {
+        if let Some(stream) = &mut self.run {
+            if matches!(self.kind, Kind::Answer { .. }) {
+                start = stream.layout(&self.text, start, width, &mut self.rows);
+                if start == self.text.len() {
+                    self.dirty = false;
+                    return;
+                }
+            } else if !fresh {
+                start = self.rows.pop().unwrap().0.start;
+            }
+        }
+        if self.run.is_none() && matches!(self.kind, Kind::Answer { .. } | Kind::Files) {
             markdown::answer(&self.text[start..], start, width, &mut self.rows);
         } else {
             view.layout(&self.text[start..], 0, width - indent, 1);
@@ -314,19 +332,25 @@ impl Transcript {
     // Collapse only contiguous successes. A failure, an outstanding operation
     // or a publication is always a boundary, even across parallel runs.
     fn fold_tools(&mut self) {
+        let mut previous = None;
         let mut successes = 0;
-        let mut next_folded: Option<&mut Tool> = None;
+        let mut next_folded: Option<&mut Option<usize>> = None;
         for msg in self.messages.iter_mut().rev() {
             if let Some(tool) = &mut msg.tool {
                 tool.folded = None;
                 if !self.expanded && tool.state == ToolState::Succeeded {
+                    if previous != Some(tool.run.as_str()) {
+                        successes = 0;
+                        next_folded = None;
+                        previous = Some(tool.run.as_str());
+                    }
                     successes += 1;
                     if successes > 3 {
                         if let Some(next) = next_folded {
-                            next.folded = Some(0);
+                            *next = Some(0);
                         }
                         tool.folded = Some(successes - 3);
-                        next_folded = Some(tool);
+                        next_folded = Some(&mut tool.folded);
                     }
                     continue;
                 }
@@ -345,14 +369,14 @@ impl Transcript {
             .messages
             .iter_mut()
             .rev()
-            .find(|m| m.run.as_deref() == Some(id))
+            .find(|m| m.run.as_ref().is_some_and(|r| r.id == id))
         {
             let before = message.text.len();
             message.append(text);
             self.chars += message.text.len() - before;
         } else {
             let mut message = Message::new(&format!("{actor}\n{text}"), true);
-            message.run = Some(id.into());
+            message.run = Some(Box::new(markdown::Stream::new(id)));
             self.chars += message.text.len();
             self.messages.push_back(message);
         }
@@ -363,7 +387,7 @@ impl Transcript {
             .messages
             .iter_mut()
             .rev()
-            .find(|m| m.run.as_deref() == Some(id))
+            .find(|m| m.run.as_ref().is_some_and(|r| r.id == id))
         {
             message.run = None;
             message.dirty = true;
@@ -564,6 +588,33 @@ impl Transcript {
             self.back = 0;
         }
         self.dirty = false;
+    }
+
+    pub(super) fn continued_speaker(&self, width: usize) -> Option<String> {
+        let top = self
+            .top
+            .unwrap_or_else(|| self.total.saturating_sub(self.height));
+        let index = self
+            .messages
+            .partition_point(|m| m.start <= top)
+            .checked_sub(1)?;
+        let message = &self.messages[index];
+        if !matches!(message.kind, Kind::Answer { .. } | Kind::Human)
+            || top == message.start
+            || top + 2 >= message.start + message.rows.len()
+        {
+            return None;
+        }
+        let name: String = message
+            .text
+            .iter()
+            .take_while(|&&c| c != '\n')
+            .take(width)
+            .collect();
+        Some(paint(
+            Tone::Muted,
+            clip(&format!("{name} · continued"), width),
+        ))
     }
 
     pub(super) fn rows(&mut self, width: usize, height: usize) -> Vec<String> {
@@ -875,4 +926,59 @@ fn compact_cells_and_paths_wrap_without_splitting_a_measurement() {
     let lines = link.wrap(39);
     assert_eq!(lines.len(), 2);
     assert!(visible(&lines[1].text).contains("deliverables/测量 B.csv"));
+}
+
+#[test]
+fn a_live_reply_formats_closed_blocks_without_reinterpreting_code_or_waiting_for_finish() {
+    let mut t = Transcript::default();
+    let mut all = String::new();
+    let mut send = |part: &str, t: &mut Transcript| {
+        all.push_str(part);
+        t.stream("run", "Spirit", part);
+        visible(&t.rows(44, 100).join("\n"))
+    };
+    send("## 峰值\n", &mut t);
+    let live = send("\n**候选**\n\n| A | B |\n|--|--|\n| 2 | 3 |", &mut t);
+    assert!(live.contains("峰值") && !live.contains("##") && !live.contains("**"));
+    assert!(live.contains("| 2 | 3 |"));
+    let live = send("\n\n~~~py\n\n**literal**\n\n", &mut t);
+    assert!(live.contains("**literal**") && !live.contains("| 2 | 3 |"));
+    send("~~~\n> 一\n>\n> 二\n\n", &mut t);
+    for delta in ["长", "度", " 42 ", "nm"] {
+        send(delta, &mut t);
+    }
+    let mut saved = Transcript::default();
+    saved.push(&format!("Spirit\n{all}"));
+    for width in [44, 24, 65] {
+        let live = t.rows(width, 100);
+        assert!(live.iter().any(|line| visible(line) == "│"));
+        assert_eq!(live, saved.rows(width, 100));
+    }
+    t.finish("run");
+    assert_eq!(t.rows(65, 100), saved.rows(65, 100));
+}
+
+#[test]
+fn separate_tools_and_speakers_remain_identifiable_in_scrollback() {
+    let mut t = Transcript::default();
+    for run in ["first", "second"] {
+        for i in 0..3 {
+            t.tool(run, &i.to_string(), "read sample", ToolState::Succeeded);
+        }
+    }
+    assert_eq!(t.rows(60, 20).join("\n").matches("read sample").count(), 6);
+    t.push(&format!("Constructor\n{}", "Data point\n".repeat(30)));
+    t.rows(40, 8);
+    assert!(t.continued_speaker(40).unwrap().contains("Constructor"));
+    t.rows(40, 50);
+    assert!(t.continued_speaker(40).is_none());
+}
+
+#[test]
+fn chinese_prose_after_a_sample_name_uses_the_whole_line() {
+    let text = "样品 B 的峰向长波方向移动。还不能归因于材料差异，两组测量之间缺少校准记录。";
+    let rows = inline::Inline::parse(text, Tone::Normal).wrap(72);
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].width >= 70);
+    assert_eq!(rows[0].text.clone() + &rows[1].text, text);
 }

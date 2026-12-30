@@ -326,16 +326,37 @@ impl Workspace {
         }
         true
     }
-    pub(super) fn hint(&self, width: usize) -> &'static str {
-        if self.transcript.scrolled() {
-            "End latest   ↑↓ scroll   PgUp PgDn page"
-        } else if width >= 61 {
-            "← → views   F1 all   F5 activity   F6 tools   F7 Copilot"
-        } else if width >= 36 {
-            "← → views   F1 all   F6 tools"
-        } else {
-            "F1 views"
+    pub(super) fn prompt(&self, room: usize) -> String {
+        if let Some(hint) = self.transcript.reading_hint() {
+            return hint;
         }
+        if self.transcript.scrolled() {
+            return if room >= 36 {
+                " End latest   ↑↓ scroll   PgUp PgDn"
+            } else {
+                " End latest   ↑↓ scroll"
+            }
+            .to_owned();
+        }
+        let message = if room >= 55 {
+            " Message the team   / commands"
+        } else if room >= 24 {
+            " Message   / commands"
+        } else {
+            " Message"
+        };
+        for keys in [
+            "← → views   F1 all   F6 tools   F7 Copilot",
+            "← → views   F1 all",
+            "F1 views",
+            "F1",
+        ] {
+            if message.len() + keys.chars().count() + 4 <= room {
+                let spaces = " ".repeat(room - message.len() - keys.chars().count() - 2);
+                return format!("{message}{spaces}{keys}");
+            }
+        }
+        message.to_owned()
     }
     fn tabs(&self, width: usize) -> String {
         let mut text = String::new();
@@ -435,7 +456,8 @@ impl Workspace {
         if self.focused() && h >= 4 {
             frame.push(format!("{margin}{}", self.tabs(inner)));
         }
-        if h >= 13 {
+        let space = h >= 13 || self.place == Chat && h >= 11;
+        if space {
             frame.push(String::new());
         }
         let body = body_end.saturating_sub(frame.len());
@@ -446,6 +468,11 @@ impl Workspace {
                     .take(body)
                     .map(|s| format!("{margin}{s}")),
             );
+        }
+        if space && self.place == Chat {
+            if let Some(speaker) = self.transcript.continued_speaker(inner) {
+                frame[1] = format!("{margin}{speaker}");
+            }
         }
         frame.resize(body_end, String::new());
         frame.extend(scope);

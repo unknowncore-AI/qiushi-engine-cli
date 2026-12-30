@@ -74,6 +74,86 @@ fn files(lines: &[Line], version: &str, out: &mut Layout<'_>) -> usize {
     count
 }
 
+fn opening(s: &str) -> Option<(&str, &str)> {
+    if !(s.starts_with("```") || s.starts_with("~~~")) {
+        return None;
+    }
+    let info = s.trim_start_matches(s.as_bytes()[0] as char);
+    Some((&s[..s.len() - info.len()], info))
+}
+
+fn closes(s: &str, mark: &str) -> bool {
+    s.starts_with(mark) && s.trim_end().bytes().all(|b| b == mark.as_bytes()[0])
+}
+
+// Render a completed block once, without interpreting a partial table, link
+// or code fence as prose. Unfinished text keeps the fast, literal tail wrap.
+#[derive(Default)]
+pub(super) struct Stream {
+    pub id: String,
+    scanned: usize,
+    line: usize,
+    fence: Option<String>,
+    block: usize,
+    fixed_rows: usize,
+}
+
+impl Stream {
+    pub fn new(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    pub fn layout(
+        &mut self,
+        text: &[char],
+        start: usize,
+        width: usize,
+        rows: &mut Vec<Row>,
+    ) -> usize {
+        if start != 0 {
+            self.block = start;
+            self.scanned = start;
+            self.line = start;
+            self.fixed_rows = rows.len();
+            self.fence = None;
+        }
+        let mut end = self.block;
+        for i in self.scanned..text.len() {
+            if text[i] != '\n' {
+                continue;
+            }
+            let line: String = text[self.line..i].iter().collect();
+            self.line = i + 1;
+            let s = line.trim_start();
+            if let Some(mark) = &self.fence {
+                if closes(s, mark) {
+                    self.fence = None;
+                    end = self.line;
+                }
+            } else if let Some((mark, _)) = opening(s) {
+                self.fence = Some(mark.to_owned());
+            } else if s.is_empty() {
+                end = self.line;
+            }
+        }
+        self.scanned = text.len();
+        if end != self.block {
+            rows.truncate(self.fixed_rows);
+            answer(&text[self.block..end - 1], self.block, width, rows);
+            self.block = end;
+            self.fixed_rows = rows.len();
+        }
+        if rows.len() > self.fixed_rows {
+            rows.pop().unwrap().0.start
+        } else {
+            self.block
+        }
+    }
+}
+
 pub(super) fn answer(source: &[char], mut at: usize, width: usize, rows: &mut Vec<Row>) {
     let lines: Vec<_> = source
         .split(|&ch| ch == '\n')
@@ -93,15 +173,14 @@ pub(super) fn answer(source: &[char], mut at: usize, width: usize, rows: &mut Ve
         let at = *at;
         let s = text.trim_start();
         if let Some(mark) = fence {
-            if s.starts_with(mark) && s.trim_end().bytes().all(|b| b == mark.as_bytes()[0]) {
+            if closes(s, mark) {
                 out.push(at, paint(Tone::Muted, clip("╰─", width)));
                 fence = None;
             } else {
                 out.block(at, "│ ", Inline::literal(text, Tone::Normal));
             }
-        } else if s.starts_with("```") || s.starts_with("~~~") {
-            let info = s.trim_start_matches(s.as_bytes()[0] as char);
-            fence = Some(&s[..s.len() - info.len()]);
+        } else if let Some((mark, info)) = opening(s) {
+            fence = Some(mark);
             if info.is_empty() {
                 out.push(at, paint(Tone::Muted, clip("╭─", width)));
             } else {
@@ -117,9 +196,16 @@ pub(super) fn answer(source: &[char], mut at: usize, width: usize, rows: &mut Ve
             out.gap(at);
         } else if let Some(title) = s.trim_start_matches('#').strip_prefix(' ') {
             out.gap(at);
-            out.block(at, "", Inline::parse(title, Tone::Heading));
+            let tone = if s.starts_with("###") {
+                Tone::Title
+            } else {
+                Tone::Heading
+            };
+            out.block(at, "", Inline::parse(title, tone));
         } else if s == "---" || s == "***" || s == "___" {
             out.push(at, paint(Tone::Muted, "─".repeat(width.min(32))));
+        } else if s == ">" {
+            out.push(at, paint(Tone::Muted, "│"));
         } else if let Some(quote) = s.strip_prefix("> ") {
             out.block(at, "│ ", Inline::parse(quote, Tone::Muted));
         } else if let Some((mark, item)) = list_item(s) {

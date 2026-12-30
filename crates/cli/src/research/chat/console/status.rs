@@ -18,8 +18,7 @@ impl Status {
         let first = goal
             .lines()
             .map(str::trim)
-            .find(|line| !line.is_empty() && !line.starts_with('#'))
-            .or_else(|| goal.lines().next())
+            .find(|line| !line.is_empty() && !line.chars().all(|c| c == '#'))
             .unwrap_or_else(|| field(session, "title"))
             .trim_start_matches('#')
             .trim()
@@ -42,15 +41,14 @@ impl Status {
         let short = brand.split_whitespace().next().unwrap_or(brand);
         let mut room = width;
         let mut line = String::new();
-        if let Some(name) = [brand, short]
-            .into_iter()
-            .find(|name| name.width() + 2 + self.id.width() + self.goal.width().min(21) <= width)
-        {
+        if let Some(name) = [brand, short].into_iter().find(|name| {
+            name.width() + 2 + self.id.width() + self.goal.width().min(17) + 3 <= width
+        }) {
             line.push_str(&paint(Tone::Brand, name));
             line.push_str("  ");
             room -= name.width() + 2;
         }
-        line.push_str(&paint(Tone::Accent, clip(&self.id, room)));
+        line.push_str(&paint(Tone::Muted, clip(&self.id, room)));
         if !self.goal.is_empty() && room > self.id.width() + 3 {
             line.push_str("   ");
             line.push_str(&paint(
@@ -79,26 +77,20 @@ impl Status {
             Tone::Accent
         };
         let label = summary(status);
-        let short = status.split(" · ").next() != Some(label);
+        let compact = status.split(" · ").next() != Some(label);
         let mut left = if retry {
             super::compact_inline_status(status, width)
         } else if needs {
             attention_status(status, &self.issue, width)
-        } else if short {
+        } else if compact {
             label.to_owned()
         } else {
             status.to_owned()
         };
-        let mut right = String::new();
-        let fits =
-            |a: &str, b: &str| a.width() + b.width() + usize::from(!b.is_empty()) * 2 <= width;
-        if fits(&left, &self.tokens) {
-            right.push_str(&self.tokens);
-        }
 
-        // Leave interruption and recovery details in the order supplied by the service.
+        // Keep the current step and actor together before adding accounting details.
         let mut expanded = String::new();
-        if short && !needs && !retry {
+        if compact && !needs && !retry {
             let tail = status.split_once(" · ").map(|(_, tail)| tail);
             let step = status.split(" · ").find(|p| p.starts_with("Step "));
             let agent = tail
@@ -108,34 +100,54 @@ impl Status {
                 .steps
                 .filter(|_| step.is_none())
                 .map(|n| format!("Steps {n}"));
-            let active = (self.active > 1).then(|| format!("{} open runs", self.active));
-            for part in [step, used.as_deref(), agent, active.as_deref()]
-                .into_iter()
-                .flatten()
-            {
+            for part in [step.or(used.as_deref()), agent].into_iter().flatten() {
                 let next = format!("{left} · {part}");
-                if fits(&next, &right) {
+                if next.width() <= width {
                     left = next;
                 }
             }
             if let (Some(tail), Some(_)) = (tail, step) {
                 expanded = format!("{label} · {tail}");
-                if let Some(count) = active {
-                    expanded.push_str(&format!(" · {count}"));
+            } else {
+                expanded.clone_from(&left);
+            }
+            if self.active > 1 {
+                expanded.push_str(&format!(" · {} open runs", self.active));
+            }
+        }
+        let fits =
+            |a: &str, b: &str| a.width() + b.width() + usize::from(!b.is_empty()) * 2 <= width;
+        let mut right = String::new();
+        if fits(&left, &self.tokens) {
+            right.push_str(&self.tokens);
+        } else if let Some(amount) = self.tokens.strip_prefix("Tokens ") {
+            let brief = format!("{amount} tok");
+            if fits(&left, &brief) {
+                right = brief;
+            } else if compact && !needs && !retry {
+                let dense = left.replace(" · ", "  ");
+                if fits(&dense, &brief) {
+                    left = dense;
+                    right = brief;
                 }
             }
         }
+        if !expanded.is_empty() && fits(&expanded, &right) {
+            left = expanded;
+        }
         if !right.is_empty() {
-            for detail in &self.details {
-                let next = format!("{right}  {detail}");
+            // In/out and cache read/write each form one comparison.
+            let split = self.details.partition_point(|s| !s.starts_with("Cache "));
+            for group in [&self.details[..split], &self.details[split..]] {
+                if group.is_empty() {
+                    continue;
+                }
+                let next = format!("{right}  {}", group.join("  "));
                 if !fits(&left, &next) {
                     break;
                 }
                 right = next;
             }
-        }
-        if !expanded.is_empty() && fits(&expanded, &right) {
-            left = expanded;
         }
         let mut line = paint(tone, clip(&left, width));
         if !right.is_empty() {
@@ -184,9 +196,9 @@ pub(super) fn token_usage(session: &Value, short: bool) -> (String, Vec<String>)
         None if pending => "Tokens pending".into(),
         None => String::new(),
     };
-    if let Some(cap) = limit.filter(|_| !short || text.is_empty()) {
+    if let Some(cap) = limit {
         if let Some(n) = settled {
-            text.push_str(&format!(" / {}", count(cap, false)));
+            text.push_str(&format!(" / {}", count(cap, short)));
             if n > cap {
                 text.push_str(&format!(" · over by {}", count(n - cap, false)));
             }
@@ -303,4 +315,29 @@ fn session_counts_distinguish_missing_splits_from_an_empty_cache() {
     assert_eq!(fields[0], "Input —");
     session["budget"] = serde_json::json!({"known_tokens_used": 22000000});
     assert_eq!(token_usage(&session, true), ("Tokens 22M".into(), vec![]));
+}
+
+#[test]
+fn a_narrow_footer_preserves_the_actor_and_recovery_before_usage() {
+    let session = serde_json::json!({"usage":{
+        "known_total_tokens":18300, "known_input_tokens":16400, "known_output_tokens":1900
+    }});
+    let status = Status::new(&session);
+    let active = "Research in progress · Step 2 · Explore · Constructor";
+    let narrow = status.footer(41, active);
+    assert!(
+        narrow.contains("Step 2") && narrow.contains("Constructor") && narrow.contains("18.3k")
+    );
+    for width in 1..120 {
+        let line = status.footer(width, active);
+        assert_eq!(line.contains("In 16.4k"), line.contains("Out 1.9k"));
+    }
+    assert!(status
+        .footer(37, "Research needs attention · /retry-step")
+        .contains("/retry-step"));
+    let exceeded =
+        serde_json::json!({"budget":{"known_tokens_used":10001,"max_total_tokens":10000}});
+    assert!(Status::new(&exceeded)
+        .footer(96, "Budget exhausted")
+        .contains("over by 1"));
 }

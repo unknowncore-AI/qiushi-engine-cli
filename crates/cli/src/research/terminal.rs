@@ -59,8 +59,8 @@ pub(super) fn paint(tone: Tone, value: impl std::fmt::Display) -> String {
     }
     let text = style(value);
     let (accent, brand, success, note, muted) = match *PALETTE {
-        Palette::Dark => (110, 147, 114, 222, 246),
-        Palette::Light => (25, 61, 28, 130, 240),
+        Palette::Dark => (110, 147, 114, 222, 248),
+        Palette::Light => (24, 61, 28, 130, 240),
         _ => {
             return match tone {
                 Tone::Accent => text.cyan(),
@@ -83,10 +83,10 @@ pub(super) fn paint(tone: Tone, value: impl std::fmt::Display) -> String {
         Tone::Star => text.with(AnsiValue(note)),
         Tone::Muted => text.with(AnsiValue(muted)),
         Tone::Title => text.bold(),
-        Tone::Heading => text.with(AnsiValue(note)).bold(),
+        Tone::Heading => text.with(AnsiValue(accent)).bold(),
         Tone::Selected => match *PALETTE {
-            Palette::Light => text.with(AnsiValue(24)).on(AnsiValue(153)).bold(),
-            _ => text.with(AnsiValue(159)).on(AnsiValue(60)).bold(),
+            Palette::Light => text.with(AnsiValue(24)).on(AnsiValue(254)).bold(),
+            _ => text.with(AnsiValue(159)).on(AnsiValue(237)).bold(),
         },
     }
     .to_string()
@@ -116,8 +116,8 @@ pub(super) fn composer(label: &str, input: &str, width: usize, placeholder: bool
     let input = clip(input, room);
     let pad = room - input.width();
     let (bg, marker, fg) = match *PALETTE {
-        Palette::Dark => (238, 159, if placeholder { 251 } else { 255 }),
-        Palette::Light => (253, 24, if placeholder { 240 } else { 232 }),
+        Palette::Dark => (237, 159, if placeholder { 251 } else { 255 }),
+        Palette::Light => (254, 24, if placeholder { 240 } else { 232 }),
         _ => {
             return paint(Tone::Brand, label)
                 + &paint(

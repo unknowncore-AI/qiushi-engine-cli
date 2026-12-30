@@ -103,7 +103,7 @@ impl View {
                     let split =
                         if boundary > start && !ch.is_whitespace() && i - boundary < cols / 2 {
                             let word_width = width_of(&text[boundary..=i]);
-                            if word_width <= cols {
+                            if word_width <= cols.div_ceil(2) {
                                 used = word_width;
                                 boundary
                             } else {
@@ -655,19 +655,13 @@ impl Console {
                 "/back  Esc discard".to_owned()
             } else if self.saved.is_some() && !workspace.focused() {
                 "Esc back to draft".to_owned()
+            } else if regular {
+                String::new()
             } else {
-                workspace.transcript.reading_hint().unwrap_or_else(|| {
-                    workspace
-                        .hint(if regular {
-                            width.saturating_sub(prefix + 32)
-                        } else {
-                            width
-                        })
-                        .to_owned()
-                })
+                "Enter send   Alt+Enter new line".to_owned()
             };
-            if lines >= 14 && bottom.is_empty() {
-                bottom.push(String::new());
+            if lines >= 14 && (bottom.is_empty() || lines >= 20) {
+                bottom.insert(0, String::new());
             }
             let caret = bottom.len() + view.row - view.top;
             let column = prefix + width_of(&self.text[view.rows[view.row].start..self.cursor]);
@@ -676,31 +670,7 @@ impl Console {
                 let label = if i == 0 { prompt } else { &indent };
                 let empty = self.text.is_empty();
                 let input = if empty && regular {
-                    use unicode_width::UnicodeWidthStr;
-                    let room = width.saturating_sub(prefix);
-                    let reading_hint = workspace.transcript.reading_hint();
-                    let prompt = if let Some(ref reading) = reading_hint {
-                        reading.as_str()
-                    } else if scrolled {
-                        if room >= 37 {
-                            "End latest   ↑↓ scroll   PgUp PgDn"
-                        } else {
-                            "End latest   ↑↓ scroll"
-                        }
-                    } else if room >= 31 {
-                        "Message the team   / commands"
-                    } else {
-                        "Message   /"
-                    };
-                    if !scrolled
-                        && reading_hint.is_none()
-                        && prompt.width() + hint.width() + 4 <= room
-                    {
-                        let gap = " ".repeat(room - prompt.width() - hint.width() - 2);
-                        format!("{prompt}{gap}{hint}")
-                    } else {
-                        prompt.to_owned()
-                    }
+                    workspace.prompt(width.saturating_sub(prefix))
                 } else if empty {
                     placeholder.to_owned()
                 } else {

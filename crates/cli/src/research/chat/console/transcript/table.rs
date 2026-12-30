@@ -92,7 +92,10 @@ pub(super) fn render(lines: &[Line], out: &mut Layout<'_>) -> Option<usize> {
         // it once, and number the fields in the same order as the headings.
         let numbered = data.len() == 1
             || data.iter().any(|(_, row)| row.len() != cols)
-            || data[0].1.iter().any(|s| s.chars().count() > out.width);
+            || data[0]
+                .1
+                .iter()
+                .any(|s| Inline::parse(s, Tone::Heading).width() > out.width);
         let skip = usize::from(!numbered);
         for (i, (at, values)) in data.iter().enumerate().skip(skip) {
             if i > skip {
