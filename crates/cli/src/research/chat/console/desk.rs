@@ -377,6 +377,11 @@ impl Page {
                     text = &line[2 + bullet.len()..];
                 }
                 let room = w.saturating_sub(indent);
+                let expanded;
+                if self.detail.is_some() && text.contains('\t') {
+                    expanded = resources::expand_tabs(text, room);
+                    text = &expanded;
+                }
                 let chars: Vec<_> = text.chars().collect();
                 view.layout(&chars, 0, room.max(1), usize::MAX);
                 for (row, range) in view.rows.iter().enumerate() {

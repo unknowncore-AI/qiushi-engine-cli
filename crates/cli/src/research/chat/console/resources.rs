@@ -5,6 +5,7 @@ use crate::research::{
 use crate::{checked, endpoint};
 use serde_json::{json, Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Area {
@@ -166,11 +167,44 @@ fn render(page: &Value, area: Area, query: &str) -> Result<Catalog> {
 
 // Preserve row and cell boundaries before single-line clipping removes control characters.
 fn field_text(text: &str) -> String {
-    display::plain(&text.replace("\r\n", "\n").replace('\r', "\n")).replace('\t', " │ ")
+    display::plain(&text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 fn compact(text: &str) -> String {
-    clip(&field_text(text).replace('\n', " · "), 320)
+    clip(
+        &field_text(text).replace('\n', " · ").replace('\t', " │ "),
+        320,
+    )
+}
+
+// Set tab stops in display cells. An excerpt may start or end mid-table:
+// never parse values, strip quotes or drop a column that does not fit.
+pub(super) fn expand_tabs(text: &str, room: usize) -> String {
+    let mut widths = Vec::new();
+    for line in text.lines().filter(|s| s.contains('\t')) {
+        for (i, cell) in line.split('\t').enumerate() {
+            if i == widths.len() {
+                widths.push(0);
+            }
+            widths[i] = widths[i].max(cell.width());
+        }
+    }
+    if widths.iter().sum::<usize>() + 3 * widths.len().saturating_sub(1) > room {
+        return text.replace('\t', " │ ");
+    }
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        for (i, cell) in line.split_inclusive('\t').enumerate() {
+            if let Some(value) = cell.strip_suffix('\t') {
+                out.push_str(value);
+                out.push_str(&" ".repeat(widths[i] - value.width()));
+                out.push_str(" │ ");
+            } else {
+                out.push_str(cell);
+            }
+        }
+    }
+    out
 }
 
 fn join(parts: &[&str]) -> String {
@@ -346,7 +380,14 @@ mod tests {
         let catalog = render(&result, Area::Knowledge, "? flux").unwrap();
         let entry = &catalog.entries[0];
         assert_eq!(entry.preview, "Time │ Flux · 12 │ 9 · 24 │ -3");
-        assert_eq!(entry.lines[1], "Excerpt  Time │ Flux\n12 │ 9\n24 │ -3");
+        let text = entry.lines[1].strip_prefix("Excerpt  ").unwrap();
+        assert_eq!(expand_tabs(text, 8), "Time │ Flux\n12 │ 9\n24 │ -3");
+        assert_eq!(expand_tabs(text, 16), "Time │ Flux\n12   │ 9\n24   │ -3");
+        let mixed = "Raw observations\n温度\t\" x \"\n 3\t0\t\n";
+        assert_eq!(
+            expand_tabs(mixed, 24),
+            "Raw observations\n温度 │ \" x \"\n 3   │ 0     │ \n"
+        );
     }
 
     #[test]
