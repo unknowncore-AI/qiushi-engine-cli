@@ -19,7 +19,7 @@
 ## Install
 
 ```bash
-npm install -g https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v0.1.0-preview.40/qiushi-engine-cli-linux-x64.tgz
+npm install -g https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v0.1.0-preview.41/qiushi-engine-cli-linux-x64.tgz
 qiushi
 ```
 
@@ -34,7 +34,7 @@ The Bash installer places `qiushi` in `~/.local/bin`.
 
 ```bash
 dir=$(mktemp -d)
-curl -fsSL https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v0.1.0-preview.40/qiushi-engine-cli-linux-x64.tgz | tar -xz -C "$dir"
+curl -fsSL https://github.com/unknowncore-AI/qiushi-engine-cli/releases/download/v0.1.0-preview.41/qiushi-engine-cli-linux-x64.tgz | tar -xz -C "$dir"
 "$dir/package/install.sh"
 ```
 
@@ -157,6 +157,7 @@ The conversation shows live tool activity alongside replies. A running call (›
 | Open result 1 on the last displayed page, including branch directories and reports | `/branch 1` |
 | Files declared by the latest completed step or step 2 | `/outputs`, `/outputs 2` |
 | Preview the first file listed for step 2, using the published snapshot when available | `/outputs 2 1` |
+| Read the current file at the same session path, where available | `/outputs 2 1 current` |
 | Outstanding calculations and execution IDs | `/jobs` |
 | Earlier messages | `/history` |
 
@@ -291,7 +292,7 @@ Research/
 
 F3 or `/files` opens the study root. `/files scripts` lists the scripts in the working directory. F4 opens the deliverables folder. Use `/outputs` to list the latest completed step’s files, even if the closing message had no attachments. Use `/outputs 2` for step 2 or `/history` for files attached to messages, including preparation before step 1. A snapshot path belongs to the snapshot ID above it. Current files can change.
 
-To read a text result in chat, list its step with `/outputs 2` and enter `/outputs 2 1` for file 1. A **snapshot** shows the saved version. A **current** entry reads the live file. The preview shows up to 64 KiB of UTF-8 text. A missing snapshot returns an error even if a file still exists at the original path.
+To read a text result in chat, list its step with `/outputs 2` and enter `/outputs 2 1` for file 1. A **snapshot** shows the saved version. Where the path is available, use `/outputs 2 1 current` to open the current file separately. A **current** entry reads the live file. The preview shows up to 64 KiB of UTF-8 text. A missing snapshot returns an error even if a file still exists at the original path.
 
 Opening an older study fills in missing standard work folders. If a file already uses one of those names, it stays in place. Move it to another name if you want the folder created the next time you open the study. A custom working directory keeps its own layout.
 
