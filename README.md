@@ -134,12 +134,14 @@ qiushi resume --pick
 | **←** **→** | Move between conversation, trajectory, observer, progress, files and results when the input is empty |
 | **F7** · **F8** | Ask Copilot in a separate conversation or read research progress |
 | **Ctrl+N** in Projects or Sessions | Create a project or start a study in the selected scope |
-| **↑** **↓** · **Enter** | Select a directory or preview the first 64 KiB of a text file |
+| **↑** **↓** · **Enter** | Select a directory or read a text file |
 | **Backspace** · **r** | Go up a directory or refresh the view |
 | **PgUp** · **PgDn** · **End** | Page through the conversation or return to live updates |
 | **Ctrl+O** | Open commands without clearing the draft |
 
 Open a result directly with `qiushi chat --session "$ID" --result scattering.csv`. Paths are relative to the study’s results directory.
+
+In Files and Results, use PgDn at the bottom of a page to continue reading a large text file. PgUp at the top goes back. The terminal fetches up to 64 KiB per page and remembers byte offsets. If the file changes, press r to read it again from the beginning.
 
 **Files** and **Results** plot complete CSV and TSV tables up to 64 KiB. For curves, put increasing x values in the first column and a series in each remaining column. For a field map, put `y/x` in the first cell and evenly spaced coordinates along the top and left edges. Leave masked cells empty. Press **[ ]** to change columns and **p** to switch between the plot and the corresponding data row. Press **b** for curves in fonts without Braille characters. Larger files and small panes open as text.
 
