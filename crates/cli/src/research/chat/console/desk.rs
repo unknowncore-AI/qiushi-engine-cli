@@ -250,7 +250,7 @@ impl Editor {
 }
 
 enum Data {
-    Catalog(resources::Catalog),
+    Catalog(resources::Catalog, PageTurn),
     Lines(Vec<(Tone, String)>),
     List(Vec<Item>),
     Created(Item),
@@ -258,8 +258,16 @@ enum Data {
     Sent(Option<String>),
     Stopped,
 }
+#[derive(Clone, Copy)]
+enum PageTurn {
+    Stay,
+    Forward,
+    Back,
+}
+
 enum Request {
     Read,
+    Browse(PageTurn),
     Ask(Question),
     Stop(String),
     Create(String),
@@ -282,6 +290,8 @@ pub(super) struct ObserverDraft {
 #[derive(Default)]
 struct Page {
     catalog: resources::Catalog,
+    // Each entry locates the next page and the row to restore when going back.
+    trail: Vec<(String, usize)>,
     detail: Option<usize>,
     editor: Editor,
     items: Vec<Item>,
@@ -303,6 +313,51 @@ struct Page {
     follow: bool,
 }
 impl Page {
+    fn cursor(&self, turn: PageTurn) -> Option<&str> {
+        match turn {
+            PageTurn::Forward => self.catalog.next.as_deref(),
+            PageTurn::Stay => self.trail.last().map(|(key, _)| key.as_str()),
+            PageTurn::Back => self.trail.iter().rev().nth(1).map(|(key, _)| key.as_str()),
+        }
+    }
+
+    fn accept_catalog(&mut self, mut catalog: resources::Catalog, turn: PageTurn) {
+        // Commit navigation only after a successful read, so a retry starts at the same row.
+        match turn {
+            PageTurn::Forward => {
+                if let Some(key) = self.catalog.next.take() {
+                    self.trail.push((key, self.position));
+                    self.position = 0;
+                }
+            }
+            PageTurn::Back => self.position = self.trail.pop().map_or(0, |(_, row)| row),
+            PageTurn::Stay => {}
+        }
+        if let Some(next) = &catalog.next {
+            if self.trail.iter().any(|(key, _)| key == next) {
+                catalog.next = None;
+            }
+        }
+        self.position = self.position.min(catalog.entries.len().saturating_sub(1));
+        self.catalog = catalog;
+        self.detail = None;
+        self.lines.clear();
+        self.width = 0;
+    }
+
+    fn turn(&self, key: KeyCode) -> Option<PageTurn> {
+        match key {
+            KeyCode::PageDown
+                if self.position + 1 >= self.catalog.entries.len()
+                    && self.catalog.next.is_some() =>
+            {
+                Some(PageTurn::Forward)
+            }
+            KeyCode::PageUp if self.position == 0 && !self.trail.is_empty() => Some(PageTurn::Back),
+            _ => None,
+        }
+    }
+
     fn ask_request(&mut self) -> Option<Request> {
         if self.submitting {
             return None;
@@ -663,11 +718,16 @@ impl Desk {
         let id = self.id.clone();
         let scope = self.scope.clone();
         let query = page.query.clone();
+        let turn = match request {
+            Request::Browse(turn) => turn,
+            _ => PageTurn::Stay,
+        };
+        let cursor = page.cursor(turn).map(str::to_owned);
         let project = self.project.as_ref().map(|p| p.id.clone());
         let before = page.before;
         let (tx, rx) = mpsc::channel();
         page.pending = Some(rx);
-        page.submitting = !matches!(request, Request::Read);
+        page.submitting = !matches!(request, Request::Read | Request::Browse(_));
         page.notice.clear();
         page.next_poll = None;
         thread::spawn(move || {
@@ -712,12 +772,16 @@ impl Desk {
                             )?))
                         }
                     }
-                    _ => Ok(Data::Catalog(resources::load(
-                        &api,
-                        &id,
-                        place.area().ok_or("Unknown view")?,
-                        &query,
-                    )?)),
+                    _ => Ok(Data::Catalog(
+                        resources::load(
+                            &api,
+                            &id,
+                            place.area().ok_or("Unknown view")?,
+                            &query,
+                            cursor.as_deref(),
+                        )?,
+                        turn,
+                    )),
                 }
             };
             let _ = tx.send(run().map_err(|e| display::plain(&e.to_string())));
@@ -763,12 +827,7 @@ impl Desk {
                 page.notice = format!("Created {}. Enter to open.", item.label);
                 page.items.insert(0, item);
             }
-            Ok(Data::Catalog(catalog)) => {
-                page.detail = None;
-                page.catalog = catalog;
-                page.lines.clear();
-                page.width = 0;
-            }
+            Ok(Data::Catalog(catalog, turn)) => page.accept_catalog(catalog, turn),
             Ok(Data::List(items)) => {
                 page.items = items;
             }
@@ -868,6 +927,13 @@ impl Desk {
                 page.editor
                     .recall_question(&page.lines, page.question.as_ref(), key.code == Up);
             }
+            PageUp | PageDown if place.area().is_some() => {
+                if let Some(turn) = page.turn(key.code) {
+                    self.start(place, Request::Browse(turn));
+                } else {
+                    page.scroll(key.code, place);
+                }
+            }
             Up | Down | PageUp | PageDown => page.scroll(key.code, place),
             Home | End if page.editor.chars.is_empty() => page.scroll(key.code, place),
             Char('t') if ctrl && place == Observer => {
@@ -955,6 +1021,8 @@ impl Desk {
                     }
                 } else {
                     page.query = query;
+                    page.trail.clear();
+                    page.catalog = resources::Catalog::default();
                     page.position = 0;
                     self.start(place, Request::Read);
                 }
@@ -1119,6 +1187,12 @@ impl Desk {
                 "Type to filter",
                 if p.query != p.editor.text() {
                     "Enter search   Ctrl+U clear   Esc chat"
+                } else if p.turn(KeyCode::PageDown).is_some() && p.turn(KeyCode::PageUp).is_some() {
+                    "PgUp previous   PgDn more   Esc chat"
+                } else if p.turn(KeyCode::PageDown).is_some() {
+                    "PgDn more   Ctrl+R refresh   Esc chat"
+                } else if p.turn(KeyCode::PageUp).is_some() {
+                    "PgUp previous   Ctrl+R refresh   Esc chat"
                 } else if p.catalog.entries.is_empty() {
                     "Ctrl+R refresh   Esc chat"
                 } else if w >= 55 {
@@ -1131,9 +1205,14 @@ impl Desk {
         let mut rows = vec![];
         let mut cursor = None;
         if place != Progress && h >= 3 {
-            let (input, (col, row)) =
-                p.editor
-                    .render(name, placeholder, w, if h > 12 { 3 } else { 1 });
+            let height = if place == Observer {
+                (h / 3).clamp(1, 8)
+            } else if h > 12 {
+                3
+            } else {
+                1
+            };
+            let (input, (col, row)) = p.editor.render(name, placeholder, w, height);
             if place == Observer || !p.submitting {
                 cursor = Some((col, rows.len() + row));
             }
@@ -1149,6 +1228,32 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browsing_restores_the_selected_row_across_empty_and_last_pages() {
+        let catalog = |n, key: &str| resources::Catalog {
+            entries: (0..n).map(|_| resources::Entry::default()).collect(),
+            next: (!key.is_empty()).then(|| key.to_string()),
+            ..Default::default()
+        };
+        let mut page = Page::default();
+        page.accept_catalog(catalog(5, "after5"), PageTurn::Stay);
+        assert!(page.turn(KeyCode::PageDown).is_none());
+        page.position = 4;
+        let next = page.turn(KeyCode::PageDown).unwrap();
+        assert_eq!(page.cursor(next), Some("after5"));
+        assert!(page.trail.is_empty());
+        page.accept_catalog(catalog(0, "after10"), next);
+        assert_eq!(page.cursor(PageTurn::Back), None);
+        assert_eq!(page.cursor(PageTurn::Stay), Some("after5"));
+        page.accept_catalog(catalog(1, ""), page.turn(KeyCode::PageDown).unwrap());
+        assert!(page.turn(KeyCode::PageDown).is_none());
+        assert_eq!(page.cursor(PageTurn::Back), Some("after5"));
+        page.accept_catalog(catalog(0, "after10"), page.turn(KeyCode::PageUp).unwrap());
+        page.accept_catalog(catalog(5, "after5"), page.turn(KeyCode::PageUp).unwrap());
+        assert_eq!(page.position, 4);
+        assert!(page.trail.is_empty());
+    }
 
     #[test]
     fn chat_and_copilot_edit_the_same_multiline_draft() {

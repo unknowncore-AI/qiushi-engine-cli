@@ -17,6 +17,7 @@ pub(super) struct Catalog {
     pub(super) intro: String,
     pub(super) entries: Vec<Entry>,
     pub(super) foot: String,
+    pub(super) next: Option<String>,
 }
 
 #[derive(Default)]
@@ -37,8 +38,11 @@ fn host(api: &ResearchApi, path: &[&str], params: &[(&str, &str)]) -> Result<Val
     Ok(checked(response)?.json()?)
 }
 
-fn knowledge(api: &ResearchApi, id: &str, query: &str) -> Result<Value> {
+fn knowledge(api: &ResearchApi, id: &str, query: &str, cursor: Option<&str>) -> Result<Value> {
     let mut body = json!({"query": query, "limit": 50});
+    if let Some(cursor) = cursor {
+        body["cursor"] = cursor.into();
+    }
     if api.shared.is_none() {
         // A resumed session can belong to a non-default workspace or project.
         body["scope"] = json!(scope::from_record(&api.progress(id)?["scope"])?);
@@ -54,7 +58,13 @@ fn knowledge(api: &ResearchApi, id: &str, query: &str) -> Result<Value> {
     }
 }
 
-pub(super) fn load(api: &ResearchApi, id: &str, area: Area, query: &str) -> Result<Catalog> {
+pub(super) fn load(
+    api: &ResearchApi,
+    id: &str,
+    area: Area,
+    query: &str,
+    cursor: Option<&str>,
+) -> Result<Catalog> {
     let query = query.trim();
     if api.shared.is_some() && matches!(area, Area::Environments | Area::Schedules) {
         return Ok(Catalog {
@@ -63,12 +73,13 @@ pub(super) fn load(api: &ResearchApi, id: &str, area: Area, query: &str) -> Resu
         });
     }
     let page = match area {
-        Area::Knowledge => knowledge(api, id, query)?,
+        Area::Knowledge => knowledge(api, id, query, cursor)?,
         Area::Extensions => api.request(
             &["sessions", id, "extensions"],
             &[
                 ("action", "catalog".into()),
                 ("query", query.into()),
+                ("offset", cursor.unwrap_or("0").into()),
                 ("limit", "50".into()),
             ],
             None,
@@ -78,7 +89,13 @@ pub(super) fn load(api: &ResearchApi, id: &str, area: Area, query: &str) -> Resu
             &["v1", "execution-environments"],
             &[("refresh", "false")],
         )?,
-        Area::Schedules => host(api, &["v1", "schedules"], &[("limit", "200")])?,
+        Area::Schedules => {
+            let mut params = vec![("limit", "200")];
+            if let Some(after) = cursor {
+                params.push(("after", after));
+            }
+            host(api, &["v1", "schedules"], &params)?
+        }
     };
     render(&page, area, query)
 }
@@ -132,15 +149,21 @@ fn render(page: &Value, area: Area, query: &str) -> Result<Catalog> {
             lines,
         });
     }
-    let foot = if !page["next_cursor"].is_null() || !page["next_offset"].is_null() {
-        "More results available. Narrow the search.".into()
-    } else if area == Area::Schedules && items.len() == 200 {
-        let after = shell_arg(field(&items[199]["spec"], "id"));
-        format!(
-            "First 200 tasks only · {} schedules list --after={after}",
-            crate::command_name()
-        )
-    } else if entries.is_empty() {
+    // Use the last unfiltered task. A page without matches can still have a successor.
+    let next = match area {
+        Area::Knowledge => page["next_cursor"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        Area::Extensions => page["next_offset"].as_u64().map(|n| n.to_string()),
+        Area::Schedules if items.len() == 200 => items
+            .last()
+            .and_then(|v| v["spec"]["id"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    };
+    let foot = if entries.is_empty() {
         if query.is_empty() {
             match area {
                 Area::Knowledge => "No saved sources.",
@@ -159,6 +182,7 @@ fn render(page: &Value, area: Area, query: &str) -> Result<Catalog> {
         intro: source.into(),
         entries,
         foot,
+        next,
     })
 }
 
@@ -253,8 +277,11 @@ fn details(area: Area, item: &Value, lines: &mut Vec<String>) {
     };
     match area {
         Area::Knowledge => {
-            for (label, key) in [("Excerpt", "excerpt"), ("Summary", "summary")] {
-                add(label, field(item, key));
+            let excerpt = field(item, "excerpt").trim();
+            let summary = field(item, "summary").trim();
+            add("Excerpt", excerpt);
+            if summary != excerpt {
+                add("Summary", summary);
             }
             if let Some(tags) = item["library"]["labels"].as_array() {
                 add(
@@ -267,7 +294,6 @@ fn details(area: Area, item: &Value, lines: &mut Vec<String>) {
                 );
             }
             add("Object", field(&item["ref"], "object_id"));
-            add("Version", field(&item["ref"], "version_id"));
         }
         Area::Extensions => {
             add("Package", field(&item["ref"], "name"));
@@ -328,6 +354,30 @@ fn details(area: Area, item: &Value, lines: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuations_follow_the_source_not_the_visible_subset() {
+        let page = json!({"next_cursor":"kd:a+b/=", "items":[{"title":"Reference",
+            "excerpt":"data", "summary":"data ", "ref":{"version_id":"opaque"}}]});
+        let library = render(&page, Area::Knowledge, "").unwrap();
+        assert_eq!(library.next.as_deref(), Some("kd:a+b/="));
+        let detail = library.entries[0].lines.join("\n");
+        assert_eq!(detail.matches("data").count(), 1);
+        assert!(!detail.contains("opaque"));
+        let extensions =
+            render(&json!({"items":[], "next_offset":37}), Area::Extensions, "").unwrap();
+        assert_eq!(extensions.next.as_deref(), Some("37"));
+        let tasks: Vec<_> = (1..=200)
+            .map(|i| json!({"spec":{"id":i.to_string()}}))
+            .collect();
+        let filtered = render(&json!(tasks), Area::Schedules, "absent").unwrap();
+        assert!(filtered.entries.is_empty());
+        assert_eq!(filtered.next.as_deref(), Some("200"));
+        assert!(render(&json!(&tasks[..199]), Area::Schedules, "")
+            .unwrap()
+            .next
+            .is_none());
+    }
 
     #[test]
     fn lookup_keeps_details_with_the_original_result() {
