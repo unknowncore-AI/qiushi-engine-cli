@@ -140,6 +140,11 @@ impl Editor {
     fn text(&self) -> String {
         self.chars.iter().collect()
     }
+    fn retry(&self) -> Option<&Question> {
+        self.unconfirmed
+            .as_ref()
+            .filter(|question| question.text.chars().eq(self.chars.iter().copied()))
+    }
     fn insert(&mut self, s: &str) {
         let s: Vec<_> = s
             .replace("\r\n", "\n")
@@ -301,19 +306,19 @@ impl Page {
         self.other = (!other.chars.is_empty()).then_some(other);
     }
 
-    fn question(&mut self, text: String) -> Question {
+    fn question(&mut self) -> Question {
         // A lost reply can leave two drafts. The retry ID travels with the
         // original question, even when the user edits the next one first.
-        let question = self
-            .editor
-            .unconfirmed
-            .take()
-            .filter(|q| q.text == text)
-            .unwrap_or_else(|| Question {
-                text,
+        let question = if let Some(retry) = self.editor.retry() {
+            retry.clone()
+        } else {
+            let question = Question {
+                text: self.editor.text(),
                 command_id: crate::id(None),
-            });
-        self.editor.unconfirmed = Some(question.clone());
+            };
+            self.editor.unconfirmed = Some(question.clone());
+            question
+        };
         self.swap_draft();
         question
     }
@@ -965,11 +970,10 @@ impl Desk {
                 });
             }
             Enter if place == Observer => {
-                let q = page.editor.text();
                 if page.running_id.is_some() || page.before.is_some() || page.next_poll.is_some() {
                     page.notice = "Read the latest answer before asking again.".into();
-                } else if !q.trim().is_empty() {
-                    let question = page.question(q);
+                } else if page.editor.chars.iter().any(|ch| !ch.is_whitespace()) {
+                    let question = page.question();
                     self.start(place, Request::Ask(question));
                 }
             }
@@ -1022,7 +1026,12 @@ impl Desk {
             ));
         }
         if !page.notice.is_empty() && h > rows.len() {
-            rows.push(paint(Tone::Star, clip(&page.notice, w)));
+            let available = h - rows.len();
+            rows.extend(
+                View::notice(&page.notice, w, Tone::Star)
+                    .into_iter()
+                    .take(available),
+            );
         }
         if page.pending.is_some()
             && (page.submitting || page.items.is_empty() && page.lines.is_empty())
@@ -1148,8 +1157,19 @@ impl Desk {
             Observer => {
                 let hint = if p.submitting {
                     "Editing next question   Esc chat"
+                } else if p.editor.retry().is_some() && p.running_id.is_none() && p.before.is_none()
+                {
+                    if p.other.is_some() {
+                        "Enter retry  Ctrl+P switch drafts  Esc"
+                    } else {
+                        "Enter retry   Ctrl+R refresh   Esc chat"
+                    }
                 } else if p.other.is_some() {
-                    "Ctrl+P switch drafts   Ctrl+R refresh   Esc chat"
+                    if w < 50 {
+                        "Ctrl+P switch drafts   Esc chat"
+                    } else {
+                        "Ctrl+P switch drafts   Ctrl+R refresh   Esc chat"
+                    }
                 } else if p.before.is_some() {
                     "Ctrl+L latest   Ctrl+O older   Esc chat"
                 } else if p.running_id.is_some() {
@@ -1410,28 +1430,33 @@ mod tests {
         desk.paste(Observer, "保留问题");
         let page = desk.pages.get_mut(&Observer).unwrap();
         page.editor.cursor = 2;
-        let sent = page.question(page.editor.text());
+        let sent = page.question();
         let (tx, rx) = mpsc::channel();
         page.pending = Some(rx);
         page.submitting = true;
         let draft = desk.take_observer().unwrap();
         let mut reopened = Desk::new(&api, &session);
         reopened.restore_observer(draft);
-        assert!(tx.send(Err("response lost".into())).is_ok());
+        assert!(tx
+            .send(Err("response lost\nKeep the original command.".into()))
+            .is_ok());
         assert!(reopened.poll(Observer));
+        let rows = reopened.body(Observer, 39, 10);
+        assert!(rows[0].contains("response lost"));
+        assert!(rows[1].contains("Keep the original command."));
+        assert!(reopened
+            .bottom(Observer, 42, 18)
+            .0
+            .join(" ")
+            .contains("Enter retry"));
         let page = reopened.pages.get_mut(&Observer).unwrap();
         assert_eq!(page.editor.text(), "保留问题");
         assert_eq!(page.editor.cursor, 2);
-        assert_eq!(
-            page.question(page.editor.text()).command_id,
-            sent.command_id
-        );
+        assert_eq!(page.question().command_id, sent.command_id);
         page.swap_draft();
         page.editor.insert("新问题");
-        assert_ne!(
-            page.question(page.editor.text()).command_id,
-            sent.command_id
-        );
+        assert!(page.editor.retry().is_none());
+        assert_ne!(page.question().command_id, sent.command_id);
     }
 
     #[test]
@@ -1444,7 +1469,7 @@ mod tests {
         let mut desk = Desk::new(&api, &session);
         desk.paste(Observer, "first");
         let page = desk.pages.get_mut(&Observer).unwrap();
-        let sent = page.question(page.editor.text());
+        let sent = page.question();
         let (tx, rx) = mpsc::channel();
         page.pending = Some(rx);
         page.submitting = true;
@@ -1465,10 +1490,7 @@ mod tests {
         );
         let page = reopened.pages.get_mut(&Observer).unwrap();
         assert_eq!(page.editor.text(), "first");
-        assert_eq!(
-            page.question(page.editor.text()).command_id,
-            sent.command_id
-        );
+        assert_eq!(page.question().command_id, sent.command_id);
         assert_eq!(page.editor.text(), "next Q");
     }
 }
