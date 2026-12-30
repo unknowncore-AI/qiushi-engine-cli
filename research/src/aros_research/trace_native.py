@@ -234,7 +234,13 @@ def _turn_page(state, turn_id, fragments):
     return "\n".join(lines)
 
 
-def _compact_turn_files(state, fragments, files, kind):
+def _publish_page(state, turn_id, files):
+    turn = state["turns"][turn_id]
+    files[turn["directory"] + ".md"] = _turn_page(state, turn_id, state["pages"][turn_id])
+    turn["page_available"] = True
+
+
+def _compact_turn_files(state, fragments, files, kind, dirty):
     """Publish one page per turn, keeping only active or still-running turn bodies.
 
     Fragment paths are internal keys. Retries share a page. New Session
@@ -267,13 +273,18 @@ def _compact_turn_files(state, fragments, files, kind):
         status_changed = kind in {"message_added", "tool_requested", "tool_started", "tool_completed",
                                   "model_attempt_failed", "status_changed", "completed", "failed"}
         if turn_id in pages and (changed or status_changed):
-            body = _turn_page(state, turn_id, pages[turn_id])
-            files[turn["directory"] + ".md"] = body
-            turn["page_available"] = True
+            dirty.add(turn_id)
+        # Only the final file for a batch can reach the workspace. Defer
+        # formatting until a page is evicted or the batch is ready to write.
+        finished = compact and state["status"] in {"completed", "cancelled", "failed"}
+        if turn_id == state.get("current_turn") and not finished:
+            continue
         pending = any(state["tools"][call_id]["status"] in {"requested", "running"}
                       for call_id in turn.get("tool_ids", []))
-        finished = compact and state["status"] in {"completed", "cancelled", "failed"}
-        if (turn_id != state.get("current_turn") or finished) and not pending:
+        if not pending:
+            if turn_id in dirty:
+                _publish_page(state, turn_id, files)
+                dirty.remove(turn_id)
             pages.pop(turn_id, None)
     files.update({path: text for path, text in fragments.items() if not path.startswith(("Turn-", "Turn_"))})
 
@@ -310,6 +321,7 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
         raise ValueError("Native trace source belongs to another Run or format")
     compact = state.get("layout") == "compact"
     changed_files = {}
+    dirty = set()
     for kind, parts, seq in _updates(events, run_id, state["event_cursor"]):
         files = {}
         data = parts[0]
@@ -400,9 +412,11 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                 state["contexts"][str(data["context_version"])] = {"message_count": data["message_count"]}
         state["event_cursor"] = seq
         if compact or state.get("layout") == "turns":
-            _compact_turn_files(state, files, changed_files, kind)
+            _compact_turn_files(state, files, changed_files, kind, dirty)
         else:
             changed_files.update(files)
+    for turn_id in dirty:
+        _publish_page(state, turn_id, changed_files)
     if events and not compact:
         changed_files["README.md"] = _readme(state)
     return changed_files, state

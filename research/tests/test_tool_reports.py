@@ -44,3 +44,37 @@ class ToolReports(TestCase):
                 blocks = [{"type": "text", "text": note}, *blocks]
             self.assertEqual(by_id[key], {**result, "content": blocks})
             self.assertEqual(files[state["tools"][key]["output_file"]], "\n\n".join(b["text"] for b in blocks))
+
+    def test_parallel_tools_publish_one_final_page_per_turn_and_resume_at_batch_edges(self):
+        from unittest.mock import patch
+        from aros_research import trace_native
+
+        events = []
+
+        def emit(kind, **data):
+            events.append({"run_id": "run", "seq": len(events) + 1, "kind": kind, "data": data})
+
+        emit("turn_started", turn_id="first", turn_count=1)
+        emit("model_delta", text_delta="Looking up observations")
+        for i in range(12):
+            emit("tool_started", tool_call_id=str(i), name=f"read_{i}")
+        emit("turn_started", turn_id="second", turn_count=2)
+        emit("model_delta", text_delta="Comparing")
+        for i in reversed(range(12)):
+            emit("tool_completed", tool_call_id=str(i), is_error=i == 2)
+        emit("model_delta", text_delta=" results")
+        emit("completed")
+
+        options = dict(run_id="run", actor="Agent1", layout="compact")
+        with patch.object(trace_native, "_turn_page", wraps=trace_native._turn_page) as page:
+            files, state = render(None, events, **options)
+            self.assertEqual(page.call_count, 2)
+        self.assertEqual(state["pages"], {})
+        self.assertIn("read_2 · error", files["Turn_1.md"])
+        self.assertEqual(files["Turn_1.md"].count(" · completed"), 11)
+        self.assertIn("Comparing results", files["Turn_2.md"])
+        for boundary in (1, 2, 14, 15, 16, 25, 28):
+            with self.subTest(boundary=boundary):
+                partial, checkpoint = render(None, events[:boundary], **options)
+                tail, resumed = render(checkpoint, events[boundary:], **options)
+                self.assertEqual((partial | tail, resumed), (files, state))
