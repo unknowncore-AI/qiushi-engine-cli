@@ -54,6 +54,15 @@ def _reused_publication(service, session_id, step_id):
         AND m.kind='communication' AND m.recipient IS NULL""", {"session": session_id, "step": step_id})
 
 
+def _conversation_status(service, session_id):
+    # Reply progress needs these flags. Avoid reloading the entire tool set,
+    # goal and instructions on each scroll or message lookup.
+    row = service.store.one("SELECT paused,cancelled FROM research_sessions WHERE id=:id", {"id": session_id})
+    if row is None:
+        raise KeyError(session_id)
+    return row
+
+
 def conversation(service, session_id, *, before=None, after=None, limit=80, message_ids=None, query=None,
                  publication_run_id=None, response_step_id=None, include_work=True, include_selections=False):
     if limit < 1 or limit > 1000:
@@ -72,7 +81,7 @@ def conversation(service, session_id, *, before=None, after=None, limit=80, mess
         message_ids = list(dict.fromkeys(message_ids))
         if len(message_ids) > limit:
             raise ValueError("Requested message IDs exceed the page limit")
-    session = service.store.require("research_sessions", session_id)
+    session = _conversation_status(service, session_id)
     if publication_run_id is not None:
         from .spirit.publication import _published
         run = service.store.one("""SELECT id, session_id, kind, actor, step_id, parent_run_id
@@ -143,7 +152,7 @@ def conversation_outline(service, session_id, *, before=None, limit=80):
     """Human message landmarks; read full content only when a landmark is selected."""
     if limit < 1 or limit > 1000:
         raise ValueError("Page size must be between 1 and 1000")
-    service.store.require("research_sessions", session_id)
+    _conversation_status(service, session_id)
     params = {"session": session_id, "limit": limit + 1}
     condition = "m.session_id=:session AND m.actor='human' AND m.kind!='mode_revision'"
     if before is not None:
