@@ -224,53 +224,68 @@ impl Publications {
         }
         let digits = files.len().to_string().len();
         let inner = width.saturating_sub(2);
-        let item = |index: usize, full: bool| {
-            if let Some(file) = files.get(index) {
+        let path_width = inner.saturating_sub(digits + 10);
+        let needs_detail = files.iter().any(|file| file.path.width() > path_width)
+            || errors.iter().any(|error| error.width() > inner);
+        let detail = if needs_detail {
+            (room / 3)
+                .min(3)
+                .max(room.saturating_sub(count))
+                .min(room - 1)
+        } else {
+            0
+        };
+        self.page_size = room - detail;
+        let first = self
+            .selected
+            .saturating_sub(self.page_size / 2)
+            .min(count.saturating_sub(self.page_size));
+        let mut focus = None;
+        for i in first..(first + self.page_size).min(count) {
+            let selected = i == self.selected;
+            let marker = if selected { "› " } else { "  " };
+            let (tone, text) = if let Some(file) = files.get(i) {
                 let mode = if file.snapshot.is_some() {
                     "snapshot"
                 } else {
                     "current"
                 };
-                let prefix = format!("{:>digits$} {mode:<8} ", index + 1);
-                let path = if full {
-                    display::plain(file.path).replace(['\t', '\n'], " ")
-                } else {
-                    shorten_path(file.path, inner.saturating_sub(prefix.width()))
-                };
-                (Tone::Normal, prefix + &path)
-            } else {
-                let reason = errors[index - files.len()].replace(['\t', '\n'], " ");
-                (
-                    Tone::Star,
-                    if full {
-                        reason
-                    } else {
-                        fit_name(&reason, inner)
-                    },
-                )
-            }
-        };
-        let (tone, text) = item(self.selected, true);
-        let mut lines = wrapped(&text, inner, room + 1);
-        if lines.len() > room {
-            lines = vec![clip(&item(self.selected, false).1, inner)];
-        }
-        self.page_size = room - lines.len().saturating_sub(1);
-        let first = self
-            .selected
-            .saturating_sub(self.page_size / 2)
-            .min(count.saturating_sub(self.page_size));
-        for i in first..(first + self.page_size).min(count) {
-            if i == self.selected {
-                let tone = if i < files.len() { Tone::Title } else { tone };
-                for (j, line) in lines.iter().enumerate() {
-                    let marker = if j == 0 { "› " } else { "  " };
-                    rows.push(paint(tone, clip(&format!("{marker}{line}"), width)));
+                if selected && file.path.width() > path_width {
+                    let path = display::plain(file.path).replace(['\t', '\n'], " ");
+                    focus = Some(match path.rsplit_once('/') {
+                        Some((dir, name))
+                            if detail > 1 && path.width() > inner && dir.width() < inner =>
+                        {
+                            format!("{dir}/\n{name}")
+                        }
+                        _ => path,
+                    });
                 }
+                let path = shorten_path(file.path, path_width);
+                (
+                    if selected { Tone::Title } else { Tone::Normal },
+                    format!("{:>digits$} {mode:<8} {path}", i + 1),
+                )
             } else {
-                let (tone, text) = item(i, false);
-                rows.push(paint(tone, clip(&format!("  {text}"), width)));
+                let reason = errors[i - files.len()].replace(['\t', '\n'], " ");
+                if selected && reason.width() > inner {
+                    focus = Some(reason.clone());
+                }
+                (Tone::Star, fit_name(&reason, inner))
+            };
+            rows.push(paint(tone, clip(&format!("{marker}{text}"), width)));
+        }
+        if let Some(text) = focus.filter(|_| detail > 0) {
+            let mut lines = wrapped(&text, inner, text.len());
+            if lines.len() > detail {
+                let tail = lines.split_off(detail - 1).concat();
+                lines.push(fit_name(&tail, inner));
             }
+            rows.extend(
+                lines
+                    .into_iter()
+                    .map(|line| paint(Tone::Muted, clip(&format!("  {line}"), width))),
+            );
         }
         rows
     }
@@ -289,9 +304,16 @@ fn wrapped(text: &str, width: usize, height: usize) -> Vec<String> {
 
 #[test]
 fn a_mixed_list_pages_by_visible_files_and_shows_the_full_last_error() {
-    let files: Vec<_> = (1..=23).map(|i| serde_json::json!({
-        "mode":"current","path":format!("Sessions/S1/deliverables/光谱重复读数原始材料-{i:02}.csv")
-    })).collect();
+    let files: Vec<_> = (1..=23)
+        .map(|i| {
+            let prefix = if i % 2 == 0 {
+                "光谱重复读数原始材料".repeat(6)
+            } else {
+                String::new()
+            };
+            serde_json::json!({"mode":"current","path":format!("Sessions/S1/{prefix}-{i:02}.csv")})
+        })
+        .collect();
     let mut list = Publications {
         record: serde_json::json!({
             "ordinal":1,
@@ -306,9 +328,18 @@ fn a_mixed_list_pages_by_visible_files_and_shows_the_full_last_error() {
     let first = list.rows(37, 8);
     assert!(first.join("").contains("02.csv"));
     let jump = list.page_size;
-    list.key(KeyCode::PageDown.into(), &api, &Value::Null);
-    assert_eq!(list.selected, jump);
-    assert!(list.rows(37, 8).len() <= 8 && list.selected < 23);
+    for page in 1..=3 {
+        list.key(KeyCode::PageDown.into(), &api, &Value::Null);
+        let visible = list.rows(37, 8);
+        assert_eq!(list.selected, jump * page);
+        assert_eq!(list.page_size, jump);
+        assert!(visible.len() <= 8);
+    }
+    for _ in 0..3 {
+        list.key(KeyCode::PageUp.into(), &api, &Value::Null);
+        list.rows(37, 8);
+    }
+    assert_eq!(list.rows(37, 8), first);
     list.key(KeyCode::End.into(), &api, &Value::Null);
     let last = list.rows(37, 8);
     assert!(
