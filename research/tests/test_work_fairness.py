@@ -1,7 +1,9 @@
 from collections import Counter
 from contextlib import contextmanager
+import sqlite3
 import threading
 import unittest
+from unittest.mock import patch
 
 from aros_research.work_discovery import ScopedWork
 from aros_research.worker import ResearchWorker
@@ -9,7 +11,7 @@ from aros_research.worker import ResearchWorker
 
 class Application:
     @contextmanager
-    def service(self):
+    def service(self, *, sql_only=False):
         yield self
 
 
@@ -73,6 +75,89 @@ class WorkFairnessTests(unittest.TestCase):
 
         observed = self.run_work(scopes, 20, arrive=arrive)
         self.assertGreaterEqual(sum(scope["user_id"] == "retained" for scope in observed), 5)
+
+    def test_interactive_work_does_not_spend_the_same_users_background_turn(self):
+        worker = ResearchWorker(Application(), workers=1)
+        self.addCleanup(worker.close)
+        chat = ("session", "a")
+        imports = {("background", "a"), ("background", "b")}
+        worker.discovery.work_scopes = {k: {"user_id": k[1], "workspace_id": "lab"} for k in imports | {chat}}
+        observed = []
+        for tick in range(20):
+            worker.poll_at = dict.fromkeys(imports, tick + 0.5)
+            self.assertEqual(worker._select(imports | {chat}, tick, resolve=False), [chat])
+            worker.active.add(chat)
+            observed.extend(worker._select(imports, tick + 0.5, resolve=False))
+            worker.active.clear()
+        self.assertEqual(Counter(observed), {key: 10 for key in imports})
+
+    def test_new_run_and_pause_do_not_wait_for_memory_storage_or_next_poll(self):
+        app = Application()
+        app.universe_executable = "configured"
+        worker = ResearchWorker(app, workers=1, interval=60)
+        waiting, release, tool, paused = (threading.Event() for _ in range(4))
+
+        def check_storage(domain):
+            waiting.set()
+            if not release.wait(5):
+                raise TimeoutError("Storage was never released")
+            return False
+
+        def requests():
+            keys = worker._unscoped_work()
+            return ScopedWork(keys, {k: {"user_id": "owner", "workspace_id": "lab"} for k in keys})
+
+        app.has_domain = check_storage
+        app.advance = lambda *args, **kwargs: None
+        worker._discovery_sources = lambda: {"requests": requests}
+        worker._advance_control = lambda sid: paused.set() if sid == "other" else None
+        worker._advance_tools = lambda run_id: tool.set()
+        with patch("aros_research.purge.session_selected", return_value=False), \
+                patch("aros_research.core.execution_control.dispatch_controls"), \
+                patch("aros_research.core.execution_control.interrupted", return_value=False), \
+                patch("aros_research.core.dispatch.pending_runs", return_value=[{"id": "new-run"}]), \
+                patch("aros_research.spirit.memory_access.sync_files"):
+            try:
+                worker.wake("first")
+                worker.start()
+                self.assertTrue(waiting.wait(2))
+                self.assertTrue(tool.wait(2))
+                worker.wake("other")
+                self.assertTrue(paused.wait(2))
+                self.assertFalse(release.is_set())
+            finally:
+                release.set()
+                worker.close()
+
+    def test_missing_memory_session_does_not_block_the_remaining_batches(self):
+        app = Application()
+        app.universe_executable = "configured"
+        app.has_domain = lambda domain: True
+        worker = ResearchWorker(app)
+        self.addCleanup(worker.close)
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE research_sessions(id TEXT PRIMARY KEY, scope TEXT, paused INTEGER, cancelled INTEGER);
+            CREATE TABLE research_deleted_objects(kind TEXT, id TEXT, deleted_at TEXT);
+            CREATE TABLE research_purge_sessions(session_id TEXT);
+            INSERT INTO research_deleted_objects VALUES('session','7','deleted');
+            INSERT INTO research_purge_sessions VALUES('8');
+        """)
+        db.executemany("INSERT INTO research_sessions VALUES (?, ?, ?, ?)",
+                       ((str(i), '{"user_id":"u"}', i == 5, i == 6) for i in range(515)))
+        app.db = db
+        scans = []
+        db.set_trace_callback(scans.append)
+        due = ["missing", *(str(i) for i in reversed(range(515)))]
+        with patch("aros_research.long_memory_access.owner") as owner:
+            owner.return_value.pending_ids.return_value = []
+            owner.return_value.due_sessions.return_value = due
+            jobs = worker.discovery.long_memory()
+        self.assertEqual(len(scans), 3)
+        self.assertEqual(jobs.items, [("history_admit", i) for i in due if i not in {"missing", "5", "6", "7", "8"}])
+        self.assertEqual(jobs.scopes, dict.fromkeys(jobs.items, {"user_id": "u"}))
 
     def test_scope_queue_holds_one_candidate_per_lane_and_demand_class(self):
         from aros_research.work_queue import WorkQueue

@@ -28,6 +28,7 @@ OWNERS = sa.Table("aros_storage_owners", sa.MetaData(),
 _POSTGRES_ENGINES = OrderedDict()
 _ENGINE_LOCK = Lock()
 POSTGRES_POOL_SIZE = 4
+SQLITE_POOL_SIZE = 4
 
 
 def _dispose_postgres_engines():
@@ -114,7 +115,8 @@ def _sqlite_engine(target, *, pooled=False):
                                                      check_same_thread=str(target.local_path) == ":memory:")))
     engine = sa.create_engine(sa.URL.create("sqlite+pysqlite", database=str(target.local_path)),
         isolation_level="AUTOCOMMIT", hide_parameters=True, creator=create,
-        **({"poolclass": RetainedSQLitePool, "pool_size": 4, "max_overflow": -1} if pooled else {"poolclass": NullPool}))
+        **({"poolclass": RetainedSQLitePool, "pool_size": SQLITE_POOL_SIZE, "max_overflow": -1}
+           if pooled else {"poolclass": NullPool}))
 
     @sa.event.listens_for(engine, "connect")
     def configure(dbapi, _):

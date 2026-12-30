@@ -9,6 +9,21 @@ from aros_research.long_memory import LongMemoryService
 
 
 class SessionMemoryLimits(TestCase):
+    def test_unpublished_spirit_does_not_poll_the_workspace(self):
+        from aros_research.api import ResearchApplication
+        from aros_research.spirit.memory_access import sync_files
+
+        root = self.enterContext(TemporaryDirectory())
+        gateway = Mock(spec=["read_text"])
+        app = ResearchApplication(root, gateway)
+        with app.service() as service:
+            sid = service.create_session("Compare samples", scope={"user_id": "u", "workspace_id": "lab"},
+                                         model={"model": "fixture"}, workspace_root=root,
+                                         sync_instruction_files=False)["id"]
+            gateway.read_text.reset_mock()
+            self.assertEqual(sync_files(app, service, sid)[0]["status"], "unpublished")
+            gateway.read_text.assert_not_called()
+
     def test_new_session_uses_navigator_defaults_and_reopen_keeps_the_saved_limits(self):
         from aros_research.api import ResearchApplication
         root = self.enterContext(TemporaryDirectory())

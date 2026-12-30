@@ -40,3 +40,4 @@ class WorkQueue:
         assert selected == key
         if not queue:
             del self.queues[group]
+        return not queue
