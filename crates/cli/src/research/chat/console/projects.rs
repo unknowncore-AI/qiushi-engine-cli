@@ -11,6 +11,12 @@ pub(in crate::research) struct Item {
 }
 
 impl Item {
+    pub(super) fn matches(&self, needle: &str) -> bool {
+        needle.is_empty()
+            || self.label.to_lowercase().contains(needle)
+            || self.id.to_lowercase().contains(needle)
+    }
+
     fn from_row(row: &Value) -> Result<Self> {
         let id = row["id"]
             .as_str()
@@ -85,22 +91,37 @@ pub(in crate::research) fn projects(api: &ResearchApi, scope: &ScopeArgs) -> Res
     collect(api, "projects", query, "after", "next_after")
 }
 
-pub(in crate::research) fn create(
-    api: &ResearchApi,
-    title: &str,
-    scope: &ScopeArgs,
-) -> Result<Item> {
-    if api.shared.is_some() {
-        return Err("Create a project in your personal workspace.".into());
+// Reuse the original command after a lost response, until the user submits
+// a different title, discards the editor or receives a project.
+#[derive(Clone, Default)]
+pub(in crate::research) struct Creation {
+    title: String,
+    command_id: String,
+}
+
+impl Creation {
+    pub(in crate::research) fn prepare(&mut self, title: &str) -> Self {
+        let title = title.trim();
+        if self.title != title {
+            self.title = title.into();
+            self.command_id = crate::id(None);
+        }
+        self.clone()
     }
-    let title = title.trim();
-    if title.is_empty() {
-        return Err("Enter a project title.".into());
+
+    pub(in crate::research) fn submit(self, api: &ResearchApi, scope: &ScopeArgs) -> Result<Item> {
+        if api.shared.is_some() {
+            return Err("Create a project in your personal workspace.".into());
+        }
+        if self.title.is_empty() {
+            return Err("Enter a project title.".into());
+        }
+        let mut owner = scope.resolve(api)?;
+        owner.project_id = None;
+        let body =
+            json!({"scope": owner, "title": self.title, "purpose": "", "expected_revision": 0});
+        Item::from_row(&api.command(&["projects"], body, Some(self.command_id))?)
     }
-    let mut owner = scope.resolve(api)?;
-    owner.project_id = None;
-    let body = json!({"scope": owner, "title": title, "purpose": "", "expected_revision": 0});
-    Item::from_row(&api.command(&["projects"], body, None)?)
 }
 
 pub(in crate::research) fn sessions(
@@ -124,4 +145,14 @@ pub(in crate::research) fn sessions(
     }
     query.extend([("archive", "active".into()), ("page", "1".into())]);
     collect(api, "sessions", query, "cursor", "next_cursor")
+}
+
+#[test]
+fn retry_only_reuses_an_unconfirmed_creation_of_the_same_title() {
+    let mut editor = Creation::default();
+    let id = editor.prepare("  New project ").command_id;
+    assert!(!id.is_empty());
+    assert_eq!(id, editor.prepare("New project").command_id);
+    assert_ne!(id, editor.prepare("Different").command_id);
+    assert_ne!(id, Creation::default().prepare("New project").command_id);
 }

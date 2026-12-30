@@ -229,7 +229,7 @@ enum Request {
     Read,
     Ask(Question),
     Stop(String),
-    Create(String),
+    Create(projects::Creation),
 }
 
 #[derive(Clone)]
@@ -246,12 +246,15 @@ pub(super) struct ObserverDraft {
     submission: Option<Response>,
 }
 
+pub(super) struct ProjectDraft(Box<Page>);
+
 #[derive(Default)]
 struct Page {
     catalog: resources::Catalog,
     detail: Option<usize>,
     editor: Editor,
     items: Vec<Item>,
+    selection_lost: bool,
     lines: Vec<String>,
     layout: Vec<String>,
     width: usize,
@@ -261,7 +264,7 @@ struct Page {
     notice: String,
     pending: Option<Response>,
     question: Option<Question>,
-    creating: bool,
+    creation: Option<projects::Creation>,
     submitting: bool,
     older: Option<u64>,
     before: Option<u64>,
@@ -328,8 +331,35 @@ impl Page {
             .cloned()
             .collect()
     }
+    fn replace_items(&mut self, items: Vec<Item>) {
+        let previous = std::mem::replace(&mut self.items, items);
+        if previous.is_empty() || self.creation.is_some() {
+            return;
+        }
+        // The user may have scrolled or filtered while the refresh was in flight.
+        let needle = self.editor.text().to_lowercase();
+        let Some(selected) = previous
+            .iter()
+            .filter(|i| i.matches(&needle))
+            .nth(self.position)
+        else {
+            return;
+        };
+        if let Some(next) = self
+            .items
+            .iter()
+            .filter(|i| i.matches(&needle))
+            .position(|i| i.id == selected.id)
+        {
+            self.position = next;
+        } else {
+            self.position = 0;
+            self.selection_lost = true;
+            self.notice = "Selection no longer listed. Choose again.".into();
+        }
+    }
     fn list(&self, place: Place) -> Vec<(usize, String)> {
-        let needle = if self.creating {
+        let needle = if self.creation.is_some() {
             String::new()
         } else {
             self.editor.text().to_lowercase()
@@ -358,7 +388,7 @@ impl Page {
             self.items
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| matches(&item.label) || matches(&item.id))
+                .filter(|(_, item)| item.matches(&needle))
                 .map(|(i, item)| (i, item.label.clone()))
                 .collect()
         }
@@ -424,6 +454,14 @@ impl Desk {
         page.submitting = draft.submission.is_some();
         page.pending = draft.submission;
     }
+    pub(super) fn take_project(&mut self) -> Option<ProjectDraft> {
+        let page = self.pages.remove(&Projects)?;
+        page.creation.as_ref()?;
+        Some(ProjectDraft(Box::new(page)))
+    }
+    pub(super) fn restore_project(&mut self, draft: ProjectDraft) {
+        self.pages.insert(Projects, *draft.0);
+    }
     pub(super) fn enter(&mut self, place: Place, from: Place) {
         if place == Chooser {
             self.back = from;
@@ -446,7 +484,7 @@ impl Desk {
         if place == Observer && page.lines.is_empty() {
             page.follow = true;
         }
-        if !page.creating {
+        if page.creation.is_none() {
             self.start(place, Request::Read);
         }
     }
@@ -495,8 +533,8 @@ impl Desk {
                             workspace: Some(owner.workspace_id),
                             project: None,
                         };
-                        if let Request::Create(title) = request {
-                            return Ok(Data::Created(projects::create(&api, &title, &args)?));
+                        if let Request::Create(creation) = request {
+                            return Ok(Data::Created(creation.submit(&api, &args)?));
                         }
                         if place == Projects {
                             Ok(Data::List(projects::projects(&api, &args)?))
@@ -543,10 +581,11 @@ impl Desk {
                 page.next_poll = None;
             }
             Ok(Data::Created(item)) => {
-                page.creating = false;
+                page.creation = None;
                 page.editor = Editor::default();
                 page.position = 0;
                 page.notice = format!("Created {}. Enter to open.", item.label);
+                page.items.retain(|old| old.id != item.id);
                 page.items.insert(0, item);
             }
             Ok(Data::Catalog(catalog)) => {
@@ -556,7 +595,7 @@ impl Desk {
                 page.width = 0;
             }
             Ok(Data::List(items)) => {
-                page.items = items;
+                page.replace_items(items);
             }
             Ok(Data::Lines(lines)) => {
                 page.lines = lines;
@@ -587,7 +626,7 @@ impl Desk {
     pub(super) fn has_text(&self, place: Place) -> bool {
         self.pages
             .get(&place)
-            .is_some_and(|page| !page.editor.chars.is_empty() || page.creating)
+            .is_some_and(|page| !page.editor.chars.is_empty() || page.creation.is_some())
     }
     pub(super) fn paste(&mut self, place: Place, text: &str) {
         if place == Progress {
@@ -608,6 +647,12 @@ impl Desk {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let page = self.pages.get_mut(&place)?;
+        if std::mem::take(&mut page.selection_lost) {
+            page.notice.clear();
+            if key.code == Enter {
+                return None;
+            }
+        }
         match key.code {
             Esc | Backspace if page.detail.is_some() => {
                 page.position = page.detail.take().unwrap();
@@ -615,8 +660,8 @@ impl Desk {
                 page.lines.clear();
             }
             _ if page.detail.is_some() => page.scroll(key.code, place),
-            Esc if page.creating && !page.submitting => {
-                page.creating = false;
+            Esc if page.creation.is_some() && !page.submitting => {
+                page.creation = None;
                 page.editor = Editor::default();
                 page.notice.clear();
             }
@@ -640,7 +685,7 @@ impl Desk {
             _ if page.submitting => {}
             Char('r') if ctrl && place != Chooser => self.start(place, Request::Read),
             Char('n') if ctrl && place == Projects && self.api.shared.is_none() => {
-                page.creating = true;
+                page.creation.get_or_insert_default();
                 page.notice.clear();
             }
             Char('n') if ctrl && place == Sessions => {
@@ -668,10 +713,11 @@ impl Desk {
             Enter if page.pending.is_some() => {
                 page.notice = "Loading. Press Enter again when ready.".into();
             }
-            Enter if page.creating => {
+            Enter if page.creation.is_some() => {
                 let name = page.editor.text();
                 if !name.trim().is_empty() {
-                    self.start(place, Request::Create(name));
+                    let request = page.creation.as_mut()?.prepare(&name);
+                    self.start(place, Request::Create(request));
                 }
             }
             Enter if place.list() => {
@@ -799,7 +845,7 @@ impl Desk {
                 .saturating_sub(page.span / 2)
                 .min(choices.len().saturating_sub(page.span));
             for (i, (_, text)) in choices.into_iter().enumerate().skip(top).take(page.span) {
-                let selected = i == page.position && !page.creating;
+                let selected = i == page.position && page.creation.is_none();
                 let label = clip(&format!("{} {text}", if selected { "›" } else { " " }), w);
                 rows.push(if selected {
                     paint(Tone::Selected, label)
@@ -837,7 +883,7 @@ impl Desk {
                 "Filter views",
                 "↑↓ select   Enter open   Esc back",
             ),
-            Projects if p.creating => (
+            Projects if p.creation.is_some() => (
                 " New project › ",
                 "Project title",
                 "Enter create   Esc discard",
@@ -904,6 +950,66 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshing_a_filtered_list_keeps_the_selected_id_or_requires_a_new_choice() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let mut desk = Desk::new(&api, &serde_json::json!({"id": "current"}));
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let items = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| Item {
+                    id: id.to_string(),
+                    label: id.to_string(),
+                })
+                .collect()
+        };
+        let page = desk.pages.entry(Sessions).or_default();
+        page.editor.insert("ALPHA");
+        page.replace_items(items(&["beta", "alpha1", "alpha2", "alpha3"]));
+        page.position = 1;
+        page.replace_items(items(&["beta", "alpha2", "alpha3"]));
+        assert!(matches!(desk.key(Sessions, enter), Some(Action::Open(id)) if id == "alpha2"));
+        desk.pages
+            .get_mut(&Sessions)
+            .unwrap()
+            .replace_items(items(&["alpha3"]));
+        assert!(desk.key(Sessions, enter).is_none());
+        assert!(matches!(desk.key(Sessions, enter), Some(Action::Open(id)) if id == "alpha3"));
+    }
+
+    #[test]
+    fn a_project_receipt_stays_with_its_editor_across_a_visit() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let session = serde_json::json!({"id": "A"});
+        let mut desk = Desk::new(&api, &session);
+        let page = desk.pages.entry(Projects).or_default();
+        page.editor.insert("My study");
+        page.creation = Some(projects::Creation::default());
+        let (tx, rx) = mpsc::channel();
+        page.pending = Some(rx);
+        page.submitting = true;
+        let item = Item {
+            id: "project-1".into(),
+            label: "My study".into(),
+        };
+        page.items.push(item.clone());
+        let draft = desk.take_project().unwrap();
+        assert!(tx.send(Ok(Data::Created(item))).is_ok());
+        let mut reopened = Desk::new(&api, &session);
+        reopened.restore_project(draft);
+        assert!(reopened.poll(Projects));
+        let page = &reopened.pages[&Projects];
+        assert_eq!(page.items.len(), 1);
+        assert!(page.creation.is_none());
+        assert!(reopened.project.is_none());
+    }
 
     #[test]
     fn stop_targets_the_displayed_answer_even_while_polling() {

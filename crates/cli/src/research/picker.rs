@@ -274,7 +274,11 @@ pub(super) fn select(api: &ResearchApi) -> Result<Option<String>> {
     select_session(api, &[])
 }
 
-pub(super) fn select_project(api: &ResearchApi, scope: &ScopeArgs) -> Result<Option<Item>> {
+pub(super) fn select_project(
+    api: &ResearchApi,
+    scope: &ScopeArgs,
+    creation: &mut projects::Creation,
+) -> Result<Option<Item>> {
     let mut items = projects::projects(api, scope)?;
     if api.shared.is_some() {
         return Ok(items.pop());
@@ -300,7 +304,7 @@ pub(super) fn select_project(api: &ResearchApi, scope: &ScopeArgs) -> Result<Opt
         })
         .collect();
     match choose(api, &[], rows, None, true)? {
-        Selection::Project(title) => Ok(Some(projects::create(api, &title, scope)?)),
+        Selection::Project(title) => Ok(Some(creation.prepare(&title).submit(api, scope)?)),
         Selection::Open(id) => Ok(items.into_iter().find(|item| item.id == id)),
         Selection::Back => Ok(None),
     }

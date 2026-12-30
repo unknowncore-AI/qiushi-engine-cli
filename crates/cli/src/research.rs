@@ -1184,11 +1184,12 @@ pub fn launch(
     }
     let follow = output.jsonl || output.print;
     let interactive = entry != Entry::Noninteractive;
+    let mut drafts = chat::Drafts::default();
     if !task.input.has_goal() {
         if interactive {
-            match home::read(&api, &mut task, data_dir, None)? {
+            match home::read(&api, &mut task, data_dir, None, &mut drafts)? {
                 home::Choice::Start(goal) => task.input.goal = Some(goal),
-                home::Choice::Resume(id) => return join(api, &id, data_dir),
+                home::Choice::Resume(id) => return join(api, &id, data_dir, &mut drafts),
                 home::Choice::Exit => return Ok(()),
             }
         } else if !io::stdin().is_terminal() {
@@ -1198,7 +1199,7 @@ pub fn launch(
     }
     if entry == Entry::Prepare {
         let session = prepare_study(&api, task)?;
-        return join(api, &session, data_dir);
+        return join(api, &session, data_dir, &mut drafts);
     }
     let json = task.json;
     let (created, command_id) = create_session(&api, task, interactive)?;
@@ -1210,7 +1211,7 @@ pub fn launch(
     if !interactive {
         return print(&session, json, |s| display::session(s, &api.command_prefix()));
     }
-    join(api, field(&session, "id"), data_dir)
+    join(api, field(&session, "id"), data_dir, &mut drafts)
 }
 
 pub fn resume(
@@ -1221,7 +1222,7 @@ pub fn resume(
 ) -> Result<()> {
     if pick {
         return match picker::select(&api)? {
-            Some(id) => join(api, &id, data_dir),
+            Some(id) => join(api, &id, data_dir, &mut chat::Drafts::default()),
             None => Ok(()),
         };
     }
@@ -1231,10 +1232,15 @@ pub fn resume(
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return print(&api.session(&id)?, false, |s| display::session(s, &api.command_prefix()));
     }
-    join(api, &id, data_dir)
+    join(api, &id, data_dir, &mut chat::Drafts::default())
 }
 
-fn join(api: ResearchApi, id: &str, data_dir: Option<&std::path::Path>) -> Result<()> {
+fn join(
+    api: ResearchApi,
+    id: &str,
+    data_dir: Option<&std::path::Path>,
+    drafts: &mut chat::Drafts,
+) -> Result<()> {
     chat::run(
         api,
         ChatArgs {
@@ -1245,6 +1251,7 @@ fn join(api: ResearchApi, id: &str, data_dir: Option<&std::path::Path>) -> Resul
             poll_ms: 1000,
         },
         data_dir,
+        drafts,
     )
 }
 
@@ -1711,7 +1718,7 @@ pub fn chat_scoped(
     args: ChatArgs,
     data_dir: Option<&std::path::Path>,
 ) -> Result<()> {
-    chat::run(api, args, data_dir)
+    chat::run(api, args, data_dir, &mut chat::Drafts::default())
 }
 
 #[cfg(test)]

@@ -228,6 +228,7 @@ struct SavedDraft {
 
 pub(super) struct SessionDraft {
     observer: Option<desk::ObserverDraft>,
+    project: Option<desk::ProjectDraft>,
     text: Vec<char>,
     cursor: usize,
     to: Option<String>,
@@ -345,6 +346,9 @@ impl Console {
         if let (Some(work), Some(observer)) = (&mut self.workspace, draft.observer) {
             work.desk.restore_observer(observer);
         }
+        if let (Some(work), Some(project)) = (&mut self.workspace, draft.project) {
+            work.desk.restore_project(project);
+        }
     }
     pub(super) fn session_draft(&mut self, to: Option<String>) -> SessionDraft {
         if self.saved.is_some() {
@@ -352,6 +356,7 @@ impl Console {
         }
         SessionDraft {
             observer: self.workspace.as_mut().and_then(|w| w.desk.take_observer()),
+            project: self.workspace.as_mut().and_then(|w| w.desk.take_project()),
             text: std::mem::take(&mut self.text),
             cursor: self.cursor,
             to,

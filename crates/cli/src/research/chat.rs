@@ -275,15 +275,21 @@ enum Navigation {
     Exit,
 }
 
+// Temporary visits from the objective editor share the same terminal and drafts.
+#[derive(Default)]
+pub(super) struct Drafts {
+    sessions: std::collections::HashMap<String, console::SessionDraft>,
+}
+
 pub(super) fn run(
     api: ResearchApi,
     mut args: ChatArgs,
     data_dir: Option<&std::path::Path>,
+    drafts: &mut Drafts,
 ) -> Result<()> {
     let data_dir = data_dir.map(std::path::absolute).transpose()?;
     let data_dir = data_dir.as_deref();
     let state = crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?;
-    let mut drafts = std::collections::HashMap::new();
     let mut snapshot = api.workspace(&args.session)?;
     let mut notice = None;
     loop {
@@ -292,7 +298,7 @@ pub(super) fn run(
             &mut args,
             data_dir,
             &state,
-            &mut drafts,
+            &mut drafts.sessions,
             snapshot,
             notice.take(),
         )? {
@@ -306,7 +312,7 @@ pub(super) fn run(
                     mode: "discovery".into(),
                     ..Default::default()
                 };
-                match super::home::read(&api, &mut task, data_dir, project_label)? {
+                match super::home::read(&api, &mut task, data_dir, project_label, drafts)? {
                     super::home::Choice::Start(goal) => {
                         task.input.goal = Some(goal);
                         match super::prepare_study(&api, task) {
@@ -340,6 +346,7 @@ pub(super) fn run(
 
 struct Study {
     event: u64,
+    scope: Value,
     goal: (Option<u64>, Value),
     continuation: Option<u64>,
     execution: Option<Value>,
@@ -356,6 +363,7 @@ impl Study {
     fn take(snapshot: &mut Value) -> Result<Self> {
         Ok(Self {
             event: number(snapshot, "last_event_seq")?,
+            scope: snapshot["scope"].take(),
             continuation: resume_revision(snapshot),
             execution: snapshot.get_mut("execution_control").map(Value::take),
             goal: (snapshot["goal_revision"].as_u64(), snapshot["goal"].take()),
@@ -373,7 +381,6 @@ fn conversation(
     mut snapshot: Value,
     notice: Option<String>,
 ) -> Result<Navigation> {
-    let scope = snapshot["scope"].clone();
     let outbox = Outbox::open(api, &snapshot, state)?;
     let status = api.conversation_status(&snapshot);
     let mut cursor = Cursor {
@@ -645,7 +652,7 @@ fn conversation(
             } else if api.shared.is_some() {
                 console.write(&api.start_hint())?;
             } else {
-                match super::scope::from_record(&scope) {
+                match super::scope::from_record(&study.scope) {
                     Ok(scope) => closing = Some(Navigation::New(scope, None)),
                     Err(error) => console.write(&error.to_string())?,
                 }
@@ -787,7 +794,7 @@ fn conversation(
         actions.submit(Action::Send(request))?;
     }
     let navigation = closing.unwrap_or(Navigation::Exit);
-    if !matches!(navigation, Navigation::Exit) {
+    if full {
         drafts.insert(args.session.clone(), console.session_draft(args.to.clone()));
     }
     let retained = outbox.pending()?;
@@ -875,9 +882,10 @@ mod answer_tests {
     #[test]
     fn late_polls_and_late_receipts_cannot_undo_newer_edits_or_controls() {
         let mut paused = serde_json::json!({"last_event_seq":9, "goal_revision":3,
-            "goal":"revised", "execution_control":{"state":"paused","revision":7}});
+            "scope":{"project_id":"moved"}, "goal":"revised", "execution_control":{"state":"paused","revision":7}});
         let study = super::Study::take(&mut paused).unwrap();
         assert_eq!(study.goal.0, Some(3));
+        assert_eq!(study.scope["project_id"], "moved");
         assert_eq!(study.continuation, Some(7));
         assert!(!study
             .accepts(&serde_json::json!({"last_event_seq":8}))

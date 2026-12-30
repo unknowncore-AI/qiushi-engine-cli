@@ -1,6 +1,6 @@
 use super::{
     briefing,
-    chat::{console::projects, Home},
+    chat::{console::projects, Drafts, Home},
     display, picker,
     scope::ScopeArgs,
     Goal, ResearchApi, Result,
@@ -97,6 +97,7 @@ pub(super) fn read(
     task: &mut Goal,
     data_dir: Option<&std::path::Path>,
     project_label: Option<String>,
+    drafts: &mut Drafts,
 ) -> Result<Choice> {
     let mut scope = ScopeArgs {
         user: task.user.clone(),
@@ -115,6 +116,7 @@ pub(super) fn read(
         .map(|m| (None, m))
         .collect();
     let mut next = 1;
+    let mut creation = projects::Creation::default();
     let mut home = Home::open(api, &scope, project_label.as_deref())?;
     loop {
         home.materials(materials.iter().map(|(id, item)| (*id, item.label())));
@@ -156,8 +158,9 @@ pub(super) fn read(
             "/projects" if arg.is_empty() => {
                 let (draft, cursor) = home.take_draft();
                 drop(home);
-                let picked = picker::select_project(api, &scope);
+                let picked = picker::select_project(api, &scope, &mut creation);
                 if let Ok(Some(item)) = &picked {
+                    creation = projects::Creation::default();
                     task.project = (!item.id.is_empty()).then(|| item.id.clone());
                     scope.project.clone_from(&task.project);
                     project_label = task.project.as_ref().map(|_| item.label.clone());
@@ -170,8 +173,9 @@ pub(super) fn read(
                 continue;
             }
             "/project-new" if arg.is_empty() => "Use /project-new TITLE.".into(),
-            "/project-new" => match projects::create(api, arg, &scope) {
+            "/project-new" => match creation.prepare(arg).submit(api, &scope) {
                 Ok(item) => {
+                    creation = projects::Creation::default();
                     task.project = Some(item.id);
                     scope.project.clone_from(&task.project);
                     project_label = Some(item.label);
@@ -191,7 +195,7 @@ pub(super) fn read(
                         return Ok(Choice::Resume(id))
                     }
                     // A temporary visit must not turn a draft into a message to another study.
-                    Ok(Some(id)) => super::join(api.clone(), &id, data_dir),
+                    Ok(Some(id)) => super::join(api.clone(), &id, data_dir, drafts),
                     Ok(None) => Ok(()),
                     Err(err) => Err(err),
                 };
