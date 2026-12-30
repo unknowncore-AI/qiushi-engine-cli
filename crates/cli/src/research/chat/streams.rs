@@ -76,7 +76,7 @@ impl Streams {
             let mut replies = self.replies.lock().unwrap();
             let reply = replies.entry(id.into()).or_default();
             if !reply.actor.is_empty() && reply.actor != field(message, "actor") {
-                return Some(display::history_message(message, decisions));
+                return Some(display::chat_message(message, decisions));
             }
             reply.canonical = true;
             let streamed = std::mem::take(&mut reply.text);
@@ -95,13 +95,13 @@ impl Streams {
                     .join("\n")
                     == streamed
             {
-                let files = display::published_files(message)
+                let files = display::chat_files(message)
                     .collect::<Vec<_>>()
                     .join("\n");
                 return (!files.is_empty()).then_some(files);
             }
         }
-        Some(display::history_message(message, decisions))
+        Some(display::chat_message(message, decisions))
     }
 }
 

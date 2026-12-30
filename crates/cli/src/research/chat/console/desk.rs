@@ -65,7 +65,7 @@ impl Place {
     }
     fn shortcut(self) -> (&'static str, &'static str) {
         match self {
-            Chat => ("", "主会话 对话 聊天"),
+            Chat => ("", "主研究 对话 聊天"),
             Study => ("F2", "研究 轨迹 步骤 智能体"),
             Observer => ("F7", "旁路 观测 提问"),
             Progress => ("F8", "进度 进展 报告"),

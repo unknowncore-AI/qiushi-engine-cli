@@ -241,7 +241,7 @@ impl Transcript {
         }
         for message in messages {
             if !display::pending_message(session, message) {
-                log.push(&display::history_message(message, &session["decisions"]));
+                log.push(&display::chat_message(message, &session["decisions"]));
             }
         }
         log.push(&display::panel_questions(session));
@@ -408,10 +408,14 @@ impl Transcript {
             return;
         }
         let Some(before) = self.before else { return };
-        if old > lines || self.pending.is_some() {
+        if old > lines {
             return;
         }
-        self.back = lines - old;
+        // Keep wheel motion at the edge while a single older page is in flight.
+        self.back = (self.back + lines - old).min(self.height.max(1));
+        if self.pending.is_some() {
+            return;
+        }
         self.history_error = None;
         let api = api.clone();
         let id = id.to_owned();
@@ -466,7 +470,7 @@ impl Transcript {
         self.reveal = self.reveal.map(|i| i + items.len());
         for item in items.iter().rev() {
             let mut m = Message::default();
-            m.append(&display::history_message(item, decisions));
+            m.append(&display::chat_message(item, decisions));
             m.finish_answer();
             self.chars += m.text.len();
             self.messages.push_front(m);

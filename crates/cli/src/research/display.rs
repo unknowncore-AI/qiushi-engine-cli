@@ -111,7 +111,11 @@ pub(super) fn message(message: &Value) -> String {
 }
 
 pub(super) fn history_message(message: &Value, decisions: &Value) -> String {
-    render_message(message, false, decisions)
+    render_message(message, false, decisions, published_files(message))
+}
+
+pub(super) fn chat_message(message: &Value, decisions: &Value) -> String {
+    render_message(message, false, decisions, chat_files(message))
 }
 
 pub(super) fn previous_files_step(record: &Value) -> Option<u64> {
@@ -144,13 +148,26 @@ fn errors(message: &Value) -> &[Value] {
 
 pub(super) fn file_errors(message: &Value) -> impl Iterator<Item = String> + '_ {
     errors(message).iter().map(|error| {
-        let reason = match field(error, "code") {
-            "missing" => "Missing from snapshot",
-            "not_file" => "Not a file in snapshot",
-            _ => "Snapshot file unavailable",
-        };
-        plain(&format!("artifacts[{}] · {reason}: {}", error["artifact_index"], field(error, "path")))
+        format!("artifacts[{}] · {}", error["artifact_index"], file_error(error))
     })
+}
+
+pub(super) fn chat_file_errors(message: &Value) -> impl Iterator<Item = String> + '_ {
+    errors(message).iter().map(file_error)
+}
+
+fn file_error(error: &Value) -> String {
+    let reason = match field(error, "code") {
+        "missing" => "Missing from snapshot",
+        "not_file" => "Not a file in snapshot",
+        _ => "Snapshot file unavailable",
+    };
+    plain(&format!("{reason}: {}", field(error, "path")))
+}
+
+pub(super) fn incomplete_files(record: &Value, listed: usize) -> bool {
+    let declared = &record["outputs"]["files"];
+    !declared.is_null() && declared.as_array().map(Vec::len) != Some(listed)
 }
 
 pub(super) fn file_references(message: &Value) -> impl Iterator<Item = PublishedFile<'_>> {
@@ -186,6 +203,16 @@ pub(super) fn published_files(message: &Value) -> impl Iterator<Item = String> +
         .chain(file_errors(message))
 }
 
+// The complete snapshot ID and declaration index remain available in /history.
+pub(super) fn chat_files(message: &Value) -> impl Iterator<Item = String> + '_ {
+    file_references(message)
+        .map(|file| {
+            let version = if file.snapshot.is_some() { "snapshot" } else { "current" };
+            plain(&format!("File ({version}): {}", file.path))
+        })
+        .chain(chat_file_errors(message))
+}
+
 fn reply_answers<'a>(message: &'a Value, decisions: &'a Value) -> Option<&'a [Value]> {
     if message["kind"] != "decision_reply" || message["actor"] != "human" {
         return None;
@@ -202,7 +229,12 @@ fn reply_answers<'a>(message: &'a Value, decisions: &'a Value) -> Option<&'a [Va
     decision["answers"].as_array().map(Vec::as_slice)
 }
 
-fn render_message(message: &Value, skip_goal: bool, decisions: &Value) -> String {
+fn render_message(
+    message: &Value,
+    skip_goal: bool,
+    decisions: &Value,
+    files: impl Iterator<Item = String>,
+) -> String {
     let mut actor = actor(field(message, "actor")).to_owned();
     if field(message, "actor") == "human" {
         if let Some(human) = message["human_user_id"].as_str() {
@@ -261,7 +293,7 @@ fn render_message(message: &Value, skip_goal: bool, decisions: &Value) -> String
             plain(field(&source["ref"], "version_id"))
         ));
     }
-    content.extend(published_files(message));
+    content.extend(files);
     if skip_goal && content.is_empty() {
         return String::new();
     }
@@ -965,7 +997,7 @@ pub(super) fn session_text(
             && item["actor"] == "human"
             && first["type"] == "text"
             && field(first, "text").trim() == goal;
-        let rendered = render_message(item, repeated_goal, &session["decisions"]);
+        let rendered = render_message(item, repeated_goal, &session["decisions"], published_files(item));
         if !rendered.is_empty() {
             text.push_str("\n\n");
             if publication.is_some_and(|id| item["id"] == id) {

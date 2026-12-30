@@ -5,6 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use std::sync::mpsc;
 use std::thread;
 
+#[derive(Default)]
 pub(super) struct Publications {
     step: usize,
     selected: usize,
@@ -17,15 +18,7 @@ pub(super) struct Publications {
 
 impl Publications {
     pub(super) fn open(api: &ResearchApi, session: &Value) -> Self {
-        let mut list = Self {
-            step: 0,
-            selected: 0,
-            pending: None,
-            record: Value::Null,
-            notice: String::new(),
-            preview: None,
-            current: false,
-        };
+        let mut list = Self::default();
         list.load(
             api,
             session,
@@ -123,7 +116,11 @@ impl Publications {
             return true;
         }
         let count = display::file_references(&self.record).count();
-        let end = (count + display::file_errors(&self.record).count()).saturating_sub(1);
+        let errors = self.record["outputs"]["file_errors"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let incomplete = display::incomplete_files(&self.record, count);
+        let end = (count + errors + usize::from(incomplete)).saturating_sub(1);
         match key.code {
             Char('[') if self.step > 0 => self.load(api, session, self.step - 1),
             Char(']') if session["steps"][self.step + 1].is_object() => {
@@ -135,7 +132,7 @@ impl Publications {
             Home | PageUp => self.selected = 0,
             End | PageDown => self.selected = end,
             Enter if self.selected < count => self.open_file(api, session, false),
-            Enter if count == 0 => {
+            Enter if count == 0 && !incomplete => {
                 if let Some(previous) = display::previous_files_step(&self.record) {
                     if let Some(index) = session["steps"]
                         .as_array()
@@ -163,8 +160,13 @@ impl Publications {
             } else {
                 "↑↓ scroll   Esc list"
             }
-        } else {
+        } else if display::file_references(&self.record)
+            .nth(self.selected)
+            .is_some()
+        {
             "Enter open   [ ] step   Esc folder"
+        } else {
+            "[ ] step   r reload   Esc folder"
         }
     }
 
@@ -196,20 +198,25 @@ impl Publications {
                 } else {
                     "current"
                 };
-                (Tone::Normal, format!("{} {mode}  {f}", i + 1))
+                (Tone::Normal, format!("{} {mode}  {}", i + 1, f.path))
             })
             .collect();
-        if items.is_empty() {
+        if display::incomplete_files(&self.record, items.len()) {
+            items.push((
+                Tone::Star,
+                "Some file references are incomplete and could not be listed.".into(),
+            ));
+        } else if items.is_empty() {
             if let Some(previous) = display::previous_files_step(&self.record) {
                 rows.push(paint(
                     Tone::Accent,
                     clip(&format!("Enter  Files from step {previous}"), width),
                 ));
-            } else if display::file_errors(&self.record).next().is_none() {
+            } else if display::chat_file_errors(&self.record).next().is_none() {
                 rows.push("No files listed.".into());
             }
         }
-        items.extend(display::file_errors(&self.record).map(|err| (Tone::Star, err)));
+        items.extend(display::chat_file_errors(&self.record).map(|err| (Tone::Star, err)));
         let room = height.saturating_sub(rows.len());
         let first = self
             .selected
@@ -250,4 +257,21 @@ fn wrapped(text: &str, width: usize, height: usize) -> Vec<String> {
         .take(height)
         .map(|r| chars[r].iter().collect())
         .collect()
+}
+
+#[test]
+fn a_broken_reference_does_not_look_like_an_empty_step() {
+    let mut list = Publications {
+        record: serde_json::json!({
+            "ordinal":3,
+            "trace":{"previous_files_step":1},
+            "outputs":{"files":[{"mode":"snapshot","path":"current.csv"}]},
+        }),
+        ..Default::default()
+    };
+    let view = list.rows(38, 7).join(" ");
+    assert!(view.contains("incomplete"));
+    assert!(!view.contains("current.csv") && !view.contains("Files from step"));
+    list.record["outputs"] = Value::Null;
+    assert!(list.rows(38, 7).join(" ").contains("Files from step 1"));
 }

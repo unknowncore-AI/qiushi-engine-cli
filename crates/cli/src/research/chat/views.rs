@@ -334,8 +334,7 @@ fn output_step(session: &Value, number: Option<u64>) -> Result<&Value> {
 fn step_files(record: &Value, has_results_dir: bool) -> Result<String> {
     let number = record["ordinal"].as_u64().ok_or("Missing step number.")?;
     let files: Vec<_> = display::file_references(record).collect();
-    let declared = &record["outputs"]["files"];
-    let incomplete = !declared.is_null() && declared.as_array().map(Vec::len) != Some(files.len());
+    let incomplete = display::incomplete_files(record, files.len());
     let errors: Vec<_> = display::file_errors(record).collect();
     if files.is_empty() && !incomplete {
         let mut text = if errors.is_empty() {
