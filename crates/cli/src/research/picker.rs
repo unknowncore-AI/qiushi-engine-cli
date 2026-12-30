@@ -18,10 +18,131 @@ use crossterm::{
     style::{Attribute, SetAttribute},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use std::io::{self, IsTerminal, Write};
+use std::{
+    io::{self, IsTerminal, Write},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-struct Screen;
+struct Screen {
+    query: String,
+    previous: Vec<String>,
+}
+
+impl Screen {
+    fn open() -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let screen = Self {
+            query: String::new(),
+            previous: Vec::new(),
+        };
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            Hide,
+            EnableBracketedPaste,
+            mouse_capture()
+        )?;
+        Ok(screen)
+    }
+
+    fn draw(&mut self, pad: &str, rows: Vec<String>) -> io::Result<()> {
+        let mut frame = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if self.previous.get(i) != Some(row) {
+                queue!(frame, MoveTo(0, i as u16), Clear(ClearType::CurrentLine))?;
+                write!(frame, "{pad}{row}")?;
+            }
+        }
+        if rows.len() < self.previous.len() {
+            queue!(
+                frame,
+                MoveTo(0, rows.len() as u16),
+                Clear(ClearType::FromCursorDown)
+            )?;
+        }
+        self.previous = rows;
+        let mut out = io::stdout().lock();
+        out.write_all(&frame)?;
+        out.flush()
+    }
+
+    // Only list reads may outlive a visit. The receiver belongs to this screen,
+    // so a late result cannot replace the next project's list.
+    fn load<T: Send + 'static>(
+        &mut self,
+        label: &str,
+        fetch: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<Option<T>> {
+        let (send, recv) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = send.send(fetch().map_err(|error| error.to_string()));
+        });
+        let mut dirty = true;
+        loop {
+            match recv.recv_timeout(Duration::from_millis(40)) {
+                Ok(result) => return Ok(Some(result?)),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("List read interrupted".into())
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+            }
+            if dirty {
+                let (width, height) = display::terminal_size();
+                let back = if width < 32 { "  Esc" } else { "  Esc back" };
+                let space = usize::from(width).saturating_sub(back.len() + 1);
+                let mut rows = vec![format!(
+                    "{}{}",
+                    paint(Tone::Brand, clip(label, space)),
+                    paint(Tone::Muted, back)
+                )];
+                if height > 1 && !self.query.is_empty() {
+                    rows.push(filter_line(&self.query, width));
+                }
+                self.draw("", rows)?;
+                dirty = false;
+            }
+            while event::poll(Duration::ZERO)? {
+                let input = event::read()?;
+                if back(&input) {
+                    return Ok(None);
+                }
+                dirty |= self.edit(&input);
+                if matches!(input, Event::Resize(..)) {
+                    self.previous.clear();
+                    dirty = true;
+                }
+            }
+        }
+    }
+
+    fn edit(&mut self, input: &Event) -> bool {
+        match input {
+            Event::Paste(text) => self.query.push_str(&phrase(text)),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                match key.code {
+                    KeyCode::Char('u') if ctrl => self.query.clear(),
+                    KeyCode::Backspace => {
+                        self.query.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl && !c.is_control() => self.query.push(c),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn back(input: &Event) -> bool {
+    matches!(input, Event::Key(key) if key.kind != KeyEventKind::Release
+        && (key.code == KeyCode::Esc || key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL)))
+}
 
 impl Drop for Screen {
     fn drop(&mut self) {
@@ -94,8 +215,7 @@ fn page(
     api: &ResearchApi,
     scope: &[(&str, String)],
     cursor: Option<String>,
-    studies: &mut Vec<Study>,
-) -> Result<Option<String>> {
+) -> Result<(Vec<Study>, Option<String>)> {
     let mut params = vec![
         ("life", "active".into()),
         ("archive", "active".into()),
@@ -111,8 +231,8 @@ fn page(
         .as_array()
         .or_else(|| data["items"].as_array())
         .ok_or("Missing session list")?;
-    studies.extend(rows.iter().map(Study::session));
-    Ok(data["next_cursor"].as_str().map(str::to_owned))
+    let studies = rows.iter().map(Study::session).collect();
+    Ok((studies, data["next_cursor"].as_str().map(str::to_owned)))
 }
 
 fn picker_hint(projects: bool, filtered: bool, matches: bool, more: bool, width: usize) -> String {
@@ -144,15 +264,15 @@ fn picker_hint(projects: bool, filtered: bool, matches: bool, more: bool, width:
 }
 
 fn render(
+    screen: &mut Screen,
     matches: &[&Study],
     total: usize,
     more: bool,
     selected: usize,
-    query: &str,
     projects: bool,
-    previous: &mut Vec<String>,
 ) -> io::Result<usize> {
     use Tone::*;
+    let query = &screen.query;
     let (cols, height) = display::terminal_size();
     let height = usize::from(height);
     let pad = if cols >= 44 { "  " } else { "" };
@@ -282,22 +402,12 @@ fn render(
         );
         rows.push(paint(Muted, hint));
     }
-    let mut frame = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        if previous.get(i) != Some(row) {
-            queue!(frame, MoveTo(0, i as u16), Clear(ClearType::CurrentLine))?;
-            write!(frame, "{pad}{row}")?;
-        }
-    }
-    *previous = rows;
-    let mut out = io::stdout().lock();
-    out.write_all(&frame)?;
-    out.flush()?;
+    screen.draw(pad, rows)?;
     Ok(count)
 }
 
 pub(super) fn select(api: &ResearchApi) -> Result<Option<String>> {
-    select_session(api, &[])
+    select_session(api, None)
 }
 
 pub(super) fn select_project(
@@ -305,7 +415,14 @@ pub(super) fn select_project(
     scope: &ScopeArgs,
     creation: &mut projects::Creation,
 ) -> Result<Option<Item>> {
-    let mut items = projects::projects(api, scope)?;
+    let mut screen = Screen::open()?;
+    let (client, owner) = (api.clone(), scope.clone());
+    let Some(mut items) = screen.load("Loading projects", move || {
+        projects::projects(&client, &owner)
+    })?
+    else {
+        return Ok(None);
+    };
     if api.shared.is_some() {
         return Ok(items.pop());
     }
@@ -330,7 +447,7 @@ pub(super) fn select_project(
             },
         })
         .collect();
-    match choose(api, &[], rows, None, true)? {
+    match choose(screen, api, &[], rows, None, true)? {
         Selection::Project(title) => Ok(Some(creation.prepare(&title).submit(api, scope)?)),
         Selection::Open(id) => Ok(items.into_iter().find(|item| item.id == id)),
         Selection::Back => Ok(None),
@@ -339,7 +456,7 @@ pub(super) fn select_project(
 
 pub(super) fn select_session(
     api: &ResearchApi,
-    scope: &[(&str, String)],
+    scope: Option<&ScopeArgs>,
 ) -> Result<Option<String>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(
@@ -347,9 +464,20 @@ pub(super) fn select_session(
                 .into(),
         );
     }
-    let mut studies = Vec::new();
-    let more = page(api, scope, None, &mut studies)?;
-    Ok(match choose(api, scope, studies, more, false)? {
+    let mut screen = Screen::open()?;
+    let (client, scope) = (api.clone(), scope.cloned());
+    let Some((query, rows, more)) = screen.load("Loading studies", move || {
+        let query = scope
+            .map(|scope| scope.query(&client))
+            .transpose()?
+            .unwrap_or_default();
+        let (rows, more) = page(&client, &query, None)?;
+        Ok((query, rows, more))
+    })?
+    else {
+        return Ok(None);
+    };
+    Ok(match choose(screen, api, &query, rows, more, false)? {
         Selection::Open(id) => Some(id),
         _ => None,
     })
@@ -362,49 +490,48 @@ enum Selection {
 }
 
 fn choose(
+    mut screen: Screen,
     api: &ResearchApi,
-    scope: &[(&str, String)],
+    scope: &[(&'static str, String)],
     mut studies: Vec<Study>,
     mut more: Option<String>,
     projects: bool,
 ) -> Result<Selection> {
-    terminal::enable_raw_mode()?;
-    let _screen = Screen;
-    execute!(
-        io::stdout(),
-        EnterAlternateScreen,
-        Hide,
-        EnableBracketedPaste,
-        mouse_capture()
-    )?;
-    let mut previous = Vec::new();
-    let mut query = String::new();
-    let mut selected = studies
-        .iter()
-        .position(|row| projects && row.status == "Selected")
-        .unwrap_or(0);
+    let mut selected = if projects && screen.query.is_empty() {
+        studies
+            .iter()
+            .position(|row| row.status == "Selected")
+            .unwrap_or(0)
+    } else {
+        0
+    };
     loop {
-        let needle = phrase(&query).to_lowercase();
+        let needle = phrase(&screen.query).to_lowercase();
         let matches: Vec<_> = studies
             .iter()
             .filter(|study| study.search.contains(&needle))
             .collect();
         let last = matches.len().saturating_sub(1);
         let count = render(
+            &mut screen,
             &matches,
             studies.len(),
             more.is_some(),
             selected,
-            &query,
             projects,
-            &mut previous,
         )?;
-        match event::read()? {
+        let input = event::read()?;
+        if back(&input) {
+            return Ok(Selection::Back);
+        }
+        if screen.edit(&input) {
+            selected = 0;
+            continue;
+        }
+        match input {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {
-                    KeyCode::Esc => return Ok(Selection::Back),
-                    KeyCode::Char('c') if ctrl => return Ok(Selection::Back),
                     KeyCode::Enter if studies.is_empty() => return Ok(Selection::Back),
                     KeyCode::Enter => {
                         if let Some(study) = matches.get(selected) {
@@ -417,21 +544,21 @@ fn choose(
                     KeyCode::PageDown => selected = (selected + count).min(last),
                     KeyCode::Home => selected = 0,
                     KeyCode::End => selected = last,
-                    KeyCode::Tab if more.is_some() => more = page(api, scope, more, &mut studies)?,
-                    KeyCode::Char('n') if ctrl && projects && !query.trim().is_empty() => {
-                        return Ok(Selection::Project(query))
+                    KeyCode::Tab if more.is_some() => {
+                        let (client, scope) = (api.clone(), scope.to_vec());
+                        let Some((page, next)) = screen
+                            .load("Loading older studies", move || page(&client, &scope, more))?
+                        else {
+                            return Ok(Selection::Back);
+                        };
+                        studies.extend(page);
+                        more = next;
+                        if phrase(&screen.query).to_lowercase() != needle {
+                            selected = 0;
+                        }
                     }
-                    KeyCode::Char('u') if ctrl => {
-                        query.clear();
-                        selected = 0;
-                    }
-                    KeyCode::Backspace => {
-                        query.pop();
-                        selected = 0;
-                    }
-                    KeyCode::Char(c) if !ctrl && !c.is_control() => {
-                        query.push(c);
-                        selected = 0;
+                    KeyCode::Char('n') if ctrl && projects && !screen.query.trim().is_empty() => {
+                        return Ok(Selection::Project(std::mem::take(&mut screen.query)))
                     }
                     _ => (),
                 }
@@ -441,11 +568,7 @@ fn choose(
                 MouseEventKind::ScrollDown => selected = (selected + 3).min(last),
                 _ => (),
             },
-            Event::Resize(_, _) => previous.clear(),
-            Event::Paste(text) => {
-                query.push_str(&phrase(&text));
-                selected = 0;
-            }
+            Event::Resize(_, _) => screen.previous.clear(),
             _ => (),
         }
     }

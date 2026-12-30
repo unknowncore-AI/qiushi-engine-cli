@@ -75,11 +75,7 @@ impl Home {
     fn recent(api: &ResearchApi, scope: &ScopeArgs) -> mpsc::Receiver<RecentStudies> {
         let (send, recent) = mpsc::channel();
         let client = api.clone();
-        let scope = ScopeArgs {
-            user: scope.user.clone(),
-            workspace: scope.workspace.clone(),
-            project: scope.project.clone(),
-        };
+        let scope = scope.clone();
         thread::spawn(move || {
             let query = [
                 ("life", "active".into()),

@@ -1,7 +1,7 @@
 use super::{checked, endpoint, ResearchApi, Result, Scope, Value};
 use clap::Args;
 
-#[derive(Args, Default)]
+#[derive(Args, Clone, Default)]
 pub(super) struct ScopeArgs {
     #[arg(long, env = crate::USER_ENV, global = true)]
     pub user: Option<String>,

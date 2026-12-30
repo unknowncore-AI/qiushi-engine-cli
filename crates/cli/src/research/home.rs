@@ -187,9 +187,7 @@ pub(super) fn read(
             "/resume" if arg.is_empty() => {
                 let (draft, cursor) = home.take_draft();
                 drop(home);
-                let picked = scope
-                    .query(api)
-                    .and_then(|query| picker::select_session(api, &query));
+                let picked = picker::select_session(api, Some(&scope));
                 let result = match picked {
                     Ok(Some(id)) if draft.is_empty() && materials.is_empty() => {
                         return Ok(Choice::Resume(id))
