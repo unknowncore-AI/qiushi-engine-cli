@@ -1,5 +1,7 @@
 //! Read-only resource views. Only project-aware requests may follow a shared route.
-use crate::research::{field, routing::shell_arg, scope, terminal::clip, ResearchApi, Result};
+use crate::research::{
+    display, field, routing::shell_arg, scope, terminal::clip, ResearchApi, Result,
+};
 use crate::{checked, endpoint};
 use serde_json::{json, Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -113,8 +115,8 @@ fn render(page: &Value, area: Area, query: &str) -> Result<Catalog> {
                 continue;
             }
         }
-        let label = clip(&title, 320);
-        let meta = clip(&join(&[&kind, &status]), 320);
+        let label = compact(&title);
+        let meta = compact(&join(&[&kind, &status]));
         let mut lines = vec![join(&[&label, &meta])];
         details(area, item, &mut lines);
         let preview = match area {
@@ -128,7 +130,7 @@ fn render(page: &Value, area: Area, query: &str) -> Result<Catalog> {
         entries.push(Entry {
             label,
             meta,
-            preview: clip(preview.trim(), 320),
+            preview: compact(preview.trim()),
             lines,
         });
     }
@@ -160,6 +162,15 @@ fn render(page: &Value, area: Area, query: &str) -> Result<Catalog> {
         entries,
         foot,
     })
+}
+
+// Preserve row and cell boundaries before single-line clipping removes control characters.
+fn field_text(text: &str) -> String {
+    display::plain(&text.replace("\r\n", "\n").replace('\r', "\n")).replace('\t', " │ ")
+}
+
+fn compact(text: &str) -> String {
+    clip(&field_text(text).replace('\n', " · "), 320)
 }
 
 fn join(parts: &[&str]) -> String {
@@ -248,7 +259,7 @@ fn interval(ms: u64) -> String {
 fn details(area: Area, item: &Value, lines: &mut Vec<String>) {
     let mut add = |label: &str, text: &str| {
         if !text.is_empty() {
-            lines.push(format!("{label}  {}", clip(text, 1200)));
+            lines.push(format!("{label}  {}", field_text(text)));
         }
     };
     match area {
@@ -328,6 +339,15 @@ fn details(area: Area, item: &Value, lines: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_multiline_excerpt_keeps_each_measurement_separate() {
+        let result = json!({"items":[{"title":"Run 1", "excerpt":"Time\tFlux\r\n12\t9\n24\t-3"}]});
+        let catalog = render(&result, Area::Knowledge, "? flux").unwrap();
+        let entry = &catalog.entries[0];
+        assert_eq!(entry.preview, "Time │ Flux · 12 │ 9 · 24 │ -3");
+        assert_eq!(entry.lines[1], "Excerpt  Time │ Flux\n12 │ 9\n24 │ -3");
+    }
 
     #[test]
     fn lookup_keeps_details_with_the_original_result() {
