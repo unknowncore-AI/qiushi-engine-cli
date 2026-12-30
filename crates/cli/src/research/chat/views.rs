@@ -660,11 +660,14 @@ impl SessionFiles {
         Ok(crate::checked(response)?.json()?)
     }
 
-    pub fn read(&self, path: &str) -> Result<FileChunk> {
-        read_chunk(
-            self.file_request(true)?
-                .query(&[("path", self.service_path(path))]),
-        )
+    pub fn read_at(&self, path: &str, offset: u64) -> Result<FileChunk> {
+        let mut request = self
+            .file_request(true)?
+            .query(&[("path", self.service_path(path))]);
+        if offset > 0 {
+            request = request.query(&[("offset", offset)]);
+        }
+        read_chunk(request)
     }
 
     fn session_relative<'a>(&self, path: &'a str) -> Option<&'a str> {

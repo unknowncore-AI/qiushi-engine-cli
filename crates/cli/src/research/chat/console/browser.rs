@@ -10,8 +10,16 @@ pub(super) struct Browser {
     files: Option<SessionFiles>,
     parents: Vec<Page>,
     page: Page,
-    pending: Option<mpsc::Receiver<Content>>,
+    pending: Option<(Read, mpsc::Receiver<Content>)>,
     height: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Read {
+    Refresh,
+    Restart,
+    Next(u64),
+    Previous(u64),
 }
 
 struct Page {
@@ -21,6 +29,9 @@ struct Page {
     raw: bool,
     plotting: bool,
     content: Content,
+    // Only byte offsets survive a page turn. Reopen previous pages on demand.
+    offsets: Vec<u64>,
+    read_error: Option<String>,
 }
 
 enum Content {
@@ -29,10 +40,11 @@ enum Content {
         chars: Vec<char>,
         view: View,
         width: usize,
-        truncated: bool,
+        next: Option<u64>,
         plot: Option<Plot>,
     },
     Notice(String),
+    ReadError(String),
 }
 
 fn name(entry: &DirectoryEntry) -> &str {
@@ -74,28 +86,55 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn load(files: &SessionFiles, path: &str, file: bool) -> Result<Content> {
+fn load(files: &SessionFiles, path: &str, file: bool, offset: u64) -> Result<Content> {
     if !file {
         let mut listing = files.list(path, 10_000)?;
         order_entries(&mut listing.entries);
         return Ok(Content::Folder(listing));
     }
-    let chunk = files.read(path)?;
-    if chunk.data.is_empty() {
-        return Ok(Content::Notice("Empty file".into()));
+    let chunk = files.read_at(path, offset)?;
+    if chunk.offset != offset {
+        return Err("File service did not return the requested page".into());
     }
-    let Some(text) = super::super::views::chunk_text(&chunk) else {
+    text_page(path, &chunk)
+}
+
+fn text_page(path: &str, chunk: &aros_protocol::FileChunk) -> Result<Content> {
+    if chunk.data.is_empty() {
+        let notice = if chunk.total_bytes == 0 {
+            "Empty file"
+        } else {
+            "File changed · r reload"
+        };
+        return Ok(Content::Notice(notice.into()));
+    }
+    let Some(text) = super::super::views::chunk_text(chunk) else {
         return Ok(Content::Notice(format!(
             "Binary file · {}",
             size(chunk.total_bytes)
         )));
     };
+    // Keep the final line together when possible. A UTF-8 sequence at the
+    // byte limit belongs entirely to the next request, even on a long line.
+    let text = if chunk.truncated {
+        if text.is_empty() {
+            return Err("No complete character in file page".into());
+        }
+        match text.rfind('\n') {
+            Some(at) if at >= text.len() * 3 / 4 => &text[..=at],
+            _ => text,
+        }
+    } else {
+        text
+    };
     Ok(Content::Text {
         chars: display::plain(text).replace('\t', "    ").chars().collect(),
         view: View::default(),
         width: 0,
-        truncated: chunk.truncated,
-        plot: if chunk.truncated {
+        next: chunk
+            .truncated
+            .then(|| chunk.offset.saturating_add(text.len() as u64)),
+        plot: if chunk.truncated || chunk.offset != 0 {
             None
         } else {
             Plot::parse(path, text)
@@ -112,6 +151,8 @@ impl Page {
             raw: false,
             plotting: false,
             content: Content::Notice(String::new()),
+            offsets: vec![0],
+            read_error: None,
         }
     }
 
@@ -126,7 +167,7 @@ impl Page {
         match &self.content {
             Content::Folder(listing) => listing.entries.len().saturating_sub(1),
             Content::Text { view, .. } => view.rows.len().saturating_sub(height),
-            Content::Notice(_) => 0,
+            Content::Notice(_) | Content::ReadError(_) => 0,
         }
     }
 }
@@ -165,6 +206,10 @@ impl Browser {
     }
 
     pub(super) fn refresh(&mut self) {
+        self.request(Read::Refresh);
+    }
+
+    fn request(&mut self, read: Read) {
         if self.pending.is_some() {
             return;
         }
@@ -174,24 +219,58 @@ impl Browser {
         let (send, receive) = mpsc::channel();
         let path = self.page.path.clone();
         let file = self.page.file;
-        self.pending = Some(receive);
+        let offset = match read {
+            Read::Refresh => self.page.offsets.last().copied().unwrap_or(0),
+            Read::Restart => 0,
+            Read::Next(offset) | Read::Previous(offset) => offset,
+        };
+        self.page.read_error = None;
+        self.pending = Some((read, receive));
         thread::spawn(move || {
-            let content =
-                load(&files, &path, file).unwrap_or_else(|e| Content::Notice(e.to_string()));
+            let content = load(&files, &path, file, offset)
+                .unwrap_or_else(|e| Content::ReadError(e.to_string()));
             let _ = send.send(content);
         });
     }
 
     pub(super) fn poll(&mut self) -> bool {
-        let Some(receiver) = &self.pending else {
+        let Some((read, receiver)) = &self.pending else {
             return false;
         };
+        let read = *read;
         let content = match receiver.try_recv() {
             Ok(content) => content,
             Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => Content::Notice("Read interrupted".into()),
+            Err(mpsc::TryRecvError::Disconnected) => Content::ReadError("Read interrupted".into()),
         };
         self.pending = None;
+        if let Content::ReadError(error) = &content {
+            if matches!(self.page.content, Content::Text { .. }) {
+                self.page.read_error = Some(error.clone());
+                return true;
+            }
+        }
+        if matches!(content, Content::Notice(_)) {
+            self.page.offsets.truncate(1);
+            self.page.position = 0;
+            self.page.content = content;
+            return true;
+        }
+        match read {
+            Read::Next(offset) => {
+                self.page.offsets.push(offset);
+                self.page.position = 0;
+            }
+            Read::Previous(_) => {
+                self.page.offsets.pop();
+                self.page.position = usize::MAX; // Clamp after laying out the previous page.
+            }
+            Read::Restart => {
+                self.page.offsets.truncate(1);
+                self.page.position = 0;
+            }
+            Read::Refresh => {}
+        }
         if let (Some(selected), Content::Folder(listing)) = (self.page.entry(), &content) {
             if let Some(index) = listing.entries.iter().position(|e| e.path == selected.path) {
                 self.page.position = index;
@@ -243,13 +322,28 @@ impl Browser {
         }
         let limit = self.page.limit(self.height);
         let at = self.page.position;
+        if let Content::Text { next, .. } = &self.page.content {
+            match (key.code, next) {
+                (KeyCode::PageDown | KeyCode::Down, Some(offset)) if at == limit => {
+                    self.request(Read::Next(*offset));
+                    return true;
+                }
+                (KeyCode::PageUp | KeyCode::Up, _) if at == 0 && self.page.offsets.len() > 1 => {
+                    self.request(Read::Previous(
+                        self.page.offsets[self.page.offsets.len() - 2],
+                    ));
+                    return true;
+                }
+                _ => {}
+            }
+        }
         self.page.position = match key.code {
             KeyCode::Home => 0,
             KeyCode::End => limit,
             KeyCode::Up => at.saturating_sub(1),
-            KeyCode::Down => (at + 1).min(limit),
+            KeyCode::Down => at.saturating_add(1).min(limit),
             KeyCode::PageUp => at.saturating_sub(self.height),
-            KeyCode::PageDown => (at + self.height).min(limit),
+            KeyCode::PageDown => at.saturating_add(self.height).min(limit),
             KeyCode::Backspace => {
                 self.up();
                 return true;
@@ -268,7 +362,11 @@ impl Browser {
                 return true;
             }
             KeyCode::Char('r') => {
-                self.refresh();
+                if self.page.offsets.len() > 1 {
+                    self.request(Read::Restart);
+                } else {
+                    self.refresh();
+                }
                 return true;
             }
             _ => return false,
@@ -316,12 +414,16 @@ impl Browser {
             view,
             width: old,
             plot,
-            ..
+            next,
         } = &mut self.page.content
         {
             if !self.page.plotting && *old != width {
                 let anchor = view.rows.get(self.page.position).map_or(0, |r| r.start);
                 view.layout(chars, anchor.min(chars.len()), width, self.height);
+                if next.is_some() && chars.last() == Some(&'\n') {
+                    // The next row belongs to the following byte page.
+                    view.rows.pop();
+                }
                 if *old != 0 {
                     self.page.position = view.row;
                 }
@@ -342,9 +444,11 @@ impl Browser {
             self.page.position = self.page.position.min(self.page.limit(self.height));
         }
         let at = self.page.position;
+        let paged = self.page.offsets.len() > 1
+            || matches!(self.page.content, Content::Text { next: Some(_), .. });
         let counter = match &self.page.content {
             Content::Text { .. } if self.page.plotting => String::new(),
-            Content::Notice(text) => {
+            Content::Notice(text) | Content::ReadError(text) => {
                 rows.push(paint(Tone::Muted, clip(text, width)));
                 String::new()
             }
@@ -379,17 +483,20 @@ impl Browser {
                 }
             }
             Content::Text {
-                chars,
-                view,
-                truncated,
-                ..
+                chars, view, next, ..
             } => {
                 for range in view.rows.iter().skip(at).take(self.height) {
                     let line: String = chars[range.clone()].iter().collect();
                     rows.push(clip(&line, width));
                 }
-                if *truncated {
-                    "First 64 KiB".into()
+                if paged {
+                    let back = if self.page.offsets.len() > 1 {
+                        "PgUp "
+                    } else {
+                        ""
+                    };
+                    let more = if next.is_some() { " PgDn" } else { "" };
+                    format!("{back}Page {}{more}", self.page.offsets.len())
                 } else {
                     format!(
                         "{}/{}",
@@ -400,8 +507,12 @@ impl Browser {
             }
         };
         if height > 1 {
-            let action = if self.pending.is_some() {
+            let action = if let Some(error) = &self.page.read_error {
+                error.as_str()
+            } else if self.pending.is_some() {
                 "Loading…"
+            } else if self.page.offsets.len() > 1 {
+                "r from start"
             } else {
                 "r refresh"
             };
@@ -420,11 +531,15 @@ impl Browser {
             } else {
                 format!("{toggle}{open}{back}{action}")
             };
-            let footer = if counter.is_empty() || counter.width() + keys.width() + 2 > width {
-                keys
-            } else {
-                format!("{counter}  {keys}")
-            };
+            let cramped = counter.width() + keys.width() + 2 > width;
+            let footer =
+                if cramped && paged && self.page.read_error.is_none() && self.pending.is_none() {
+                    counter
+                } else if counter.is_empty() || cramped {
+                    keys
+                } else {
+                    format!("{counter}  {keys}")
+                };
             rows.resize(height - 1, String::new());
             rows.push(paint(Tone::Muted, clip(&footer, width)));
         }
@@ -493,6 +608,88 @@ mod tests {
         })
     }
 
+    fn page_of(bytes: &[u8], start: usize, limit: usize) -> Content {
+        let end = bytes.len().min(start + limit);
+        text_page(
+            "data.csv",
+            &aros_protocol::FileChunk {
+                data: bytes[start..end].to_vec(),
+                offset: start as u64,
+                next_offset: end as u64,
+                total_bytes: bytes.len() as u64,
+                truncated: end < bytes.len(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn paging_uses_source_bytes_before_expanding_tabs_or_dropping_a_partial_character() {
+        let source = "测量\t🪐,17\r\n下一行a,123\n".repeat(11);
+        for limit in 4..35 {
+            let mut all = String::new();
+            let mut start = 0;
+            loop {
+                let Content::Text {
+                    chars, next, plot, ..
+                } = page_of(source.as_bytes(), start, limit)
+                else {
+                    panic!("UTF-8 page misread as binary");
+                };
+                assert!(plot.is_none());
+                all.extend(chars);
+                let Some(next) = next else { break };
+                assert!(next as usize > start);
+                start = next as usize;
+            }
+            assert_eq!(all, display::plain(&source).replace('\t', "    "));
+        }
+    }
+
+    #[test]
+    fn earlier_rows_stay_readable_after_a_failed_page_turn() {
+        let content = b"one\ntwo\nthree\nfour\nfive\nsix";
+        let mut browser = Browser {
+            files: None,
+            parents: Vec::new(),
+            pending: None,
+            height: 1,
+            page: Page {
+                content: page_of(content, 0, 14),
+                ..Page::new("data.csv".into(), true)
+            },
+        };
+        let receive = |read, content| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(content).unwrap();
+            Some((read, rx))
+        };
+        browser.rows(40, 5);
+        browser.pending = receive(Read::Next(14), Content::ReadError("offline".into()));
+        assert!(browser.poll());
+        assert_eq!(browser.page.offsets, [0]);
+        assert!(browser.rows(40, 5).join("").contains("one"));
+        browser.pending = receive(Read::Next(14), page_of(content, 14, 14));
+        assert!(browser.poll());
+        assert_eq!(browser.rows(40, 5)[1], "four");
+        browser.pending = receive(Read::Refresh, page_of(content, 14, 14));
+        assert!(browser.poll());
+        assert_eq!(browser.page.offsets, [0, 14]);
+        browser.pending = receive(Read::Restart, Content::ReadError("offline".into()));
+        assert!(browser.poll());
+        assert_eq!(browser.page.offsets, [0, 14]);
+        assert_eq!(browser.rows(40, 5)[1], "four");
+        browser.pending = receive(Read::Previous(0), page_of(content, 0, 14));
+        assert!(browser.poll());
+        assert_eq!(browser.rows(40, 3)[1], "three");
+        assert_eq!(browser.page.offsets, [0]);
+        browser.pending = receive(Read::Refresh, page_of(b"", 0, 14));
+        assert!(browser.poll());
+        assert!(browser.rows(40, 5).join("").contains("Empty file"));
+        assert!(!browser.rows(40, 5).join("").contains("three"));
+    }
+
     #[test]
     fn pressing_p_shows_the_selected_sample_even_after_a_wrapped_header() {
         let text = format!(
@@ -508,7 +705,7 @@ mod tests {
             chars: text.chars().collect(),
             view: View::default(),
             width: 0,
-            truncated: false,
+            next: None,
             plot: Plot::parse(&page.path, &text),
         };
         let mut browser = Browser {
@@ -565,7 +762,7 @@ mod tests {
                 content: folder(&["report.txt"]),
                 ..Page::new(String::new(), false)
             },
-            pending: Some(receive),
+            pending: Some((Read::Refresh, receive)),
             height: 10,
         };
         assert!(browser.key(KeyCode::Enter.into()));
