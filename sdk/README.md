@@ -37,11 +37,17 @@ Use `client.send_message(session_id, text)` for follow-ups. To start research di
 
 ## Retrieve the files from one publication
 
+A study can finish with text, files, both or neither. Check the publication you need and the return value of the download. Use a new destination each time. If some transfers fail, the successful files remain in that directory.
+
+### Step files
+
 A completed step can publish files without attaching them to a message. In the terminal, use `/outputs` for the latest completed step or `/outputs 2` for step 2. The SDK reads the same record.
 
 ```python
 record = client.results.step(session_id)
 failures = client.download_step(session_id, "./step-files", step=record["ordinal"], tree=True)
+if failures:
+    raise SystemExit(f"{failures} step files could not be downloaded")
 ```
 
 To fetch a specific step from the shell, run
@@ -54,9 +60,14 @@ If you omit `step`, `download_step` selects the latest completed step. When it h
 
 Only the files declared by that step are included. A link from a report to another file does not add the linked file to the download. For a complete project, use a project archive when one was provided.
 
-If a report links to a figure that the author left off the list, try the same snapshot ID shown by `/outputs`. Resolve the link relative to the report inside that snapshot. For example, `figures/profile.png` in `deliverables/report.md` points to `deliverables/figures/profile.png`. These commands use the local service that owns the study.
+### Inspect a saved directory
+
+If the author listed a path that cannot be opened, copy the file’s `snapshot_id` from its step record. List the capture from its own root. For example, `workspace/deliverables` and `deliverables` can be different directories. Verify the file you need before downloading it. The SDK leaves the recorded path unchanged.
+
+The same approach works for a linked file omitted from the list. A link to `figures/profile.png` in `deliverables/report.md` points to `deliverables/figures/profile.png` inside that snapshot. Run the following commands against the service that owns the study.
 
 ```sh
+qiushi files list . --snapshot-id "$SNAPSHOT_ID"
 mkdir -p ./recovered/figures
 qiushi files download --snapshot-id "$SNAPSHOT_ID" deliverables/report.md ./recovered/report.md
 qiushi files download --snapshot-id "$SNAPSHOT_ID" deliverables/figures/profile.png ./recovered/figures/profile.png
@@ -66,7 +77,15 @@ This works only if the original snapshot contains the figure. A file at the same
 
 ### Message attachments
 
-Use the full message ID. A snapshot identifies a saved version, while a current file can change after publication. If a file cannot be retrieved, the command reports the failed item and returns a nonzero status. Other retrieved files remain available. Use a new destination and `--tree` for projects with relative links.
+Use the full ID of the message that actually carries the files. In `session wait --json`, `publication_message_id` identifies the closing message when available. If a later reply shares files, look for `latest_publication.message_id` or find the message in the conversation history. Fetch that reply separately. It leaves the earlier step and its attachments intact.
+
+```python
+failures = client.download_publication(session_id, message_id, "./reply-files", tree=True)
+if failures:
+    raise SystemExit(f"{failures} message files could not be downloaded")
+```
+
+A snapshot preserves a saved version. A current file can change after publication. The command below returns a nonzero status on download failure. Use `--tree` to preserve relative links.
 
 ```sh
 aros-fetch "$HOST_URL" "$SESSION_ID" "$MESSAGE_ID" ./project --tree
