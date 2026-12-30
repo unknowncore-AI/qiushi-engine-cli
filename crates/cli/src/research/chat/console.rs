@@ -88,6 +88,19 @@ struct View {
 }
 
 impl View {
+    fn notice(text: &str, width: usize, tone: Tone) -> Vec<String> {
+        let chars: Vec<char> = display::plain(text).replace('\t', "    ").chars().collect();
+        if chars.is_empty() {
+            return Vec::new();
+        }
+        let mut view = View::default();
+        view.layout(&chars, 0, width.max(1), 1);
+        view.rows
+            .into_iter()
+            .map(|r| paint(tone, clip(&chars[r].iter().collect::<String>(), width)))
+            .collect()
+    }
+
     fn layout(&mut self, text: &[char], cursor: usize, cols: usize, height: usize) {
         self.rows.clear();
         let (mut start, mut used) = (0, 0);

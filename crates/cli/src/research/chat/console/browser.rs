@@ -50,7 +50,7 @@ fn clean_name(entry: &DirectoryEntry) -> String {
     display::plain(name(entry)).replace('\t', " ")
 }
 
-fn shorten_path(path: &str, width: usize) -> String {
+pub(super) fn shorten_path(path: &str, width: usize) -> String {
     let clean = display::plain(path).replace('\t', " ");
     if clean.width() <= width {
         return clean;

@@ -414,7 +414,7 @@ impl Workspace {
             p if p.auxiliary() => self.desk.bottom(p, w, height),
             _ => {
                 let hint = match self.place {
-                    Calls => self.trace.as_ref().unwrap().hint(width),
+                    Calls => self.trace.as_ref().unwrap().hint(w.saturating_sub(2)),
                     Study if w < 52 => "↑↓ read   Enter tools   Esc chat",
                     Study => "Enter tools   ↑↓ scroll   ← → views   Esc chat",
                     Results if self.publications.is_some() => {

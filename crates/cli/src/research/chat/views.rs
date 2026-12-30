@@ -480,25 +480,27 @@ pub(super) fn calls(
     })
 }
 
-pub(super) fn call_row(item: &Value) -> String {
+pub(super) fn call_parts(item: &Value) -> (&str, &str, String, Option<&str>) {
     let actor = display::actor(field(item, "actor"));
     let status = if item["is_error"] == true {
         "failed"
     } else {
         field(item, "status")
     };
-    let mut row = format!(
-        "#{}  {status}  {actor} · {}",
-        item["sequence"],
-        field(item, "name")
-    );
+    let mut name = field(item, "name").to_owned();
     if let Some(action) = item["action"].as_str() {
-        row.push_str(&format!(" {action}"));
+        name.push_str(&format!(" {action}"));
     }
-    if let Some(title) = item["title"]
+    let title = item["title"]
         .as_str()
-        .filter(|t| !t.contains(['@', '?', '=']))
-    {
+        .filter(|t| !t.is_empty() && !t.contains(['@', '?', '=']));
+    (actor, status, name, title)
+}
+
+fn call_row(item: &Value) -> String {
+    let (actor, status, name, title) = call_parts(item);
+    let mut row = format!("#{}  {status}  {actor} · {name}", item["sequence"]);
+    if let Some(title) = title {
         row.push_str(&format!("  {}", super::super::terminal::clip(title, 72)));
     }
     row

@@ -1,12 +1,12 @@
 //! Inspect one saved call without scrolling the conversation or losing the draft.
 use super::super::{
-    field,
     views::{self, Calls},
     ResearchApi,
 };
-use super::{clip, display, paint, Tone, View};
+use super::{browser::shorten_path, clip, display, paint, Tone, Value, View};
 use crossterm::event::KeyCode;
 use std::{sync::mpsc, thread};
+use unicode_width::UnicodeWidthStr;
 
 enum Read {
     Page(Calls),
@@ -31,6 +31,41 @@ struct Detail {
     view: View,
     width: usize,
     top: usize,
+}
+
+fn tool_row(item: &Value, selected: bool, width: usize) -> String {
+    let (actor, status, name, title) = views::call_parts(item);
+    let (mark, tone) = match status {
+        "completed" => ("✓", Tone::Normal),
+        "failed" => ("! failed", Tone::Star),
+        "" => ("?", Tone::Muted),
+        state => (state, Tone::Accent),
+    };
+    let cursor = if selected { "›" } else { " " };
+    let mut row = format!("{cursor} #{}  {mark} {name}", item["sequence"]);
+    let room = width.saturating_sub(row.width());
+    let show_actor =
+        !actor.is_empty() && room >= actor.width() + 3 + if title.is_some() { 15 } else { 0 };
+    if let Some(title) = title {
+        let available = room.saturating_sub(2 + if show_actor { actor.width() + 2 } else { 0 });
+        if available > 0 {
+            let title = if title.contains('/') && !title.contains("://") {
+                shorten_path(title, available)
+            } else {
+                clip(&title.replace(['\n', '\t'], " "), available)
+            };
+            row.push_str("  ");
+            row.push_str(&title);
+        }
+    }
+    if show_actor {
+        row.push_str(&" ".repeat(width.saturating_sub(row.width() + actor.width())));
+        row.push_str(actor);
+    }
+    paint(
+        if selected { Tone::Selected } else { tone },
+        clip(&row, width),
+    )
 }
 
 impl Trace {
@@ -150,13 +185,28 @@ impl Trace {
     }
 
     pub(super) fn hint(&self, width: usize) -> &'static str {
-        match (self.detail.is_some(), width >= 66) {
-            (true, true) => "↑↓ scroll   PgUp PgDn jump   r refresh   Esc calls   F6 close",
-            (true, false) => "Esc calls   ↑↓ scroll   r refresh",
-            (false, true) => {
-                "↑↓ select   Enter inspect   ← newer   → older   r refresh   Esc close"
-            }
-            (false, false) => "Enter read   Esc back   ← → pages   r refresh",
+        if self.error.is_some() {
+            return "r retry   Esc back";
+        }
+        if self.pending.is_some() {
+            return "Esc back";
+        }
+        if self.detail.is_some() {
+            return if width >= 64 {
+                "↑↓ scroll   PgUp PgDn jump   r refresh   Esc calls   F6 close"
+            } else if width >= 34 {
+                "Esc calls   ↑↓ scroll   r refresh"
+            } else {
+                "Esc calls   ↑↓ read"
+            };
+        }
+        match (self.page.next.is_some() || !self.cursors.is_empty(), width) {
+            (true, 70..) => "↑↓ select   Enter inspect   ← newer   → older   r refresh   Esc back",
+            (true, 37..) => "Enter read  ← → pages  r load  Esc",
+            (true, _) => "Enter read  ← →  Esc",
+            (false, 50..) => "↑↓ select   Enter inspect   r refresh   Esc back",
+            (false, 34..) => "Enter read   r refresh   Esc back",
+            (false, _) => "Enter read   Esc back",
         }
     }
 
@@ -166,7 +216,7 @@ impl Trace {
             return vec![paint(Tone::Muted, clip("Loading saved calls…", width))];
         }
         if let Some(e) = &self.error {
-            return vec![paint(Tone::Star, clip(&format!("r retry · {e}"), width))];
+            return View::notice(e, width, Tone::Star);
         }
         if let Some(d) = &mut self.detail {
             if d.width != width {
@@ -204,21 +254,15 @@ impl Trace {
             .saturating_sub(self.height / 2)
             .min(len.saturating_sub(self.height));
         let page = self.cursors.len() + 1;
-        let more = if self.page.next.is_some() {
-            "   → older"
+        let position = if self.cursors.is_empty() && self.page.next.is_none() {
+            format!("{len} saved {}", if len == 1 { "call" } else { "calls" })
         } else {
-            ""
+            format!(
+                "Saved calls   Page {page}   {} / {len}",
+                (self.selected + 1).min(len)
+            )
         };
-        let mut rows = vec![paint(
-            Tone::Title,
-            clip(
-                &format!(
-                    "Saved calls   Page {page}   {} / {len}{more}",
-                    (self.selected + 1).min(len)
-                ),
-                width,
-            ),
-        )];
+        let mut rows = vec![paint(Tone::Title, clip(&position, width))];
         if len == 0 {
             rows.push(paint(Tone::Muted, clip("No calls on this page.", width)));
         }
@@ -230,17 +274,7 @@ impl Trace {
             .skip(top)
             .take(self.height)
         {
-            let failed = item["is_error"] == true || field(item, "status") == "failed";
-            let (prefix, tone) = match (i == self.selected, failed) {
-                (true, true) => ("› ! ", Tone::Selected),
-                (true, false) => ("›   ", Tone::Selected),
-                (false, true) => ("  ! ", Tone::Star),
-                (false, false) => ("    ", Tone::Normal),
-            };
-            rows.push(paint(
-                tone,
-                clip(&format!("{prefix}{}", views::call_row(item)), width),
-            ));
+            rows.push(tool_row(item, i == self.selected, width));
         }
         rows
     }
@@ -250,6 +284,19 @@ impl Trace {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_narrow_list_identifies_the_file_and_preserves_errors_and_redactions() {
+        let mut entry = json!({"actor":"Agent1", "sequence":12, "name":"read",
+            "status":"completed", "title":"Sessions/S1001A01/deliverables/测量 B.csv"});
+        assert!(tool_row(&entry, true, 37).contains("测量 B.csv"));
+        entry["is_error"] = json!(true);
+        let row = tool_row(&entry, false, 37);
+        assert!(row.contains("! failed") && row.contains("测量 B.csv"));
+        assert!(tool_row(&entry, false, 100).contains("Orchestrator"));
+        entry["title"] = json!("private?item=7");
+        assert!(!tool_row(&entry, true, 100).contains("private"));
+    }
 
     #[test]
     fn refresh_keeps_the_selected_call_when_new_work_arrives() {
