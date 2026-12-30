@@ -12,6 +12,31 @@ from aros_research.ttcs.materials import capture_file
 
 
 class OutputLocationTests(unittest.TestCase):
+    def test_alias_replays_only_unchecked_members_with_the_original_command_and_root(self):
+        run = {"kind": "core", "id": "a", "spec": {"working_directory": "project"}}
+        request = {"relative_path": "project", "command_id": "step-files:a"}
+        receipt = {"snapshot_id": "original", "relative_path": "lab/current"}
+        records = [{"uri": "workspace:///lab/current/later.csv"}, {"path": "../outside"}]
+        gateway = unittest.mock.Mock()
+        gateway.snapshot_workspace.return_value = receipt
+        missing = [{"path": "later.csv", "status": "missing"}]
+        gateway.inspect_workspace_snapshot.return_value = (receipt, missing)
+        checked = outputs.capture(gateway, run, {"artifacts": records}, request)
+        gateway.snapshot_workspace.assert_called_once_with("project", "step-files:a")
+        gateway.inspect_workspace_snapshot.assert_called_once_with("project", "step-files:a", ["later.csv"])
+        self.assertEqual(checked, {**receipt, "file_errors": {"later.csv": "missing"}})
+
+        gateway.reset_mock()
+        mixed = [{"path": "data.csv"}, {"uri": "workspace:///lab/current/data.csv"}, *records]
+        gateway.inspect_workspace_snapshot.side_effect = [
+            (receipt, [{"path": "data.csv", "status": "not_file"}]), (receipt, missing)]
+        checked = outputs.capture(gateway, run, {"artifacts": mixed}, request)
+        gateway.snapshot_workspace.assert_not_called()
+        self.assertEqual(gateway.inspect_workspace_snapshot.call_args_list, [
+            unittest.mock.call("project", "step-files:a", ["data.csv"]),
+            unittest.mock.call("project", "step-files:a", ["later.csv"])])
+        self.assertEqual(checked["file_errors"], {"later.csv": "missing", "data.csv": "not_file"})
+
     def test_inspection_uses_only_the_selected_capture_and_preserves_artifact_indices(self):
         run = {"kind": "core", "id": "core", "spec": {"working_directory": "project/run"}}
         record = {"artifacts": [{"path": "../work.csv"}, {"path": "table.csv"},

@@ -52,13 +52,32 @@ def capture(gateway, run, record, request):
     inspect = getattr(gateway, "inspect_workspace_snapshot", None)
     if not inspect or not record.get("artifacts"):
         return gateway.snapshot_workspace(root, command)
-    paths = [relative for _, path in _files(record["artifacts"], _working_directory(run))
-             if (relative := _snapshot_path(path, root)) is not None]
-    if not paths:
-        return gateway.snapshot_workspace(root, command)
-    snapshot, checks = inspect(root, command, paths)
-    if checks is None:
-        return snapshot
+    paths, outside = [], []
+    for _, path in _files(record["artifacts"], _working_directory(run)):
+        relative = _snapshot_path(path, root)
+        if relative is None:
+            outside.append(path)
+        else:
+            paths.append(relative)
+    if paths:
+        snapshot, checks = inspect(root, command, paths)
+        if checks is None:
+            return snapshot
+    else:
+        snapshot, checks = gateway.snapshot_workspace(root, command), []
+    # A file tool can return the canonical URI of a Run rooted at a directory
+    # alias. Only the receipt knows that name. Replay the same capture command.
+    canonical = snapshot.get("relative_path")
+    if outside and command and canonical and canonical != root:
+        covered = set(paths)
+        extra = [member for path in outside
+                 if (member := _snapshot_path(path, canonical)) is not None and member not in covered]
+        if extra:
+            replay, more = inspect(root, command, extra)
+            if replay["snapshot_id"] != snapshot["snapshot_id"]:
+                raise ValueError("Workspace capture changed on replay")
+            if more is not None:
+                paths, checks = paths + extra, checks + more
     errors = {}
     for path, check in zip(paths, checks, strict=True):
         status = check["status"]
