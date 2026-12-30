@@ -12,6 +12,26 @@ from aros_research.ttcs.materials import capture_file
 
 
 class OutputLocationTests(unittest.TestCase):
+    def test_message_errors_are_opt_in_for_older_readers(self):
+        from aros_research.api import ResearchApplication
+
+        with TemporaryDirectory() as root:
+            app = ResearchApplication(root, None, user_id="u")
+            with app.service() as service:
+                sid = service.create_session("Compare data", scope={"user_id": "u", "workspace_id": "w"},
+                    workspace_root=root, model={"model": "fixture"}, sync_instruction_files=False)["id"]
+                declared = {"source_run_id": "run", "working_directory": "lab", "files": [],
+                            "artifacts": [{"path": "a.csv"}]}
+                errors = [{"artifact_index": 0, "code": "missing", "path": "lab/a.csv",
+                           "snapshot_id": "saved", "snapshot_path": "a.csv"}]
+                with service.store.transaction(sid):
+                    mid = service.store.message(sid, "Agent1", [{"type": "text", "text": "Data"}])
+                    outputs.associate(service, mid, {**declared, "file_errors": errors})
+            url = f"/v1/research/sessions/{sid}/messages?message_ids={mid}"
+            self.assertEqual(app.dispatch("GET", url)["items"][0]["outputs"], declared)
+            self.assertEqual(app.dispatch("GET", url + "&file_errors=1")["items"][0]["outputs"],
+                             {**declared, "file_errors": errors})
+
     def test_alias_replays_only_unchecked_members_with_the_original_command_and_root(self):
         run = {"kind": "core", "id": "a", "spec": {"working_directory": "project"}}
         request = {"relative_path": "project", "command_id": "step-files:a"}

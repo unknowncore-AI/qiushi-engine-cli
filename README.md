@@ -247,6 +247,10 @@ Use `--print` only to extract closing text. Without that text it exits nonzero a
 
 If the selected step lists no files, `/outputs` can point to the nearest earlier step that did. For instance, enter `/outputs 3` to list Step 3 and `/outputs 3 1` to preview its first file. When the study finishes without a closing answer or outputs, `session wait --json` can return `previous_files_step`. The files stay with the original step. Older services omit this hint.
 
+When a step saves files, the service checks each declared path inside the snapshot. A missing entry, a directory or an unreadable file appears separately in `/outputs`. The remaining files keep their own download links. File numbers start at 1. For example, if the first declaration failed, `/outputs 1 1` can open the second declaration from Step 1. Files marked **current** are read from the live workspace. Older snapshots keep their original records.
+
+In JSON, `outputs.files` and `outputs.file_errors` refer to the original `artifacts` list by zero-based `artifact_index`. A history client reading the messages endpoint can request `file_errors=1` to include these errors. Older services may omit them.
+
 If `session wait --json` reports `needs_attention` with `error.code=handoff_error`, inspect `error.message`, `error.details.step_id` and `run_id`. Open the same session with the supplied `chat_command` and enter `/retry-step` to retry the handoff. The committed step stays in place. A new handoff can call the model and use tools again.
 
 If the final step delivers files without an answer, `session wait --json` keeps `answer` null. When available, `last_communication` gives the latest public update from that same run, including its text and conversation sequence number. It may describe work in progress. Only a published answer goes to `--print`. A handoff that explicitly attaches files to a prior message returns that message as the answer with its own files.
