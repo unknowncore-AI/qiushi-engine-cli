@@ -172,11 +172,17 @@ impl crate::Harness {
             Ok(receipt) => {
                 let receipt: FileWriteReceipt = serde_json::from_value(receipt)?;
                 let identity = if name == "files" { "backend_id" } else { "target_id" };
-                tool_value(call, json!({identity:outcome.request["download"]["backend_id"], "result":{
-                    "path":outcome.request["download"]["path"],
-                    "local_path":call.arguments["local_path"],
-                    "size_bytes":receipt.size_bytes
-                }}))
+                tool_value(
+                    call,
+                    json!({
+                        identity: outcome.request["download"]["backend_id"],
+                        "result": crate::remote_tool::download_view(
+                            &outcome.request["download"]["path"],
+                            &call.arguments["local_path"],
+                            &receipt,
+                        ),
+                    }),
+                )
             }
         };
         let directory = self.tool_context(id)?.working_directory;

@@ -203,14 +203,23 @@ async fn received_download_is_recovered_without_overwriting_later_local_edits() 
 
     for (name, cancel) in [("files", false), ("remote_compute", false), ("files", true), ("remote_compute", true)] {
         let (root, executor, harness) = transfer_fixture();
+        for dir in ["Sessions/study/workspace", "Sessions/study/deliverables"] {
+            executor.workspace().ensure_directory(dir).unwrap();
+        }
+        harness.inner.store.mutate("transfer", |_, snapshot| {
+            snapshot.spec.working_directory = "Sessions/study/workspace".into();
+            Ok(())
+        }).unwrap();
         fs::write(root.path().join("remote/evidence.txt"), "original evidence").unwrap();
-        prepare_calls(&harness, vec![transfer_call(name, "download")]);
+        let mut download = transfer_call(name, "download");
+        download.arguments["local_path"] = json!("../deliverables/gain #2 50%.csv");
+        prepare_calls(&harness, vec![download]);
         harness.inner.store.connection.lock().unwrap().execute_batch(Sql::new("reject download result",
             "CREATE TRIGGER reject_download BEFORE UPDATE OF status ON tool_calls WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'download result persistence unavailable'); END;", "")).unwrap();
         assert!(harness.drive("transfer").await.unwrap_err().to_string().contains("download result persistence unavailable"));
-        assert_eq!(executor.workspace().read_text("evidence.txt", 0, 100).unwrap().text, "original evidence");
+        assert_eq!(executor.workspace().read_text("Sessions/study/deliverables/gain #2 50%.csv", 0, 100).unwrap().text, "original evidence");
         assert_eq!(harness.get_run("transfer").unwrap().status, RunStatus::Waiting);
-        executor.workspace().write("evidence.txt", b"later local evidence", None).unwrap();
+        executor.workspace().write("Sessions/study/deliverables/gain #2 50%.csv", b"later local evidence", None).unwrap();
         fs::write(root.path().join("remote/evidence.txt"), "later remote evidence").unwrap();
         harness.inner.store.connection.lock().unwrap().execute_batch(Sql::new("restore download result",
             "DROP TRIGGER reject_download", "")).unwrap();
@@ -226,7 +235,7 @@ async fn received_download_is_recovered_without_overwriting_later_local_edits() 
         } else {
             assert_eq!(done.waiting_reason.as_deref(), Some("budget"));
         }
-        assert_eq!(executor.workspace().read_text("evidence.txt", 0, 100).unwrap().text, "later local evidence");
+        assert_eq!(executor.workspace().read_text("Sessions/study/deliverables/gain #2 50%.csv", 0, 100).unwrap().text, "later local evidence");
         assert_eq!(operations(root.path()).iter().filter(|op| op["op"] == "file_read").count(), 1);
         assert_eq!(done.messages.iter().filter(|message| message.role == MessageRole::Tool).count(), 1);
         let result = harness.read_events("transfer", 0, 100).unwrap().into_iter()
@@ -235,9 +244,113 @@ async fn received_download_is_recovered_without_overwriting_later_local_edits() 
         assert!(!result.is_error);
         assert_eq!(value(&result)[if name == "files" { "backend_id" } else { "target_id" }], "remote");
         assert_eq!(value(&result)["result"]["path"], "evidence.txt");
-        assert_eq!(value(&result)["result"]["local_path"], "evidence.txt");
+        assert_eq!(value(&result)["result"]["local_path"], "../deliverables/gain #2 50%.csv");
+        assert_eq!(
+            value(&result)["result"]["uri"],
+            "workspace:///Sessions/study/deliverables/gain%20%232%2050%25.csv"
+        );
         assert_eq!(value(&result)["result"]["size_bytes"], "original evidence".len());
     }
+}
+
+#[tokio::test]
+async fn upload_and_remote_write_omit_local_uri_while_scoped_download_exposes_it() {
+    use aros_protocol::RunBudget;
+
+    let (root, executor, harness) = transfer_fixture();
+    for dir in ["Sessions/study/workspace", "Sessions/study/scaling"] {
+        executor.workspace().ensure_directory(dir).unwrap();
+    }
+    executor
+        .workspace()
+        .write("Sessions/study/workspace/local #1.txt", b"local payload", None)
+        .unwrap();
+    harness
+        .inner
+        .store
+        .mutate("transfer", |_, snapshot| {
+            snapshot.spec.working_directory = "Sessions/study/workspace".into();
+            snapshot.spec.budget = RunBudget {
+                max_turns: Some(8),
+                ..Default::default()
+            };
+            Ok(())
+        })
+        .unwrap();
+    harness
+        .submit_run(RunSpec {
+            run_id: "scoped-child".into(),
+            scope: Scope {
+                user_id: "owner".into(),
+                workspace_id: "research".into(),
+                ..Default::default()
+            },
+            model: ModelConfig {
+                model: "not-called".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                ..Default::default()
+            },
+            tools: crate::builtin_tools(),
+            budget: RunBudget {
+                max_turns: Some(4),
+                ..Default::default()
+            },
+            workspace_root: executor.workspace().root().to_string_lossy().into_owned(),
+            working_directory: "Sessions/study/scaling".into(),
+            write_scope: Some(WorkspaceWriteScope {
+                roots: vec!["Sessions/study/scaling".into()],
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    for (id, tool, args) in [
+        (
+            "files-up",
+            "files",
+            json!({"action":"upload","backend_id":"remote","local_path":"local #1.txt","path":"uploaded.txt"}),
+        ),
+        (
+            "rc-up",
+            "remote_compute",
+            json!({"action":"upload","target_id":"remote","local_path":"local #1.txt","path":"uploaded-rc.txt"}),
+        ),
+        (
+            "rc-write",
+            "remote_compute",
+            json!({"action":"write","target_id":"remote","path":"remote-only #2.txt","content":"remote bytes"}),
+        ),
+    ] {
+        let res = dispatch(&harness, "transfer", id, tool, args).await;
+        assert!(!res.is_error, "{}", value(&res));
+        assert!(value(&res)["result"].get("uri").is_none(), "{}", value(&res));
+    }
+
+    let child_dl = dispatch(
+        &harness,
+        "scoped-child",
+        "child-dl",
+        "files",
+        json!({
+            "action":"download",
+            "backend_id":"remote",
+            "path":"remote-only #2.txt",
+            "local_path":"sub/branch #4 25%.txt"
+        }),
+    )
+    .await;
+    assert!(!child_dl.is_error, "{}", value(&child_dl));
+    assert_eq!(value(&child_dl)["backend_id"], "remote");
+    assert_eq!(value(&child_dl)["result"]["path"], "remote-only #2.txt");
+    assert_eq!(value(&child_dl)["result"]["local_path"], "sub/branch #4 25%.txt");
+    assert_eq!(
+        value(&child_dl)["result"]["uri"],
+        "workspace:///Sessions/study/scaling/sub/branch%20%234%2025%25.txt"
+    );
+    assert_eq!(
+        fs::read(root.path().join("workspace/Sessions/study/scaling/sub/branch #4 25%.txt")).unwrap(),
+        b"remote bytes"
+    );
 }
 
 async fn cancelled_transfer(action: &str) {
@@ -384,7 +497,7 @@ async fn selected_compute_tool_keeps_local_files_and_scoped_transfers_distinct()
         .workspace()
         .write("Sessions/study/workspace/input.txt", b"five", None)
         .unwrap();
-    invoke(
+    let uploaded = invoke(
         &harness,
         "main",
         &call(
@@ -394,6 +507,18 @@ async fn selected_compute_tool_keeps_local_files_and_scoped_transfers_distinct()
     )
     .await
     .unwrap();
+    assert!(value(&uploaded)["result"].get("uri").is_none());
+    let remote_written = invoke(
+        &harness,
+        "main",
+        &call(
+            "remote-only-write",
+            json!({"action":"write","path":"remote-note.txt","content":"remote only"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(value(&remote_written)["result"].get("uri").is_none());
     let request = call(
         "compute",
         json!({"action":"run","command":["python3","-c","from pathlib import Path; Path('result.txt').write_text(Path('input.txt').read_text()+' units'); print('finished')"]}),
@@ -431,7 +556,7 @@ async fn selected_compute_tool_keeps_local_files_and_scoped_transfers_distinct()
     .await
     .unwrap();
     assert!(serde_json::to_string(&text).unwrap().contains("five units"));
-    invoke(
+    let main_download = invoke(
         &harness,
         "main",
         &call(
@@ -441,6 +566,10 @@ async fn selected_compute_tool_keeps_local_files_and_scoped_transfers_distinct()
     )
     .await
     .unwrap();
+    assert_eq!(
+        value(&main_download)["result"]["uri"],
+        "workspace:///Sessions/study/workspace/result.txt"
+    );
     assert_eq!(
         fs::read(
             executor
@@ -452,7 +581,7 @@ async fn selected_compute_tool_keeps_local_files_and_scoped_transfers_distinct()
         b"five units"
     );
     assert!(!executor.workspace().root().join("input.txt").exists());
-    invoke(
+    let child_download = invoke(
         &harness,
         "child",
         &call(
@@ -462,6 +591,10 @@ async fn selected_compute_tool_keeps_local_files_and_scoped_transfers_distinct()
     )
     .await
     .unwrap();
+    assert_eq!(
+        value(&child_download)["result"]["uri"],
+        "workspace:///Sessions/study/scaling/result.txt"
+    );
     assert!(invoke(
         &harness,
         "child",
@@ -533,6 +666,7 @@ async fn selected_compute_tool_keeps_local_files_and_scoped_transfers_distinct()
     assert_eq!(value(&upload)["backend_id"], "computer");
     assert_eq!(value(&upload)["result"]["path"], "analysis/input.txt");
     assert_eq!(value(&upload)["result"]["local_path"], "input.txt");
+    assert!(value(&upload)["result"].get("uri").is_none());
     assert_eq!(
         fs::read(root.join("remote/analysis/input.txt")).unwrap(),
         b"five"
@@ -594,6 +728,10 @@ async fn selected_compute_tool_keeps_local_files_and_scoped_transfers_distinct()
         "downloaded-unified.txt"
     );
     assert_eq!(
+        value(&download)["result"]["uri"],
+        "workspace:///Sessions/study/workspace/downloaded-unified.txt"
+    );
+    assert_eq!(
         fs::read(local_root.join("downloaded-unified.txt")).unwrap(),
         b"five unified"
     );
@@ -602,6 +740,40 @@ async fn selected_compute_tool_keeps_local_files_and_scoped_transfers_distinct()
         .root()
         .join("downloaded-unified.txt")
         .exists());
+    fs::create_dir_all(executor.workspace().root().join("Sessions/study/deliverables")).unwrap();
+    let escaped_download = dispatch(
+        &harness,
+        "unified",
+        "files-download-escaped",
+        "files",
+        json!({
+            "action":"download",
+            "backend_id":"computer",
+            "path":"analysis/result.txt",
+            "local_path":"../deliverables/gain #2 50%.csv"
+        }),
+    )
+    .await;
+    assert!(!escaped_download.is_error, "{}", value(&escaped_download));
+    assert_eq!(value(&escaped_download)["result"]["path"], "analysis/result.txt");
+    assert_eq!(
+        value(&escaped_download)["result"]["local_path"],
+        "../deliverables/gain #2 50%.csv"
+    );
+    assert_eq!(
+        value(&escaped_download)["result"]["uri"],
+        "workspace:///Sessions/study/deliverables/gain%20%232%2050%25.csv"
+    );
+    assert_eq!(
+        fs::read(
+            executor
+                .workspace()
+                .root()
+                .join("Sessions/study/deliverables/gain #2 50%.csv")
+        )
+        .unwrap(),
+        b"five unified"
+    );
 
     let second_root = root.join("other-remote");
     fs::create_dir(&second_root).unwrap();

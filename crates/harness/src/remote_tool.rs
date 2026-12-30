@@ -394,10 +394,27 @@ fn invoke_blocking(
                     || transfer_control(harness, run_id))
             }
             .map_err(execution)?;
-            json!({"path":path,"local_path":args.local_path,"size_bytes":receipt.size_bytes})
+            if args.action == Action::Upload {
+                json!({"path":path,"local_path":args.local_path,"size_bytes":receipt.size_bytes})
+            } else {
+                download_view(&json!(path), &json!(args.local_path), &receipt)
+            }
         }
         Action::Targets | Action::Run => unreachable!(),
     };
     let identity = if call.name == "files" { "backend_id" } else { "target_id" };
     Ok(tool_value(call, json!({identity:target,"result":value})))
+}
+
+pub(crate) fn download_view(
+    remote_path: &Value,
+    local_path: &Value,
+    receipt: &aros_execution::FileWriteReceipt,
+) -> Value {
+    json!({
+        "path": remote_path,
+        "local_path": local_path,
+        "uri": aros_execution::workspace_uri(&receipt.path),
+        "size_bytes": receipt.size_bytes,
+    })
 }

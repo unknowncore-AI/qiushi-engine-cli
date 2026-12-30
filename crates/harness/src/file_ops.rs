@@ -195,6 +195,9 @@ fn invoke_in_workspace(executor: &LocalExecutor, workspace: &aros_execution::Wor
 pub(crate) fn operation_view(receipt: &FileOperationReceipt) -> Value {
     let mut value = json!({"operation":receipt.operation,"path":receipt.path,"kind":receipt.kind});
     if let Some(source) = &receipt.source_path { value["source_path"] = json!(source); }
+    if receipt.operation == aros_protocol::FileOperation::Move && receipt.kind == EntryKind::File {
+        value["uri"] = json!(aros_execution::workspace_uri(&receipt.path));
+    }
     value
 }
 
@@ -562,11 +565,269 @@ mod tests {
         let result = invoke_in_workspace(&executor, executor.workspace(), &call).unwrap();
         let ContentBlock::Text { text } = &result.content[0] else { panic!("operation result") };
         assert_eq!(serde_json::from_str::<Value>(text).unwrap(),
-            json!({"operation":"move","path":"result.bin","source_path":"source.bin","kind":"file"}));
+            json!({"operation":"move","path":"result.bin","source_path":"source.bin","kind":"file","uri":"workspace:///result.bin"}));
         let full = executor.move_file(&FileMoveRequest { command_id:Some("tool-move-science".into()),
             source:"source.bin".into(), destination:"result.bin".into(), expected_sha256:Some(receipt.sha256.clone()) }).unwrap();
         assert_eq!(full.sha256.as_deref(), Some(receipt.sha256.as_str()));
         assert_eq!(full.command_id.as_deref(), Some("tool-move-science"));
         assert_eq!(std::fs::read(executor.workspace().root().join("result.bin")).unwrap(), b"science");
+    }
+
+    #[tokio::test]
+    async fn move_and_delete_receipts_expose_escaped_workspace_uri_only_for_moved_regular_files() {
+        use aros_protocol::{
+            ContentBlock, Message, MessageRole, ModelConfig, RunBudget, RunEventKind, RunSpec,
+            RunStatus, Scope, Usage,
+        };
+        use aros_storage::Sql;
+        use std::sync::Arc;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let executor = Arc::new(
+            LocalExecutor::open(
+                temporary.path().join("workspace"),
+                temporary.path().join("state"),
+            )
+            .unwrap(),
+        );
+        for dir in [
+            "Sessions/study/workspace/drafts",
+            "Sessions/study/workspace/notes_dir",
+            "Sessions/study/deliverables",
+        ] {
+            executor.workspace().ensure_directory(dir).unwrap();
+        }
+        executor
+            .workspace()
+            .write("Sessions/study/workspace/drafts/raw #1.csv", b"1,2\n", None)
+            .unwrap();
+        executor
+            .workspace()
+            .write("Sessions/study/workspace/notes_dir/item.txt", b"note", None)
+            .unwrap();
+
+        let harness =
+            crate::Harness::open(temporary.path().join("harness.sqlite"), executor.clone())
+                .unwrap();
+        let run_tool = |id: &str, arguments: Value, recover: bool| {
+            let harness = harness.clone();
+            let executor = executor.clone();
+            let id = id.to_owned();
+            async move {
+                let run_id = format!("run-{id}");
+                harness
+                    .submit_run(RunSpec {
+                        run_id: run_id.clone(),
+                        scope: Scope {
+                            user_id: "researcher".into(),
+                            workspace_id: "research".into(),
+                            ..Default::default()
+                        },
+                        model: ModelConfig {
+                            base_url: "http://127.0.0.1:9/v1".into(),
+                            model: "not-called".into(),
+                            ..Default::default()
+                        },
+                        tools: crate::builtin_tools(),
+                        budget: RunBudget {
+                            max_turns: Some(1),
+                            ..Default::default()
+                        },
+                        workspace_root: executor.workspace().root().to_string_lossy().into_owned(),
+                        working_directory: "Sessions/study/workspace".into(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert!(!harness.should_stop(&run_id).unwrap());
+                let before = harness.get_run(&run_id).unwrap();
+                let (turn, attempt) = harness
+                    .begin_attempt(
+                        &run_id,
+                        before.revision,
+                        None,
+                        &json!({}),
+                        &before.spec.model,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let mut message = Message::text(format!("reply-{id}"), MessageRole::Assistant, "");
+                message.tool_calls.push(ToolCall {
+                    tool_call_id: id.clone(),
+                    name: "files".into(),
+                    arguments,
+                    ..Default::default()
+                });
+                harness
+                    .commit_reply(
+                        &run_id,
+                        &turn,
+                        &attempt,
+                        &crate::model::ModelReply {
+                            raw: json!({}),
+                            message,
+                            usage: Usage::default(),
+                            finish_reason: "tool_calls".into(),
+                        },
+                    )
+                    .unwrap();
+                if recover {
+                    harness
+                        .inner
+                        .store
+                        .connection
+                        .lock()
+                        .unwrap()
+                        .execute_batch(Sql::new(
+                            "reject file tool commit",
+                            "CREATE TRIGGER reject_file_commit BEFORE UPDATE OF status ON tool_calls WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'file commit interrupted'); END;",
+                            "",
+                        ))
+                        .unwrap();
+                    assert!(harness
+                        .drive(&run_id)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("file commit interrupted"));
+                    assert_eq!(harness.get_run(&run_id).unwrap().status, RunStatus::Waiting);
+                    if id == "move-recovered" {
+                        executor
+                            .workspace()
+                            .write(
+                                "Sessions/study/deliverables/recovered #3 100%.csv",
+                                b"mutated after move",
+                                None,
+                            )
+                            .unwrap();
+                    }
+                    harness
+                        .inner
+                        .store
+                        .connection
+                        .lock()
+                        .unwrap()
+                        .execute_batch(Sql::new(
+                            "restore file tool commit",
+                            "DROP TRIGGER reject_file_commit",
+                            "",
+                        ))
+                        .unwrap();
+                    harness.resume(&run_id).unwrap();
+                    let done = harness.drive(&run_id).await.unwrap();
+                    assert_eq!(done.waiting_reason.as_deref(), Some("budget"));
+                } else {
+                    assert!(harness.process_pending_tools(&run_id).await.unwrap());
+                }
+                let result = harness
+                    .read_events(&run_id, before.last_event_seq, 50)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|event| event.kind == RunEventKind::ToolCompleted)
+                    .map(|event| {
+                        serde_json::from_value::<ToolResult>(event.data["result"].clone()).unwrap()
+                    })
+                    .find(|result| result.tool_call_id == id)
+                    .unwrap();
+                assert!(!result.is_error, "{result:?}");
+                let ContentBlock::Text { text } = &result.content[0] else {
+                    panic!("expected tool text")
+                };
+                serde_json::from_str::<Value>(text).unwrap()
+            }
+        };
+
+        let moved = run_tool(
+            "move-live",
+            json!({
+                "action": "move",
+                "source": "drafts/raw #1.csv",
+                "destination": "../deliverables/gain #2 50%.csv"
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(
+            moved,
+            json!({
+                "operation": "move",
+                "kind": "file",
+                "source_path": "drafts/raw #1.csv",
+                "path": "../deliverables/gain #2 50%.csv",
+                "uri": "workspace:///Sessions/study/deliverables/gain%20%232%2050%25.csv"
+            })
+        );
+
+        let recovered = run_tool(
+            "move-recovered",
+            json!({
+                "action": "move",
+                "source": "../deliverables/gain #2 50%.csv",
+                "destination": "../deliverables/recovered #3 100%.csv"
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(
+            recovered,
+            json!({
+                "operation": "move",
+                "kind": "file",
+                "source_path": "../deliverables/gain #2 50%.csv",
+                "path": "../deliverables/recovered #3 100%.csv",
+                "uri": "workspace:///Sessions/study/deliverables/recovered%20%233%20100%25.csv"
+            })
+        );
+
+        let dir_moved = run_tool(
+            "move-dir-recovered",
+            json!({
+                "action": "move",
+                "source": "notes_dir",
+                "destination": "../deliverables/notes #2"
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(dir_moved["kind"], "directory");
+        assert_eq!(dir_moved["path"], "../deliverables/notes #2");
+        assert!(dir_moved.get("uri").is_none(), "{dir_moved}");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                "recovered #3 100%.csv",
+                executor
+                    .workspace()
+                    .root()
+                    .join("Sessions/study/deliverables/link.csv"),
+            )
+            .unwrap();
+            let link_moved = run_tool(
+                "move-link",
+                json!({
+                    "action": "move",
+                    "source": "../deliverables/link.csv",
+                    "destination": "../deliverables/renamed-link.csv"
+                }),
+                false,
+            )
+            .await;
+            assert_eq!(link_moved["kind"], "symlink");
+            assert!(link_moved.get("uri").is_none(), "{link_moved}");
+        }
+
+        let deleted = run_tool(
+            "delete-recovered",
+            json!({
+                "action": "delete",
+                "path": "../deliverables/recovered #3 100%.csv"
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(deleted["operation"], "delete");
+        assert_eq!(deleted["kind"], "file");
+        assert_eq!(deleted["path"], "../deliverables/recovered #3 100%.csv");
+        assert!(deleted.get("uri").is_none(), "{deleted}");
     }
 }
