@@ -177,9 +177,11 @@ def main():
         host = f"http://127.0.0.1:{server.server_port}"
         env = dict(HOME=tmp, PATH=os.environ.get("PATH", "/usr/bin:/bin"), LANG="C.UTF-8",
                    TERM=os.environ.get("TERM", "xterm-256color"))
+        if os.name == "nt":
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
         try:
-            return subprocess.call([str(binary), "--host", host, "chat", "--session", SESSION],
-                                   cwd=tmp, env=env)
+            args = [str(binary), "--host", host, "--data-dir", tmp, "chat", "--session", SESSION]
+            return subprocess.call(args, cwd=tmp, env=env)
         finally:
             server.shutdown()
 
