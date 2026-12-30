@@ -184,11 +184,13 @@ impl Table {
         if !(2..=128).contains(&cols) || records.iter().any(|(_, r)| r.len() != cols) {
             return None;
         }
+        let first = &records[0].1;
+        // Mixed measurement rows often contain both numbers and sample IDs.
+        // A field map explicitly marks its numeric axis labels with y/x.
         let has_header = records.len() >= 2
-            && records[0]
-                .1
-                .iter()
-                .any(|c| !c.trim().is_empty() && c.trim().parse::<f64>().is_err());
+            && (first[0].trim() == "y/x"
+                || (first.iter().any(|c| !c.trim().is_empty())
+                    && first.iter().all(|c| c.trim().parse::<f64>().is_err())));
         let data_start = usize::from(has_header);
         let widths = (0..cols)
             .map(|j| {
@@ -412,6 +414,19 @@ mod tests {
             assert_eq!(rows.len(), 2, "{path}: {rows:?}");
             assert!(rows[1].contains("1500") && !rows.join("\n").contains("1501"));
         }
+    }
+
+    #[test]
+    fn a_text_sample_id_does_not_turn_the_first_measurement_into_a_heading() {
+        for text in ["1,SN001\n2,SN002", "SN001,1\nSN002,2", "1,2\n3,4"] {
+            let table = Table::parse("measurement.csv", text, false).unwrap();
+            assert!(!table.has_header);
+            assert_eq!(table.page_size(6), 6);
+        }
+        let map = Table::parse("field.csv", "y/x,1,2\n3,4,5", false).unwrap();
+        assert!(map.has_header);
+        assert_eq!(map.page_size(6), 5);
+        assert_eq!(map.page_size(1), 1);
     }
 
     #[test]
