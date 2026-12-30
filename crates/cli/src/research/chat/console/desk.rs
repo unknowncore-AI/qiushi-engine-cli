@@ -1,0 +1,933 @@
+//! Full-screen destinations. Each owns its input and asynchronous response.
+//! The only way out to another study is an explicit selection, never a chat command.
+use super::{
+    clip, display, paint,
+    projects::{self, Item},
+    resources::{self, Area},
+    side, ResearchApi, Result, Tone, View,
+};
+use crate::research::{
+    scope::{self, ScopeArgs},
+    Value,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::{
+    collections::BTreeMap,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub(super) enum Place {
+    #[default]
+    Chat,
+    Study,
+    Observer,
+    Progress,
+    Files,
+    Results,
+    Calls,
+    Sessions,
+    Projects,
+    Knowledge,
+    Extensions,
+    Environments,
+    Schedules,
+    Chooser,
+}
+use Place::*;
+
+pub(super) const MAIN: &[Place] = &[Chat, Study, Observer, Progress, Files, Results];
+const DESTINATIONS: &[(Place, &str, &str)] = &[
+    (Chat, "Chat", "Main conversation"),
+    (Study, "Trajectory", "Steps, agents and decisions"),
+    (Observer, "Observer", "Ask Copilot independently"),
+    (Progress, "Progress", "Findings and next steps"),
+    (Files, "Files", "Browse the session"),
+    (Results, "Results", "Read deliverables and plots"),
+    (Calls, "Tools", "Inspect calls and outcomes"),
+    (Sessions, "Sessions", "Open or start a study"),
+    (Projects, "Projects", "Choose or create a project"),
+    (Knowledge, "Knowledge", "Find sources and passages"),
+    (Extensions, "Extensions", "Inspect session capabilities"),
+    (Environments, "Environments", "View available runtimes"),
+    (Schedules, "Schedules", "Inspect scheduled work"),
+];
+
+impl Place {
+    pub(super) fn label(self) -> &'static str {
+        DESTINATIONS
+            .iter()
+            .find(|x| x.0 == self)
+            .map_or("Views", |x| x.1)
+    }
+    fn area(self) -> Option<Area> {
+        Some(match self {
+            Knowledge => Area::Knowledge,
+            Extensions => Area::Extensions,
+            Environments => Area::Environments,
+            Schedules => Area::Schedules,
+            _ => return None,
+        })
+    }
+    pub(super) fn auxiliary(self) -> bool {
+        !matches!(self, Chat | Study | Files | Results | Calls)
+    }
+    fn list(self) -> bool {
+        matches!(self, Chooser | Projects | Sessions)
+    }
+    pub(super) fn command(line: &str) -> Option<Self> {
+        Some(match line {
+            "/views" => Chooser,
+            "/study" => Study,
+            "/observe" => Observer,
+            "/progress" => Progress,
+            "/trace" => Calls,
+            "/files" => Files,
+            "/results" => Results,
+            "/sessions" | "/switch" => Sessions,
+            "/projects" => Projects,
+            "/knowledge" => Knowledge,
+            "/extensions" => Extensions,
+            "/env" => Environments,
+            "/schedules" => Schedules,
+            _ => return None,
+        })
+    }
+}
+
+pub(super) enum Action {
+    Show(Place),
+    Open(String),
+    New(Option<Item>),
+}
+
+#[derive(Default)]
+struct Editor {
+    chars: Vec<char>,
+    cursor: usize,
+}
+impl Editor {
+    fn text(&self) -> String {
+        self.chars.iter().collect()
+    }
+    fn insert(&mut self, s: &str) {
+        let s: Vec<_> = s
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\t', " ")
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .collect();
+        let n = s.len();
+        self.chars.splice(self.cursor..self.cursor, s);
+        self.cursor += n;
+    }
+    fn edit(&mut self, key: KeyEvent) -> bool {
+        use KeyCode::*;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            Char('u') if ctrl => *self = Self::default(),
+            Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.chars.insert(self.cursor, ch);
+                self.cursor += 1;
+            }
+            Left if self.cursor > 0 => self.cursor = super::previous(&self.chars, self.cursor),
+            Right if self.cursor < self.chars.len() => {
+                self.cursor = super::following(&self.chars, self.cursor)
+            }
+            Home => self.cursor = 0,
+            End => self.cursor = self.chars.len(),
+            Backspace if self.cursor > 0 => {
+                let at = super::previous(&self.chars, self.cursor);
+                self.chars.drain(at..self.cursor);
+                self.cursor = at;
+            }
+            Delete if self.cursor < self.chars.len() => {
+                let end = super::following(&self.chars, self.cursor);
+                self.chars.drain(self.cursor..end);
+            }
+            _ => return false,
+        }
+        true
+    }
+    fn render(
+        &self,
+        prompt: &str,
+        placeholder: &str,
+        width: usize,
+        height: usize,
+    ) -> (Vec<String>, (usize, usize)) {
+        let prompt = if width > prompt.width() + 5 {
+            prompt
+        } else if width > 4 {
+            "> "
+        } else {
+            ""
+        };
+        let room = width.saturating_sub(prompt.width()).max(1);
+        let mut view = View::default();
+        view.layout(
+            &self.chars,
+            self.cursor,
+            room.saturating_sub(1).max(1),
+            height,
+        );
+        let col =
+            prompt.width() + super::width_of(&self.chars[view.rows[view.row].start..self.cursor]);
+        let mut rows = vec![];
+        for range in view.rows.iter().skip(view.top).take(height) {
+            let prefix = if rows.is_empty() {
+                paint(Tone::Accent, prompt)
+            } else {
+                " ".repeat(prompt.width())
+            };
+            let value = if self.chars.is_empty() {
+                paint(Tone::Muted, clip(placeholder, room))
+            } else {
+                clip(&self.chars[range.clone()].iter().collect::<String>(), room)
+            };
+            rows.push(prefix + &value);
+        }
+        (
+            rows,
+            (col.min(width.saturating_sub(1)), view.row - view.top),
+        )
+    }
+}
+
+enum Data {
+    Catalog(resources::Catalog),
+    Lines(Vec<String>),
+    List(Vec<Item>),
+    Created(Item),
+    Conversation(side::Thread),
+    Sent,
+    Stopped,
+}
+enum Request {
+    Read,
+    Ask(Question),
+    Stop(String),
+    Create(String),
+}
+
+#[derive(Clone)]
+struct Question {
+    text: String,
+    command_id: String,
+}
+
+type Response = mpsc::Receiver<std::result::Result<Data, String>>;
+
+pub(super) struct ObserverDraft {
+    editor: Editor,
+    question: Option<Question>,
+    submission: Option<Response>,
+}
+
+#[derive(Default)]
+struct Page {
+    catalog: resources::Catalog,
+    detail: Option<usize>,
+    editor: Editor,
+    items: Vec<Item>,
+    lines: Vec<String>,
+    layout: Vec<String>,
+    width: usize,
+    position: usize,
+    span: usize,
+    query: String,
+    notice: String,
+    pending: Option<Response>,
+    question: Option<Question>,
+    creating: bool,
+    submitting: bool,
+    older: Option<u64>,
+    before: Option<u64>,
+    running_id: Option<String>,
+    next_poll: Option<Instant>,
+    follow: bool,
+}
+impl Page {
+    fn stop_request(&mut self) -> Option<Request> {
+        if self.submitting || self.before.is_some() {
+            return None;
+        }
+        let id = self.running_id.clone()?;
+        // Supersede a polling GET. Its late result cannot retarget this request.
+        self.pending = None;
+        Some(Request::Stop(id))
+    }
+
+    fn question(&mut self, text: String) -> Question {
+        // A lost response leaves the original question eligible for server-side replay.
+        if let Some(previous) = &self.question {
+            if previous.text == text {
+                return previous.clone();
+            }
+        }
+        let question = Question {
+            text,
+            command_id: crate::id(None),
+        };
+        self.question = Some(question.clone());
+        question
+    }
+
+    fn rows(&mut self, w: usize, h: usize) -> Vec<String> {
+        if self.width != w {
+            self.layout.clear();
+            self.width = w;
+            let mut view = View::default();
+            for line in &self.lines {
+                let chars: Vec<_> = display::plain(line).chars().collect();
+                view.layout(&chars, 0, w.max(1), usize::MAX);
+                for range in &view.rows {
+                    let text = clip(&chars[range.clone()].iter().collect::<String>(), w);
+                    self.layout.push(
+                        if text == "You" || text.starts_with("Copilot ·") || text == "Copilot" {
+                            paint(Tone::Accent, text)
+                        } else {
+                            text
+                        },
+                    );
+                }
+            }
+        }
+        let last = self.layout.len().saturating_sub(h);
+        self.position = if self.follow {
+            last
+        } else {
+            self.position.min(last)
+        };
+        self.layout
+            .iter()
+            .skip(self.position)
+            .take(h)
+            .cloned()
+            .collect()
+    }
+    fn list(&self, place: Place) -> Vec<(usize, String)> {
+        let needle = if self.creating {
+            String::new()
+        } else {
+            self.editor.text().to_lowercase()
+        };
+        let matches = |s: &str| needle.is_empty() || s.to_lowercase().contains(&needle);
+        if place.area().is_some() {
+            self.catalog
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (i, e.label.clone()))
+                .collect()
+        } else if place == Chooser {
+            DESTINATIONS
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, name, desc))| matches(name) || matches(desc))
+                .map(|(i, (_, name, desc))| (i, format!("{name:15} {desc}")))
+                .collect()
+        } else {
+            self.items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| matches(&item.label) || matches(&item.id))
+                .map(|(i, item)| (i, item.label.clone()))
+                .collect()
+        }
+    }
+    fn scroll(&mut self, key: KeyCode, place: Place) {
+        use KeyCode::*;
+        let n = if place.list() || place.area().is_some() && self.detail.is_none() {
+            self.list(place).len().saturating_sub(1)
+        } else {
+            self.layout.len().saturating_sub(self.span)
+        };
+        let stride = self.span.saturating_sub(1).max(1);
+        let i = self.position;
+        self.position = match key {
+            Up => i.saturating_sub(1),
+            Down => i.saturating_add(1),
+            PageUp => i.saturating_sub(stride),
+            PageDown => i.saturating_add(stride),
+            Home => 0,
+            End => n,
+            _ => return,
+        }
+        .min(n);
+        self.follow = place == Observer && self.position == n;
+    }
+}
+
+pub(super) struct Desk {
+    api: ResearchApi,
+    id: String,
+    scope: Value,
+    pages: BTreeMap<Place, Page>,
+    project: Option<Item>,
+    pub(super) back: Place,
+}
+impl Desk {
+    pub(super) fn new(api: &ResearchApi, session: &Value) -> Self {
+        Self {
+            api: api.clone(),
+            id: super::super::field(session, "id").into(),
+            scope: session["scope"].clone(),
+            pages: BTreeMap::new(),
+            project: None,
+            back: Chat,
+        }
+    }
+    pub(super) fn take_observer(&mut self) -> Option<ObserverDraft> {
+        let page = self.pages.remove(&Observer)?;
+        if page.editor.chars.is_empty() && page.question.is_none() && !page.submitting {
+            return None;
+        }
+        // Keep in-flight writes with this study. A read is refreshed on re-entry.
+        Some(ObserverDraft {
+            editor: page.editor,
+            question: page.question,
+            submission: if page.submitting { page.pending } else { None },
+        })
+    }
+    pub(super) fn restore_observer(&mut self, draft: ObserverDraft) {
+        let page = self.pages.entry(Observer).or_default();
+        page.editor = draft.editor;
+        page.question = draft.question;
+        page.submitting = draft.submission.is_some();
+        page.pending = draft.submission;
+    }
+    pub(super) fn enter(&mut self, place: Place, from: Place) {
+        if place == Chooser {
+            self.back = from;
+            let page = self.pages.entry(Chooser).or_default();
+            *page = Page::default();
+            page.position = DESTINATIONS.iter().position(|d| d.0 == from).unwrap_or(0);
+            return;
+        }
+        if !place.auxiliary() || from == Chooser && self.back == place {
+            return;
+        }
+        if place == Sessions && from != Projects {
+            self.project = None;
+            self.pages.remove(&Sessions);
+        }
+        let page = self.pages.entry(place).or_default();
+        if page.detail.is_some() {
+            return;
+        }
+        if place == Observer && page.lines.is_empty() {
+            page.follow = true;
+        }
+        if !page.creating {
+            self.start(place, Request::Read);
+        }
+    }
+    fn start(&mut self, place: Place, request: Request) {
+        let page = self.pages.entry(place).or_default();
+        if page.pending.is_some() {
+            return;
+        }
+        let api = self.api.clone();
+        let id = self.id.clone();
+        let scope = self.scope.clone();
+        let query = page.query.clone();
+        let project = self.project.as_ref().map(|p| p.id.clone());
+        let before = page.before;
+        let (tx, rx) = mpsc::channel();
+        page.pending = Some(rx);
+        page.submitting = !matches!(request, Request::Read);
+        page.notice.clear();
+        page.next_poll = None;
+        thread::spawn(move || {
+            let run = || -> Result<Data> {
+                match request {
+                    Request::Ask(question) => {
+                        side::ask(
+                            &api,
+                            &id,
+                            side::Channel::Discuss,
+                            &question.text,
+                            question.command_id,
+                        )?;
+                        return Ok(Data::Sent);
+                    }
+                    Request::Stop(answer) => {
+                        side::stop(&api, &id, &answer)?;
+                        return Ok(Data::Stopped);
+                    }
+                    _ => {}
+                }
+                match place {
+                    Observer => Ok(Data::Conversation(side::read_thread(&api, &id, before)?)),
+                    Progress => Ok(Data::Lines(side::load(&api, &id, side::Channel::Observe)?)),
+                    Sessions | Projects => {
+                        let owner = scope::from_record(&scope)?;
+                        let args = ScopeArgs {
+                            user: Some(owner.user_id),
+                            workspace: Some(owner.workspace_id),
+                            project: None,
+                        };
+                        if let Request::Create(title) = request {
+                            return Ok(Data::Created(projects::create(&api, &title, &args)?));
+                        }
+                        if place == Projects {
+                            Ok(Data::List(projects::projects(&api, &args)?))
+                        } else {
+                            Ok(Data::List(projects::sessions(
+                                &api,
+                                project.as_deref(),
+                                &args,
+                            )?))
+                        }
+                    }
+                    _ => Ok(Data::Catalog(resources::load(
+                        &api,
+                        &id,
+                        place.area().ok_or("Unknown view")?,
+                        &query,
+                    )?)),
+                }
+            };
+            let _ = tx.send(run().map_err(|e| display::plain(&e.to_string())));
+        });
+    }
+    pub(super) fn poll(&mut self, place: Place) -> bool {
+        let Some(page) = self.pages.get_mut(&place) else {
+            return false;
+        };
+        let Some(rx) = &page.pending else {
+            if page.next_poll.is_some_and(|t| Instant::now() >= t) {
+                self.start(place, Request::Read);
+            }
+            return false;
+        };
+        let data = match rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(_) => Err("View closed before returning data.".to_owned()),
+        };
+        page.pending = None;
+        page.submitting = false;
+        page.notice.clear();
+        match data {
+            Err(e) => {
+                page.notice = e;
+                page.next_poll = None;
+            }
+            Ok(Data::Created(item)) => {
+                page.creating = false;
+                page.editor = Editor::default();
+                page.position = 0;
+                page.notice = format!("Created {}. Enter to open.", item.label);
+                page.items.insert(0, item);
+            }
+            Ok(Data::Catalog(catalog)) => {
+                page.detail = None;
+                page.catalog = catalog;
+                page.lines.clear();
+                page.width = 0;
+            }
+            Ok(Data::List(items)) => {
+                page.items = items;
+            }
+            Ok(Data::Lines(lines)) => {
+                page.lines = lines;
+                page.width = 0;
+            }
+            Ok(Data::Conversation(reply)) => {
+                page.older = reply.older;
+                page.lines = reply.lines;
+                page.width = 0;
+                page.running_id = reply.running_id;
+                if reply.running && page.before.is_none() {
+                    page.next_poll = Some(Instant::now() + Duration::from_secs(1));
+                }
+            }
+            Ok(result @ (Data::Sent | Data::Stopped)) => {
+                if matches!(result, Data::Sent) {
+                    page.editor = Editor::default();
+                    page.question = None;
+                }
+                page.running_id = None;
+                page.before = None;
+                page.follow = true;
+                self.start(place, Request::Read);
+            }
+        }
+        true
+    }
+    pub(super) fn has_text(&self, place: Place) -> bool {
+        self.pages
+            .get(&place)
+            .is_some_and(|page| !page.editor.chars.is_empty() || page.creating)
+    }
+    pub(super) fn paste(&mut self, place: Place, text: &str) {
+        if place == Progress {
+            return;
+        }
+        let page = self.pages.entry(place).or_default();
+        if !page.submitting && page.detail.is_none() {
+            page.editor.insert(text);
+            if place.list() {
+                page.position = 0;
+            }
+        }
+    }
+    pub(super) fn scroll(&mut self, place: Place, key: KeyCode) {
+        self.pages.entry(place).or_default().scroll(key, place);
+    }
+    pub(super) fn key(&mut self, place: Place, key: KeyEvent) -> Option<Action> {
+        use KeyCode::*;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let page = self.pages.get_mut(&place)?;
+        match key.code {
+            Esc | Backspace if page.detail.is_some() => {
+                page.position = page.detail.take().unwrap();
+                page.width = 0;
+                page.lines.clear();
+            }
+            _ if page.detail.is_some() => page.scroll(key.code, place),
+            Esc if page.creating && !page.submitting => {
+                page.creating = false;
+                page.editor = Editor::default();
+                page.notice.clear();
+            }
+            Esc if place == Sessions && self.project.is_some() => {
+                return Some(Action::Show(Projects))
+            }
+            Esc => {
+                return Some(Action::Show(if place == Chooser {
+                    self.back
+                } else {
+                    Chat
+                }))
+            }
+            Up | Down | PageUp | PageDown => page.scroll(key.code, place),
+            Home | End if page.editor.chars.is_empty() => page.scroll(key.code, place),
+            Char('t') if ctrl && place == Observer => {
+                if let Some(request) = page.stop_request() {
+                    self.start(place, request);
+                }
+            }
+            _ if page.submitting => {}
+            Char('r') if ctrl && place != Chooser => self.start(place, Request::Read),
+            Char('n') if ctrl && place == Projects && self.api.shared.is_none() => {
+                page.creating = true;
+                page.notice.clear();
+            }
+            Char('n') if ctrl && place == Sessions => {
+                if self.api.shared.is_some() {
+                    page.notice = self.api.start_hint();
+                } else {
+                    return Some(Action::New(self.project.clone()));
+                }
+            }
+            Char('o')
+                if ctrl && place == Observer && page.pending.is_none() && page.older.is_some() =>
+            {
+                page.before = page.older;
+                page.follow = true;
+                self.start(place, Request::Read);
+            }
+            Char('l') if ctrl && place == Observer && page.pending.is_none() => {
+                page.before = None;
+                page.follow = true;
+                self.start(place, Request::Read);
+            }
+            Enter if place == Observer && key.modifiers.contains(KeyModifiers::ALT) => {
+                page.editor.insert("\n")
+            }
+            Enter if page.pending.is_some() => {
+                page.notice = "Loading. Press Enter again when ready.".into();
+            }
+            Enter if page.creating => {
+                let name = page.editor.text();
+                if !name.trim().is_empty() {
+                    self.start(place, Request::Create(name));
+                }
+            }
+            Enter if place.list() => {
+                let list = page.list(place);
+                let &(i, _) = list.get(page.position)?;
+                if place == Chooser {
+                    return Some(Action::Show(DESTINATIONS[i].0));
+                }
+                let item = page.items[i].clone();
+                if place == Projects {
+                    self.project = Some(item);
+                    self.pages.remove(&Sessions);
+                    return Some(Action::Show(Sessions));
+                }
+                return Some(if item.id == self.id {
+                    Action::Show(Chat)
+                } else {
+                    Action::Open(item.id)
+                });
+            }
+            Enter if place == Observer => {
+                let q = page.editor.text();
+                if page.running_id.is_some() || page.before.is_some() || page.next_poll.is_some() {
+                    page.notice = "Read the latest answer before asking again.".into();
+                } else if !q.trim().is_empty() {
+                    let question = page.question(q);
+                    self.start(place, Request::Ask(question));
+                }
+            }
+            Enter if place == Progress => return Some(Action::Show(Observer)),
+            Enter if place.area().is_some() => {
+                let query = page.editor.text();
+                if page.query == query && page.notice.is_empty() {
+                    if let Some(entry) = page.catalog.entries.get(page.position) {
+                        page.lines = entry.lines.clone();
+                        page.detail = Some(page.position);
+                        page.position = 0;
+                        page.width = 0;
+                    }
+                } else {
+                    page.query = query;
+                    page.position = 0;
+                    self.start(place, Request::Read);
+                }
+            }
+            _ if place != Progress => {
+                if page.editor.edit(key) && place.list() {
+                    page.position = 0;
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+    pub(super) fn body(&mut self, place: Place, w: usize, h: usize) -> Vec<String> {
+        let page = self.pages.entry(place).or_default();
+        let mut rows = vec![];
+        if h > 1 && place == Sessions {
+            rows.push(paint(
+                Tone::Title,
+                clip(
+                    self.project
+                        .as_ref()
+                        .map_or("All projects", |p| p.label.as_str()),
+                    w,
+                ),
+            ));
+        }
+        if h > 1 && place == Observer {
+            rows.push(paint(
+                Tone::Muted,
+                clip(
+                    "Only Copilot receives these questions. The main conversation stays separate.",
+                    w,
+                ),
+            ));
+        }
+        if !page.notice.is_empty() && h > rows.len() {
+            rows.push(paint(Tone::Star, clip(&page.notice, w)));
+        }
+        if page.pending.is_some()
+            && (page.submitting || page.items.is_empty() && page.lines.is_empty())
+            && h > rows.len()
+        {
+            rows.push(paint(
+                Tone::Muted,
+                if page.submitting {
+                    "Sending…"
+                } else {
+                    "Loading…"
+                },
+            ));
+        }
+        let catalog = place.area().is_some() && page.detail.is_none();
+        if catalog && !page.catalog.intro.is_empty() && h > rows.len() + 1 {
+            rows.push(paint(Tone::Muted, clip(&page.catalog.intro, w)));
+        }
+        let foot = catalog && !page.catalog.foot.is_empty() && h > rows.len() + 1;
+        page.span = h.saturating_sub(rows.len() + usize::from(foot));
+        if page.span == 0 {
+            return rows;
+        }
+        if place.list() || catalog {
+            let choices = page.list(place);
+            if choices.is_empty() && !catalog && page.pending.is_none() && page.notice.is_empty() {
+                rows.push(paint(
+                    Tone::Muted,
+                    clip(
+                        match place {
+                            Sessions if self.api.shared.is_none() => {
+                                "No matching studies. Ctrl+N starts a study."
+                            }
+                            Projects if self.api.shared.is_none() => {
+                                "No matching projects. Ctrl+N creates a project."
+                            }
+                            _ => "No matches.",
+                        },
+                        w,
+                    ),
+                ));
+            }
+            page.position = page.position.min(choices.len().saturating_sub(1));
+            let top = page
+                .position
+                .saturating_sub(page.span / 2)
+                .min(choices.len().saturating_sub(page.span));
+            for (i, (_, text)) in choices.into_iter().enumerate().skip(top).take(page.span) {
+                let selected = i == page.position && !page.creating;
+                let label = clip(&format!("{} {text}", if selected { "›" } else { " " }), w);
+                rows.push(if selected {
+                    paint(Tone::Selected, label)
+                } else {
+                    label
+                });
+            }
+        } else {
+            rows.extend(page.rows(w, page.span));
+        }
+        if foot {
+            rows.push(paint(Tone::Muted, clip(&page.catalog.foot, w)));
+        }
+        rows
+    }
+    pub(super) fn bottom(
+        &mut self,
+        place: Place,
+        w: usize,
+        h: usize,
+    ) -> (Vec<String>, Option<(usize, usize)>) {
+        let p = self.pages.entry(place).or_default();
+        if p.detail.is_some() {
+            return (
+                vec![paint(
+                    Tone::Muted,
+                    clip("  Esc list   ↑↓ scroll   PgUp PgDn page", w),
+                )],
+                None,
+            );
+        }
+        let (name, placeholder, hint) = match place {
+            Chooser => (
+                " Find › ",
+                "Filter views",
+                "↑↓ select   Enter open   Esc back",
+            ),
+            Projects if p.creating => (
+                " New project › ",
+                "Project title",
+                "Enter create   Esc discard",
+            ),
+            Projects | Sessions if self.api.shared.is_some() => (
+                " Find › ",
+                "Filter list",
+                "Enter open   ↑↓ select   Esc back",
+            ),
+            Projects => (
+                " Find › ",
+                "Project name",
+                "Enter open   Ctrl+N new project   Esc back",
+            ),
+            Sessions => (
+                " Find › ",
+                "Session title or ID",
+                "Enter open   Ctrl+N new study   Esc back",
+            ),
+            Progress => ("", "", "Enter ask Copilot   Ctrl+R refresh   Esc chat"),
+            Observer => {
+                let hint = if p.before.is_some() {
+                    "Ctrl+L latest   Ctrl+O older   Esc chat"
+                } else if p.running_id.is_some() {
+                    "Ctrl+T stop this reply   Esc chat"
+                } else if p.older.is_some() {
+                    "Enter ask   Ctrl+O older   Ctrl+R refresh   Esc chat"
+                } else {
+                    "Enter ask   Ctrl+R refresh   Esc chat"
+                };
+                (" Copilot › ", "Ask about this study", hint)
+            }
+            _ => (
+                " Search › ",
+                "Type to filter",
+                if p.query == p.editor.text() {
+                    "↑↓ select   Enter details   Ctrl+R refresh   Esc chat"
+                } else {
+                    "Enter search   Ctrl+U clear   Esc chat"
+                },
+            ),
+        };
+        let mut rows = vec![];
+        if h >= 6 {
+            rows.push(paint(Tone::Muted, "─".repeat(w)))
+        }
+        let mut cursor = None;
+        if place != Progress && h >= 3 {
+            let (input, (col, row)) =
+                p.editor
+                    .render(name, placeholder, w, if h > 12 { 3 } else { 1 });
+            if !p.submitting {
+                cursor = Some((col, rows.len() + row));
+            }
+            rows.extend(input);
+        }
+        if h > 1 {
+            rows.push(paint(Tone::Muted, clip(&format!("  {hint}"), w)));
+        }
+        (rows, cursor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_targets_the_displayed_answer_even_while_polling() {
+        let (tx, rx) = mpsc::channel();
+        let mut page = Page {
+            pending: Some(rx),
+            running_id: Some("shown".into()),
+            ..Default::default()
+        };
+        page.before = Some(12);
+        assert!(page.stop_request().is_none());
+        page.before = None;
+        page.submitting = true;
+        assert!(page.stop_request().is_none());
+        assert!(page.pending.is_some());
+        page.submitting = false;
+        assert!(matches!(page.stop_request(), Some(Request::Stop(id)) if id == "shown"));
+        assert!(tx.send(Err("late poll".into())).is_err());
+    }
+
+    #[test]
+    fn switching_preserves_the_observer_draft_and_unconfirmed_send() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let session = serde_json::json!({"id": "A"});
+        let mut desk = Desk::new(&api, &session);
+        desk.paste(Observer, "保留问题");
+        let page = desk.pages.get_mut(&Observer).unwrap();
+        page.editor.cursor = 2;
+        let sent = page.question(page.editor.text());
+        let (tx, rx) = mpsc::channel();
+        page.pending = Some(rx);
+        page.submitting = true;
+        let draft = desk.take_observer().unwrap();
+        let mut reopened = Desk::new(&api, &session);
+        reopened.restore_observer(draft);
+        assert!(tx.send(Err("response lost".into())).is_ok());
+        assert!(reopened.poll(Observer));
+        let page = reopened.pages.get_mut(&Observer).unwrap();
+        assert_eq!(page.editor.text(), "保留问题");
+        assert_eq!(page.editor.cursor, 2);
+        assert_eq!(
+            page.question(page.editor.text()).command_id,
+            sent.command_id
+        );
+        assert_ne!(page.question("新问题".into()).command_id, sent.command_id);
+    }
+}

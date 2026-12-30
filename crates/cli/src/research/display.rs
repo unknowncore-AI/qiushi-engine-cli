@@ -376,7 +376,6 @@ pub(super) fn run_activity(run: &Value) -> String {
         (state, _) => plain(state),
     };
     match field(run, "kind") {
-        "branch" => text.insert_str(0, "branch · "),
         "dialogue" => text.insert_str(0, "reply · "),
         _ => {}
     }

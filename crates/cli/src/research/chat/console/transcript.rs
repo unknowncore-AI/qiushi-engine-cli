@@ -101,6 +101,56 @@ impl Message {
         self.dirty = true;
     }
 
+    // Format only a completed answer. Deltas may end inside a UTF-8 escape
+    // or a Markdown link. Never reinterpret tool output, drafts or file previews.
+    fn finish_answer(&mut self) {
+        let Some(end) = self.text.iter().take(64).position(|&ch| ch == '\n') else {
+            return;
+        };
+        if !matches!(Style::Text.next(&self.text[..end]), Style::Speaker) {
+            return;
+        }
+        if !self.text.contains(&'%') && !self.text.contains(&'[') && !self.text.contains(&'*') {
+            return;
+        }
+        let mut fence = None;
+        let mut rendered = Vec::with_capacity(self.text.len());
+        for line in self.text.split_inclusive(|&ch| ch == '\n') {
+            let line: String = line.iter().collect();
+            let start = line.trim_start();
+            if let Some(mark) = ["```", "~~~"]
+                .into_iter()
+                .find(|mark| start.starts_with(mark))
+            {
+                if fence == Some(mark) {
+                    fence = None;
+                } else if fence.is_none() {
+                    fence = Some(mark);
+                }
+                rendered.extend(line.chars());
+            } else if fence.is_some() || line.starts_with("    ") || line.contains('`') {
+                rendered.extend(line.chars());
+            } else {
+                let mut rest = line.as_str();
+                if let Some((title, tail)) =
+                    rest.strip_prefix("**").and_then(|s| s.split_once("**"))
+                {
+                    if !title.is_empty() && (tail.trim().is_empty() || title.ends_with([':', '：']))
+                    {
+                        rendered.extend(title.chars());
+                        rest = tail;
+                    }
+                }
+                workspace_links(rest, &mut rendered);
+            }
+        }
+        if rendered != self.text {
+            self.text = rendered;
+            self.rows.clear();
+            self.dirty = true;
+        }
+    }
+
     fn layout(&mut self, width: usize) {
         // Appending a delta can only change the last wrapped row.
         let start = self.rows.pop().map_or(0, |(row, _)| row.start);
@@ -118,6 +168,41 @@ impl Message {
         }
         self.dirty = false;
     }
+}
+
+// Preserve the complete session-relative location, including the directory
+// of identically named files. Never turn escaped separators into new paths.
+fn workspace_links(mut rest: &str, out: &mut Vec<char>) {
+    while let Some((before, target)) = rest.split_once("](workspace:///") {
+        let Some((path, after)) = target.split_once(')') else {
+            break;
+        };
+        let Some((prefix, label)) = before.rsplit_once('[') else {
+            break;
+        };
+        let parsed = percent_encoding::percent_decode_str(path).decode_utf8();
+        let Ok(decoded) = parsed else { break };
+        if path.is_empty()
+            || path.contains(['(', ' '])
+            || decoded.chars().any(char::is_control)
+            || path
+                .as_bytes()
+                .windows(3)
+                .any(|w| w[0] == b'%' && w[1] <= b'7' && w != b"%20")
+        {
+            break;
+        }
+        out.extend(prefix.chars());
+        if !label.is_empty() && decoded.rsplit('/').next() != Some(label) {
+            out.extend(label.chars());
+            out.push(' ');
+        }
+        out.push('‹');
+        out.extend(decoded.chars());
+        out.push('›');
+        rest = after;
+    }
+    out.extend(rest.chars());
 }
 
 #[derive(Default)]
@@ -161,11 +246,18 @@ impl Transcript {
     }
 
     pub(super) fn push(&mut self, text: &str) {
+        self.add(text, true);
+    }
+
+    fn add(&mut self, text: &str, answer: bool) {
         let text = text.trim_matches('\n');
         if !text.is_empty() {
             self.dirty = true;
             let mut message = Message::default();
             message.append(text);
+            if answer {
+                message.finish_answer();
+            }
             self.chars += message.text.len();
             self.messages.push_back(message);
         }
@@ -173,7 +265,7 @@ impl Transcript {
 
     pub(super) fn inspect(&mut self, text: &str) {
         let next = self.messages.len();
-        self.push(text);
+        self.add(text, false);
         if self.messages.len() > next {
             self.reveal = Some(next);
         }
@@ -277,17 +369,30 @@ impl Transcript {
             .find(|m| m.run.as_deref() == Some(id))
         {
             message.run = None;
+            // Rewriting the item under a reader would invalidate its line anchor.
+            if !self
+                .top
+                .is_some_and(|top| top >= message.start && top < message.start + message.rows.len())
+            {
+                self.chars -= message.text.len();
+                message.finish_answer();
+                self.chars += message.text.len();
+                self.dirty |= message.dirty;
+            }
         }
     }
 
     pub(super) fn page(&mut self, older: bool) {
+        self.scroll(older, self.height.saturating_sub(1).max(1));
+    }
+
+    pub(super) fn scroll(&mut self, older: bool, lines: usize) {
         let end = self.total.saturating_sub(self.height);
         let pos = self.top.unwrap_or(end);
-        let stride = self.height.saturating_sub(1).max(1);
         let next = if older {
-            pos.saturating_sub(stride)
+            pos.saturating_sub(lines)
         } else {
-            pos + stride
+            pos.saturating_add(lines)
         };
         self.top = (next < end).then_some(next);
     }
@@ -411,6 +516,49 @@ impl Transcript {
         }
         lines
     }
+}
+
+#[test]
+fn scrolling_keeps_the_reading_position_until_following_again() {
+    let mut log = Transcript::default();
+    log.push("一\n二\n三\n四\n五\n六\n七\n八");
+    assert_eq!(log.rows(40, 3), ["六", "七", "八"]);
+    log.scroll(true, 1);
+    assert_eq!(log.rows(40, 3), ["五", "六", "七"]);
+    log.scroll(true, 3);
+    log.stream("run", "Spirit", "later");
+    assert_eq!(log.rows(40, 3), ["二", "三", "四"]);
+    log.scroll(false, 1);
+    assert_eq!(log.rows(28, 3), ["三", "四", "五"]);
+    log.latest();
+    assert_eq!(log.rows(28, 3).last().unwrap(), "later");
+    assert!(!log.scrolled());
+}
+
+#[test]
+fn completed_links_keep_their_directories_and_raw_views_stay_literal() {
+    let body = "**成果：** [图](workspace:///Sessions/S/plots/%E5%9B%BE%201.csv) [图](workspace:///Sessions/S/raw/%E5%9B%BE%201.csv)\n```\n[code](workspace:///a/b)\n```\nx**2 + y**2\n[x](workspace:///a%2Fb)\n[y](workspace:///a%1B%5B)";
+    let text = format!("Spirit\n{body}");
+    let mut log = Transcript::default();
+    log.push(&text);
+    let readable = log.rows(160, 20);
+    assert!(
+        readable[1].contains("成果： 图 ‹Sessions/S/plots/图 1.csv› 图 ‹Sessions/S/raw/图 1.csv›")
+    );
+    assert_eq!(readable[5], "x**2 + y**2");
+    assert!(readable[3].contains("[code](workspace:///a/b)"));
+    assert!(readable[6].contains("%2F"));
+    assert!(readable[7].contains("%1B"));
+    let mut stream = Transcript::default();
+    let (start, end) = body.split_at(body.find("%E5").unwrap() + 2);
+    stream.stream("r", "Spirit", start);
+    stream.rows(160, 20);
+    stream.stream("r", "Spirit", end);
+    stream.finish("r");
+    assert_eq!(stream.rows(160, 20), readable);
+    let mut raw = Transcript::default();
+    raw.inspect(&text);
+    assert!(raw.rows(160, 20)[1].contains("%E5"));
 }
 
 #[test]

@@ -169,7 +169,7 @@ fn describe(name: &str, args: &Value) -> String {
                 roles.checked_mul(args["replicas"].as_u64().unwrap_or(1))
             });
         if let Some(n) = count {
-            let unit = if n == 1 { "branch" } else { "branches" };
+            let unit = if n == 1 { "task" } else { "tasks" };
             label.push_str(&format!("  · {n} {unit}"));
         }
     }
@@ -370,7 +370,7 @@ fn outcome(call: Option<Call>, result: &Value, body: &Value) -> (String, ToolSta
         } else {
             "results"
         };
-        label.push_str(&format!("  · {} new branch {unit}", fresh.len()));
+        label.push_str(&format!("  · {} new {unit}", fresh.len()));
     } else if let Some(branches) = task["branches"].as_array() {
         let n = branches
             .iter()
@@ -533,7 +533,7 @@ mod tests {
         assert!(
             matches!(tools.observe("r", "Spirit", "tool_completed", &update),
             Some(Observation::Tool { text, state: ToolState::Waiting, .. })
-                if text == "Spirit · ttcs wait  t-6  · 1 new branch result")
+                if text == "Spirit · ttcs wait  t-6  · 1 new result")
         );
         let queued = result(
             "b",

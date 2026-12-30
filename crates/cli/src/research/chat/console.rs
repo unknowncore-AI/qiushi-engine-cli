@@ -1,7 +1,11 @@
 mod browser;
 pub(super) mod demo;
+mod desk;
 mod menu;
 mod plot;
+pub(in crate::research) mod projects;
+mod resources;
+mod side;
 mod study;
 mod trace;
 mod transcript;
@@ -13,8 +17,8 @@ use super::super::{display, Result};
 use crossterm::{
     cursor::{MoveTo, MoveToColumn, MoveUp},
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode,
+        KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute, queue,
     terminal::{self, Clear, ClearType, LeaveAlternateScreen},
@@ -221,6 +225,12 @@ struct SavedDraft {
     menu: menu::Menu,
 }
 
+pub(super) struct SessionDraft {
+    observer: Option<desk::ObserverDraft>,
+    text: Vec<char>,
+    cursor: usize,
+    to: Option<String>,
+}
 #[derive(Default)]
 pub(super) struct Console {
     interactive: bool,
@@ -285,13 +295,26 @@ impl Console {
             workspace.open_result(path);
         }
         self.workspace = Some(workspace);
-        execute!(io::stdout(), terminal::EnterAlternateScreen)?;
+        // Button tracking includes the wheel. Avoid streaming every pointer
+        // movement over SSH. Windows consoles need the native event mode.
+        #[cfg(not(windows))]
+        let mouse = crossterm::style::Print("\x1b[?1000h\x1b[?1006h");
+        #[cfg(windows)]
+        let mouse = event::EnableMouseCapture;
+        execute!(io::stdout(), terminal::EnterAlternateScreen, mouse)?;
         Ok(true)
     }
 
     pub(super) fn detach(&mut self) -> Result<()> {
+        if self.workspace.is_some() {
+            execute!(
+                io::stdout(),
+                DisableMouseCapture,
+                crossterm::cursor::Show,
+                LeaveAlternateScreen
+            )?;
+        }
         if let Some(workspace) = self.workspace.take() {
-            execute!(io::stdout(), crossterm::cursor::Show, LeaveAlternateScreen)?;
             self.write(&format!("Detached. Return with {}", workspace.resume))?;
         }
         Ok(())
@@ -300,6 +323,37 @@ impl Console {
         if let Some(workspace) = &mut self.workspace {
             workspace.update(session);
             self.dirty = true;
+        }
+    }
+    pub(super) fn navigation(&mut self) -> Option<super::Navigation> {
+        let work = self.workspace.as_mut()?;
+        let next = work.navigation.take()?;
+        if self.editing.is_some() || self.form.is_some() {
+            work.select(desk::Place::Chat);
+            work.transcript
+                .push("Finish editing or press Esc before changing studies.");
+            self.dirty = true;
+            return None;
+        }
+        Some(next)
+    }
+    pub(super) fn restore_session(&mut self, draft: SessionDraft, to: &mut Option<String>) {
+        self.text = draft.text;
+        self.cursor = draft.cursor;
+        *to = draft.to;
+        if let (Some(work), Some(observer)) = (&mut self.workspace, draft.observer) {
+            work.desk.restore_observer(observer);
+        }
+    }
+    pub(super) fn session_draft(&mut self, to: Option<String>) -> SessionDraft {
+        if self.saved.is_some() {
+            self.restore_draft();
+        }
+        SessionDraft {
+            observer: self.workspace.as_mut().and_then(|w| w.desk.take_observer()),
+            text: std::mem::take(&mut self.text),
+            cursor: self.cursor,
+            to,
         }
     }
     pub(super) fn panel(&mut self, line: &str) -> bool {
@@ -342,7 +396,7 @@ impl Console {
         write!(
             out,
             "\r\n  {}  {}   {}\r\n",
-            paint(Tone::Accent, "Q↗"),
+            paint(Tone::Title, crate::PRODUCT),
             paint(Tone::Title, id),
             paint(Tone::Accent, state)
         )?;
@@ -486,7 +540,7 @@ impl Console {
     fn menu_options(&self) -> Vec<menu::Entry> {
         if self.editing.is_some()
             || self.form.is_some()
-            || self.workspace.as_ref().is_some_and(|w| w.focused)
+            || self.workspace.as_ref().is_some_and(|w| w.focused())
         {
             return Vec::new();
         }
@@ -565,11 +619,11 @@ impl Console {
                     "↑↓  Enter  Tab  Esc"
                 };
                 format!("{}/{}  {keys}", self.menu.index + 1, options.len())
-            } else if self.editing.is_some() && !workspace.focused {
+            } else if self.editing.is_some() && !workspace.focused() {
                 "Enter save goal   Esc discard   Alt+Enter new line".to_owned()
-            } else if self.form.is_some() && !workspace.focused {
+            } else if self.form.is_some() && !workspace.focused() {
                 "/back  Esc discard".to_owned()
-            } else if self.saved.is_some() && !workspace.focused {
+            } else if self.saved.is_some() && !workspace.focused() {
                 "Esc back to draft".to_owned()
             } else {
                 workspace.hint(width).to_owned()
@@ -582,7 +636,7 @@ impl Console {
             for (i, row) in view.rows[view.top..end].iter().enumerate() {
                 let label = if i == 0 {
                     paint(
-                        if workspace.focused {
+                        if workspace.focused() {
                             Tone::Muted
                         } else {
                             Tone::Accent
@@ -735,6 +789,7 @@ impl Console {
                 if self.text.is_empty() {
                     hints.push("/ commands".into());
                     hints.push("Ctrl+R resume".into());
+                    hints.push("Ctrl+G projects".into());
                 } else if self.text.first() != Some(&'/') {
                     hints.push("Ctrl+O commands".into());
                 }
@@ -980,9 +1035,23 @@ impl Console {
                 self.live = None;
                 self.dirty = true;
             }
+            Event::Mouse(mouse) => {
+                if let Some(w) = &mut self.workspace {
+                    let older = match mouse.kind {
+                        MouseEventKind::ScrollUp => true,
+                        MouseEventKind::ScrollDown => false,
+                        _ => return Ok(Input::Waiting),
+                    };
+                    w.wheel(usize::from(mouse.column), older);
+                    self.dirty = true;
+                }
+            }
             Event::Paste(text) => {
                 if let Some(w) = &mut self.workspace {
-                    w.message_focus();
+                    if w.paste(&text) {
+                        self.dirty = true;
+                        return Ok(Input::Waiting);
+                    }
                 }
                 self.view.column = None;
                 self.menu = menu::Menu::default();
@@ -1006,11 +1075,19 @@ impl Console {
                 self.dirty = true;
                 let options = self.menu_options();
                 if let Some(w) = &mut self.workspace {
-                    if w.key(key, !options.is_empty()) {
+                    if w.key(
+                        key,
+                        !options.is_empty() || !self.text.is_empty() && key.code != KeyCode::Tab,
+                    ) {
                         return Ok(Input::Waiting);
                     }
                 }
                 match key.code {
+                    KeyCode::Char('g')
+                        if control && self.home.is_some() && self.saved.is_none() =>
+                    {
+                        return Ok(Input::Line("/projects".into()));
+                    }
                     KeyCode::Char('o' | 'r')
                         if control
                             && (self.home.is_some()
@@ -1141,6 +1218,17 @@ impl Console {
                     }
                     KeyCode::Up | KeyCode::Down => {
                         let up = key.code == KeyCode::Up;
+                        if self.text.is_empty()
+                            && self.form.is_none()
+                            && self.editing.is_none()
+                            && key.modifiers.is_empty()
+                            && self.recall.is_none()
+                        {
+                            if let Some(w) = &mut self.workspace {
+                                w.transcript.scroll(up, 1);
+                                return Ok(Input::Waiting);
+                            }
+                        }
                         if let Some(cursor) = self.view.vertical(&self.text, self.cursor, up) {
                             self.cursor = cursor;
                         } else {
@@ -1165,6 +1253,9 @@ impl Drop for Console {
     fn drop(&mut self) {
         if self.interactive {
             let mut output = io::stdout().lock();
+            if self.workspace.is_some() {
+                let _ = execute!(output, DisableMouseCapture);
+            }
             if self.home.is_some() || self.workspace.is_some() {
                 let _ = execute!(output, crossterm::cursor::Show, LeaveAlternateScreen);
             } else {
@@ -1240,7 +1331,9 @@ mod tests {
         console.restore_draft();
         assert!(!console.editing_goal());
         console.edit_goal(4, "原目标");
-        let mut command = console.finish_goal("s", "/data/新样品\n保留对照组").unwrap();
+        let mut command = console
+            .finish_goal("s", "/data/新样品\n保留对照组")
+            .unwrap();
         command.bind_continuation(Some(5), Some(7));
         assert_eq!(command.path, ["sessions", "s", "goals"]);
         assert_eq!(command.body["goal"], "/data/新样品\n保留对照组");

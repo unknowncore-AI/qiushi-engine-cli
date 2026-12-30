@@ -129,19 +129,27 @@ qiushi resume --pick
 | `/to ` | Select Spirit, a Core agent or the default route with ↑ ↓ and Enter |
 | `/trace` · `/tool N` | List saved calls across runs and inspect one outcome, including after reconnecting |
 | **F5** · `/activity` | Expand or fold earlier successful tool calls in the live conversation |
-| **F2** · **F3** · **F4** | View the study, browse files or inspect results |
-| **Tab** · **Esc** | Focus the panel or return to the draft |
-| **Ctrl+B** | Hide or reopen the panel |
+| **F2** · **F3** · **F4** | Open Trajectory, Files or Results |
+| **F1** or **Tab** · **Esc** | Find any view or return to the conversation |
+| **←** **→** | Move between conversation, trajectory, observer, progress, files and results when the input is empty |
+| **F7** · **F8** | Ask Copilot in a separate conversation or read research progress |
+| **Ctrl+N** in Projects or Sessions | Create a project or start a study in the selected scope |
 | **↑** **↓** · **Enter** | Select a directory or preview the first 64 KiB of a text file |
 | **Backspace** · **r** | Go up a directory or refresh the view |
-| **PgUp** · **PgDn** · **End** | Scroll the conversation or return to live updates |
+| **PgUp** · **PgDn** · **End** | Page through the conversation or return to live updates |
 | **Ctrl+O** | Open commands without clearing the draft |
 
 Open a result directly with `qiushi chat --session "$ID" --result scattering.csv`. Paths are relative to the study’s results directory.
 
 **Files** and **Results** plot complete CSV and TSV tables up to 64 KiB. For curves, put increasing x values in the first column and a series in each remaining column. For a field map, put `y/x` in the first cell and evenly spaced coordinates along the top and left edges. Leave masked cells empty. Press **[ ]** to change columns and **p** to switch between the plot and the corresponding data row. Press **b** for curves in fonts without Braille characters. Larger files and small panes open as text.
 
-The conversation shows live tool activity alongside replies. A running call (›) updates in place with its outcome. F5 expands grouped successes (✓). Failures (!) and waits (…) stay separate. The study panel shows active runs and waits, the objective and revisions, open questions, recent steps and results. At 100 columns or more it sits beside the conversation. In narrower terminals it opens over the conversation.
+The conversation shows live tool activity alongside replies. A running call (›) updates in place with its outcome. F5 expands grouped successes (✓). Failures (!) and waits (…) stay separate. Chat uses the full terminal. The trajectory shows the objective, active work, decisions and recent steps. Open a view with F1, type to filter, then press Enter. Esc takes you back. Each study keeps its main draft, recipient and Copilot draft while this client is open.
+
+Use F7 to ask Copilot a question separately from the main conversation. Ctrl+T stops only the current Copilot reply. F8 shows the saved progress report. Press Enter there to ask a follow-up in Observer.
+
+On the welcome screen, use Ctrl+G for projects or Ctrl+R for recent studies. In a session, open Projects or Sessions from F1. Select a project before starting a study there. In All projects, Ctrl+N starts a study without a project. Creating projects and studies is available in personal workspaces.
+
+Use F1 to browse Knowledge or Extensions. Prefix a Knowledge query with `?` to search indexed text. In a personal workspace, Environments and Schedules also show the host's current settings. These views are read-only.
 
 <details>
 <summary>Inspect progress and answer questions</summary>
@@ -153,8 +161,6 @@ The conversation shows live tool activity alongside replies. A running call (›
 | Questions awaiting your input | `/decisions`, `/answer ID text` |
 | Study files and deliverables | `/files`, `/results` |
 | Read the saved progress overview and next steps | `/progress` |
-| See the fork origin, active branches and delegated results | `/branches` |
-| Open result 1 on the last displayed page, including branch directories and reports | `/branch 1` |
 | Files declared by the latest completed step or step 2 | `/outputs`, `/outputs 2` |
 | Preview the first file listed for step 2, using the published snapshot when available | `/outputs 2 1` |
 | Read the current file at the same session path, where available | `/outputs 2 1 current` |
@@ -180,7 +186,7 @@ JSON
 
 Use a file path instead of `-` to read the array from disk. Plain-text answers stay plain text, including when they contain JSON.
 
-**Ctrl+P** and **Ctrl+N** recall earlier inputs. Start a message with `//` to send a literal leading slash. For terminal scrollback, use `qiushi chat --session ID --inline`.
+**Ctrl+P** and **Ctrl+N** recall earlier inputs. Start a message with `//` to send a literal leading slash. With an empty prompt, ↑ and ↓ scroll the conversation. The wheel scrolls the view under the pointer. End follows new messages again. Type `/` for common commands, keep typing to filter and press Tab to complete. Use `/help` for the full list. For native terminal selection and scrollback, use `qiushi chat --session ID --inline`.
 
 </details>
 

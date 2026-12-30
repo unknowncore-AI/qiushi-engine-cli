@@ -423,10 +423,10 @@ pub enum SessionCommand {
 
 #[derive(Args)]
 pub struct ChatArgs {
-    /// Open a file relative to the session's results directory in the terminal panel.
+    /// Open a file relative to the session's results directory in the results view.
     #[arg(long, conflicts_with = "inline", value_name = "FILE", value_parser = result_path)]
     result: Option<String>,
-    /// Use the terminal's own scrollback with no side pane.
+    /// Use the terminal's own scrollback in place of full-screen views.
     #[arg(long)]
     inline: bool,
     #[arg(long)]
@@ -1186,7 +1186,7 @@ pub fn launch(
     let interactive = entry != Entry::Noninteractive;
     if !task.input.has_goal() {
         if interactive {
-            match home::read(&api, &mut task.input)? {
+            match home::read(&api, &mut task, data_dir, None)? {
                 home::Choice::Start(goal) => task.input.goal = Some(goal),
                 home::Choice::Resume(id) => return join(api, &id, data_dir),
                 home::Choice::Exit => return Ok(()),

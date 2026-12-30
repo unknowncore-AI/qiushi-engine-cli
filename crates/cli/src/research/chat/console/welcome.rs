@@ -1,5 +1,6 @@
 use super::super::{display, field, ResearchApi, Result};
 use super::{clip, paint, Console, Input, Tone};
+use crate::research::scope::ScopeArgs;
 use crossterm::{execute, terminal::EnterAlternateScreen};
 use std::{env, io, sync::mpsc, thread};
 use unicode_width::UnicodeWidthStr;
@@ -35,6 +36,7 @@ pub(super) struct Attachment {
 pub(super) struct Welcome {
     host: String,
     directory: String,
+    project: Option<String>,
     pub materials: Vec<Attachment>,
     pub note: String,
     recent: mpsc::Receiver<RecentStudies>,
@@ -42,7 +44,7 @@ pub(super) struct Welcome {
 }
 
 impl Home {
-    pub fn open(api: &ResearchApi) -> Result<Self> {
+    pub fn open(api: &ResearchApi, scope: &ScopeArgs, project: Option<&str>) -> Result<Self> {
         let mut console = Console::open()?;
         let directory = env::current_dir()?;
         let directory = env::var_os("HOME")
@@ -57,8 +59,35 @@ impl Home {
         if let Some(project) = &api.shared {
             host.push_str(&format!("  ·  {}/{}", project.owner, project.project));
         }
+        console.home = Some(Welcome {
+            host,
+            directory: directory.display().to_string(),
+            materials: Vec::new(),
+            note: String::new(),
+            project: project.map(display::plain),
+            recent: Self::recent(api, scope),
+            studies: Ok(Vec::new()),
+        });
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        Ok(Self(console))
+    }
+
+    pub fn project(&mut self, api: &ResearchApi, scope: &ScopeArgs, project: Option<&str>) {
+        let welcome = self.0.home.as_mut().unwrap();
+        welcome.project = project.map(display::plain);
+        welcome.studies = Ok(Vec::new());
+        welcome.recent = Self::recent(api, scope);
+        self.0.dirty = true;
+    }
+
+    fn recent(api: &ResearchApi, scope: &ScopeArgs) -> mpsc::Receiver<RecentStudies> {
         let (send, recent) = mpsc::channel();
         let client = api.clone();
+        let scope = ScopeArgs {
+            user: scope.user.clone(),
+            workspace: scope.workspace.clone(),
+            project: scope.project.clone(),
+        };
         thread::spawn(move || {
             let query = [
                 ("life", "active".into()),
@@ -66,8 +95,12 @@ impl Home {
                 ("page", "1".into()),
                 ("limit", "3".into()),
             ];
-            let rows = client
-                .request(&["sessions"], &query, None)
+            let rows = scope
+                .query(&client)
+                .and_then(|mut params| {
+                    params.extend(query);
+                    client.request(&["sessions"], &params, None)
+                })
                 .map_err(|error| error.to_string())
                 .and_then(|page| {
                     let items = page
@@ -86,16 +119,7 @@ impl Home {
                 });
             let _ = send.send(rows);
         });
-        console.home = Some(Welcome {
-            host,
-            directory: directory.display().to_string(),
-            materials: Vec::new(),
-            note: String::new(),
-            recent,
-            studies: Ok(Vec::new()),
-        });
-        execute!(io::stdout(), EnterAlternateScreen)?;
-        Ok(Self(console))
+        recent
     }
 
     pub fn note(&mut self, text: &str) {
@@ -158,55 +182,31 @@ impl Welcome {
         if height == 0 || width < 12 {
             return rows;
         }
-        let name = paint(Tone::Title, crate::PRODUCT);
         let mark = |s: &str| paint(Tone::Accent, s);
         let faint = |s: &str| paint(Tone::Muted, s);
-        let banner = if self.materials.is_empty() {
-            height
-        } else {
-            height.saturating_sub(2)
-        };
-        let rim = |s: &str| paint(Tone::Brand, s);
-        if banner >= 5 && width >= 50 {
-            rows.extend([
-                format!("  {}", rim(" ⢀⣴⣾⡿⢿⣷⣦⣄")),
-                format!("  {}    {name}", rim("⣰⣿⠋    ⠙⣿⡆ ")),
-                format!(
-                    "  {}{}    {}  {}",
-                    rim("⣿⡇  "),
-                    mark("⢀⣀⣤⣴⡿⠟⠁"),
-                    faint("Dir "),
-                    location(&self.directory, width - 23)
-                ),
-                format!(
-                    "  {}{}{}    {}  {}",
-                    rim("⠹⣿⣄ "),
-                    mark("⢀⣴⡿⠋"),
-                    rim("⣄  "),
-                    faint("Host"),
-                    clip(&self.host, width - 23)
-                ),
-                format!("  {}{}", mark(" ⢀⣴⣾⡿⠋ "), rim("⠙⠿⣦⣄")),
-            ]);
-        } else {
-            rows.push(if width >= crate::PRODUCT.width() + 6 {
-                format!("  {}  {name}", mark("Q↗"))
-            } else if width >= crate::PRODUCT.width() + 4 {
-                format!("{}  {name}", mark("Q↗"))
-            } else {
-                let short = crate::PRODUCT.split_whitespace().next().unwrap_or_default();
-                format!(
-                    "{}  {}",
-                    mark("Q↗"),
-                    paint(Tone::Title, clip(short, width - 4))
-                )
-            });
-            if banner >= 2 {
-                rows.push(format!("  {}", location(&self.directory, width - 2)));
+        let name = paint(Tone::Title, clip(crate::PRODUCT, width - 2));
+        rows.push(format!("  {name}"));
+        if let Some(label) = &self.project {
+            if rows.len() < height {
+                rows.push(format!(
+                    "  {}",
+                    mark(&clip(&format!("Project  {label}"), width - 2))
+                ));
             }
-            if banner >= 3 {
-                rows.push(format!("  {}", faint(&clip(&self.host, width - 2))));
-            }
+        }
+        if rows.len() < height && width >= 24 {
+            rows.push(format!(
+                "  {}  {}",
+                faint("Dir "),
+                location(&self.directory, width - 8)
+            ));
+        }
+        if rows.len() < height && width >= 24 {
+            rows.push(format!(
+                "  {}  {}",
+                faint("Host"),
+                faint(&clip(&self.host, width - 8))
+            ));
         }
         let room = height - rows.len();
         if room < 2 || width < 24 {
@@ -229,6 +229,8 @@ impl Welcome {
             };
             if studies.is_empty() {
                 for (key, hint) in [
+                    ("/projects", "Choose a project"),
+                    ("/project-new", "Create a project"),
                     ("/goal-file", "Edit a research brief"),
                     ("/reference", "Link shared data in place"),
                     ("/briefing", "Copy local files into the study"),
