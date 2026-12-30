@@ -1,6 +1,7 @@
 """Verify local service discovery, session operations, SSE streaming, and tree downloads."""
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO, StringIO
 from pathlib import Path
 import tempfile
 import threading
@@ -150,6 +151,32 @@ class ArosSdkTests(unittest.TestCase):
                     self.assertFalse(dest.exists())
                     self.assertEqual(read.call_count, 2)
                     self.assertEqual(read.call_args.args[0], path + ("&previous_files=1" if number is None else ""))
+
+    def test_download_counts_snapshot_and_transfer_failures_without_retrying_missing_paths(self):
+        client = ArosClient(bearer_token="")
+        error = {"artifact_index": 0, "code": "missing", "path": "study/workspace/table.csv",
+                 "snapshot_id": "saved", "snapshot_path": "workspace/table.csv"}
+        saved = {"artifact_index": 1, "mode": "snapshot", "path": "study/table.csv",
+                 "snapshot_id": "saved", "snapshot_path": "table.csv"}
+        live = {"artifact_index": 2, "mode": "current", "path": "study/notes.md"}
+        publication = {"outputs": {"file_errors": [error], "files": [saved, live]}}
+        content = BytesIO(b"original")
+        content.status, content.headers = 200, {}
+        with tempfile.TemporaryDirectory() as root, patch("sys.stdout", new_callable=StringIO) as log, \
+                patch.object(client.results, "open_file", side_effect=[content, OSError("offline")]) as read:
+            dest = Path(root) / "mixed"
+            with patch.object(client.results, "step", return_value=publication):
+                self.assertEqual(client.download_step("S1", dest), 2)
+            self.assertEqual([args.args[0] for args in read.call_args_list], [saved, live])
+            self.assertEqual((dest / "1-table.csv").read_bytes(), b"original")
+            self.assertIn("artifacts[0] study/workspace/table.csv: missing", log.getvalue())
+            self.assertIn("offline", log.getvalue())
+            failed = Path(root) / "failed"
+            publication["outputs"]["files"] = []
+            with patch.object(client.results, "message", return_value=publication):
+                self.assertEqual(client.download_publication("S1", "m1", failed, tree=True), 1)
+            self.assertFalse(failed.exists())
+            self.assertEqual(read.call_count, 2)
 
     def test_session_operations_sse_stream_and_tree_download(self):
         _MockHostHandler.recorded = []

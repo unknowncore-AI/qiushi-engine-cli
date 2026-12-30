@@ -171,7 +171,7 @@ impl View {
             if let Some(seq) = before {
                 query.push(("before", seq.to_string()));
             }
-            let page = api.request(&["sessions", id, "messages"], &query, None)?;
+            let page = api.messages(id, query)?;
             let mut items = page["items"]
                 .as_array()
                 .ok_or("Missing messages.")?
@@ -336,12 +336,15 @@ fn step_files(record: &Value, has_results_dir: bool) -> Result<String> {
     let files: Vec<_> = display::file_references(record).collect();
     let declared = &record["outputs"]["files"];
     let incomplete = !declared.is_null() && declared.as_array().map(Vec::len) != Some(files.len());
+    let errors: Vec<_> = display::file_errors(record).collect();
     if files.is_empty() && !incomplete {
-        let mut text = format!("Step {number} lists no files.");
+        let mut text = if errors.is_empty() {
+            format!("Step {number} lists no files.")
+        } else {
+            format!("Step {number} · No files available\n{}", errors.join("\n"))
+        };
         if let Some(previous) = display::previous_files_step(record) {
-            text.push_str(&format!(
-                "\nSee files from Step {previous} with /outputs {previous}."
-            ));
+            text.push_str(&format!("\nEarlier files: /outputs {previous}"));
         }
         if has_results_dir {
             text.push_str(
@@ -356,7 +359,8 @@ fn step_files(record: &Value, has_results_dir: bool) -> Result<String> {
     }
     let mut lines = vec![format!("Step {number} · Published files")];
     let mut previous = None;
-    for (index, display::PublishedFile { path, snapshot, .. }) in files.into_iter().enumerate() {
+    for (index, file) in files.into_iter().enumerate() {
+        let snapshot = file.snapshot;
         if previous != Some(snapshot) {
             lines.push(match snapshot {
                 Some(id) => format!("Snapshot {id}"),
@@ -364,11 +368,12 @@ fn step_files(record: &Value, has_results_dir: bool) -> Result<String> {
             });
             previous = Some(snapshot);
         }
-        lines.push(format!("  {}  {path}", index + 1));
+        lines.push(format!("  {}  {file}", index + 1));
     }
     if previous.is_some() {
         lines.push(format!("Preview file 1 with /outputs {number} 1"));
     }
+    lines.extend(errors);
     if incomplete {
         lines.push("Some file references are incomplete and could not be listed.".into());
     }
@@ -847,9 +852,31 @@ mod tests {
         assert!(!empty.contains("/outputs"));
         record["trace"] = serde_json::json!({"previous_files_step": 2});
         let hint = step_files(&record, false).unwrap();
-        assert!(hint.contains("Step 5 lists no files") && hint.contains("/outputs 2"));
+        assert!(hint.contains("Step 5 lists no files") && hint.contains("\nEarlier files: /outputs 2"));
         record["trace"]["previous_files_step"] = serde_json::json!(5);
         assert!(!step_files(&record, false).unwrap().contains("/outputs"));
+    }
+
+    #[test]
+    fn failed_declarations_are_visible_but_not_preview_numbers() {
+        let mut record = serde_json::json!({"ordinal": 3, "outputs": {
+            "files": [{"artifact_index": 1, "mode": "snapshot", "path": "study/result.csv",
+                "snapshot_id": "saved", "snapshot_path": "result.csv"}],
+            "file_errors": [
+                {"artifact_index": 0, "code": "missing", "path": "study/absent.csv"},
+                {"artifact_index": 2, "code": "not_file", "path": "study/plots"},
+                {"artifact_index": 3, "code": "unavailable", "path": "study/source.csv"}
+            ]
+        }});
+        let mixed = step_files(&record, true).unwrap();
+        assert!(mixed.contains("  1  result.csv · artifacts[1]"));
+        assert!(mixed.contains("artifacts[0] · Missing from snapshot: study/absent.csv"));
+        assert!(mixed.contains("artifacts[2] · Not a file in snapshot: study/plots"));
+        assert!(mixed.contains("artifacts[3] · Snapshot file unavailable: study/source.csv"));
+        record["outputs"]["files"] = serde_json::json!([]);
+        let failed = step_files(&record, true).unwrap();
+        assert!(failed.contains("study/absent.csv"));
+        assert!(!failed.contains("lists no files") && !failed.contains("Preview file"));
     }
 
     #[test]

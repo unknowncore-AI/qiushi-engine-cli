@@ -78,7 +78,7 @@ fn prose(message: &Value) -> Option<String> {
 }
 
 fn has_outputs(outputs: &Value) -> bool {
-    ["artifacts", "files"].iter().any(|key| {
+    ["artifacts", "files", "file_errors"].iter().any(|key| {
         outputs[*key]
             .as_array()
             .is_some_and(|items| !items.is_empty())
@@ -110,10 +110,9 @@ fn handoff_owner(step: &Value, owner: &str) -> bool {
 }
 
 fn publication_page(api: &ResearchApi, sid: &str, run: &str, reference: &str) -> Result<Value> {
-    api.request(
-        &["sessions", sid, "messages"],
-        &[("publication_run_id", run.into()), ("message_ids", reference.into())],
-        None,
+    api.messages(
+        sid,
+        vec![("publication_run_id", run.into()), ("message_ids", reference.into())],
     )
 }
 
@@ -276,14 +275,13 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
     let mut more = session["conversation_has_more"] != false;
     while more && legacy.is_none() {
         let Some(seq) = before else { break };
-        let page = api.request(
-            &["sessions", sid, "messages"],
-            &[
+        let page = api.messages(
+            sid,
+            vec![
                 ("response_step_id", id.into()),
                 ("before", seq.to_string()),
                 ("limit", "80".into()),
             ],
-            None,
         )?;
         if closing_message(&page["items"], record, result) {
             return Ok(());
@@ -1209,6 +1207,24 @@ mod tests {
             assert!(closing_message(&pair, &step, &mut result));
             assert_eq!(result["answer"], "Final fit");
             assert_eq!(result["outputs"], messages[0]["outputs"]);
+        }
+    }
+
+    #[test]
+    fn closing_file_errors_survive_history_and_wait_without_repeating_the_message() {
+        let step = json!({"id":"s","role":"Agent1","run_id":"core"});
+        let messages = json!([{"id":"m","step_id":"s","actor":"Agent1","source_run_id":"core",
+            "kind":"response","content":[{"type":"text","text":"Fit complete"}],
+            "outputs":{"files":[],"file_errors":[{"artifact_index":0,"path":"study/fit.csv",
+                "snapshot_id":"saved","snapshot_path":"fit.csv","code":"missing"}]}}]);
+        let mut result = json!({});
+        assert!(closing_message(&messages, &step, &mut result));
+        assert_eq!(result["answer"], "Fit complete");
+        assert_eq!(result["outputs"], messages[0]["outputs"]);
+        assert!(display::message(&messages[0]).contains("Missing from snapshot: study/fit.csv"));
+        for session in [json!({"conversation":messages}), json!({})] {
+            let text = display::session_text(&session, "Complete", false, "cli", Some(&result));
+            assert_eq!(text.matches("Missing from snapshot: study/fit.csv").count(), 1);
         }
     }
 

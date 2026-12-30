@@ -26,16 +26,22 @@ def fetch(results, session_id, message_id, destination, *, tree=False):
 
 
 def download_files(results, publication, destination, *, tree=False, latest_step=False):
-    files = (publication.get("outputs") or {}).get("files", [])
-    if not files:
+    outputs = publication.get("outputs") or {}
+    files = outputs.get("files", [])
+    errors = outputs.get("file_errors", [])
+    if not files and not errors:
         message = "The publication declares no files"
         if latest_step:
             previous = (publication.get("trace") or {}).get("previous_files_step")
             if type(previous) is int and 0 < previous < publication["ordinal"]:
                 message += f". Pass step={previous} to download the earlier files."
         raise ValueError(message)
+    for error in errors:
+        print(f"artifacts[{error['artifact_index']}] {error['path']}: {error['code']} in snapshot {error['snapshot_id']}")
+    failures = len(errors)
+    if not files:
+        return failures
     destination.mkdir()
-    failures = 0
     for file in files:
         try:
             path = Path(file["path"])

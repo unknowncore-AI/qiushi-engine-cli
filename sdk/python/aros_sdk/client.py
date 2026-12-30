@@ -302,7 +302,7 @@ class ArosClient:
         step: int | None = None,
         tree: bool = False,
     ) -> int:
-        """Download the selected step's declared files and return the number of failed transfers."""
+        """Download the step's available files. Count both snapshot and transfer failures."""
         from .fetch import download_files
 
         latest = step is None

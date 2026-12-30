@@ -745,14 +745,18 @@ impl ResearchApi {
         Ok(())
     }
 
+    fn messages(&self, session: &str, mut query: Vec<(&str, String)>) -> Result<Value> {
+        query.push(("file_errors", "1".into()));
+        self.request(&["sessions", session, "messages"], &query, None)
+    }
+
     fn message_page(&self, session: &str, cursor: &mut Cursor, through: u64) -> Result<Vec<Value>> {
-        let page = self.request(
-            &["sessions", session, "messages"],
-            &[
+        let page = self.messages(
+            session,
+            vec![
                 ("after", cursor.messages.to_string()),
                 ("limit", "200".into()),
             ],
-            None,
         )?;
         let messages = page["items"]
             .as_array()

@@ -125,14 +125,41 @@ pub(super) struct PublishedFile<'a> {
     pub path: &'a str,
     pub snapshot: Option<&'a str>,
     pub current_path: &'a str,
+    artifact_index: Option<u64>,
+}
+
+impl std::fmt::Display for PublishedFile<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.path)?;
+        if let Some(index) = self.artifact_index {
+            write!(f, " · artifacts[{index}]")?;
+        }
+        Ok(())
+    }
+}
+
+fn errors(message: &Value) -> &[Value] {
+    message["outputs"]["file_errors"].as_array().map_or(&[], Vec::as_slice)
+}
+
+pub(super) fn file_errors(message: &Value) -> impl Iterator<Item = String> + '_ {
+    errors(message).iter().map(|error| {
+        let reason = match field(error, "code") {
+            "missing" => "Missing from snapshot",
+            "not_file" => "Not a file in snapshot",
+            _ => "Snapshot file unavailable",
+        };
+        plain(&format!("artifacts[{}] · {reason}: {}", error["artifact_index"], field(error, "path")))
+    })
 }
 
 pub(super) fn file_references(message: &Value) -> impl Iterator<Item = PublishedFile<'_>> {
+    let mixed = !errors(message).is_empty();
     message["outputs"]["files"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|file| {
+        .filter_map(move |file| {
             let (version, path) = match field(file, "mode") {
                 "current" => (None, field(file, "path")),
                 "snapshot" => {
@@ -145,15 +172,18 @@ pub(super) fn file_references(message: &Value) -> impl Iterator<Item = Published
                 path,
                 snapshot: version,
                 current_path: field(file, "path"),
+                artifact_index: file["artifact_index"].as_u64().filter(|_| mixed),
             })
         })
 }
 
 pub(super) fn published_files(message: &Value) -> impl Iterator<Item = String> + '_ {
-    file_references(message).map(|PublishedFile { path, snapshot, .. }| {
-        let version = snapshot.map_or_else(|| "current".to_owned(), |id| format!("snapshot {id}"));
-        plain(&format!("File ({version}): {path}"))
-    })
+    file_references(message)
+        .map(|file| {
+            let version = file.snapshot.map_or_else(|| "current".to_owned(), |id| format!("snapshot {id}"));
+            plain(&format!("File ({version}): {file}"))
+        })
+        .chain(file_errors(message))
 }
 
 fn reply_answers<'a>(message: &'a Value, decisions: &'a Value) -> Option<&'a [Value]> {
