@@ -466,59 +466,120 @@ fn model_read_pages_bound_payload_and_reassemble_complete_utf8() {
     );
 }
 
-#[tokio::test]
-async fn committed_file_mutation_survives_result_transaction_failure_and_resume() {
-    use aros_protocol::{Message, MessageRole, ModelConfig, RunBudget, RunSpec, RunStatus, Scope, Usage};
+// Interrupt persistence after the executor has recorded the operation. A later
+// edit at the same path must survive recovery of the original receipt.
+async fn file_receipt(name: &str, arguments: Value, interrupted: bool) -> Value {
+    use aros_protocol::{Message, MessageRole, ModelConfig, RunBudget, RunEventKind, RunSpec, RunStatus, Scope, Usage};
     use aros_storage::Sql;
     use crate::{Harness, model::ModelReply};
     use std::sync::Arc;
 
-    for name in ["write_file", "edit_file"] {
-        let temporary = tempfile::tempdir().unwrap();
-        let executor = Arc::new(LocalExecutor::open(
-            temporary.path().join("workspace"), temporary.path().join("execution")).unwrap());
-        executor.workspace().write("note.txt", b"seed", None).unwrap();
-        let harness = Harness::open(temporary.path().join("harness.sqlite"), executor.clone()).unwrap();
-        let spec = RunSpec {
-            run_id: "file-recovery".into(), workspace_root: executor.workspace().root().to_string_lossy().into_owned(),
-            scope: Scope { user_id: "researcher".into(), workspace_id: "research".into(), ..Default::default() },
-            tools: crate::tools::builtin_tools(),
-            model: ModelConfig { model: "not-called".into(), base_url: "http://127.0.0.1:1".into(), ..Default::default() },
-            // The admitted fixture Turn uses this budget. After redelivery drive
-            // stops at the next model boundary without making any model request.
-            budget: RunBudget { max_turns: Some(1), ..Default::default() },
-            ..Default::default()
-        };
-        harness.submit_run(spec).unwrap();
-        harness.inner.store.mutate_state("file-recovery", |_, state| { state.status = RunStatus::Running; Ok(()) }).unwrap();
-        let before = harness.get_run("file-recovery").unwrap();
-        let (turn, attempt) = harness.begin_attempt("file-recovery", before.revision, None, &json!({}), &before.spec.model).unwrap().unwrap();
-        let call = ToolCall { tool_call_id: "file-action".into(), name: name.into(),
-            arguments: if name == "write_file" { json!({"path":"note.txt","content":"seed revised"}) }
-                else { json!({"path":"note.txt","old":"seed","new":"seed revised"}) }, ..Default::default() };
-        let mut message = Message::text("file-action-message", MessageRole::Assistant, "");
-        message.tool_calls.push(call);
-        harness.commit_reply("file-recovery", &turn, &attempt, &ModelReply {
-            raw: json!({}), message, usage: Usage::default(), finish_reason: "tool_calls".into(),
-        }).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let executor = Arc::new(LocalExecutor::open(
+        temp.path().join("workspace"), temp.path().join("execution")).unwrap());
+    let workspace = executor.workspace();
+    let cwd = "Sessions/study/workspace";
+    workspace.ensure_directory(cwd).unwrap();
+    workspace.ensure_directory("Sessions/study/deliverables").unwrap();
+    workspace.write("Sessions/study/workspace/note.txt", b"seed", None).unwrap();
+    workspace.write("Sessions/study/workspace/notes_dir/item.txt", b"note", None).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("note.txt", workspace.root().join(cwd).join("link")).unwrap();
+
+    let harness = Harness::open(temp.path().join("harness.sqlite"), executor.clone()).unwrap();
+    let id = "file-recovery";
+    harness.submit_run(RunSpec {
+        run_id: id.into(), workspace_root: workspace.root().to_string_lossy().into_owned(),
+        working_directory: cwd.into(),
+        scope: Scope { user_id: "researcher".into(), workspace_id: "research".into(), ..Default::default() },
+        tools: crate::tools::builtin_tools(),
+        model: ModelConfig { model: "not-called".into(), base_url: "http://127.0.0.1:1".into(), ..Default::default() },
+        budget: RunBudget { max_turns: Some(1), ..Default::default() },
+        ..Default::default()
+    }).unwrap();
+    assert!(!harness.should_stop(id).unwrap());
+    let before = harness.get_run(id).unwrap();
+    let (turn, attempt) = harness.begin_attempt(id, before.revision, None, &json!({}), &before.spec.model).unwrap().unwrap();
+    let mut message = Message::text("file-action-message", MessageRole::Assistant, "");
+    message.tool_calls.push(ToolCall {
+        tool_call_id: "file-action".into(), name: name.into(), arguments: arguments.clone(), ..Default::default()
+    });
+    harness.commit_reply(id, &turn, &attempt, &ModelReply {
+        raw: json!({}), message, usage: Usage::default(), finish_reason: "tool_calls".into(),
+    }).unwrap();
+
+    if interrupted {
         harness.inner.store.connection.lock().unwrap().execute_batch(Sql::new("fail result commit",
             "CREATE TRIGGER fail_file_result BEFORE UPDATE OF status ON tool_calls WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'fixture result store unavailable'); END;", "")).unwrap();
-        assert!(harness.drive("file-recovery").await.unwrap_err().to_string().contains("fixture result store unavailable"));
-        assert_eq!(executor.workspace().read_text("note.txt", 0, 100).unwrap().text, "seed revised");
-        let stopped = harness.get_run("file-recovery").unwrap();
+        assert!(harness.drive(id).await.unwrap_err().to_string().contains("fixture result store unavailable"));
+        let stopped = harness.get_run(id).unwrap();
         assert_eq!(stopped.status, RunStatus::Waiting);
         assert_eq!(stopped.waiting_reason.as_deref(), Some("harness_error"));
-
-        // A later author edit must survive redelivery of the original result.
-        executor.workspace().write("note.txt", b"seed author edit", None).unwrap();
-        harness.inner.store.connection.lock().unwrap().execute_batch(Sql::new("restore result store", "DROP TRIGGER fail_file_result;", "")).unwrap();
-        harness.resume("file-recovery").unwrap();
-        let recovered = harness.drive("file-recovery").await.unwrap();
+        let path = workspace.root().join(cwd).join(
+            arguments["destination"].as_str().or(arguments["path"].as_str()).unwrap());
+        if arguments["action"] == "delete" {
+            assert!(!path.exists());
+        } else if path.is_dir() {
+            assert_eq!(std::fs::read(path.join("item.txt")).unwrap(), b"note");
+        } else {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), if name == "files" { "seed" } else { "seed revised" });
+        }
+        let changed = if path.is_dir() { path.join("item.txt") } else { path };
+        std::fs::write(&changed, b"seed author edit").unwrap();
+        harness.inner.store.connection.lock().unwrap()
+            .execute_batch(Sql::new("restore result store", "DROP TRIGGER fail_file_result;", "")).unwrap();
+        harness.resume(id).unwrap();
+        let recovered = harness.drive(id).await.unwrap();
         assert_eq!(recovered.waiting_reason.as_deref(), Some("budget"));
-        assert_eq!(executor.workspace().read_text("note.txt", 0, 100).unwrap().text, "seed author edit");
+        assert_eq!(std::fs::read(&changed).unwrap(), b"seed author edit");
         assert_eq!(recovered.messages.iter().filter(|message| message.role == MessageRole::Tool).count(), 1);
         assert!(executor.file_command_has_result("tool-file-action").unwrap());
-        assert!(harness.get_run("file-recovery").unwrap().result.is_none());
+        assert!(recovered.result.is_none());
+    } else {
+        assert!(harness.process_pending_tools(id).await.unwrap());
+    }
+    let event = harness.read_events(id, 0, 100).unwrap().into_iter()
+        .find(|event| event.kind == RunEventKind::ToolCompleted).unwrap();
+    let result: ToolResult = serde_json::from_value(event.data["result"].clone()).unwrap();
+    assert_eq!(result.tool_call_id, "file-action");
+    assert!(!result.is_error, "{result:?}");
+    let ContentBlock::Text { text } = &result.content[0] else { panic!("expected file receipt") };
+    serde_json::from_str(text).unwrap()
+}
+
+#[tokio::test]
+async fn committed_file_mutation_survives_result_transaction_failure_and_resume() {
+    for (name, args) in [
+        ("write_file", json!({"path":"note.txt","content":"seed revised"})),
+        ("edit_file", json!({"path":"note.txt","old":"seed","new":"seed revised"})),
+    ] {
+        let result = file_receipt(name, args, true).await;
+        assert_eq!(result["path"], "note.txt");
+        assert_eq!(result["uri"], "workspace:///Sessions/study/workspace/note.txt");
+    }
+}
+
+#[tokio::test]
+async fn move_and_delete_receipts_expose_escaped_workspace_uri_only_for_moved_regular_files() {
+    let target = "../deliverables/gain #2 50%.csv";
+    for interrupted in [false, true] {
+        let moved = file_receipt("files", json!({"action":"move","source":"note.txt","destination":target}), interrupted).await;
+        assert_eq!(moved, json!({
+            "operation":"move", "kind":"file", "source_path":"note.txt", "path":target,
+            "uri":"workspace:///Sessions/study/deliverables/gain%20%232%2050%25.csv"
+        }));
+    }
+    for (args, kind, expected, interrupted) in [
+        (json!({"action":"delete","path":"note.txt"}), "file", "note.txt", true),
+        (json!({"action":"move","source":"notes_dir","destination":"../deliverables/notes #2"}), "directory", "../deliverables/notes #2", true),
+        #[cfg(unix)]
+        (json!({"action":"move","source":"link","destination":"link #2"}), "symlink", "link #2", false),
+    ] {
+        let result = file_receipt("files", args.clone(), interrupted).await;
+        assert_eq!(result["operation"], args["action"]);
+        assert_eq!(result["kind"], kind);
+        assert_eq!(result["path"], expected);
+        assert!(result.get("uri").is_none(), "{result}");
     }
 }
 
