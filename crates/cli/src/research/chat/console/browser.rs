@@ -7,7 +7,7 @@ use aros_protocol::{DirectoryEntry, DirectoryListing, EntryKind};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::{sync::mpsc, thread};
 use table::Table;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(super) struct Browser {
     files: Option<SessionFiles>,
@@ -21,16 +21,31 @@ struct Page {
     path: String,
     file: bool,
     position: usize,
-    raw: bool,
+    mode: Mode,
     plotting: bool,
-    table_mode: Option<bool>,
-    raw_line: Option<usize>,
+    anchor: Option<Anchor>,
     notice_rows: usize,
     content: Content,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Auto,
+    Raw,
+    Table,
+}
+
+#[derive(Clone, Copy)]
+enum Anchor {
+    Line(usize),
+    Table { row: usize, column: usize },
+}
+
 enum Content {
-    Folder(DirectoryListing),
+    Folder {
+        listing: DirectoryListing,
+        file_width: usize,
+    },
     Text {
         chars: Vec<char>,
         view: View,
@@ -46,12 +61,27 @@ fn name(entry: &DirectoryEntry) -> &str {
     entry.path.rsplit('/').next().unwrap_or_default()
 }
 
-fn clean_name(entry: &DirectoryEntry) -> String {
-    display::plain(name(entry)).replace('\t', " ")
+pub(super) fn fit_name(name: &str, width: usize) -> String {
+    if name.width() <= width || width < 4 {
+        return clip(name, width);
+    }
+    let mut start = name.len();
+    let mut tail_width = 0;
+    for (i, ch) in name.char_indices().rev() {
+        let cells = ch.width().unwrap_or(0);
+        if tail_width + cells > width / 2 {
+            break;
+        }
+        if cells > 0 {
+            start = i;
+            tail_width += cells;
+        }
+    }
+    clip(name, width - tail_width) + &name[start..]
 }
 
 pub(super) fn shorten_path(path: &str, width: usize) -> String {
-    let clean = display::plain(path).replace('\t', " ");
+    let clean = display::plain(path).replace(['\t', '\n'], " ");
     if clean.width() <= width {
         return clean;
     }
@@ -60,10 +90,7 @@ pub(super) fn shorten_path(path: &str, width: usize) -> String {
             return format!("…{}", &clean[idx..]);
         }
     }
-    clip(
-        &format!("…/{}", clean.rsplit('/').next().unwrap_or(&clean)),
-        width,
-    )
+    fit_name(clean.rsplit('/').next().unwrap_or(&clean), width)
 }
 
 fn folder_order(entry: &DirectoryEntry) -> (bool, u64) {
@@ -89,7 +116,17 @@ fn load(files: &SessionFiles, path: &str, file: bool) -> Result<Content> {
     if !file {
         let mut listing = files.list(path, 10_000)?;
         listing.entries.sort_by_key(folder_order);
-        return Ok(Content::Folder(listing));
+        let file_width = listing
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File)
+            .map(|entry| name(entry).width() + FILE_ROW_OVERHEAD)
+            .max()
+            .unwrap_or(0);
+        return Ok(Content::Folder {
+            listing,
+            file_width,
+        });
     }
     preview(path, files.read(path)?)
 }
@@ -125,7 +162,7 @@ fn char_offset_for_line(chars: &[char], line: usize) -> usize {
     (0..chars.len())
         .filter(|&i| i == 0 || chars[i - 1] == '\n')
         .nth(line)
-        .unwrap_or(0)
+        .unwrap_or(chars.len())
 }
 
 fn line_for_char_offset(chars: &[char], offset: usize) -> usize {
@@ -159,10 +196,9 @@ impl Page {
             path,
             file,
             position: 0,
-            raw: false,
+            mode: Mode::Auto,
             plotting: false,
-            table_mode: None,
-            raw_line: None,
+            anchor: None,
             notice_rows: 0,
             content: Content::Notice(String::new()),
         }
@@ -170,7 +206,7 @@ impl Page {
 
     fn entry(&self) -> Option<&DirectoryEntry> {
         match &self.content {
-            Content::Folder(listing) => listing.entries.get(self.position),
+            Content::Folder { listing, .. } => listing.entries.get(self.position),
             _ => None,
         }
     }
@@ -178,15 +214,35 @@ impl Page {
     fn tabling(&self) -> bool {
         match &self.content {
             Content::Text { plot, table, .. } => {
-                table.is_some() && self.table_mode.unwrap_or(plot.is_none())
+                table.is_some()
+                    && (self.mode == Mode::Table || (self.mode == Mode::Auto && plot.is_none()))
             }
             _ => false,
         }
     }
 
+    fn reading_position(&self) -> Option<Anchor> {
+        if self.plotting || self.anchor.is_some() {
+            return self.anchor;
+        }
+        match &self.content {
+            Content::Text {
+                table: Some(table), ..
+            } if self.tabling() => Some(Anchor::Table {
+                row: self.position,
+                column: table.col_offset,
+            }),
+            Content::Text { chars, view, .. } => view
+                .rows
+                .get(self.position)
+                .map(|r| Anchor::Line(line_for_char_offset(chars, r.start))),
+            _ => None,
+        }
+    }
+
     fn limit(&self, height: usize) -> usize {
         match &self.content {
-            Content::Folder(listing) => listing.entries.len().saturating_sub(1),
+            Content::Folder { listing, .. } => listing.entries.len().saturating_sub(1),
             Content::Text { table: Some(t), .. } if self.tabling() => t.limit(height),
             Content::Text { view, .. } => view.rows.len().saturating_sub(height),
             Content::Notice(_) => self.notice_rows.saturating_sub(height),
@@ -231,11 +287,13 @@ impl Browser {
         files: SessionFiles,
         file: &display::PublishedFile<'_>,
         current: bool,
+        previous: Option<&Self>,
     ) -> Result<Self> {
         let (path, request) = files.publication_request(file, current)?;
         let path = path.to_owned();
         let (send, receive) = mpsc::channel();
-        let page = Page::new(path.clone(), true);
+        let mut page = Page::new(path.clone(), true);
+        page.anchor = previous.and_then(|previous| previous.page.reading_position());
         thread::spawn(move || {
             let content = super::super::views::read_chunk(request)
                 .and_then(|chunk| preview(&path, chunk))
@@ -279,10 +337,13 @@ impl Browser {
             Err(mpsc::TryRecvError::Disconnected) => Content::Notice("Read interrupted".into()),
         };
         self.pending = None;
-        if let (Some(selected), Content::Folder(listing)) = (self.page.entry(), &content) {
+        if let (Some(selected), Content::Folder { listing, .. }) = (self.page.entry(), &content) {
             if let Some(index) = listing.entries.iter().position(|e| e.path == selected.path) {
                 self.page.position = index;
             }
+        }
+        if self.page.file {
+            self.page.anchor = self.page.reading_position();
         }
         self.page.content = content;
         true
@@ -335,22 +396,19 @@ impl Browser {
         } = &mut self.page.content
         {
             if key.code == KeyCode::Char('p') && plot.is_some() {
-                if tabling {
-                    self.page.table_mode = Some(false);
-                    self.page.raw = false;
-                } else if self.page.plotting || self.page.raw {
-                    self.page.raw = !self.page.raw;
-                }
+                self.page.mode = if self.page.plotting {
+                    Mode::Raw
+                } else {
+                    Mode::Auto
+                };
                 return true;
             }
             if key.code == KeyCode::Char('t') && table.is_some() {
                 let t = table.as_ref().unwrap();
                 if tabling {
                     let line = t.source_line(self.page.position, self.height);
-                    self.page.table_mode = Some(false);
-                    self.page.raw = true;
-                    self.page.plotting = false;
-                    self.page.raw_line = Some(line);
+                    self.page.mode = Mode::Raw;
+                    self.page.anchor = Some(Anchor::Line(line));
                 } else {
                     let line = if self.page.plotting {
                         plot.as_ref().map_or(0, Plot::source_line)
@@ -358,7 +416,7 @@ impl Browser {
                         let offset = view.rows.get(self.page.position).map_or(0, |r| r.start);
                         line_for_char_offset(chars, offset)
                     };
-                    self.page.table_mode = Some(true);
+                    self.page.mode = Mode::Table;
                     self.page.plotting = false;
                     self.page.position = t.position_for_line(line, self.height);
                 }
@@ -431,9 +489,28 @@ impl Browser {
         );
         if height >= 3 && !path.is_empty() {
             let label = shorten_path(if path == "." { "Workspace" } else { &path }, width);
-            rows.push(paint(Tone::Title, clip(&label, width)));
+            rows.push(match label.rsplit_once('/') {
+                Some((parent, name)) => {
+                    paint(Tone::Muted, format!("{parent}/")) + &paint(Tone::Title, name)
+                }
+                None => paint(Tone::Title, label),
+            });
         }
         self.height = (height - rows.len()).saturating_sub(1).max(1);
+        if let Content::Text { table, .. } = &mut self.page.content {
+            match self.page.anchor {
+                Some(Anchor::Table { row, column }) => {
+                    if let Some(table) = table {
+                        self.page.mode = Mode::Table;
+                        self.page.position = row;
+                        table.col_offset = column.min(table.cols() - 1);
+                    }
+                    self.page.anchor = None;
+                }
+                Some(Anchor::Line(_)) => self.page.mode = Mode::Raw,
+                None => {}
+            }
+        }
         let tabling = self.page.tabling();
         let mut toggle = "";
         let mut plot_fits = false;
@@ -445,7 +522,7 @@ impl Browser {
         {
             if plot.fits(width, self.height) {
                 plot_fits = true;
-                self.page.plotting = !self.page.raw && !tabling;
+                self.page.plotting = self.page.mode == Mode::Auto && !tabling;
                 if self.page.plotting {
                     rows.extend(plot.rows(width, self.height));
                     toggle = match (plot.multiple(), table.is_some(), width >= 60) {
@@ -476,11 +553,12 @@ impl Browser {
                 *old = width;
             }
             if !self.page.plotting && !tabling {
-                // Wrapped row positions are only valid after layout at the current width.
                 let line = if was_plotting {
                     plot.as_ref().map(Plot::source_line)
+                } else if let Some(Anchor::Line(line)) = self.page.anchor.take() {
+                    Some(line)
                 } else {
-                    self.page.raw_line.take()
+                    None
                 };
                 if let Some(line) = line {
                     let start = char_offset_for_line(chars, line);
@@ -511,7 +589,10 @@ impl Browser {
                     String::new()
                 }
             }
-            Content::Folder(listing) => {
+            Content::Folder {
+                listing,
+                file_width,
+            } => {
                 let count = listing.entries.len();
                 let first = at
                     .saturating_sub(self.height / 2)
@@ -523,7 +604,7 @@ impl Browser {
                     .skip(first)
                     .take(self.height)
                 {
-                    rows.push(entry_row(entry, width, i == at));
+                    rows.push(entry_row(entry, width, *file_width, i == at));
                 }
                 if count == 0 {
                     if let Some(files) = &self.files {
@@ -615,32 +696,37 @@ impl Browser {
     }
 }
 
-fn entry_row(entry: &DirectoryEntry, width: usize, selected: bool) -> String {
-    let width = width.min(86);
-    let marker = if selected { "›" } else { " " };
-    let mut label = format!("{marker} {}", clean_name(entry));
-    let detail = match entry.kind {
-        EntryKind::Directory => {
-            label.push('/');
-            String::new()
-        }
-        EntryKind::File if width >= 24 => size(entry.size_bytes),
-        EntryKind::File => String::new(),
-        _ => display::plain(entry.kind.as_str()),
+const FILE_ROW_OVERHEAD: usize = 2 + 2 + 8;
+
+fn entry_row(entry: &DirectoryEntry, width: usize, file_width: usize, selected: bool) -> String {
+    let marker = if selected { "› " } else { "  " };
+    let (suffix, detail, width) = match entry.kind {
+        EntryKind::Directory => ("/", String::new(), width),
+        EntryKind::File if width >= 24 => ("", size(entry.size_bytes), file_width.min(width)),
+        EntryKind::File => ("", String::new(), width),
+        _ => ("", display::plain(entry.kind.as_str()), width),
     };
-    let room = width.saturating_sub(detail.width());
-    let label = clip(&label, room.saturating_sub(usize::from(!detail.is_empty())));
-    let gap = " ".repeat(room.saturating_sub(label.width()));
-    if selected {
-        paint(
-            Tone::Selected,
-            clip(&format!("{label}{gap}{detail}"), width),
-        )
+    let room = width.saturating_sub(detail.width() + 2 * usize::from(!detail.is_empty()));
+    let clean = display::plain(name(entry)).replace(['\t', '\n'], " ");
+    let name = fit_name(&clean, room.saturating_sub(marker.width() + suffix.width()));
+    let label = clip(&format!("{marker}{name}{suffix}"), room);
+    let tone = if selected {
+        Tone::Selected
     } else if entry.kind == EntryKind::Directory {
-        paint(Tone::Accent, label)
+        Tone::Accent
     } else {
-        format!("{label}{gap}{}", paint(Tone::Muted, clip(&detail, width)))
+        Tone::Normal
+    };
+    if detail.is_empty() {
+        return paint(tone, label);
     }
+    let gap = width.saturating_sub(label.width() + detail.width());
+    format!(
+        "{}{}{}",
+        paint(tone, label),
+        " ".repeat(gap),
+        paint(Tone::Muted, clip(&detail, width))
+    )
 }
 
 #[cfg(test)]
@@ -648,17 +734,20 @@ mod tests {
     use super::*;
 
     fn folder(names: &[&str]) -> Content {
-        Content::Folder(DirectoryListing {
-            entries: names
-                .iter()
-                .map(|path| DirectoryEntry {
-                    path: path.to_string(),
-                    kind: EntryKind::File,
-                    size_bytes: 1,
-                })
-                .collect(),
-            ..Default::default()
-        })
+        Content::Folder {
+            file_width: 40,
+            listing: DirectoryListing {
+                entries: names
+                    .iter()
+                    .map(|path| DirectoryEntry {
+                        path: path.to_string(),
+                        kind: EntryKind::File,
+                        size_bytes: 1,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        }
     }
 
     #[test]
@@ -710,6 +799,23 @@ mod tests {
     }
 
     #[test]
+    fn narrow_paths_distinguish_versions_and_preserve_the_file_type() {
+        for suffix in ["标准-01.csv", "标准-02.csv", "对照-02.tsv"] {
+            let name = format!("核对样本-第二轮校准后光谱仪读数比较-{suffix}");
+            for path in [name.clone(), format!("Sessions/S1/deliverables/{name}")] {
+                let label = shorten_path(&path, 25);
+                assert!(
+                    label.starts_with("核对") && label.ends_with(suffix),
+                    "{label}"
+                );
+                for width in 0..70 {
+                    assert!(shorten_path(&path, width).width() <= width);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn paging_moves_by_visible_records_with_and_without_a_pinned_header() {
         for heading in ["sample,value\n", ""] {
             let mut csv = heading.to_owned();
@@ -751,6 +857,54 @@ mod tests {
     }
 
     #[test]
+    fn comparing_versions_keeps_the_selected_table_region_and_raw_line() {
+        let mut browser = Browser {
+            files: None,
+            parents: vec![],
+            page: Page::new("scan.csv".into(), true),
+            pending: None,
+            height: 1,
+        };
+        let version = |scale: usize| {
+            let data = (0..20)
+                .map(|i| format!("{i},{},{}\n", i * scale, 100 - i))
+                .collect::<String>();
+            preview(
+                "scan.csv",
+                aros_protocol::FileChunk {
+                    data: data.into_bytes(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        browser.page.content = version(2);
+        browser.rows(40, 8);
+        browser.key(KeyCode::Char('t').into());
+        browser.rows(40, 8);
+        browser.key(KeyCode::PageDown.into());
+        browser.key(KeyCode::Char(']').into());
+        let mut next = Page::new("Sessions/S1/scan.csv".into(), true);
+        next.anchor = browser.page.reading_position();
+        browser.page = next;
+        browser.rows(40, 8);
+        browser.page.content = version(3);
+        let table = browser.rows(40, 8);
+        assert!(
+            table[1].contains("18") && table[1].contains("94"),
+            "{table:?}"
+        );
+        assert!(table.last().unwrap().contains("c2-3/3"));
+        browser.key(KeyCode::Char('t').into());
+        assert_eq!(browser.rows(40, 8)[1], "6,18,94");
+        let (tx, rx) = mpsc::channel();
+        browser.pending = Some(rx);
+        tx.send(version(2)).unwrap();
+        assert!(browser.poll());
+        assert_eq!(browser.rows(40, 8)[1], "6,12,94");
+    }
+
+    #[test]
     fn non_plottable_unicode_csv_opens_aligned_table_and_toggles_raw_and_esc() {
         let csv = "\u{feff}材料,空间群,Tc_K,状态\r\nLaH10,Fm-3m,250,高压相\r\nMgB2,P6/mmm,39,常压相\r\n\r\n";
         let chunk = aros_protocol::FileChunk {
@@ -783,7 +937,6 @@ mod tests {
         assert!(raw_screen.contains("LaH10,Fm-3m,250,高压相"));
         assert!(raw_screen.contains("t table"));
 
-        // Esc inside a nested file pops back to the parent folder; Esc at root returns false.
         assert!(browser.key(KeyCode::Esc.into()));
         assert!(browser.parents.is_empty());
         assert!(!browser.key(KeyCode::Esc.into()));

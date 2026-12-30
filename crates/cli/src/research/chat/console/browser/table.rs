@@ -10,7 +10,7 @@ pub(super) struct Table {
     widths: Vec<usize>,
     numeric: Vec<bool>,
     has_header: bool,
-    col_offset: usize,
+    pub(super) col_offset: usize,
 }
 
 fn clean_cell(raw: &str, trim: bool) -> String {
@@ -158,16 +158,12 @@ fn parse_csv(text: &str, truncated: bool) -> Option<Vec<(usize, Vec<String>)>> {
     if state == FieldState::Quoted {
         return if truncated { Some(rows) } else { None };
     }
-    if !row.is_empty() || !cell.trim().is_empty() || quoted {
-        // When truncated mid-file without a trailing newline, the final field
-        // may be cut mid-token even if the column count already matches.
-        if !truncated {
-            if row.is_empty() && state == FieldState::Start {
-                row_line = line_no;
-            }
-            row.push(clean_cell(&cell, !quoted));
-            rows.push((row_line, row));
+    if !truncated && (!row.is_empty() || !cell.trim().is_empty() || quoted) {
+        if row.is_empty() && state == FieldState::Start {
+            row_line = line_no;
         }
+        row.push(clean_cell(&cell, !quoted));
+        rows.push((row_line, row));
     }
     Some(rows)
 }
@@ -185,8 +181,6 @@ impl Table {
             return None;
         }
         let first = &records[0].1;
-        // Mixed measurement rows often contain both numbers and sample IDs.
-        // A field map explicitly marks its numeric axis labels with y/x.
         let has_header = records.len() >= 2
             && (first[0].trim() == "y/x"
                 || (first.iter().any(|c| !c.trim().is_empty())
@@ -258,11 +252,8 @@ impl Table {
     pub(super) fn position_for_line(&self, source_line: usize, height: usize) -> usize {
         let start = self.data_start(height);
         let data = &self.records[start..];
-        if data.is_empty() {
-            return 0;
-        }
-        data.partition_point(|(line, _)| *line < source_line)
-            .min(data.len() - 1)
+        data.partition_point(|(line, _)| *line <= source_line)
+            .saturating_sub(1)
     }
 
     pub(super) fn navigate_columns(&mut self, key: KeyCode) -> bool {
@@ -414,6 +405,14 @@ mod tests {
             assert_eq!(rows.len(), 2, "{path}: {rows:?}");
             assert!(rows[1].contains("1500") && !rows.join("\n").contains("1501"));
         }
+    }
+
+    #[test]
+    fn returning_from_a_quoted_newline_keeps_its_record() {
+        let csv = "id,notes\n1,first\n2,\"two\nlines\"\n3,last";
+        let table = Table::parse("notes.csv", csv, false).unwrap();
+        assert_eq!(table.position_for_line(3, 2), 1);
+        assert_eq!(table.position_for_line(4, 2), 2);
     }
 
     #[test]

@@ -1,14 +1,16 @@
-//! Browse the files declared by committed steps without leaving Results.
 use super::super::views::{FileRoot, SessionFiles};
-use super::{browser::Browser, clip, display, paint, ResearchApi, Tone, Value};
+use super::browser::{fit_name, shorten_path, Browser};
+use super::{clip, display, paint, ResearchApi, Tone, Value};
 use crossterm::event::{KeyCode, KeyEvent};
 use std::sync::mpsc;
 use std::thread;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
 pub(super) struct Publications {
     step: usize,
     selected: usize,
+    page_size: usize,
     pending: Option<mpsc::Receiver<Result<Value, String>>>,
     record: Value,
     notice: String,
@@ -77,10 +79,10 @@ impl Publications {
             return;
         };
         match SessionFiles::new(api.clone(), session, FileRoot::Session)
-            .and_then(|files| Browser::publication(files, &file, current))
+            .and_then(|files| Browser::publication(files, &file, current, self.preview.as_ref()))
         {
             Ok(preview) => {
-                self.current = current;
+                self.current = current || file.snapshot.is_none();
                 self.preview = Some(preview);
             }
             Err(error) => self.notice = display::plain(&error.to_string()),
@@ -129,8 +131,10 @@ impl Publications {
             Char('r') if self.pending.is_none() => self.load(api, session, self.step),
             Up => self.selected = self.selected.saturating_sub(1),
             Down => self.selected = (self.selected + 1).min(end),
-            Home | PageUp => self.selected = 0,
-            End | PageDown => self.selected = end,
+            Home => self.selected = 0,
+            End => self.selected = end,
+            PageUp => self.selected = self.selected.saturating_sub(self.page_size.max(1)),
+            PageDown => self.selected = (self.selected + self.page_size.max(1)).min(end),
             Enter if self.selected < count => self.open_file(api, session, false),
             Enter if count == 0 && !incomplete => {
                 if let Some(previous) = display::previous_files_step(&self.record) {
@@ -175,73 +179,97 @@ impl Publications {
             return wrapped(&self.notice, width, height);
         }
         let number = &self.record["ordinal"];
-        let version = if self.preview.is_none() {
-            "Published files"
-        } else if !self.current && self.snapshot() {
-            "Snapshot"
-        } else {
-            "Current file"
-        };
-        let mut rows = vec![paint(
-            Tone::Title,
-            clip(&format!("Step {number} · {version}"), width),
-        )];
         if let Some(preview) = &mut self.preview {
+            let version = if self.current {
+                "Current file"
+            } else {
+                "Snapshot"
+            };
+            let mut rows = vec![paint(
+                Tone::Title,
+                clip(&format!("Step {number} · {version}"), width),
+            )];
             rows.extend(preview.rows(width, height.saturating_sub(1)));
             return rows;
         }
-        let mut items: Vec<_> = display::file_references(&self.record)
-            .enumerate()
-            .map(|(i, f)| {
-                let mode = if f.snapshot.is_some() {
-                    "snapshot"
-                } else {
-                    "current"
-                };
-                (Tone::Normal, format!("{} {mode}  {}", i + 1, f.path))
-            })
-            .collect();
-        if display::incomplete_files(&self.record, items.len()) {
-            items.push((
-                Tone::Star,
-                "Some file references are incomplete and could not be listed.".into(),
-            ));
-        } else if items.is_empty() {
+        let files: Vec<_> = display::file_references(&self.record).collect();
+        let mut errors: Vec<_> = display::chat_file_errors(&self.record).collect();
+        let heading = if errors.is_empty() {
+            format!("Step {number} · Published files")
+        } else {
+            format!(
+                "Step {number} · {} listed · {} unavailable",
+                files.len(),
+                errors.len()
+            )
+        };
+        let mut rows = vec![paint(Tone::Title, clip(&heading, width))];
+        if display::incomplete_files(&self.record, files.len()) {
+            errors.push("Some file references are incomplete.".into());
+        } else if files.is_empty() {
             if let Some(previous) = display::previous_files_step(&self.record) {
                 rows.push(paint(
                     Tone::Accent,
                     clip(&format!("Enter  Files from step {previous}"), width),
                 ));
-            } else if display::chat_file_errors(&self.record).next().is_none() {
-                rows.push("No files listed.".into());
+            } else if errors.is_empty() {
+                rows.push(clip("No files listed.", width));
             }
         }
-        items.extend(display::chat_file_errors(&self.record).map(|err| (Tone::Star, err)));
         let room = height.saturating_sub(rows.len());
+        let count = files.len() + errors.len();
+        if room == 0 || count == 0 {
+            rows.truncate(height);
+            return rows;
+        }
+        let digits = files.len().to_string().len();
+        let inner = width.saturating_sub(2);
+        let item = |index: usize, full: bool| {
+            if let Some(file) = files.get(index) {
+                let mode = if file.snapshot.is_some() {
+                    "snapshot"
+                } else {
+                    "current"
+                };
+                let prefix = format!("{:>digits$} {mode:<8} ", index + 1);
+                let path = if full {
+                    display::plain(file.path).replace(['\t', '\n'], " ")
+                } else {
+                    shorten_path(file.path, inner.saturating_sub(prefix.width()))
+                };
+                (Tone::Normal, prefix + &path)
+            } else {
+                let reason = errors[index - files.len()].replace(['\t', '\n'], " ");
+                (
+                    Tone::Star,
+                    if full {
+                        reason
+                    } else {
+                        fit_name(&reason, inner)
+                    },
+                )
+            }
+        };
+        let (tone, text) = item(self.selected, true);
+        let mut lines = wrapped(&text, inner, room + 1);
+        if lines.len() > room {
+            lines = vec![clip(&item(self.selected, false).1, inner)];
+        }
+        self.page_size = room - lines.len().saturating_sub(1);
         let first = self
             .selected
-            .saturating_sub(room / 2)
-            .min(items.len().saturating_sub(room));
-        for (i, (tone, text)) in items.into_iter().enumerate().skip(first).take(room) {
-            let selected = i == self.selected;
-            let marker = if selected { "› " } else { "  " };
-            let plain = display::plain(&text);
-            if selected {
-                rows.extend(
-                    wrapped(
-                        &plain,
-                        width.saturating_sub(2),
-                        height.saturating_sub(rows.len()),
-                    )
-                    .into_iter()
-                    .enumerate()
-                    .map(|(j, line)| {
-                        let prefix = if j == 0 { marker } else { "  " };
-                        paint(Tone::Selected, format!("{prefix}{line}"))
-                    }),
-                );
+            .saturating_sub(self.page_size / 2)
+            .min(count.saturating_sub(self.page_size));
+        for i in first..(first + self.page_size).min(count) {
+            if i == self.selected {
+                let tone = if i < files.len() { Tone::Title } else { tone };
+                for (j, line) in lines.iter().enumerate() {
+                    let marker = if j == 0 { "› " } else { "  " };
+                    rows.push(paint(tone, clip(&format!("{marker}{line}"), width)));
+                }
             } else {
-                rows.push(paint(tone, clip(&format!("{marker}{plain}"), width)));
+                let (tone, text) = item(i, false);
+                rows.push(paint(tone, clip(&format!("  {text}"), width)));
             }
         }
         rows
@@ -257,6 +285,36 @@ fn wrapped(text: &str, width: usize, height: usize) -> Vec<String> {
         .take(height)
         .map(|r| chars[r].iter().collect())
         .collect()
+}
+
+#[test]
+fn a_mixed_list_pages_by_visible_files_and_shows_the_full_last_error() {
+    let files: Vec<_> = (1..=23).map(|i| serde_json::json!({
+        "mode":"current","path":format!("Sessions/S1/deliverables/光谱重复读数原始材料-{i:02}.csv")
+    })).collect();
+    let mut list = Publications {
+        record: serde_json::json!({
+            "ordinal":1,
+            "outputs":{"files":files, "file_errors":[{"code":"missing", "path":"Sessions/S1/缺失记录.csv"}]},
+        }),
+        ..Default::default()
+    };
+    let api = ResearchApi::new(
+        &reqwest::blocking::Client::new(),
+        &"http://localhost/".parse().unwrap(),
+    );
+    let first = list.rows(37, 8);
+    assert!(first.join("").contains("02.csv"));
+    let jump = list.page_size;
+    list.key(KeyCode::PageDown.into(), &api, &Value::Null);
+    assert_eq!(list.selected, jump);
+    assert!(list.rows(37, 8).len() <= 8 && list.selected < 23);
+    list.key(KeyCode::End.into(), &api, &Value::Null);
+    let last = list.rows(37, 8);
+    assert!(
+        last.len() <= 8 && last.join("").contains("缺失记录.csv"),
+        "{last:?}"
+    );
 }
 
 #[test]
