@@ -138,43 +138,28 @@ impl Editor {
     }
     fn insert(&mut self, s: &str) {
         self.view.column = None;
-        let s: Vec<_> = s
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\t', " ")
-            .chars()
-            .filter(|c| !c.is_control() || *c == '\n')
-            .collect();
-        let n = s.len();
-        self.chars.splice(self.cursor..self.cursor, s);
-        self.cursor += n;
+        super::paste_text(&mut self.chars, &mut self.cursor, s);
     }
-    fn edit(&mut self, key: KeyEvent) -> bool {
+    fn edit(&mut self, key: KeyEvent, place: Place) -> bool {
         self.view.column = None;
-        use KeyCode::*;
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if place == Observer {
+            return super::edit_text(&mut self.chars, &mut self.cursor, key);
+        }
+        // Filters and names are single fields. Ctrl+U clears the entire field.
         match key.code {
-            Char('u') if ctrl => *self = Self::default(),
-            Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                self.chars.insert(self.cursor, ch);
-                self.cursor += 1;
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                *self = Self::default()
             }
-            Left if self.cursor > 0 => self.cursor = super::previous(&self.chars, self.cursor),
-            Right if self.cursor < self.chars.len() => {
-                self.cursor = super::following(&self.chars, self.cursor)
+            KeyCode::Char(_)
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                return false
             }
-            Home => self.cursor = 0,
-            End => self.cursor = self.chars.len(),
-            Backspace if self.cursor > 0 => {
-                let at = super::previous(&self.chars, self.cursor);
-                self.chars.drain(at..self.cursor);
-                self.cursor = at;
-            }
-            Delete if self.cursor < self.chars.len() => {
-                let end = super::following(&self.chars, self.cursor);
-                self.chars.drain(self.cursor..end);
-            }
-            _ => return false,
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.chars.len(),
+            _ => return super::edit_text(&mut self.chars, &mut self.cursor, key.code.into()),
         }
         true
     }
@@ -245,7 +230,10 @@ impl Editor {
         let indent = " ".repeat(prompt.width());
         for range in view.rows.iter().skip(view.top).take(height) {
             let prefix = if rows.is_empty() { prompt } else { &indent };
-            let value = self.chars[range.clone()].iter().collect::<String>();
+            let value = self.chars[range.clone()]
+                .iter()
+                .map(|&ch| if ch == '\t' { '⇥' } else { ch })
+                .collect::<String>();
             let empty = self.chars.is_empty();
             rows.push(composer(
                 prefix,
@@ -822,7 +810,11 @@ impl Desk {
         }
         let page = self.pages.entry(place).or_default();
         if (place == Observer || !page.submitting) && page.detail.is_none() {
-            page.editor.insert(text);
+            if place != Observer && text.contains('\t') {
+                page.editor.insert(&text.replace('\t', " "));
+            } else {
+                page.editor.insert(text);
+            }
             if place.list() {
                 page.position = 0;
             }
@@ -908,14 +900,7 @@ impl Desk {
                 page.follow = true;
                 self.start(place, Request::Read);
             }
-            Enter
-                if place == Observer
-                    && key
-                        .modifiers
-                        .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
-            {
-                page.editor.insert("\n")
-            }
+            _ if place == Observer && super::line_break(key) => page.editor.insert("\n"),
             Enter if page.pending.is_some() && place != Observer => {
                 page.notice = "Loading. Press Enter again when ready.".into();
             }
@@ -975,7 +960,7 @@ impl Desk {
                 }
             }
             _ if place != Progress => {
-                if page.editor.edit(key) && place.list() {
+                if page.editor.edit(key, place) && place.list() {
                     page.position = 0;
                 }
             }
@@ -1164,6 +1149,76 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_and_copilot_edit_the_same_multiline_draft() {
+        use super::super::{Console, Workspace};
+        use crossterm::event::Event;
+        use KeyCode::*;
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let mut chat = Console::default();
+        chat.workspace = Some(Workspace::new(&api, &Value::Null, String::new()));
+        let mut desk = Desk::new(&api, &Value::Null);
+        let paste = "首行\r\n校准\te\u{301} 样品";
+        chat.handle(Event::Paste(paste.into())).unwrap();
+        desk.paste(Observer, paste);
+        let ctrl = KeyModifiers::CONTROL;
+        let plain = KeyModifiers::NONE;
+        for (code, modifiers, expected) in [
+            (Home, plain, "首行\n|校准\te\u{301} 样品"),
+            (Right, ctrl, "首行\n校准\t|e\u{301} 样品"),
+            (Right, plain, "首行\n校准\te\u{301}| 样品"),
+            (Backspace, plain, "首行\n校准\t| 样品"),
+            (Char('u'), ctrl, "首行\n| 样品"),
+            (Char('e'), ctrl, "首行\n 样品|"),
+            (Backspace, ctrl, "首行\n |"),
+            (Char('校'), plain, "首行\n 校|"),
+            (Char('w'), ctrl, "首行\n |"),
+            (Char('a'), ctrl, "首行\n| "),
+            (Char('k'), ctrl, "首行\n|"),
+            (Home, ctrl, "|首行\n"),
+            (End, ctrl, "首行\n|"),
+            (Left, plain, "首行|\n"),
+            (Left, plain, "首|行\n"),
+            (End, plain, "首行|\n"),
+            (Char('k'), ctrl, "首行|"),
+            (Char('j'), ctrl, "首行\n|"),
+            (Char('末'), plain, "首行\n末|"),
+            (Left, ctrl, "首行\n|末"),
+            (Delete, ctrl, "首行\n|"),
+            (Enter, KeyModifiers::ALT, "首行\n\n|"),
+            (Enter, KeyModifiers::SHIFT, "首行\n\n\n|"),
+        ] {
+            let key = KeyEvent::new(code, modifiers);
+            chat.handle(Event::Key(key)).unwrap();
+            desk.key(Observer, key);
+            let other = &desk.pages[&Observer].editor;
+            assert_eq!(
+                (&chat.text, chat.cursor),
+                (&other.chars, other.cursor),
+                "{key:?}"
+            );
+            let mut marked = chat.text.clone();
+            marked.insert(chat.cursor, '|');
+            assert_eq!(marked.iter().collect::<String>(), expected, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn picker_keeps_shortcuts_and_clears_the_whole_filter() {
+        let mut editor = Editor::default();
+        editor.insert("研究");
+        editor.edit(KeyCode::Left.into(), Chooser);
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        assert!(!editor.edit(ctrl('j'), Chooser));
+        assert_eq!(editor.text(), "研究");
+        assert!(editor.edit(ctrl('u'), Chooser));
+        assert_eq!(editor.text(), "");
+        assert_eq!(editor.cursor, 0);
+    }
 
     #[test]
     fn copilot_recalls_only_questions_and_restores_the_multiline_draft() {

@@ -19,7 +19,7 @@ use crossterm::{
     cursor::{MoveTo, MoveToColumn, MoveUp},
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode,
-        KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+        KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute, queue,
     terminal::{self, Clear, ClearType, LeaveAlternateScreen},
@@ -185,6 +185,117 @@ fn following(text: &[char], cursor: usize) -> usize {
         i += 1;
     }
     i
+}
+
+fn word(text: &[char], cursor: usize, backwards: bool) -> usize {
+    let mut i = cursor;
+    if backwards {
+        while i > 0 && text[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !text[i - 1].is_whitespace() {
+            i -= 1;
+        }
+    } else {
+        while i < text.len() && !text[i].is_whitespace() {
+            i += 1;
+        }
+        while i < text.len() && text[i].is_whitespace() {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn paste_text(text: &mut Vec<char>, cursor: &mut usize, value: &str) {
+    let chars: Vec<_> = value
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(*ch, '\n' | '\t'))
+        .collect();
+    let count = chars.len();
+    text.splice(*cursor..*cursor, chars);
+    *cursor += count;
+}
+
+fn line_break(key: KeyEvent) -> bool {
+    key.code == KeyCode::Enter
+        && key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)
+        || key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL
+}
+
+// Both composers store character indices. Selection, submission and history
+// belong to their respective views and never pass through this function.
+fn edit_text(text: &mut Vec<char>, cursor: &mut usize, key: KeyEvent) -> bool {
+    use KeyCode::*;
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let by_word = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let at = *cursor;
+    let line_start = || {
+        text[..at]
+            .iter()
+            .rposition(|&c| c == '\n')
+            .map_or(0, |i| i + 1)
+    };
+    let line_end = || {
+        text[at..]
+            .iter()
+            .position(|&c| c == '\n')
+            .map_or(text.len(), |i| at + i)
+    };
+    match key.code {
+        Left if by_word => *cursor = word(text, at, true),
+        Right if by_word => *cursor = word(text, at, false),
+        Left => *cursor = previous(text, at),
+        Right => *cursor = following(text, at),
+        Home if ctrl => *cursor = 0,
+        End if ctrl => *cursor = text.len(),
+        Home => *cursor = line_start(),
+        End => *cursor = line_end(),
+        Char('a') if ctrl => *cursor = line_start(),
+        Char('e') if ctrl => *cursor = line_end(),
+        Char('u' | 'w') if ctrl => {
+            let start = if key.code == Char('u') {
+                line_start()
+            } else {
+                word(text, at, true)
+            };
+            text.drain(start..at);
+            *cursor = start;
+        }
+        Char('k') if ctrl => {
+            let end = line_end();
+            text.drain(at..end + usize::from(end == at && end < text.len()));
+        }
+        Backspace if at > 0 => {
+            let start = if by_word {
+                word(text, at, true)
+            } else {
+                previous(text, at)
+            };
+            text.drain(start..at);
+            *cursor = start;
+        }
+        Delete if at < text.len() => {
+            let end = if by_word {
+                word(text, at, false)
+            } else {
+                following(text, at)
+            };
+            text.drain(at..end);
+        }
+        Char(ch) if !ctrl && !ch.is_control() => {
+            text.insert(at, ch);
+            *cursor += 1;
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn write_chunk(
@@ -982,40 +1093,6 @@ impl Console {
         self.view.column = None;
     }
 
-    fn line_start(&self) -> usize {
-        self.text[..self.cursor]
-            .iter()
-            .rposition(|c| *c == '\n')
-            .map_or(0, |i| i + 1)
-    }
-
-    fn line_end(&self) -> usize {
-        self.text[self.cursor..]
-            .iter()
-            .position(|c| *c == '\n')
-            .map_or(self.text.len(), |i| self.cursor + i)
-    }
-
-    fn word(&self, backwards: bool) -> usize {
-        let mut i = self.cursor;
-        if backwards {
-            while i > 0 && self.text[i - 1].is_whitespace() {
-                i -= 1;
-            }
-            while i > 0 && !self.text[i - 1].is_whitespace() {
-                i -= 1;
-            }
-        } else {
-            while i < self.text.len() && !self.text[i].is_whitespace() {
-                i += 1;
-            }
-            while i < self.text.len() && self.text[i].is_whitespace() {
-                i += 1;
-            }
-        }
-        i
-    }
-
     pub(super) fn open_form(&mut self, form: super::form::Form) -> Result<()> {
         self.save_draft(Vec::new());
         self.inspect(&form.prompt())?;
@@ -1209,15 +1286,7 @@ impl Console {
                 }
                 self.view.column = None;
                 self.menu = menu::Menu::default();
-                let chars: Vec<_> = text
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n")
-                    .chars()
-                    .filter(|ch| !ch.is_control() || matches!(*ch, '\n' | '\t'))
-                    .collect();
-                let count = chars.len();
-                self.text.splice(self.cursor..self.cursor, chars);
-                self.cursor += count;
+                paste_text(&mut self.text, &mut self.cursor, &text);
                 self.dirty = true;
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -1320,7 +1389,7 @@ impl Console {
                     KeyCode::Char('d') if control && self.text.is_empty() => {
                         return Ok(Input::Exit)
                     }
-                    KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    _ if line_break(key) => {
                         self.text.insert(self.cursor, '\n');
                         self.cursor += 1;
                     }
@@ -1336,49 +1405,6 @@ impl Console {
                         output.flush()?;
                         return Ok(Input::Line(line));
                     }
-                    KeyCode::Left | KeyCode::Right if control || alt => {
-                        self.cursor = self.word(key.code == KeyCode::Left)
-                    }
-                    KeyCode::Left => self.cursor = previous(&self.text, self.cursor),
-                    KeyCode::Right => self.cursor = following(&self.text, self.cursor),
-                    KeyCode::Home if control => self.cursor = 0,
-                    KeyCode::End if control => self.cursor = self.text.len(),
-                    KeyCode::Home => self.cursor = self.line_start(),
-                    KeyCode::End => self.cursor = self.line_end(),
-                    KeyCode::Char('a') if control => self.cursor = self.line_start(),
-                    KeyCode::Char('e') if control => self.cursor = self.line_end(),
-                    KeyCode::Char('u' | 'w') if control => {
-                        let start = if key.code == KeyCode::Char('u') {
-                            self.line_start()
-                        } else {
-                            self.word(true)
-                        };
-                        self.text.drain(start..self.cursor);
-                        self.cursor = start;
-                    }
-                    KeyCode::Char('k') if control => {
-                        let end = self.line_end();
-                        let drop_newline = end == self.cursor && end < self.text.len();
-                        self.text
-                            .drain(self.cursor..end + usize::from(drop_newline));
-                    }
-                    KeyCode::Backspace if self.cursor > 0 => {
-                        let start = if control || alt {
-                            self.word(true)
-                        } else {
-                            previous(&self.text, self.cursor)
-                        };
-                        self.text.drain(start..self.cursor);
-                        self.cursor = start;
-                    }
-                    KeyCode::Delete if self.cursor < self.text.len() => {
-                        let end = if control || alt {
-                            self.word(false)
-                        } else {
-                            following(&self.text, self.cursor)
-                        };
-                        self.text.drain(self.cursor..end);
-                    }
                     KeyCode::Char('p' | 'n') if control => {
                         self.history(key.code == KeyCode::Char('p'))
                     }
@@ -1390,11 +1416,9 @@ impl Console {
                             self.recall_input(up, self.workspace.is_some() && self.saved.is_none());
                         }
                     }
-                    KeyCode::Char(ch) if !control && !ch.is_control() => {
-                        self.text.insert(self.cursor, ch);
-                        self.cursor += 1;
+                    _ => {
+                        edit_text(&mut self.text, &mut self.cursor, key);
                     }
-                    _ => {}
                 }
                 self.dirty = true;
             }
