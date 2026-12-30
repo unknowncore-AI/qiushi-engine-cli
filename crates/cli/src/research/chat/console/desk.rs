@@ -254,7 +254,7 @@ pub(super) struct ProjectDraft(Box<Page>);
 
 #[derive(Default)]
 struct Page {
-    catalog: resources::Catalog,
+    catalog: Option<resources::Catalog>,
     detail: Option<usize>,
     editor: Editor,
     items: Vec<Item>,
@@ -379,8 +379,8 @@ impl Page {
         let matches = |s: &str| needle.is_empty() || s.to_lowercase().contains(&needle);
         if place.area().is_some() {
             self.catalog
-                .entries
                 .iter()
+                .flat_map(|catalog| &catalog.entries)
                 .enumerate()
                 .map(|(i, e)| (i, e.label.clone()))
                 .collect()
@@ -494,7 +494,11 @@ impl Desk {
             self.pages.remove(&Sessions);
         }
         let page = self.pages.entry(place).or_default();
-        if page.detail.is_some() {
+        if place == Knowledge {
+            // Another client may have moved this study while we were away.
+            // Keep the search, but detach any read from the previous project.
+            page.pending = None;
+        } else if page.detail.is_some() {
             return;
         }
         if place == Observer && page.lines.is_empty() {
@@ -508,6 +512,12 @@ impl Desk {
         let page = self.pages.entry(place).or_default();
         if page.pending.is_some() {
             return;
+        }
+        if place.area().is_some() {
+            page.catalog = None;
+            page.detail = None;
+            page.lines.clear();
+            page.width = 0;
         }
         let api = self.api.clone();
         let id = self.id.clone();
@@ -607,12 +617,7 @@ impl Desk {
                 page.items.retain(|old| old.id != item.id);
                 page.items.insert(0, item);
             }
-            Ok(Data::Catalog(catalog)) => {
-                page.detail = None;
-                page.catalog = catalog;
-                page.lines.clear();
-                page.width = 0;
-            }
+            Ok(Data::Catalog(catalog)) => page.catalog = Some(catalog),
             Ok(Data::List(items)) => {
                 page.replace_items(items);
             }
@@ -771,8 +776,8 @@ impl Desk {
             }
             Enter if place.area().is_some() => {
                 let query = page.editor.text();
-                if page.query == query && page.notice.is_empty() {
-                    if let Some(entry) = page.catalog.entries.get(page.position) {
+                if let Some(catalog) = page.catalog.as_ref().filter(|_| page.query == query) {
+                    if let Some(entry) = catalog.entries.get(page.position) {
                         page.lines = entry.lines.clone();
                         page.detail = Some(page.position);
                         page.position = 0;
@@ -832,18 +837,26 @@ impl Desk {
                 },
             ));
         }
-        let catalog = place.area().is_some() && page.detail.is_none();
-        if catalog && !page.catalog.intro.is_empty() && h > rows.len() + 1 {
-            rows.push(paint(Tone::Muted, clip(&page.catalog.intro, w)));
+        let catalog = page.catalog.as_ref().filter(|_| page.detail.is_none());
+        if let Some(catalog) = catalog {
+            if !catalog.intro.is_empty() && h > rows.len() + 1 {
+                rows.push(paint(Tone::Muted, clip(&catalog.intro, w)));
+            }
         }
-        let foot = catalog && !page.catalog.foot.is_empty() && h > rows.len() + 1;
-        page.span = h.saturating_sub(rows.len() + usize::from(foot));
+        let foot = catalog
+            .filter(|c| !c.foot.is_empty() && h > rows.len() + 1)
+            .map(|c| paint(Tone::Muted, clip(&c.foot, w)));
+        page.span = h.saturating_sub(rows.len() + usize::from(foot.is_some()));
         if page.span == 0 {
             return rows;
         }
-        if place.list() || catalog {
+        if place.list() || catalog.is_some() {
             let choices = page.list(place);
-            if choices.is_empty() && !catalog && page.pending.is_none() && page.notice.is_empty() {
+            if choices.is_empty()
+                && place.list()
+                && page.pending.is_none()
+                && page.notice.is_empty()
+            {
                 rows.push(paint(
                     Tone::Muted,
                     clip(
@@ -877,8 +890,8 @@ impl Desk {
         } else {
             rows.extend(page.rows(w, page.span));
         }
-        if foot {
-            rows.push(paint(Tone::Muted, clip(&page.catalog.foot, w)));
+        if let Some(foot) = foot {
+            rows.push(foot);
         }
         rows
     }
@@ -944,10 +957,12 @@ impl Desk {
             _ => (
                 " Search › ",
                 "Type to filter",
-                if p.query == p.editor.text() {
-                    "↑↓ select   Enter details   Ctrl+R refresh   Esc chat"
-                } else {
-                    "Enter search   Ctrl+U clear   Esc chat"
+                match &p.catalog {
+                    _ if p.pending.is_some() => "Esc chat",
+                    _ if p.query != p.editor.text() => "Enter search   Ctrl+U clear   Esc chat",
+                    None => "Enter retry   Ctrl+R refresh   Esc chat",
+                    Some(c) if c.entries.is_empty() => "Ctrl+R refresh   Esc chat",
+                    Some(_) => "↑↓ select   Enter details   Ctrl+R refresh   Esc chat",
                 },
             ),
         };
@@ -1034,6 +1049,53 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert!(page.creation.is_none());
         assert!(reopened.project.is_none());
+    }
+
+    #[test]
+    fn knowledge_reopens_in_the_current_project_unless_only_the_chooser_closed() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"about:blank".parse().unwrap(),
+        );
+        let mut desk = Desk::new(&api, &serde_json::json!({"id": "study"}));
+        let page = desk.pages.entry(Knowledge).or_default();
+        page.editor.insert("? sample");
+        page.query = page.editor.text();
+        page.catalog = Some(resources::Catalog {
+            entries: vec![resources::Entry {
+                label: "Same title".into(),
+                lines: vec!["Old project".into()],
+            }],
+            ..Default::default()
+        });
+        desk.key(Knowledge, KeyCode::Enter.into());
+        desk.enter(Chooser, Knowledge);
+        desk.enter(Knowledge, Chooser);
+        let page = &desk.pages[&Knowledge];
+        assert_eq!(page.lines, ["Old project"]);
+        assert!(page.pending.is_none());
+
+        desk.enter(Knowledge, Progress);
+        let page = desk.pages.get_mut(&Knowledge).unwrap();
+        assert!(page.pending.is_some());
+        assert!(page.detail.is_none() && page.lines.is_empty() && page.catalog.is_none());
+        assert_eq!(page.editor.text(), "? sample");
+        assert_eq!(page.query, "? sample");
+
+        let (tx, rx) = mpsc::channel();
+        page.pending = Some(rx);
+        desk.enter(Knowledge, Observer);
+        assert!(tx.send(Ok(Data::Catalog(Default::default()))).is_err());
+        let (tx, rx) = mpsc::channel();
+        desk.pages.get_mut(&Knowledge).unwrap().pending = Some(rx);
+        tx.send(Err("Lookup unavailable".into())).unwrap();
+        assert!(desk.poll(Knowledge));
+        assert!(desk
+            .bottom(Knowledge, 80, 10)
+            .0
+            .join(" ")
+            .contains("Enter retry"));
+        assert!(desk.pages[&Knowledge].list(Knowledge).is_empty());
     }
 
     #[test]

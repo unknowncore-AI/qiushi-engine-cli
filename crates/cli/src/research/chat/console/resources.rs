@@ -38,7 +38,7 @@ fn host(api: &ResearchApi, path: &[&str], params: &[(&str, &str)]) -> Result<Val
 fn knowledge(api: &ResearchApi, id: &str, query: &str) -> Result<Value> {
     let mut body = json!({"query": query, "limit": 50});
     if api.shared.is_none() {
-        // A resumed session can belong to a non-default workspace or project.
+        // A study can move to another project without reopening the terminal.
         body["scope"] = json!(scope::from_record(&api.progress(id)?["scope"])?);
     }
     if let Some(text) = query.strip_prefix('?') {
