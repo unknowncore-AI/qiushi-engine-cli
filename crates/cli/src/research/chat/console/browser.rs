@@ -373,6 +373,12 @@ impl Browser {
                 }
             }
         }
+        let page_size = match &self.page.content {
+            Content::Text {
+                table: Some(table), ..
+            } if tabling => table.page_size(self.height),
+            _ => self.height,
+        };
         let limit = self.page.limit(self.height);
         let at = self.page.position;
         self.page.position = match key.code {
@@ -380,8 +386,8 @@ impl Browser {
             KeyCode::End => limit,
             KeyCode::Up => at.saturating_sub(1),
             KeyCode::Down => (at + 1).min(limit),
-            KeyCode::PageUp => at.saturating_sub(self.height),
-            KeyCode::PageDown => (at + self.height).min(limit),
+            KeyCode::PageUp => at.saturating_sub(page_size),
+            KeyCode::PageDown => (at + page_size).min(limit),
             KeyCode::Esc if self.parents.is_empty() => return false,
             KeyCode::Backspace | KeyCode::Esc => {
                 if let Some(page) = self.parents.pop() {
@@ -701,6 +707,47 @@ mod tests {
         assert!(browser.rows(38, 16).join("").contains("2/32"));
         assert_eq!(browser.rows(24, 8)[1], "1,31");
         assert!(browser.rows(38, 16).join("").contains("2/32"));
+    }
+
+    #[test]
+    fn paging_moves_by_visible_records_with_and_without_a_pinned_header() {
+        for heading in ["sample,value\n", ""] {
+            let mut csv = heading.to_owned();
+            for i in 1..=18 {
+                csv.push_str(&format!("{i},SN{i:03}\n"));
+            }
+            let mut page = Page::new("series.csv".into(), true);
+            page.content = preview(
+                &page.path,
+                aros_protocol::FileChunk {
+                    path: page.path.clone(),
+                    offset: 0,
+                    next_offset: csv.len() as u64,
+                    total_bytes: csv.len() as u64,
+                    truncated: false,
+                    data: csv.into_bytes(),
+                },
+            )
+            .unwrap();
+            let mut browser = Browser {
+                files: None,
+                parents: vec![],
+                page,
+                pending: None,
+                height: 1,
+            };
+            let first = browser.rows(38, 8);
+            assert!(first[6].contains(if heading.is_empty() { "SN006" } else { "SN005" }));
+            assert!(browser.key(KeyCode::PageDown.into()));
+            let next = browser.rows(38, 8);
+            if heading.is_empty() {
+                assert!(next[1].contains("SN007"));
+            } else {
+                assert!(next[1].contains("sample") && next[2].contains("SN006"));
+            }
+            assert!(browser.key(KeyCode::PageUp.into()));
+            assert_eq!(browser.rows(38, 8), first);
+        }
     }
 
     #[test]

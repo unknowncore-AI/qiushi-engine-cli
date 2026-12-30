@@ -232,9 +232,13 @@ impl Table {
         usize::from(self.has_header && height >= 2)
     }
 
+    pub(super) fn page_size(&self, height: usize) -> usize {
+        height.saturating_sub(self.data_start(height)).max(1)
+    }
+
     pub(super) fn limit(&self, height: usize) -> usize {
         let start = self.data_start(height);
-        let data_h = height.saturating_sub(start).max(1);
+        let data_h = self.page_size(height);
         self.records
             .len()
             .saturating_sub(start)
@@ -336,7 +340,7 @@ impl Table {
             let heading = self.format_row(&self.records[0].1, &visible, true);
             out.push(paint(Tone::Title, clip(&heading, width)));
         }
-        let data_h = height.saturating_sub(start).max(1);
+        let data_h = self.page_size(height);
         let data = &self.records[start..];
         let top = position.min(data.len().saturating_sub(data_h));
         for (_, cells) in data.iter().skip(top).take(data_h) {
