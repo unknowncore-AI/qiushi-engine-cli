@@ -276,7 +276,8 @@ class ContextRecovery:
             for row in rows:
                 # Old checkpoints predate conversation classification. Their
                 # stored message must match the original conversation view.
-                if declared is not None or _same_message(saved[row["id"]], conversation_message(decoded(row, "content", "sources"))):
+                if declared is not None or _same_message(saved[row["id"]], conversation_message(
+                        decoded(row, "content", "sources"), legacy_author=True)):
                     result[row["id"]] = row
         return result
 

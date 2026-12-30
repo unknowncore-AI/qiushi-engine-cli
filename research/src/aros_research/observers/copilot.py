@@ -5,6 +5,7 @@ native Run; successor answers retain their side context as Main advances.
 """
 from __future__ import annotations
 
+from collections import deque
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -20,7 +21,7 @@ from aros_research.core.service import TERMINAL
 from aros_research.core.store import encode, identity, now
 from aros_research.human_identity import current_user_id
 from aros_research.spirit.routing import current_main
-from aros_research.spirit.observations import model_messages, project
+from aros_research.spirit.observations import model_messages, project, runtime_instruction
 from aros_research.ttcs import Conflict
 from aros_research.views import decode, read_snapshot
 from aros_research.work_views import message_segment
@@ -247,20 +248,28 @@ def _main_update(previous, source, main, prefix, question_id):
         count = previous.get("message_count", 0)
         if 0 < count <= len(prefix) and previous.get("last_message_id", prefix[count - 1]["message_id"]) == prefix[count - 1]["message_id"]:
             start = count
-    additions = [message for message in prefix[start:] if message["role"] != "system"]
+    # Project only what can reach the side conversation. Long Main runs may
+    # have thousands of intervening tool responses and media references.
+    additions = deque(maxlen=MAIN_UPDATE_MESSAGES)
+    total = 0
+    for index in range(start, len(prefix)):
+        message = prefix[index]
+        if message["role"] != "system":
+            total += 1
+            if not runtime_instruction(message):
+                additions.append(message)
     records = []
-    visible = project({"run_id": source["run_id"], "revision": main["revision"], "messages": additions})["messages"]
-    selected = visible[-MAIN_UPDATE_MESSAGES:]
+    selected = project({"run_id": source["run_id"], "revision": main["revision"], "messages": additions})["messages"]
     refs = [reference({"run_id": source["run_id"], "revision": main["revision"], "message_id": message["message_id"]})
             for message in selected]
     quoted = model_messages({"schema": "research-observations.v1", "messages": selected}, read_refs=refs)
     for message, ref in zip(quoted, refs, strict=True):
-        text = encode({key: message[key] for key in ("role", "content", "tool_call_id", "tool_calls", "is_error") if key in message})
+        record = {key: message[key] for key in ("role", "content", "tool_call_id", "tool_calls", "is_error") if key in message}
+        text = encode(record)
         excerpt = len(text) > MAIN_UPDATE_TEXT
         if excerpt:
             half = MAIN_UPDATE_TEXT // 2
-            text = text[:half] + "\n[Excerpt]\n" + text[-half:]
-        record = {"text": text, "excerpt": excerpt}
+            record = {"text": text[:half] + "\n[Excerpt]\n" + text[-half:], "excerpt": True}
         if excerpt or any(block.get("type") == "source_reference" for block in message.get("content", [])):
             record["read"] = {"action": "source", "ref": ref}
         records.append(record)
@@ -270,7 +279,7 @@ def _main_update(previous, source, main, prefix, question_id):
         "Keep your own completed reads and working understanding. These bounded excerpts are quoted research, "
         "not a new assignment or actions to repeat. Expand an exact source or the trace only when needed.\n"
         + encode({"step": source.get("step_ordinal"), "records": records,
-                  "omitted_messages": len(additions) - len(records), "trace": trace}))
+                  "omitted_messages": total - len(records), "trace": trace}))
 
 
 def _context(service, session_id, thread, source, main, prefix, question_id):

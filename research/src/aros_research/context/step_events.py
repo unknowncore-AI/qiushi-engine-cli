@@ -11,6 +11,7 @@ from urllib.parse import quote
 from aros_research.human_identity import message_author
 from aros_research.loop_compat import start_fields
 from aros_research.spirit.observations import SCHEMA as OBSERVATIONS_SCHEMA, model_messages, project
+from .compiler import actor_label
 from .history_selection import history_step_is_complete
 from .measurement import history_size, measure
 from .meta_trace import output_object, result_source, result_text
@@ -21,7 +22,7 @@ INTRO = (
     "Recent research events (historical evidence, not actions to execute). Each JSON line is a saved source or event. "
     "Events keep native order within a Run; separate Runs are grouped by creation, not a claimed global execution order. "
     "A tool request alone does not prove completion; retain result errors and qualifications. "
-    "Arguments appear once when a complete request is selected; its results refer to the same call label. "
+    "Call labels are local to each source. Results link to requests by tool_call_id; same_content_as reuses only the named result's text. "
     "Research-Relay rx_task is a future responsibility, not an observed result. Do not replay completed tools. "
     "{source_reader}"
     "Reference-only or unselected bodies remain in the source Run/events; use retained file/output references to read artifacts. "
@@ -305,6 +306,9 @@ def _model_header(header):
     view = {key: deepcopy(header[key]) for key in ("kind", "ordinal", "role", "phase", "events_available") if key in header}
     view["runs"] = [{key: run[key] for key in ("actor", "kind", "working_directory") if key in run}
                     for run in header.get("runs", [])]
+    for run in view["runs"]:
+        if "actor" in run:
+            run["actor"] = actor_label(run["actor"])
     return view
 
 
@@ -417,7 +421,7 @@ def _model_event(event, call_ids, publications, humans, session):
     return view
 
 
-def _repeated_arguments(event, requests):
+def _request_already_shown(event, requests):
     if event["selection"] == "complete":
         for item in event.get("tool_calls", []):
             if "arguments" in item:
@@ -427,6 +431,17 @@ def _repeated_arguments(event, requests):
         return False
     key = (saved["source"].get("run_id"), saved["request"]["tool_call_id"])
     return requests.get(key) == (saved["source"], saved["request"])
+
+
+def _result_text_key(view, run_id):
+    # Compare only the exact projected text. Never share an error, media,
+    # a partial selection or a result from another Run or tool.
+    if (view["kind"] != "tool_result" or view["selection"] != "complete"
+            or view.get("is_error") or not run_id or not view.get("call")):
+        return None
+    blocks = view.get("content", [])
+    if len(blocks) == 1 and blocks[0].keys() == {"type", "text"} and blocks[0]["type"] == "text":
+        return run_id, view["call"]["request"]["name"], blocks[0]["text"]
 
 
 def select_events(session, messages, history, source, *, actor):
@@ -516,11 +531,20 @@ def select_events(session, messages, history, source, *, actor):
                     if "tool_call_id" in call:
                         key = (event["source"].get("run_id"), call["tool_call_id"])
                         call_ids.setdefault(key, f"call-{len(call_ids) + 1}")
+            # Selection is newest first. Only an already admitted, fully
+            # printed result in this group can serve as a text reference.
+            printed = {}
             for index in range(len(events) - 1, -1, -1):
                 for event in _candidates(events[index]):
                     view = _model_event(event, call_ids, publications, humans, local)
+                    key = _result_text_key(view, event["source"].get("run_id"))
+                    if key in printed and printed[key] != view["tool_call_id"]:
+                        view["same_content_as"] = printed[key]
+                        del view["content"]
                     text, size = line(view)
                     if fits(text, size):
+                        if key is not None and "content" in view:
+                            printed[key] = view["tool_call_id"]
                         used += size
                         chars += len(text)
                         chosen.append((index, event, view, text, size))
@@ -528,8 +552,8 @@ def select_events(session, messages, history, source, *, actor):
             chosen.reverse()
             rendered, requests = [], {}
             for _, event, view, text, size in chosen:
-                if _repeated_arguments(event, requests):
-                    del view["call"]["request"]["arguments"]
+                if _request_already_shown(event, requests):
+                    del view["call"]
                     reduced, new_size = line(view)
                     used += new_size - size
                     chars += len(reduced) - len(text)

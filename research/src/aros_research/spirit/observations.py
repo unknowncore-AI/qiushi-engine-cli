@@ -14,6 +14,12 @@ def model_asset(source):
             if key not in {"asset_id", "sha256", "size_bytes"}}
 
 
+def runtime_instruction(message):
+    extensions = message.get("provider_extensions", {})
+    return (message.get("role") == "user" and
+            extensions.get("aros", {}).get("observation") in {"output_continuation", "run_finalization"})
+
+
 def _content(blocks, reference, *, omitted_index=None):
     result = []
     for index, block in enumerate(blocks):
@@ -51,8 +57,7 @@ def project(observations, *, include_runtime=False):
     result["messages"] = []
     for original in observations.get("messages", []):
         extensions = original.get("provider_extensions", {})
-        if (not include_runtime and original.get("role") == "user"
-                and extensions.get("aros", {}).get("observation") in {"output_continuation", "run_finalization"}):
+        if not include_runtime and runtime_instruction(original):
             continue
         usage_index = extensions.get("_aros_runtime_usage", {}).get("content_index")
         message = {key: deepcopy(value) for key, value in original.items()

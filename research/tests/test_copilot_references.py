@@ -14,6 +14,24 @@ from aros_research.observers import copilot
 from aros_research.observers.tools import messages
 
 
+class CopilotUpdateTests(TestCase):
+    def test_only_recent_visible_records_are_copied_and_excerpts_keep_their_source(self):
+        prefix = [copilot.text_message(str(index), "user", f"reading {index}") for index in range(20)]
+        prefix.append(copilot.text_message("long", "assistant", "trace " * 800))
+        runtime = copilot.text_message("notice", "user", "runtime notice")
+        runtime["provider_extensions"] = {"aros": {"observation": "run_finalization"}}
+        prefix.extend([runtime, copilot.text_message("system", "system", "private")])
+        with patch.object(copilot, "project", wraps=copilot.project) as project:
+            update = copilot._main_update(None, {"run_id": "r"}, {"revision": 3}, prefix, "side")
+        source = project.call_args.args[0]["messages"]
+        self.assertEqual([m["message_id"] for m in source], ["15", "16", "17", "18", "19", "long"])
+        body = json.loads(update["content"][0]["text"].split("\n", 1)[1])
+        self.assertEqual(body["omitted_messages"], 16)
+        self.assertEqual(body["records"][0]["content"], prefix[15]["content"])
+        self.assertTrue(body["records"][-1]["excerpt"])
+        self.assertEqual(body["records"][-1]["read"]["ref"]["message_id"], "long")
+
+
 class CopilotReferenceTests(TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
