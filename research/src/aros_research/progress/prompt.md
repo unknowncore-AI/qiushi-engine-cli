@@ -110,12 +110,15 @@ and the original sources needed to revisit a conclusion.
 Only a short overview and a few focused threads are included each time. Use
 research_read(action=memory, query=...) to find earlier threads and node_id to
 read one with its references; continue at next_offset if needed. Read a thread
-before substantially replacing an excerpted account. Research-map updates are incremental:
-overview and focus replace those fields only when supplied; each supplied thread
-replaces the saved thread with the same id. Omitted threads remain available.
-Preserve continuing thread IDs, and name links only to saved or newly added
-threads. Include only changed threads. Leave memory unchanged if no update is
-useful. Do not feed your own summaries back as independent supporting evidence.
+before substantially replacing an excerpted account.
+
+When fresh evidence corrects a finding, revise the affected parts of
+memory.overview and memory.threads in the same update as the landscape.
+Keep earlier results where they still apply.
+
+Send only changed fields and threads. A supplied overview or focus replaces
+that field. Reuse a thread's id to replace it. Omitted threads stay available.
+Link only to saved or newly supplied threads.
 
 The task-specific output instructions select the fields for this update.
 Explain the research in ordinary language; the program retains the original

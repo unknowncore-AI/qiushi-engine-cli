@@ -86,6 +86,36 @@ class InitialProgressTests(TestCase):
         self.assertEqual(page["text"], encode({"phases": [], "summary": earlier["summary"]})[
             page["offset"]:page["next_offset"]])
 
+    def test_corrected_finding_reaches_the_next_update_without_replacing_other_threads(self):
+        from aros_research.progress import context, references
+
+        goal = "Measure gain in both channels."
+        session, target = {"id": "example", "original_goal": goal}, {"goal": goal, "revision": 1}
+        old, corrected = "Both channels have gain 3.", "Gain is 2 in A and 3 in B."
+        channel = {"id": "a", "title": "Channel A", "text": "Gain 3", "source_ids": ["e1"], "links": []}
+        other = {**channel, "id": "b", "title": "Channel B"}
+        previous = {"summary": old, "focus": "", "phases": [], "next": [], "sources": [{"id": "e1", "event_seq": 1}],
+                    "memory": {"overview": old, "focus": ["a"], "threads": [channel, other]}}
+        fresh = {"id": "e2", "event_seq": 2, "kind": "authored_text", "text": "Recalibration corrects A to 2."}
+        request, messages, _ = context.prepare(session, target, previous, [fresh])
+        prompt = messages[0]["content"][0]["text"]
+        self.assertIn("memory.overview", prompt)
+        self.assertIn("memory.threads", prompt)
+        update = json.loads(messages[3]["content"][0]["text"])
+        self.assertEqual(update["memory"]["overview"], old)
+        change = {**channel, "text": "Gain 2", "source_ids": [update["fresh"][0]["id"]]}
+        reply = {"summary": corrected, "focus": "", "phases": [], "next": [],
+                 "memory": {"overview": corrected, "threads": [change]}}
+        saved = references.parse(json.dumps(reply), request)
+        self.assertEqual(saved["memory"]["threads"], [{**channel, "text": "Gain 2", "source_ids": ["e2"]}, other])
+        later = {**fresh, "id": "e3", "event_seq": 3, "text": "Continue."}
+        _, following, _ = context.prepare(session, target, saved, [later])
+        next_view = json.loads(following[3]["content"][0]["text"])
+        self.assertEqual(next_view["previous"]["summary"], corrected)
+        self.assertEqual(next_view["memory"]["overview"], corrected)
+        self.assertEqual(next_view["memory"]["threads"][0]["text"], "Gain 2")
+        self.assertEqual(previous["memory"]["overview"], old)
+
     def test_queued_correction_restores_the_actual_answer_and_source(self):
         from aros_research.progress import context, sources
 
