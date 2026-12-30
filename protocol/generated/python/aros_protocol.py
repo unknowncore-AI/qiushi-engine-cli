@@ -691,6 +691,20 @@ class WorkspaceSnapshot(TypedDict):
     files: int
     bytes: int
 
+class SnapshotInspectionRequest(TypedDict):
+    snapshot: WorkspaceSnapshotRequest
+    paths: list[str]
+
+SnapshotFileStatus = Literal["file", "missing", "not_file", "unavailable"]
+
+class SnapshotFileCheck(TypedDict):
+    path: str
+    status: SnapshotFileStatus
+
+class SnapshotInspection(TypedDict):
+    snapshot: WorkspaceSnapshot
+    files: list[SnapshotFileCheck]
+
 class WorkspaceSnapshotRestoreRequest(TypedDict):
     snapshot_id: str
     target_root: str
@@ -2691,11 +2705,21 @@ class ResearchOutputFile(TypedDict):
     snapshot_id: str | None
     snapshot_path: str | None
 
+ResearchFileErrorCode = Literal["missing", "not_file", "unavailable"]
+
+class ResearchFileError(TypedDict):
+    artifact_index: int
+    path: str
+    snapshot_id: str
+    snapshot_path: str
+    code: ResearchFileErrorCode
+
 class ResearchOutputs(TypedDict):
     artifacts: list[Any]
     source_run_id: str
     working_directory: str
     files: list[ResearchOutputFile]
+    file_errors: NotRequired[list[ResearchFileError]]
 
 class ResearchPendingCommit(TypedDict):
     step_id: str

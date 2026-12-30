@@ -3090,6 +3090,72 @@
         }
       }
     },
+    "SnapshotInspectionRequest": {
+      "type": "object",
+      "description": "Inspect paths relative to this capture, in order. Only snapshot is part of the idempotent capture command.",
+      "additionalProperties": false,
+      "required": [
+        "snapshot",
+        "paths"
+      ],
+      "properties": {
+        "snapshot": {
+          "$ref": "#/$defs/WorkspaceSnapshotRequest"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "SnapshotFileStatus": {
+      "type": "string",
+      "enum": [
+        "file",
+        "missing",
+        "not_file",
+        "unavailable"
+      ]
+    },
+    "SnapshotFileCheck": {
+      "type": "object",
+      "description": "A missing entry differs from a non-file or data that could not be opened. No live workspace files are consulted.",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "status"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/SnapshotFileStatus"
+        }
+      }
+    },
+    "SnapshotInspection": {
+      "type": "object",
+      "description": "Original capture receipt and file checks for this request. Results describe the time of inspection.",
+      "additionalProperties": false,
+      "required": [
+        "snapshot",
+        "files"
+      ],
+      "properties": {
+        "snapshot": {
+          "$ref": "#/$defs/WorkspaceSnapshot"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SnapshotFileCheck"
+          }
+        }
+      }
+    },
     "WorkspaceSnapshotRestoreRequest": {
       "type": "object",
       "additionalProperties": false,
@@ -12863,6 +12929,44 @@
         }
       }
     },
+    "ResearchFileErrorCode": {
+      "type": "string",
+      "enum": [
+        "missing",
+        "not_file",
+        "unavailable"
+      ]
+    },
+    "ResearchFileError": {
+      "type": "object",
+      "description": "An explicit file declaration that failed inspection in this capture. Never substitute a current file for it.",
+      "additionalProperties": false,
+      "required": [
+        "artifact_index",
+        "path",
+        "snapshot_id",
+        "snapshot_path",
+        "code"
+      ],
+      "properties": {
+        "artifact_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string"
+        },
+        "snapshot_id": {
+          "type": "string"
+        },
+        "snapshot_path": {
+          "type": "string"
+        },
+        "code": {
+          "$ref": "#/$defs/ResearchFileErrorCode"
+        }
+      }
+    },
     "ResearchOutputs": {
       "type": "object",
       "description": "Explicit outputs from the author's structured record, linked to the public reply or committed Step. artifacts preserves original values and order; files contains only resolvable file references. Tool reads, logs and input assets are not inferred to be deliverables.",
@@ -12889,6 +12993,13 @@
           "items": {
             "$ref": "#/$defs/ResearchOutputFile"
           }
+        },
+        "file_errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ResearchFileError"
+          },
+          "description": "Present only for failed snapshot declarations. Preserve their indexes in artifacts and exclude them from files. Earlier captures may not have been checked."
         }
       }
     },
