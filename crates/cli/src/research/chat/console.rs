@@ -309,11 +309,8 @@ impl Console {
     }
     pub(super) fn inspect_progress(&mut self, text: &str) -> Result<()> {
         // Full-screen inspection opens at the top. Inline terminals leave the tail in view.
-        let block = if self.workspace.is_some() {
-            format!("Session · {}\n{text}", self.status)
-        } else {
-            format!("{text}\nSession · {}", self.status)
-        };
+        let width = usize::from(display::terminal_size().0.saturating_sub(1));
+        let block = progress_block(self.workspace.is_some(), width, &self.status, text);
         self.inspect(&block)
     }
 
@@ -745,16 +742,7 @@ impl Console {
                 hints.push("Alt+Enter newline".into());
                 hints.join("   ")
             } else {
-                if unicode_width::UnicodeWidthStr::width(self.status.as_str()) + 2 > width {
-                    let state = self.status.split(" · ").next().unwrap_or_default();
-                    if let Some(step) = self.status.split(" · ").find(|s| s.starts_with("Step ")) {
-                        format!("{step} · {state}")
-                    } else {
-                        state.to_owned()
-                    }
-                } else {
-                    self.status.clone()
-                }
+                compact_inline_status(&self.status, width.saturating_sub(2))
             };
             if view.rows.len() > visible {
                 hint = format!("Line {}/{}   {hint}", view.row + 1, view.rows.len());
@@ -1188,6 +1176,53 @@ impl Drop for Console {
     }
 }
 
+fn progress_block(fullscreen: bool, width: usize, status: &str, text: &str) -> String {
+    if fullscreen {
+        return format!("Session · {status}\n{text}");
+    }
+    let session_line = format!("Session · {status}");
+    if let Some(state) = status.strip_suffix(" · /retry-step") {
+        if width > 0 && unicode_width::UnicodeWidthStr::width(session_line.as_str()) > width {
+            return format!("{text}\nSession · {state}\nRetry · /retry-step");
+        }
+    }
+    format!("{text}\n{session_line}")
+}
+
+fn compact_inline_status(status: &str, max_width: usize) -> String {
+    let fits = |s: &str| unicode_width::UnicodeWidthStr::width(s) <= max_width;
+    if fits(status) {
+        return status.to_owned();
+    }
+    let state = status.split(" · ").next().unwrap_or_default();
+    let step = status.split(" · ").find(|s| s.starts_with("Step "));
+    if status.ends_with(" · /retry-step") {
+        let short_state = state.strip_prefix("Research ").unwrap_or(state);
+        if let Some(step) = step {
+            let candidate = format!("{step} · {short_state} · /retry-step");
+            if fits(&candidate) {
+                return candidate;
+            }
+            let step_retry = format!("{step} · /retry-step");
+            if fits(&step_retry) {
+                return step_retry;
+            }
+        }
+        let state_retry = format!("{short_state} · /retry-step");
+        if fits(&state_retry) {
+            return state_retry;
+        }
+        if fits("/retry-step") {
+            return "/retry-step".to_owned();
+        }
+    }
+    if let Some(step) = step {
+        format!("{step} · {state}")
+    } else {
+        state.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1317,5 +1352,38 @@ mod tests {
         assert_eq!(view.drawn.as_ref().unwrap().above, 3);
         view.resize(&text, cursor, 40);
         assert_eq!(view.drawn.as_ref().unwrap().above, 1);
+    }
+
+    #[test]
+    fn narrow_inline_progress_and_footer_keep_retry_step_command_whole() {
+        let status = "Research needs attention · /retry-step";
+        // 40-column inline terminal: width = cols - 1 = 39, footer max_width = 37.
+        let block = progress_block(false, 39, status, "Tracer overview · rev 2");
+        assert_eq!(
+            block,
+            "Tracer overview · rev 2\nSession · Research needs attention\nRetry · /retry-step"
+        );
+        for line in block.lines() {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(line) <= 39,
+                "line exceeded 39 cols: {line:?}"
+            );
+        }
+        assert_eq!(
+            progress_block(false, 79, status, "Tracer overview · rev 2"),
+            "Tracer overview · rev 2\nSession · Research needs attention · /retry-step"
+        );
+        assert_eq!(
+            progress_block(true, 39, status, "Tracer overview · rev 2"),
+            "Session · Research needs attention · /retry-step\nTracer overview · rev 2"
+        );
+
+        let footer = compact_inline_status(status, 37);
+        assert_eq!(footer, "needs attention · /retry-step");
+        assert!(unicode_width::UnicodeWidthStr::width(footer.as_str()) <= 37);
+        let step_footer =
+            compact_inline_status("Research needs attention · Step 2 · /retry-step", 37);
+        assert_eq!(step_footer, "Step 2 · /retry-step");
+        assert!(unicode_width::UnicodeWidthStr::width(step_footer.as_str()) <= 37);
     }
 }

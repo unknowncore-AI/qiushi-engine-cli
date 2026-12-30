@@ -53,7 +53,7 @@ pub(super) enum View {
     Branch(NonZeroUsize),
     Budget,
     Steps(usize),
-    Outputs(Option<u64>, Option<NonZeroUsize>),
+    Outputs(Option<u64>, Option<NonZeroUsize>, bool),
     Decisions,
     History(Option<u64>),
     Jobs,
@@ -96,14 +96,20 @@ impl View {
             "/budget" if arg.is_empty() => Self::Budget,
             "/decisions" if arg.is_empty() => Self::Decisions,
             "/outputs" => {
-                let usage = "Use /outputs [step [file number]]. File numbers start at 1.";
+                let usage =
+                    "Use /outputs [step [file number [current]]]. File numbers start at 1.";
                 let mut args = arg.split_whitespace();
                 let step = args.next().map(str::parse).transpose().map_err(|_| usage)?;
                 let file = args.next().map(str::parse).transpose().map_err(|_| usage)?;
+                let current = match args.next() {
+                    None => false,
+                    Some("current") if file.is_some() => true,
+                    Some(_) => return Err(usage.into()),
+                };
                 if args.next().is_some() {
                     return Err(usage.into());
                 }
-                Self::Outputs(step, file)
+                Self::Outputs(step, file, current)
             }
             "/steps" => Self::Steps(if arg.is_empty() {
                 8
@@ -214,7 +220,7 @@ impl View {
                     format!("Original objective\n{original}\n\nCurrent objective\n{current}")
                 }
             }
-            Self::Outputs(number, file) => {
+            Self::Outputs(number, file, current) => {
                 let step = output_step(&session, number)?;
                 let record = api.step_record(
                     id,
@@ -223,9 +229,23 @@ impl View {
                 )?;
                 if let Some(index) = file {
                     let files = SessionFiles::new(api.clone(), &session, FileRoot::Session)?;
-                    files.preview_output(&record, index)?
+                    if current {
+                        files.preview_current_output(&record, index)?
+                    } else {
+                        let mut preview = files.preview_output(&record, index)?;
+                        if files.snapshot_current_path(&record, index).is_some() {
+                            let ordinal =
+                                record["ordinal"].as_u64().ok_or("Missing step number.")?;
+                            preview.push_str(&format!(
+                                "\nCurrent file: /outputs {ordinal} {index} current"
+                            ));
+                        }
+                        preview
+                    }
                 } else {
-                    step_files(&record)?
+                    let has_results =
+                        display::results_directory(&session).is_some() || api.shared.is_some();
+                    step_files_with_navigation(&record, has_results)?
                 }
             }
             Self::Steps(count) => {
@@ -324,7 +344,12 @@ fn output_step(session: &Value, number: Option<u64>) -> Result<&Value> {
     }
 }
 
+#[cfg(test)]
 fn step_files(record: &Value) -> Result<String> {
+    step_files_with_navigation(record, false)
+}
+
+fn step_files_with_navigation(record: &Value, has_results_dir: bool) -> Result<String> {
     let number = record["ordinal"].as_u64().ok_or("Missing step number.")?;
     let files: Vec<_> = display::file_references(record).collect();
     let declared = &record["outputs"]["files"];
@@ -334,7 +359,15 @@ fn step_files(record: &Value) -> Result<String> {
         if let Some(previous) = display::previous_files_step(record) {
             text.push_str(&format!("\nSee files from Step {previous} with /outputs {previous}."));
         }
-        text.push_str("\nUse /history for attachments or /files to browse the session.");
+        if has_results_dir {
+            text.push_str(
+                "\nCurrent files: /results for the results folder or /files to browse the session.\nUse /history for attachments.",
+            );
+        } else {
+            text.push_str(
+                "\nCurrent files: /files to browse the session. Use /history for attachments.",
+            );
+        }
         return Ok(text);
     }
     let mut lines = vec![format!("Step {number} · Published files")];
@@ -584,7 +617,7 @@ impl SessionFiles {
 
     pub fn empty_folder(&self, relative: &str) -> &'static str {
         if self.results_at == Some(relative) {
-            "Empty folder\n/outputs for step files\n/history for attachments\n/files to browse the session"
+            "Empty folder\nCurrent files: /files to browse the session\nPublished step files: /outputs\n/history for attachments"
         } else {
             "Empty folder"
         }
@@ -641,6 +674,54 @@ impl SessionFiles {
         )
     }
 
+    fn snapshot_current_path<'a>(
+        &self,
+        record: &'a Value,
+        index: NonZeroUsize,
+    ) -> Option<(&'a str, &'a str)> {
+        let entry = output_entry(record, index)?;
+        if field(entry, "mode") != "snapshot" {
+            return None;
+        }
+        let raw = entry["path"].as_str().filter(|p| !p.is_empty())?;
+        let root = self.root.trim_end_matches('/');
+        let session_rel = raw.strip_prefix(root).and_then(|p| p.strip_prefix('/'))?;
+        if session_rel.is_empty()
+            || session_rel
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return None;
+        }
+        Some((raw, session_rel))
+    }
+
+    fn preview_current_output(&self, record: &Value, index: NonZeroUsize) -> Result<String> {
+        let number = record["ordinal"].as_u64().ok_or("Missing step number.")?;
+        let entry = output_entry(record, index).ok_or_else(|| {
+            format!("File not found. Use /outputs {number} to list the step files.")
+        })?;
+        if field(entry, "mode") == "current" {
+            return self.preview_output(record, index);
+        }
+        let (raw, session_rel) =
+            self.snapshot_current_path(record, index).ok_or_else(|| {
+                format!(
+                    "Current file location is unavailable for this snapshot. Use /outputs {number} {index} for the snapshot or /files to browse current files."
+                )
+            })?;
+        let (query_path, display_path) = if self.api.shared.is_some() {
+            (session_rel, session_rel)
+        } else {
+            (raw, raw)
+        };
+        let chunk = read_chunk(self.file_request(true)?.query(&[("path", query_path)]))?;
+        let body = format_preview_body(&chunk);
+        Ok(display::plain(&format!(
+            "Step {number} · current file · {display_path}\n{body}\nPublished snapshot: /outputs {number} {index}"
+        )))
+    }
+
     fn preview_output(&self, record: &Value, index: NonZeroUsize) -> Result<String> {
         let number = record["ordinal"].as_u64().ok_or("Missing step number.")?;
         let (path, snapshot) = display::file_references(record)
@@ -666,19 +747,39 @@ impl SessionFiles {
         };
         let chunk = read_chunk(request)?;
         let head = format!("Step {number} · {version} · {path}");
-        let body = match chunk_text(&chunk) {
-            None => format!("Binary file · {} bytes", chunk.total_bytes),
-            Some("") => "Empty file".into(),
-            Some(text) if chunk.truncated => {
-                format!(
-                    "{text}\n… (first {} of {} bytes)",
-                    text.len(),
-                    chunk.total_bytes
-                )
-            }
-            Some(text) => text.to_owned(),
-        };
+        let body = format_preview_body(&chunk);
         Ok(display::plain(&format!("{head}\n{body}")))
+    }
+}
+
+fn output_entry(record: &Value, index: NonZeroUsize) -> Option<&Value> {
+    record["outputs"]["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|file| match field(file, "mode") {
+            "current" => !field(file, "path").is_empty(),
+            "snapshot" => {
+                file["snapshot_id"].as_str().is_some_and(|id| !id.is_empty())
+                    && !field(file, "snapshot_path").is_empty()
+            }
+            _ => false,
+        })
+        .nth(index.get() - 1)
+}
+
+fn format_preview_body(chunk: &FileChunk) -> String {
+    match chunk_text(chunk) {
+        None => format!("Binary file · {} bytes", chunk.total_bytes),
+        Some("") => "Empty file".into(),
+        Some(text) if chunk.truncated => {
+            format!(
+                "{text}\n… (first {} of {} bytes)",
+                text.len(),
+                chunk.total_bytes
+            )
+        }
+        Some(text) => text.to_owned(),
     }
 }
 
@@ -757,20 +858,27 @@ mod tests {
             {"ordinal": 6, "status": "prepared"}
         ]});
         let select = |line| {
-            let Some(View::Outputs(number, _)) = View::parse(line)? else {
+            let Some(View::Outputs(number, _, _)) = View::parse(line)? else {
                 panic!()
             };
             output_step(&session, number)
         };
         assert_eq!(select("/outputs").unwrap()["ordinal"], 5);
         assert_eq!(select("/outputs 2").unwrap()["ordinal"], 2);
+        assert!(matches!(
+            View::parse("/outputs 2 1 current").unwrap(),
+            Some(View::Outputs(Some(2), Some(n), true)) if n.get() == 1
+        ));
         for line in [
             "/outputs 0",
             "/outputs 1",
             "/outputs 6",
             "/outputs bad",
             "/outputs 2 0",
+            "/outputs 2 current",
+            "/outputs current",
             "/outputs 2 2 3",
+            "/outputs 2 1 current extra",
         ] {
             assert!(select(line).is_err());
         }
@@ -836,13 +944,30 @@ mod tests {
             {"mode": "snapshot", "path": "Sessions/S/current.csv",
              "snapshot_id": "v2", "snapshot_path": "work/光 %20.csv"}
         ]}});
-        let Some(View::Outputs(Some(2), Some(index))) = View::parse("/outputs 2 2")? else {
+        let Some(View::Outputs(Some(2), Some(index), false)) = View::parse("/outputs 2 2")? else {
             panic!("Expected a preview");
         };
         assert_eq!(
             files.preview_output(&record, index)?,
             "Step 2 · snapshot · work/光 %20.csv\nold"
         );
+        assert_eq!(
+            files.snapshot_current_path(&record, index),
+            Some(("Sessions/S/current.csv", "current.csv"))
+        );
+        assert_eq!(
+            files.preview_current_output(&record, index)?,
+            "Step 2 · current file · Sessions/S/current.csv\nnew\nPublished snapshot: /outputs 2 2"
+        );
+        let unlinked = json!({"ordinal": 2, "outputs": {"files": [
+            {"mode": "snapshot", "path": "Knowledge/outside.csv",
+             "snapshot_id": "v2", "snapshot_path": "work/光 %20.csv"}
+        ]}});
+        let first = NonZeroUsize::MIN;
+        assert!(files.snapshot_current_path(&unlinked, first).is_none());
+        assert!(files.preview_current_output(&unlinked, first).is_err());
+        assert!(step_files_with_navigation(&json!({"ordinal": 3}), true)?
+            .contains("Current files: /results"));
         assert!(files
             .preview_output(&record, NonZeroUsize::MIN)?
             .ends_with("\nnew"));
