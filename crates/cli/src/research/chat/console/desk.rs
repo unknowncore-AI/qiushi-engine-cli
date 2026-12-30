@@ -1157,6 +1157,9 @@ mod tests {
         editor.recall_question(&[], false);
         assert_eq!(editor.text(), "样本\n第二行");
         assert_eq!(editor.cursor, 2);
+        let _ = editor.render("Ask ", "", 40, 3);
+        editor.recall_question(&history, true);
+        assert_eq!(editor.text(), "原问题？");
     }
 
     #[test]

@@ -218,9 +218,12 @@ fn write_chunk(
     Ok(column)
 }
 
+#[derive(Default)]
 struct Recall {
-    index: usize,
-    draft: (Vec<char>, usize),
+    // None is the unsent draft. Only keep modified history entries while
+    // browsing, leaving the actual sent messages unchanged.
+    index: Option<usize>,
+    edits: std::collections::BTreeMap<Option<usize>, (Vec<char>, usize)>,
 }
 
 impl Recall {
@@ -232,35 +235,48 @@ impl Recall {
         older: bool,
         messages_only: bool,
     ) {
-        let index = position.as_ref().map_or(history.len(), |r| r.index);
+        let current = position.as_ref().and_then(|recall| recall.index);
         let include = |&i: &usize| {
             let text = &history[i];
             !messages_only || !text.starts_with('/') || text.starts_with("//")
         };
         let next = if older {
-            let Some(next) = (0..index).rev().find(include) else {
+            let Some(i) = (0..current.unwrap_or(history.len())).rev().find(include) else {
                 return;
             };
-            next
-        } else if position.is_some() {
-            (index + 1..history.len())
-                .find(include)
-                .unwrap_or(history.len())
+            Some(i)
+        } else if let Some(i) = current {
+            (i + 1..history.len()).find(include)
         } else {
             return;
         };
-        if let Some(entry) = history.get(next) {
-            let recall = position.get_or_insert_with(|| Recall {
-                index: next,
-                draft: (std::mem::take(text), *cursor),
-            });
-            recall.index = next;
-            text.clear();
-            text.extend(entry.chars());
-            *cursor = text.len();
-        } else if let Some(recall) = position.take() {
-            (*text, *cursor) = recall.draft;
+
+        let recall = position.get_or_insert_with(Self::default);
+        if current.is_none_or(|i| !history[i].chars().eq(text.iter().copied())) {
+            recall
+                .edits
+                .insert(current, (std::mem::take(text), *cursor));
         }
+        recall.index = next;
+        if let Some(edit) = recall.edits.remove(&next) {
+            (*text, *cursor) = edit;
+        } else if let Some(i) = next {
+            text.clear();
+            text.extend(history[i].chars());
+            *cursor = text.len();
+        }
+        if next.is_none() && recall.edits.is_empty() {
+            *position = None;
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        self.index = self.index.map(|i| i.saturating_sub(1));
+        self.edits = std::mem::take(&mut self.edits)
+            .into_iter()
+            .filter(|(i, _)| *i != Some(0))
+            .map(|(i, edit)| (i.map(|n| n - 1), edit))
+            .collect();
     }
 }
 
@@ -1100,7 +1116,10 @@ impl Console {
             return Some(std::mem::take(&mut self.text).into_iter().collect());
         }
         let line: String = self.text.iter().collect();
-        if self.saved.is_some() && (!line.starts_with('/') || line.starts_with("//")) {
+        if self.saved.is_some()
+            && self.workspace.is_none()
+            && (!line.starts_with('/') || line.starts_with("//"))
+        {
             self.restore_draft();
             return None;
         }
@@ -1116,7 +1135,7 @@ impl Console {
         if self.history.len() > 100 {
             self.history.remove(0);
             if let Some(recall) = &mut self.recall {
-                recall.index = recall.index.saturating_sub(1);
+                recall.evict_oldest();
             }
         }
         Some(line)
@@ -1510,6 +1529,39 @@ mod tests {
         key(&mut first, KeyCode::Down);
         assert_eq!(first.text.iter().collect::<String>(), "稿件\n图表");
         assert_eq!(first.cursor, 2);
+    }
+
+    #[test]
+    fn editing_an_earlier_prompt_keeps_the_edit_and_the_unsent_draft() {
+        let mut c = chat();
+        c.history.push("原问题".into());
+        c.handle(Event::Paste("草稿".into())).unwrap();
+        key(&mut c, KeyCode::Up);
+        c.handle(Event::Paste("\n补充".into())).unwrap();
+        key(&mut c, KeyCode::Left);
+        key(&mut c, KeyCode::Down);
+        assert_eq!(c.text.iter().collect::<String>(), "草稿");
+        key(&mut c, KeyCode::Up);
+        assert_eq!(c.text.iter().collect::<String>(), "原问题\n补充");
+        assert_eq!(c.cursor, 5);
+        assert_eq!(c.history[0], "原问题");
+    }
+
+    #[test]
+    fn sending_text_from_the_command_picker_restores_the_underlying_draft() {
+        let mut c = chat();
+        c.handle(Event::Paste("草稿".into())).unwrap();
+        c.open_commands();
+        key(&mut c, KeyCode::Backspace);
+        c.handle(Event::Paste("请发送\n代入明确条件".into()))
+            .unwrap();
+        assert!(
+            matches!(key(&mut c, KeyCode::Enter), Input::Line(s) if s == "请发送\n代入明确条件")
+        );
+        assert_eq!(c.text.iter().collect::<String>(), "草稿");
+        assert_eq!(c.cursor, 2);
+        key(&mut c, KeyCode::Up);
+        assert_eq!(c.text.iter().collect::<String>(), "请发送\n代入明确条件");
     }
 
     #[test]

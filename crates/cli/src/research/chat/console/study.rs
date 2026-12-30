@@ -1,11 +1,13 @@
 use super::super::{display, field, Value};
 use super::{clip, paint, status::token_usage, Tone, View};
 use std::cell::{Ref, RefCell};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
 pub(super) struct Study {
     pub(super) answer_id: Option<String>,
     lines: Vec<(Tone, String, usize)>,
+    usage: Vec<String>,
     rendered: RefCell<(usize, Vec<String>)>,
 }
 
@@ -103,14 +105,13 @@ impl Study {
 
         let model = field(&snapshot["model"], "model");
         let (tokens, details) = token_usage(snapshot, false);
-        let detail = [model.to_owned(), tokens, details.join("   ")]
+        self.usage = [model.to_owned(), tokens]
             .into_iter()
+            .chain(details)
             .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("   ");
-        if !detail.is_empty() {
+            .collect();
+        if !self.usage.is_empty() && !self.lines.is_empty() {
             self.lines.push((Tone::Muted, String::new(), 1));
-            self.lines.push((Tone::Muted, detail, usize::MAX));
         }
     }
 
@@ -235,7 +236,19 @@ impl Study {
         if cache.0 != width || cache.1.is_empty() {
             let rows = &mut cache.1;
             rows.clear();
-            for (tone, text, count) in &self.lines {
+            // Break between counters first. Only wrap a field if it cannot fit by itself.
+            let mut usage: Vec<(Tone, String, usize)> = Vec::new();
+            for field in &self.usage {
+                if let Some((_, line, _)) = usage.last_mut() {
+                    if line.width() + 3 + field.width() <= width {
+                        line.push_str("   ");
+                        line.push_str(field);
+                        continue;
+                    }
+                }
+                usage.push((Tone::Muted, field.clone(), usize::MAX));
+            }
+            for (tone, text, count) in self.lines.iter().chain(&usage) {
                 if *count == 1 || width < 2 {
                     rows.push(paint(*tone, clip(text, width)));
                     continue;
@@ -498,4 +511,27 @@ fn study_distinguishes_revised_goals_and_keeps_the_core_authors_own_summary() {
     }
     assert!(!lines.contains("Test a second band."));
     assert!(!lines.contains("Step 0"));
+}
+
+#[test]
+fn usage_keeps_labels_with_counts_when_resizing() {
+    let study = Study::new(&serde_json::json!({"usage":{
+        "known_total_tokens":18320, "known_input_tokens":16400, "known_output_tokens":1920,
+        "known_cache_read_tokens":12288, "known_cache_write_tokens":0
+    }}));
+    for width in [120, 40, 78, 24, 120] {
+        let rows = study.rows(width, 20, 0);
+        for field in [
+            "Tokens 18,320",
+            "Input 16,400",
+            "Output 1,920",
+            "Cache read 12,288",
+            "Cache write 0",
+        ] {
+            assert!(
+                rows.iter().any(|row| row.contains(field)),
+                "{width}: {rows:?}"
+            );
+        }
+    }
 }
