@@ -151,7 +151,9 @@ Use F7 to ask Copilot a question separately from the main conversation. Ctrl+T s
 
 On the welcome screen, use Ctrl+G for projects or Ctrl+R for recent studies. In a session, open Projects or Sessions from F1. Select a project before starting a study there. In All projects, Ctrl+N starts a study without a project. Creating projects and studies is available in personal workspaces.
 
-Use F1 to browse Knowledge or Extensions. Prefix a Knowledge query with `?` to search indexed text. In a personal workspace, Environments and Schedules also show the host's current settings. These views are read-only.
+In Chat and Copilot, Home and End move within the current line. Ctrl+Home and Ctrl+End move across the whole draft. Ctrl+W deletes the previous word. Ctrl+U and Ctrl+K delete up to the start or end of the line.
+
+Open Knowledge or Extensions with F1. In Knowledge, prefix a search with `?` to find a passage. In personal studies you can also inspect Environments and Schedules. These views are read-only. At the last row press PgDn for more results. At the first row PgUp returns to the previous selection. Schedule filters apply to the displayed page, so you can continue even when it has no matches.
 
 <details>
 <summary>Inspect progress and answer questions</summary>
