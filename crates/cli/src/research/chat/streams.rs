@@ -24,8 +24,8 @@ struct Reply {
 }
 
 pub(super) struct Streams {
-    started: HashSet<String>,
-    replies: Arc<Mutex<HashMap<String, Reply>>>,
+    // The poller owns the set. A slow event stream only locks its own reply.
+    replies: HashMap<String, Arc<Mutex<Reply>>>,
     stop: Arc<AtomicBool>,
     updates: SyncSender<Observation>,
     api: ResearchApi,
@@ -34,54 +34,68 @@ pub(super) struct Streams {
 impl Streams {
     pub fn new(api: ResearchApi, stop: Arc<AtomicBool>, updates: SyncSender<Observation>) -> Self {
         Self {
-            started: HashSet::new(),
-            replies: Arc::default(),
+            replies: HashMap::new(),
             stop,
             updates,
             api,
         }
     }
 
-    pub fn observe(&mut self, session: &Value) {
-        for run in session["runs"].as_array().into_iter().flatten() {
+    pub fn observe(&mut self, session: &Value, received: u64) {
+        let Some(runs) = session["runs"].as_array() else {
+            return;
+        };
+        let mut pending = HashSet::new();
+        for run in runs {
+            let id = field(run, "id");
+            if id.is_empty() {
+                continue;
+            }
             if !reply::active_main(run) {
+                if run["consumed"] == false || run["consumed"] == 0 {
+                    pending.insert(id);
+                }
                 continue;
             }
-            let id = field(run, "id").to_owned();
-            if id.is_empty() || !self.started.insert(id.clone()) {
+            pending.insert(id);
+            if self.replies.contains_key(id) {
                 continue;
             }
+            let id = id.to_owned();
             let author = field(run, "actor");
             let actor = display::actor(author).to_owned();
-            self.replies
-                .lock()
-                .unwrap()
-                .entry(id.clone())
-                .or_default()
-                .actor = author.to_owned();
+            let reply = Arc::new(Mutex::new(Reply {
+                actor: author.to_owned(),
+                ..Reply::default()
+            }));
+            self.replies.insert(id.clone(), reply.clone());
             let api = self.api.clone();
-            let replies = self.replies.clone();
             let stop = self.stop.clone();
             let updates = self.updates.clone();
-            thread::spawn(move || follow(api, id, actor, replies, stop, updates));
+            thread::spawn(move || follow(api, id, actor, reply, stop, updates));
+        }
+        // The workspace is fetched after the message page. It may already
+        // show a finished run whose publication is still on the next page.
+        if received >= super::super::last_message_seq(session) {
+            self.replies
+                .retain(|id, reply| pending.contains(id.as_str()) || Arc::strong_count(reply) > 1);
         }
     }
 
     /// Keep the durable domain message authoritative; avoid printing the exact
     /// same authored text twice when its live response was already displayed.
-    pub fn message(&self, message: &Value, decisions: &Value) -> Option<String> {
+    pub fn message(&mut self, message: &Value, decisions: &Value) -> Option<String> {
         let id = field(message, "source_run_id");
         // Decisions and progress messages share a run with its later response.
         if !id.is_empty() && matches!(field(message, "kind"), "response" | "branch_result") {
-            let mut replies = self.replies.lock().unwrap();
-            let reply = replies.entry(id.into()).or_default();
+            let mut reply = self.replies.entry(id.into()).or_default().lock().unwrap();
             if !reply.actor.is_empty() && reply.actor != field(message, "actor") {
                 return Some(display::history_message(message, decisions));
             }
             reply.canonical = true;
             let streamed = std::mem::take(&mut reply.text);
             let _ = self.updates.send(Observation::StreamEnd(id.to_owned()));
-            drop(replies);
+            drop(reply);
             let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);
             if !streamed.is_empty()
                 && !message["sources"]
@@ -106,25 +120,63 @@ impl Streams {
 }
 
 #[test]
+fn stream_retention_follows_publication_and_the_message_cursor() {
+    let api = ResearchApi::new(
+        &reqwest::blocking::Client::new(),
+        &"http://localhost/".parse().unwrap(),
+    );
+    let (updates, _receiver) = std::sync::mpsc::sync_channel(1);
+    let mut streams = Streams::new(api, Arc::default(), updates);
+    let mut session = serde_json::json!({
+        "runs":[{"id":"unpublished","status":"completed","consumed":0}],
+        "conversation":[{"seq":201}]
+    });
+    for id in ["unpublished", "late", "closed", "draining"] {
+        streams
+            .replies
+            .entry(id.into())
+            .or_default()
+            .lock()
+            .unwrap()
+            .text = "回复".into();
+    }
+    let worker = streams.replies["draining"].clone();
+    streams.observe(&session, 200);
+    let reply = serde_json::json!({
+        "source_run_id":"late", "actor":"Agent2", "kind":"response",
+        "content":[{"type":"text", "text":"回复"}]
+    });
+    assert_eq!(streams.message(&reply, &Value::Null), None);
+    streams.observe(&session, 201);
+    assert_eq!(streams.replies.len(), 2);
+    assert!(streams.replies.contains_key("draining"));
+    assert!(streams.replies.contains_key("unpublished"));
+    drop(worker);
+    session["runs"][0]["consumed"] = true.into();
+    streams.observe(&session, 201);
+    assert!(streams.replies.is_empty());
+}
+
+#[test]
 fn repeated_live_text_does_not_hide_a_new_attachment() {
     let api = ResearchApi::new(
         &reqwest::blocking::Client::new(),
         &"http://localhost/".parse().unwrap(),
     );
     let (updates, _receiver) = std::sync::mpsc::sync_channel(2);
-    let streams = Streams::new(api, Arc::default(), updates);
+    let mut streams = Streams::new(api, Arc::default(), updates);
     let mut message = serde_json::json!({
         "source_run_id":"main", "actor":"Agent2", "kind":"response",
         "content":[{"type":"text", "text":"Updated"}]
     });
-    let send = |message: &Value| {
-        streams.replies.lock().unwrap().insert(
+    let mut send = |message: &Value| {
+        streams.replies.insert(
             "main".into(),
-            Reply {
+            Arc::new(Mutex::new(Reply {
                 actor: "Agent2".into(),
                 text: "Updated".into(),
                 canonical: false,
-            },
+            })),
         );
         streams.message(message, &Value::Null)
     };
@@ -140,7 +192,7 @@ fn follow(
     api: ResearchApi,
     id: String,
     actor: String,
-    replies: Arc<Mutex<HashMap<String, Reply>>>,
+    reply: Arc<Mutex<Reply>>,
     stop: Arc<AtomicBool>,
     updates: SyncSender<Observation>,
 ) {
@@ -150,12 +202,7 @@ fn follow(
     let mut previous_error = String::new();
     let mut retry = Duration::from_millis(500);
     while !stop.load(Ordering::Acquire) {
-        if replies
-            .lock()
-            .unwrap()
-            .get(&id)
-            .is_some_and(|reply| reply.canonical)
-        {
+        if reply.lock().unwrap().canonical {
             break;
         }
         let result = (|| -> Result<bool> {
@@ -220,13 +267,12 @@ fn follow(
                 let payload = &event["data"];
                 let kind = field(&event, "kind");
                 let activity = tools.observe(&id, &actor, kind, payload);
-                let mut replies = replies.lock().unwrap();
-                let reply = replies.entry(id.clone()).or_default();
+                let mut reply = reply.lock().unwrap();
                 if reply.canonical {
                     return Ok(true);
                 }
                 let output = match kind {
-                    "turn_started" => {
+                    "turn_started" | "model_attempt_failed" => {
                         projection = Projection::default();
                         reply.text.clear();
                         Some(Observation::StreamEnd(id.clone()))
@@ -235,7 +281,11 @@ fn follow(
                         let text = projection.append(field(payload, "text_delta"));
                         reply.text.push_str(&text);
                         if !text.is_empty() {
-                            Some(Observation::Delta { id: id.clone(), actor: actor.clone(), text })
+                            Some(Observation::Delta {
+                                id: id.clone(),
+                                actor: actor.clone(),
+                                text,
+                            })
                         } else if payload["repeated_output"] == true {
                             Some(Observation::Text(vec![format!(
                                 "{actor} · The model is repeating itself. The request is still running."
@@ -244,7 +294,9 @@ fn follow(
                             None
                         }
                     }
-                    "model_attempt_failed" => Some(Observation::StreamEnd(id.clone())),
+                    "status_changed" if field(payload, "status") == "cancelled" => {
+                        Some(Observation::StreamEnd(id.clone()))
+                    }
                     "completed" | "failed" => Some(Observation::StreamEnd(id.clone())),
                     _ => activity,
                 };
@@ -255,7 +307,7 @@ fn follow(
                         return Ok(true);
                     }
                 }
-                drop(replies);
+                drop(reply);
                 cursor = Some(seq);
                 retry = Duration::from_millis(500);
                 previous_error.clear();

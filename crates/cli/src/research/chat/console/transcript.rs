@@ -212,7 +212,7 @@ pub(super) struct Transcript {
     total: usize,
     top: Option<usize>,
     chars: usize,
-    dirty: bool,
+    dirty_from: Option<usize>,
     reveal: Option<usize>,
     expanded: bool,
 }
@@ -248,10 +248,14 @@ impl Transcript {
         self.add(text, true);
     }
 
+    fn invalidate(&mut self, index: usize) {
+        self.dirty_from = Some(self.dirty_from.map_or(index, |old| old.min(index)));
+    }
+
     fn add(&mut self, text: &str, answer: bool) {
         let text = text.trim_matches('\n');
         if !text.is_empty() {
-            self.dirty = true;
+            self.invalidate(self.messages.len());
             let message = Message::new(text, answer);
             self.chars += message.text.len();
             self.messages.push_back(message);
@@ -296,7 +300,8 @@ impl Transcript {
         });
         msg.append(&format!("{} {text}", state.marker()));
         self.chars += msg.text.len();
-        self.dirty = true;
+        // A completion can merge or split earlier groups.
+        self.invalidate(0);
     }
 
     pub(super) fn toggle_tools(&mut self) {
@@ -311,25 +316,31 @@ impl Transcript {
                 message.dirty = true;
             }
         }
-        self.dirty = true;
+        self.invalidate(0);
     }
 
     // Collapse only contiguous successes. A failure, an outstanding operation
     // or a publication is always a boundary, even across parallel runs.
     fn fold_tools(&mut self) {
         let mut successes = 0;
-        let mut next_folded: Option<&mut Tool> = None;
+        let mut next_run: Option<&str> = None;
+        let mut next_folded: Option<&mut Option<usize>> = None;
         for msg in self.messages.iter_mut().rev() {
             if let Some(tool) = &mut msg.tool {
                 tool.folded = None;
                 if !self.expanded && tool.state == ToolState::Succeeded {
+                    if next_run != Some(&tool.run) {
+                        successes = 0;
+                        next_folded = None;
+                    }
+                    next_run = Some(&tool.run);
                     successes += 1;
                     if successes > 3 {
                         if let Some(next) = next_folded {
-                            next.folded = Some(0);
+                            *next = Some(0);
                         }
                         tool.folded = Some(successes - 3);
-                        next_folded = Some(tool);
+                        next_folded = Some(&mut tool.folded);
                     }
                     continue;
                 }
@@ -343,13 +354,13 @@ impl Transcript {
         if text.is_empty() {
             return;
         }
-        self.dirty = true;
-        if let Some(message) = self
+        let at = self
             .messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.run.as_deref() == Some(id))
-        {
+            .iter()
+            .rposition(|m| m.run.as_deref() == Some(id))
+            .unwrap_or(self.messages.len());
+        self.invalidate(at);
+        if let Some(message) = self.messages.get_mut(at) {
             let before = message.text.len();
             message.append(text);
             self.chars += message.text.len() - before;
@@ -362,15 +373,17 @@ impl Transcript {
     }
 
     pub(super) fn finish(&mut self, id: &str) {
-        if let Some(message) = self
+        // A burst can finish a run before the next paint.
+        self.trim();
+        if let Some(at) = self
             .messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.run.as_deref() == Some(id))
+            .iter()
+            .rposition(|m| m.run.as_deref() == Some(id))
         {
+            let message = &mut self.messages[at];
             message.run = None;
             message.dirty = true;
-            self.dirty = true;
+            self.invalidate(at);
         }
     }
 
@@ -398,18 +411,43 @@ impl Transcript {
         self.top.is_some()
     }
 
-    fn layout(&mut self, width: usize) {
-        // Keep the terminal's scrollback finite. Older messages remain available via /history.
-        while self.messages.len() > 2048 || self.chars > 2_000_000 && self.messages.len() > 1 {
+    fn trim(&mut self) {
+        // A delta is not a complete message. Move an expiring live reply into
+        // the retained window until it settles, even when every run is live.
+        for _ in 0..self.messages.len() {
+            if self.messages.len() <= 2048 && (self.chars <= 2_000_000 || self.messages.len() <= 1)
+            {
+                break;
+            }
             let old = self.messages.pop_front().unwrap();
-            self.chars -= old.text.len();
+            if old.run.is_some() {
+                self.messages.push_back(old);
+            } else {
+                self.chars -= old.text.len();
+            }
             self.reveal = self.reveal.and_then(|i| i.checked_sub(1));
+            self.invalidate(0);
         }
-        self.fold_tools();
-        let mut previous_tool = false;
-        let mut start = 0;
-        let mut anchor = self.top.map(|_| 0);
-        for message in &mut self.messages {
+    }
+
+    fn layout(&mut self, width: usize) {
+        self.trim();
+        let from = self.dirty_from.take().unwrap_or(0);
+        let from = if self.width == width { from } else { 0 };
+        // Text deltas only move their message and the following rows. Keep the
+        // prefix intact, including any folded tool group before this reply.
+        let (mut start, mut previous_tool) = if from == 0 {
+            self.fold_tools();
+            (0, false)
+        } else {
+            let previous = &self.messages[from - 1];
+            (
+                previous.start + previous.rows.len(),
+                previous.tool.is_some(),
+            )
+        };
+        let mut anchor = self.top.map(|top| if from == 0 { 0 } else { top });
+        for message in self.messages.range_mut(from..) {
             let is_tool = message.tool.is_some();
             if start > 0 && !(is_tool && previous_tool) {
                 start += 1;
@@ -456,14 +494,13 @@ impl Transcript {
             .take()
             .map(|i| self.messages[i].start)
             .or(anchor);
-        self.dirty = false;
     }
 
     pub(super) fn rows(&mut self, width: usize, height: usize) -> Vec<String> {
         if width == 0 || height == 0 {
             return Vec::new();
         }
-        if self.dirty || self.width != width {
+        if self.dirty_from.is_some() || self.width != width {
             self.layout(width);
         }
         self.height = height;
@@ -746,5 +783,51 @@ fn compact_file_groups_expand_without_mixing_sources_or_exposing_storage_keys() 
         assert!(text.contains("a.pdf") && text.contains("other.csv") && text.contains("now.csv"));
         assert!(text.contains("separate.csv") && !text.contains("key-"));
         log.toggle_tools();
+    }
+}
+
+#[test]
+fn live_replies_survive_scrollback_eviction_and_a_batched_finish() {
+    for paint in [true, false] {
+        let mut log = Transcript::default();
+        log.stream("a", "Spirit", "第一段");
+        log.stream("b", "Agent1", "报告");
+        for _ in 0..2048 {
+            log.push("note");
+        }
+        if paint {
+            log.rows(80, 22);
+        }
+        log.stream("a", "Spirit", "第二段");
+        log.finish("a");
+        log.stream("b", "Agent1", "完成");
+        log.finish("b");
+        let rows = log.rows(80, 22).join("\n");
+        assert!(rows.contains("第一段第二段"));
+        assert!(rows.contains("报告完成"));
+        assert_eq!(log.messages.len(), 2048);
+    }
+}
+
+#[test]
+fn appending_deltas_keeps_the_reading_anchor_and_does_not_mix_tool_runs() {
+    let mut log = Transcript::default();
+    for run in ["a", "b"] {
+        for i in 0..4 {
+            log.tool(run, &i.to_string(), run, ToolState::Succeeded);
+        }
+    }
+    log.stream("a", "Spirit", "第一行");
+    log.push("固定行\n第二行\n第三行");
+    log.stream("b", "Agent1", "draft");
+    let rows = log.rows(80, 20);
+    assert_eq!(rows.join("\n").matches("1 earlier action").count(), 2);
+    let anchor = rows.iter().position(|s| s == "固定行").unwrap();
+    log.rows(80, 3);
+    log.scroll(true, rows.len() - 3 - anchor);
+    for width in [80, 80, 40] {
+        log.stream("b", "Agent1", "text");
+        log.stream("a", "Spirit", "\n测量值");
+        assert_eq!(log.rows(width, 3), ["固定行", "第二行", "第三行"]);
     }
 }

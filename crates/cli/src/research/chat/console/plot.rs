@@ -156,7 +156,7 @@ impl Plot {
         let (lo, hi) = (number(self.min), number(self.max));
         a != b
             && lo != hi
-            && height >= 10
+            && height >= 6
             && width >= 30.max(lo.len().max(hi.len()) + a.len() + b.len() + 7)
     }
 
@@ -205,7 +205,13 @@ impl Plot {
     }
 
     pub(super) fn rows(&self, width: usize, height: usize) -> Vec<String> {
-        let mut rows = vec![String::new()];
+        // Reserve the title, the axis and the selected point before padding.
+        // A short terminal still has room for three four-dot chart rows.
+        let roomy = height >= 10;
+        let mut rows = Vec::new();
+        if roomy {
+            rows.push(String::new());
+        }
         let title = if self.grid {
             format!("Field   {} … {}", number(self.min), number(self.max))
         } else if self.labels.len() == 1 {
@@ -219,8 +225,10 @@ impl Plot {
             )
         };
         rows.push(paint(Tone::Accent, clip(&title, width)));
-        rows.extend(self.chart(width, height - 4));
-        rows.push(String::new());
+        rows.extend(self.chart(width, height - if roomy { 4 } else { 2 }));
+        if roomy {
+            rows.push(String::new());
+        }
         let count = format!("{}/{}", self.cursor + 1, self.coords.len());
         let point = self.readout(width - count.len() - 1);
         rows.push(format!(
@@ -244,9 +252,24 @@ impl Plot {
                 format!("x {label} y {u} → {value}")
             }
         } else {
-            format!("{} {u}    {} {value}", clip(&self.x, 12), clip(label, 12))
+            let full = format!("{} {u}    {} {value}", clip(&self.x, 12), clip(label, 12));
+            if full.width() <= width {
+                full
+            } else {
+                let room = width.saturating_sub(u.len() + value.len() + 3);
+                if room > 0 {
+                    format!("{u}  {} {value}", clip(label, room))
+                } else {
+                    format!("{u} → {value}")
+                }
+            }
         };
-        clip(&text, width)
+        if text.width() > width {
+            // Never cut off the exponent or sign of a measurement to fit its labels.
+            clip(&value, width)
+        } else {
+            text
+        }
     }
 
     pub(super) fn chart(&self, width: usize, height: usize) -> Vec<String> {
@@ -469,6 +492,13 @@ mod tests {
         let mut grid = Plot::parse("grid.csv", "y/x,-5.875,0\n-4.125,-0.224,0\n0,0,1").unwrap();
         grid.select(-4.125, -5.875);
         assert_eq!(grid.readout(30), "x -5.875 y -4.125 → -0.224");
+        let scan =
+            Plot::parse("scan.csv", "wavelength_nm,intensity\n1526,0\n1527,0.99986").unwrap();
+        assert!(scan.fits(30, 6));
+        let compact = scan.rows(30, 6);
+        assert_eq!(compact.len(), 6);
+        let point = compact.last().unwrap();
+        assert!(point.contains("1527") && point.contains("0.99986"));
     }
 
     #[test]

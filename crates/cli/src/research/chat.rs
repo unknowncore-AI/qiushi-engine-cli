@@ -435,7 +435,7 @@ fn conversation(
         thread: thread::spawn(move || {
             let mut cursor = cursor;
             let mut streams = Streams::new(poll_api.clone(), signal.clone(), updates.clone());
-            streams.observe(&initial);
+            streams.observe(&initial, cursor.messages);
             let mut last_error = String::new();
             while !signal.load(Ordering::Acquire) {
                 let mut next = cursor.clone();
@@ -456,7 +456,7 @@ fn conversation(
                             }
                         }
                         if let Some(snapshot) = update.snapshot {
-                            streams.observe(&snapshot);
+                            streams.observe(&snapshot, next.messages);
                             let status = views::status_line(&snapshot, &next.status);
                             if updates
                                 .send(Observation::Workspace(snapshot, status))

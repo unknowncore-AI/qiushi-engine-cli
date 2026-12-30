@@ -178,7 +178,12 @@ impl Editor {
         }
         true
     }
-    fn recall_question(&mut self, lines: &[(Tone, String)], older: bool) {
+    fn recall_question(
+        &mut self,
+        lines: &[(Tone, String)],
+        pending: Option<&Question>,
+        older: bool,
+    ) {
         if let Some(cursor) = self.view.vertical(&self.chars, self.cursor, older) {
             self.cursor = cursor;
             return;
@@ -191,6 +196,11 @@ impl Editor {
                 .filter(|(tone, _)| matches!(tone, Tone::Question))
                 .map(|(_, text)| text.clone())
                 .collect();
+            if let Some(question) = pending {
+                if self.questions.last() != Some(&question.text) {
+                    self.questions.push(question.text.clone());
+                }
+            }
         }
         super::Recall::navigate(
             &self.questions,
@@ -257,7 +267,7 @@ enum Data {
     List(Vec<Item>),
     Created(Item),
     Conversation(side::Thread),
-    Sent,
+    Sent(Option<String>),
     Stopped,
 }
 enum Request {
@@ -319,6 +329,9 @@ impl Page {
         }
         // Supersede only a refresh GET. A late read must not hide the send.
         self.pending = None;
+        // The request owns this question. Further input belongs to a new draft,
+        // even if confirmation arrives after a switch to another study.
+        self.editor = Editor::default();
         Some(Request::Ask(self.question(text)))
     }
 
@@ -673,14 +686,14 @@ impl Desk {
             let run = || -> Result<Data> {
                 match request {
                     Request::Ask(question) => {
-                        side::ask(
+                        let running = side::ask(
                             &api,
                             &id,
                             side::Channel::Discuss,
                             &question.text,
                             question.command_id,
                         )?;
-                        return Ok(Data::Sent);
+                        return Ok(Data::Sent(running));
                     }
                     Request::Stop(answer) => {
                         side::stop(&api, &id, &answer)?;
@@ -738,12 +751,22 @@ impl Desk {
             Err(_) => Err("View closed before returning data.".to_owned()),
         };
         page.pending = None;
-        page.submitting = false;
+        let submitted = std::mem::take(&mut page.submitting);
         page.notice.clear();
         match data {
             Err(e) => {
                 page.notice = e;
                 page.next_poll = None;
+                if submitted && place == Observer && page.running_id.is_none() {
+                    if let Some(question) = &page.question {
+                        if page.editor.chars.is_empty() && page.editor.recall.is_none() {
+                            page.editor.insert(&question.text);
+                        } else {
+                            page.notice =
+                                format!("↑ recall unconfirmed question · {}", page.notice);
+                        }
+                    }
+                }
             }
             Ok(Data::Created(item)) => {
                 page.creating = false;
@@ -774,12 +797,13 @@ impl Desk {
                     page.next_poll = Some(Instant::now() + Duration::from_secs(1));
                 }
             }
-            Ok(result @ (Data::Sent | Data::Stopped)) => {
-                if matches!(result, Data::Sent) {
-                    page.editor = Editor::default();
+            Ok(result @ (Data::Sent(_) | Data::Stopped)) => {
+                if let Data::Sent(running) = result {
                     page.question = None;
+                    page.running_id = running;
+                } else {
+                    page.running_id = None;
                 }
-                page.running_id = None;
                 page.before = None;
                 page.follow = true;
                 self.start(place, Request::Read);
@@ -797,7 +821,7 @@ impl Desk {
             return;
         }
         let page = self.pages.entry(place).or_default();
-        if !page.submitting && page.detail.is_none() {
+        if (place == Observer || !page.submitting) && page.detail.is_none() {
             page.editor.insert(text);
             if place.list() {
                 page.position = 0;
@@ -848,8 +872,9 @@ impl Desk {
                     Chat
                 }))
             }
-            Up | Down if place == Observer && !page.submitting => {
-                page.editor.recall_question(&page.lines, key.code == Up);
+            Up | Down if place == Observer => {
+                page.editor
+                    .recall_question(&page.lines, page.question.as_ref(), key.code == Up);
             }
             Up | Down | PageUp | PageDown => page.scroll(key.code, place),
             Home | End if page.editor.chars.is_empty() => page.scroll(key.code, place),
@@ -858,7 +883,7 @@ impl Desk {
                     self.start(place, request);
                 }
             }
-            _ if page.submitting => {}
+            _ if page.submitting && place != Observer => {}
             Char('r') if ctrl && place != Chooser => self.start(place, Request::Read),
             Char('n') if ctrl && place == Projects && self.api.shared.is_none() => {
                 page.creating = true;
@@ -1089,6 +1114,8 @@ impl Desk {
             Observer => {
                 let hint = if reading {
                     "↑↓ scroll   Esc edit   End latest"
+                } else if p.submitting {
+                    "Editing next question   Esc chat"
                 } else if p.before.is_some() {
                     "Ctrl+L latest   Ctrl+O older   Esc chat"
                 } else if p.running_id.is_some() {
@@ -1122,7 +1149,7 @@ impl Desk {
             let (input, (col, row)) =
                 p.editor
                     .render(name, placeholder, w, if h > 12 { 3 } else { 1 });
-            if !p.submitting {
+            if place == Observer || !p.submitting {
                 cursor = Some((col, rows.len() + row));
             }
             rows.extend(input);
@@ -1147,18 +1174,18 @@ mod tests {
             (Tone::Reply, "回答".into()),
         ];
         let _ = editor.render("Ask ", "", 40, 3);
-        editor.recall_question(&history, true);
+        editor.recall_question(&history, None, true);
         assert_eq!(editor.cursor, 2);
         let _ = editor.render("Ask ", "", 40, 3);
-        editor.recall_question(&history, true);
+        editor.recall_question(&history, None, true);
         assert_eq!(editor.text(), "原问题");
         editor.insert("？");
         let _ = editor.render("Ask ", "", 40, 3);
-        editor.recall_question(&[], false);
+        editor.recall_question(&[], None, false);
         assert_eq!(editor.text(), "样本\n第二行");
         assert_eq!(editor.cursor, 2);
         let _ = editor.render("Ask ", "", 40, 3);
-        editor.recall_question(&history, true);
+        editor.recall_question(&history, None, true);
         assert_eq!(editor.text(), "原问题？");
     }
 
@@ -1195,6 +1222,55 @@ mod tests {
         page.submitting = false;
         assert!(matches!(page.stop_request(), Some(Request::Stop(id)) if id == "shown"));
         assert!(tx.send(Err("late poll".into())).is_err());
+    }
+
+    #[test]
+    fn delayed_copilot_confirmation_never_overwrites_the_next_question() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://127.0.0.1:0/".parse().unwrap(),
+        );
+        let session = serde_json::json!({"id": "A"});
+        for success in [true, false] {
+            let mut desk = Desk::new(&api, &session);
+            desk.paste(Observer, "第一问");
+            let page = desk.pages.get_mut(&Observer).unwrap();
+            let Some(Request::Ask(sent)) = page.ask_request() else {
+                panic!()
+            };
+            let (tx, rx) = mpsc::channel();
+            page.pending = Some(rx);
+            page.submitting = true;
+            desk.paste(Observer, "下一");
+            desk.key(Observer, KeyCode::Char('问').into());
+            desk.key(Observer, KeyCode::Enter.into());
+            let mut reopened = Desk::new(&api, &session);
+            reopened.restore_observer(desk.take_observer().unwrap());
+            let result = if success {
+                Ok(Data::Sent(Some("answer".into())))
+            } else {
+                Err("lost".to_owned())
+            };
+            assert!(tx.send(result).is_ok());
+            assert!(reopened.poll(Observer));
+            let page = reopened.pages.get_mut(&Observer).unwrap();
+            assert_eq!(page.editor.text(), "下一问");
+            if success {
+                assert!(page.question.is_none());
+                assert!(page.ask_request().is_none());
+                assert_eq!(page.running_id.as_deref(), Some("answer"));
+            } else {
+                reopened.key(Observer, KeyCode::Up.into());
+                let page = reopened.pages.get_mut(&Observer).unwrap();
+                assert_eq!(page.editor.text(), "第一问");
+                assert_eq!(
+                    page.question(page.editor.text()).command_id,
+                    sent.command_id
+                );
+                reopened.key(Observer, KeyCode::Down.into());
+                assert_eq!(reopened.pages[&Observer].editor.text(), "下一问");
+            }
+        }
     }
 
     #[test]

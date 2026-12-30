@@ -5,7 +5,6 @@ pub(super) struct Projection {
     mode: Mode,
     prefix: String,
     object: Object,
-    delivered: usize,
 }
 
 #[derive(Default)]
@@ -61,7 +60,7 @@ impl Projection {
                     }
                     self.object.append(object);
                     self.mode = Mode::Object;
-                    self.prefix.clear();
+                    self.prefix = String::new();
                 } else {
                     self.mode = Mode::Text;
                     return std::mem::take(&mut self.prefix);
@@ -71,9 +70,9 @@ impl Projection {
         if !self.object.recognized {
             return String::new();
         }
-        let text = self.object.message[self.delivered..].to_owned();
-        self.delivered = self.object.message.len();
-        text
+        // The stream already keeps the delivered text for comparison with
+        // the published answer. Only buffer text waiting for its discriminator.
+        std::mem::take(&mut self.object.message)
     }
 }
 
@@ -253,6 +252,7 @@ mod tests {
             .map(|ch| projection.append(&ch.to_string()))
             .collect();
         assert_eq!(result, "研究\n🚀 \\\"ok");
+        assert_eq!(projection.object.message.capacity(), 0);
     }
 
     #[test]
