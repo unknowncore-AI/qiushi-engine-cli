@@ -207,7 +207,11 @@ def _context_inputs(gateway, state, files):
 
 def _turn_page(state, turn_id, fragments):
     turn = state["turns"][turn_id]
-    lines = [f"# Turn {turn['ordinal']}", ""]
+    title = f"# Turn {turn['ordinal']}"
+    if (state.get("layout") == "compact" and turn_id == state.get("current_turn")
+            and state["status"] in {"cancelled", "failed"}):
+        title += " · " + state["status"]
+    lines = [title, ""]
     for attempt in sorted(turn["attempts"].values(), key=lambda item: item["ordinal"]):
         prefix = attempt["directory"]
         output = fragments.get(prefix + "/Output.md")

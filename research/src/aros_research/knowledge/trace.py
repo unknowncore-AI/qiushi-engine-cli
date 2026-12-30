@@ -5,13 +5,16 @@ import json
 
 from ..database import local_path
 from ..storage.locks import operation_lock
+from ..storage.sql import json_text
 from ..trace_native import project
 from ._storage import encoded
 
 
-def payload(row, *, through_event=None):
+def payload(row, *, through_event=None, compact=False):
+    # The historical backfill imports this function and keeps its original paths.
     return {"knowledge_task_id": row["task_id"], "native_run_id": row["run_id"],
-            "directory": f"Knowledge/trace/Run-{row['position']:06d}",
+            **({"directory": f"Knowledge/trace/Run_{row['position']}", "layout": "compact"}
+               if compact else {"directory": f"Knowledge/trace/Run-{row['position']:06d}"}),
             "actor": row["actor"], "through_event": through_event}
 
 
@@ -26,14 +29,16 @@ class KnowledgeTrace:
         if spec["domain"].get("session_id"):
             return  # The Session's Research owner already exports this Run.
         with self.db.transaction(write=True, owner=("knowledge-trace", task_id)):
-            row = self.db.execute("""SELECT rowid AS position,task_id,run_id,actor,spec_json
+            scope = json_text(self.db.dialect, "spec_json", "scope")
+            domain = json_text(self.db.dialect, "spec_json", "domain")
+            row = self.db.execute(f"""SELECT rowid AS position,task_id,run_id,actor,
+                {scope} AS saved_scope,{domain} AS saved_domain
                 FROM knowledge_tasks WHERE task_id=:task""", {"task": task_id}).fetchone()
             if row is None or row["run_id"] != spec["run_id"]:
                 raise ValueError("Knowledge trace must belong to its saved task")
-            saved_spec = json.loads(row["spec_json"])
-            if any(saved_spec[key] != spec[key] for key in ("scope", "domain")):
+            if any(json.loads(row["saved_" + key]) != spec[key] for key in ("scope", "domain")):
                 raise ValueError("Knowledge trace must retain its task scope")
-            value = payload(row, through_event=snapshot.get("last_event_seq"))
+            value = payload(row, through_event=snapshot.get("last_event_seq"), compact=True)
             command_id = f"knowledge-trace:{row['position']}"
             self._queue(command_id, value)
 
@@ -43,7 +48,7 @@ class KnowledgeTrace:
                 FROM knowledge_tasks WHERE task_id=:task""", {"task": task_id}).fetchone()
             if row is None or row["run_id"] != run_id:
                 raise ValueError("Knowledge trace must belong to its saved task")
-            self._queue(f"knowledge-trace:{row['position']}", payload(row, through_event=through_event))
+            self._queue(f"knowledge-trace:{row['position']}", payload(row, through_event=through_event, compact=True))
 
     def observe_recovery(self, task_id, snapshot, recovery):
         if snapshot["spec"]["domain"].get("session_id"):
@@ -58,17 +63,24 @@ class KnowledgeTrace:
                 FROM knowledge_tasks WHERE task_id=:task""", {"task": task_id}).fetchone()
             if row is None or row["run_id"] != recovery["run_id"]:
                 raise ValueError("Context Organizer must belong to its saved Knowledge task")
-            command_id = f"knowledge-trace:{row['position']}:context:{organizer['run_id']}"
-            previous = self.db.execute("SELECT payload FROM auxiliary_commands WHERE command_id=:id",
-                                       {"id": command_id}).fetchone()
-            if previous:
-                directory = json.loads(previous[0])["directory"]
+            main = f"knowledge-trace:{row['position']}"
+            command_id = f"{main}:context:{organizer['run_id']}"
+            path = json_text(self.db.dialect, "payload", "directory")
+            layout = json_text(self.db.dialect, "payload", "layout")
+            saved = {entry[0]: dict(entry) for entry in self.db.execute(
+                f"""SELECT command_id,{path} AS directory,{layout} AS layout
+                    FROM auxiliary_commands WHERE command_id IN (:main,:id)""",
+                {"main": main, "id": command_id})}
+            parent = saved.get(main) or payload(row, compact=True)
+            compact = parent.get("layout") == "compact"
+            if command_id in saved:
+                directory = saved[command_id]["directory"]
             else:
                 number = self.db.execute("""SELECT COUNT(*) FROM auxiliary_commands
                     WHERE branch_id=:task AND operation='trace_export' AND command_id!=:main""",
-                    {"task": task_id, "main": f"knowledge-trace:{row['position']}"}).fetchone()[0] + 1
-                directory = f"Knowledge/trace/Run-{row['position']:06d}/Context-{number:03d}"
-            value = {**payload(row), "native_run_id": organizer["run_id"], "directory": directory,
+                    {"task": task_id, "main": main}).fetchone()[0] + 1
+                directory = parent["directory"] + (f"/Context_{number}" if compact else f"/Context-{number:03d}")
+            value = {**payload(row, compact=compact), "native_run_id": organizer["run_id"], "directory": directory,
                      "actor": "ContextOrganizer", "parent_event": snapshot.get("last_event_seq"),
                      "organizer_event": organizer.get("event_cursor"),
                      "recovery_status": recovery.get("recovery_status", recovery["status"])}
@@ -81,7 +93,11 @@ class KnowledgeTrace:
                                 {"id": command_id}).fetchone()
         if saved:
             previous = json.loads(saved["payload"])
-            value.update({key: previous[key] for key in ("projection", "contexts_pending") if key in previous})
+            # A PUT may already have succeeded before its acknowledgement was lost.
+            # Reuse the first admission even when no projection has been saved yet.
+            value.pop("layout", None)
+            value.update({key: previous[key] for key in ("directory", "layout", "projection", "contexts_pending")
+                          if key in previous})
             if previous.get("through_event") is not None and value["through_event"] is not None:
                 value["through_event"] = max(previous["through_event"], value["through_event"])
             if value != previous:
@@ -152,7 +168,7 @@ class KnowledgeTrace:
                                     {"id": command_id, "payload": encoded(admitted)})
             result = project(self.knowledge.gateway, admitted["directory"], admitted["native_run_id"],
                 admitted["through_event"], actor=admitted["actor"], check=check,
-                previous=admitted.get("projection"))
+                previous=admitted.get("projection"), layout=admitted.get("layout", "turns"))
             with self.db.transaction(write=True, owner=("knowledge-trace", admitted["knowledge_task_id"])):
                 check()
                 current = self.db.execute("SELECT payload FROM auxiliary_commands WHERE command_id=:id",
