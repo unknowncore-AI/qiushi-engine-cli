@@ -148,12 +148,12 @@ impl Study {
             .rev()
             .filter(|m| m["actor"] != "human")
             .flat_map(|m| display::file_references(m).map(move |file| (m, file)));
-        for (index, (message, (path, snapshot_id))) in files.take(3).enumerate() {
+        for (index, (message, file)) in files.take(3).enumerate() {
             if index == 0 {
                 self.section("Recent files");
             }
-            let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-            let mode = if snapshot_id.is_some() {
+            let name = file.path.rsplit(['/', '\\']).next().unwrap_or(file.path);
+            let mode = if file.snapshot.is_some() {
                 "snapshot"
             } else {
                 "current"

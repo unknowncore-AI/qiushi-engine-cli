@@ -817,6 +817,13 @@ pub(super) fn report(
                     });
                 }
                 append_previous_files(&mut text, &data, &command, &id);
+                if !has_outputs(&data["outputs"]) {
+                    text.push_str("\nBrowse current files in chat with /files");
+                    if display::results_directory(s).is_some() || api.shared.is_some() {
+                        text.push_str(" or /results");
+                    }
+                    text.push('.');
+                }
             }
             text
         } else {

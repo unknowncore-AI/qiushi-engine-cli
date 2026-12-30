@@ -121,7 +121,13 @@ pub(super) fn previous_files_step(record: &Value) -> Option<u64> {
         .filter(|n| (1..step).contains(n))
 }
 
-pub(super) fn file_references(message: &Value) -> impl Iterator<Item = (&str, Option<&str>)> {
+pub(super) struct PublishedFile<'a> {
+    pub path: &'a str,
+    pub snapshot: Option<&'a str>,
+    pub current_path: &'a str,
+}
+
+pub(super) fn file_references(message: &Value) -> impl Iterator<Item = PublishedFile<'_>> {
     message["outputs"]["files"]
         .as_array()
         .into_iter()
@@ -135,12 +141,16 @@ pub(super) fn file_references(message: &Value) -> impl Iterator<Item = (&str, Op
                 }
                 _ => return None,
             };
-            (!path.is_empty()).then_some((path, version))
+            (!path.is_empty()).then_some(PublishedFile {
+                path,
+                snapshot: version,
+                current_path: field(file, "path"),
+            })
         })
 }
 
 pub(super) fn published_files(message: &Value) -> impl Iterator<Item = String> + '_ {
-    file_references(message).map(|(path, snapshot)| {
+    file_references(message).map(|PublishedFile { path, snapshot, .. }| {
         let version = snapshot.map_or_else(|| "current".to_owned(), |id| format!("snapshot {id}"));
         plain(&format!("File ({version}): {path}"))
     })
