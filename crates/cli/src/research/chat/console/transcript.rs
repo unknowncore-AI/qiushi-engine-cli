@@ -132,21 +132,63 @@ impl Message {
         let indent = if human && width >= 6 { 2 } else { 0 };
         let mut view = View::default();
         let mut start = 0;
+        if let Some(tool) = &self.tool {
+            self.rows.clear();
+            let tone = match tool.state {
+                ToolState::Attention => Tone::Star,
+                s if s != ToolState::Succeeded => Tone::Accent,
+                _ => Tone::Muted,
+            };
+            if width >= 8 && self.text.len() > 2 {
+                let head: String = self.text[..2].iter().collect();
+                view.layout(&self.text[2..], 0, width - 4, 1);
+                for (i, row) in view.rows.into_iter().enumerate() {
+                    let body: String = self.text[2 + row.start..2 + row.end].iter().collect();
+                    let line = if i == 0 {
+                        format!("  {head}{}", clip(&body, width - 4))
+                    } else {
+                        format!("    {}", clip(&body, width - 4))
+                    };
+                    let start = if i == 0 { 0 } else { 2 + row.start };
+                    self.rows
+                        .push((start..2 + row.end, Style::Rendered(paint(tone, line))));
+                }
+            } else {
+                view.layout(&self.text, 0, width, 1);
+                for row in view.rows {
+                    self.rows.push((row, Style::Text(tone)));
+                }
+            }
+            self.dirty = false;
+            return;
+        }
         let fresh = self.run.is_none() || self.rows.is_empty();
         if fresh {
             self.rows.clear();
             if matches!(self.kind, Kind::Human | Kind::Answer { .. }) {
                 let end = self.text.iter().position(|&c| c == '\n').unwrap();
-                view.layout(&self.text[..end], 0, width, 1);
-                for row in view.rows.drain(..) {
-                    let style = if human {
-                        Style::Human(0)
-                    } else if matches!(self.kind, Kind::Answer { spirit: false }) {
-                        Style::Text(Tone::Heading)
+                if human {
+                    view.layout(&self.text[..end], 0, width, 1);
+                    for row in view.rows.drain(..) {
+                        self.rows.push((row, Style::Human(0)));
+                    }
+                } else {
+                    let header: String = self.text[..end].iter().collect();
+                    let split = header
+                        .find(" (")
+                        .or_else(|| header.find(" · "))
+                        .unwrap_or(header.len());
+                    let tone = if matches!(self.kind, Kind::Answer { spirit: false }) {
+                        Tone::Heading
                     } else {
-                        Style::Text(Tone::Brand)
+                        Tone::Brand
                     };
-                    self.rows.push((row, style));
+                    let mut head = inline::Inline::literal(&header[..split], tone);
+                    head.push(&header[split..], Tone::Muted);
+                    for piece in head.wrap(width) {
+                        self.rows
+                            .push((piece.start..piece.start, Style::Rendered(piece.text)));
+                    }
                 }
                 start = end + 1;
             }
@@ -209,16 +251,10 @@ impl Message {
             let pad = " ".repeat(room.saturating_sub(width_of(chars)));
             return surface(&format!("{indent}{}{pad}", clip(&text, room)));
         }
-        let tone = match &self.tool {
-            Some(tool) if tool.state == ToolState::Attention => Tone::Star,
-            Some(tool) if tool.state != ToolState::Succeeded => Tone::Accent,
-            Some(_) => Tone::Muted,
-            None => match style {
-                Style::Text(tone) => *tone,
-                _ => unreachable!(),
-            },
+        let Style::Text(tone) = style else {
+            unreachable!()
         };
-        paint(tone, clip(&text, width))
+        paint(*tone, clip(&text, width))
     }
 }
 
@@ -981,4 +1017,42 @@ fn chinese_prose_after_a_sample_name_uses_the_whole_line() {
     assert_eq!(rows.len(), 2);
     assert!(rows[0].width >= 70);
     assert_eq!(rows[0].text.clone() + &rows[1].text, text);
+}
+
+#[test]
+fn inline_triple_backticks_indented_code_quotes_and_wrapped_tools_keep_their_structure() {
+    let body = "```python -m pytest``` 无需重装。\n\n## 校准结论\n    # 缩进代码中的注释\n    ---\n>第一段引用\n>   \n> 第二段引用\n\n待复测";
+    let mut live = Transcript::default();
+    live.stream("r", "Orchestrator · #3", body);
+    let streamed: Vec<_> = live.rows(44, 40).into_iter().map(|s| visible(&s)).collect();
+    assert_eq!(streamed[0], "◇ Orchestrator · #3");
+    assert!(streamed
+        .iter()
+        .any(|s| s.contains("python -m pytest 无需重装。")));
+    assert!(streamed.iter().any(|s| s == "校准结论"));
+    assert!(streamed.iter().any(|s| s == "    # 缩进代码中的注释"));
+    assert!(streamed.iter().any(|s| s == "    ---"));
+    assert!(streamed.iter().any(|s| s == "│ 第一段引用"));
+    assert!(streamed.iter().any(|s| s == "│"));
+    assert!(streamed.iter().any(|s| s == "│ 第二段引用"));
+    assert!(streamed.iter().any(|s| s == "待复测"));
+    assert!(!streamed.iter().any(|s| s.contains("╭─")));
+    live.finish("r");
+    let finished: Vec<_> = live.rows(44, 40).into_iter().map(|s| visible(&s)).collect();
+    assert_eq!(streamed, finished);
+
+    let mut tools = Transcript::default();
+    tools.tool(
+        "t",
+        "1",
+        "read Sessions/DEMO01/deliverables/spectrum_calibrated.csv",
+        ToolState::Succeeded,
+    );
+    let wrapped: Vec<_> = tools
+        .rows(28, 10)
+        .into_iter()
+        .map(|s| visible(&s))
+        .collect();
+    assert!(wrapped[0].starts_with("  ✓ read "));
+    assert!(wrapped[1].starts_with("    "));
 }

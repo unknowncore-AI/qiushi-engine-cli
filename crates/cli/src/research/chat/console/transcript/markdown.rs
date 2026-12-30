@@ -74,16 +74,28 @@ fn files(lines: &[Line], version: &str, out: &mut Layout<'_>) -> usize {
     count
 }
 
-fn opening(s: &str) -> Option<(&str, &str)> {
+fn unindented(line: &str) -> Option<&str> {
+    let s = line.trim_start_matches(' ');
+    (line.len() - s.len() < 4 && !s.starts_with('\t')).then_some(s)
+}
+
+fn opening(line: &str) -> Option<(&str, &str)> {
+    let s = unindented(line)?;
     if !(s.starts_with("```") || s.starts_with("~~~")) {
         return None;
     }
-    let info = s.trim_start_matches(s.as_bytes()[0] as char);
+    let ch = s.as_bytes()[0] as char;
+    let info = s.trim_start_matches(ch);
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
     Some((&s[..s.len() - info.len()], info))
 }
 
-fn closes(s: &str, mark: &str) -> bool {
-    s.starts_with(mark) && s.trim_end().bytes().all(|b| b == mark.as_bytes()[0])
+fn closes(line: &str, mark: &str) -> bool {
+    unindented(line).is_some_and(|s| {
+        s.starts_with(mark) && s.trim_end().bytes().all(|b| b == mark.as_bytes()[0])
+    })
 }
 
 // Render a completed block once, without interpreting a partial table, link
@@ -127,15 +139,14 @@ impl Stream {
             }
             let line: String = text[self.line..i].iter().collect();
             self.line = i + 1;
-            let s = line.trim_start();
             if let Some(mark) = &self.fence {
-                if closes(s, mark) {
+                if closes(&line, mark) {
                     self.fence = None;
                     end = self.line;
                 }
-            } else if let Some((mark, _)) = opening(s) {
+            } else if let Some((mark, _)) = opening(&line) {
                 self.fence = Some(mark.to_owned());
-            } else if s.is_empty() {
+            } else if line.trim().is_empty() {
                 end = self.line;
             }
         }
@@ -172,16 +183,17 @@ pub(super) fn answer(source: &[char], mut at: usize, width: usize, rows: &mut Ve
     while let Some(Line { at, text }) = lines.get(i) {
         let at = *at;
         let s = text.trim_start();
+        let top = unindented(text);
         if let Some(mark) = fence {
-            if closes(s, mark) {
+            if closes(text, mark) {
                 out.push(at, paint(Tone::Muted, clip("╰─", width)));
                 fence = None;
             } else {
                 out.block(at, "│ ", Inline::literal(text, Tone::Normal));
             }
-        } else if let Some((mark, info)) = opening(s) {
+        } else if let Some((mark, info)) = opening(text) {
             fence = Some(mark);
-            if info.is_empty() {
+            if info.trim().is_empty() {
                 out.push(at, paint(Tone::Muted, clip("╭─", width)));
             } else {
                 out.block(at, "╭─ ", Inline::literal(info.trim(), Tone::Accent));
@@ -189,25 +201,28 @@ pub(super) fn answer(source: &[char], mut at: usize, width: usize, rows: &mut Ve
         } else if let Some((version, _)) = file(text) {
             i += files(&lines[i..], version, &mut out);
             continue;
-        } else if let Some(count) = table::render(&lines[i..], &mut out) {
+        } else if let Some(count) = top.and_then(|_| table::render(&lines[i..], &mut out)) {
             i += count;
             continue;
         } else if s.is_empty() {
             out.gap(at);
-        } else if let Some(title) = s.trim_start_matches('#').strip_prefix(' ') {
+        } else if let Some((hashes, title)) = top.and_then(heading) {
             out.gap(at);
-            let tone = if s.starts_with("###") {
+            let tone = if hashes >= 3 {
                 Tone::Accent
             } else {
                 Tone::Title
             };
             out.block(at, "", Inline::parse(title, tone));
-        } else if s == "---" || s == "***" || s == "___" {
+        } else if top.is_some_and(|t| matches!(t.trim_end(), "---" | "***" | "___")) {
             out.push(at, paint(Tone::Muted, "─".repeat(width.min(32))));
-        } else if s == ">" {
-            out.push(at, paint(Tone::Muted, "│"));
-        } else if let Some(quote) = s.strip_prefix("> ") {
-            out.block(at, "│ ", Inline::parse(quote, Tone::Muted));
+        } else if let Some(quote) = top.and_then(|t| t.strip_prefix('>')) {
+            let quote = quote.strip_prefix(' ').unwrap_or(quote);
+            if quote.trim().is_empty() {
+                out.push(at, paint(Tone::Muted, clip("│", width)));
+            } else {
+                out.block(at, "│ ", Inline::parse(quote, Tone::Muted));
+            }
         } else if let Some((mark, item)) = list_item(s) {
             let pad = " ".repeat((text.len() - s.len()).min(width / 3));
             out.block(
@@ -215,13 +230,20 @@ pub(super) fn answer(source: &[char], mut at: usize, width: usize, rows: &mut Ve
                 &format!("{pad}{mark} "),
                 Inline::parse(item, Tone::Normal),
             );
-        } else if text.starts_with("    ") {
+        } else if top.is_none() {
             out.block(at, "", Inline::literal(text, Tone::Normal));
         } else {
             out.block(at, "", Inline::parse(text, Tone::Normal));
         }
         i += 1;
     }
+}
+
+fn heading(s: &str) -> Option<(usize, &str)> {
+    let hashes = s.len() - s.trim_start_matches('#').len();
+    ((1..=6).contains(&hashes))
+        .then(|| s[hashes..].strip_prefix(' ').map(|title| (hashes, title)))
+        .flatten()
 }
 
 fn list_item(s: &str) -> Option<(&str, &str)> {
