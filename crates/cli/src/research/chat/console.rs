@@ -783,10 +783,10 @@ impl Console {
         }
         if self.text.is_empty() {
             let hint = if home {
-                if width < 58 {
-                    "Research goal"
+                if width < 33 {
+                    "New study goal"
                 } else {
-                    "Research goal: paste a brief or describe your objective"
+                    "Type or paste a research goal"
                 }
             } else {
                 placeholder
@@ -817,23 +817,7 @@ impl Console {
                 };
                 format!("{}/{}  {keys}", self.menu.index + 1, options.len())
             } else if let Some(welcome) = &self.home {
-                let mut hints = vec![];
-                if !welcome.materials.is_empty() {
-                    hints.push(format!("{} attached", welcome.materials.len()));
-                }
-                if self.saved.is_some() {
-                    hints.push("Esc back to draft".into());
-                }
-                if self.text.is_empty() {
-                    hints.push("/ commands".into());
-                    hints.push("Ctrl+R resume".into());
-                    hints.push("Ctrl+G projects".into());
-                } else if self.text.first() != Some(&'/') {
-                    hints.push("Ctrl+O commands".into());
-                }
-                hints.push("Enter submit".into());
-                hints.push("Alt+Enter newline".into());
-                hints.join("   ")
+                welcome.hint(width.saturating_sub(2), &self.text, self.saved.is_some())
             } else {
                 compact_inline_status(&self.status, width.saturating_sub(2))
             };
