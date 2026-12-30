@@ -596,6 +596,8 @@ impl LocalExecutor {
             }
         };
         if let Some(mut admission) = capacity {
+            #[cfg(target_os = "linux")]
+            let resources = resources.map(crate::resources::ResourceLease::admitted);
             admission.resources = resources;
             Ok(Some(admission))
         } else {
@@ -653,10 +655,12 @@ impl LocalExecutor {
     ) -> Result<Option<PreparedLaunch>> {
         loop {
             let capacity = if needs_capacity {
-                let Some(slot) = self.admit(backend, request, dir, receipt)? else {
-                    return Ok(None);
-                };
-                Some(slot)
+                match self.admit(backend, request, dir, receipt) {
+                    Ok(Some(slot)) => Some(slot),
+                    // No child was started. A replacement directory cannot take a receipt.
+                    Ok(None) | Err(ExecutionError::Disconnected(_)) => return Ok(None),
+                    Err(error) => return Err(error),
+                }
             } else {
                 None
             };

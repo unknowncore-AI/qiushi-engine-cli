@@ -638,6 +638,10 @@ impl LocalExecutor {
                 Ok(installed)
             },
         );
+        // A namesake's cancellation cannot end a disconnected Python admission.
+        if let Err(error @ crate::ExecutionError::Disconnected(_)) = checked {
+            return Err(error);
+        }
         if receipt.status == aros_protocol::ExecutionStatus::Cancelled {
             return Ok(None);
         }

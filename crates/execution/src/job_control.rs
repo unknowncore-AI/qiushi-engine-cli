@@ -319,8 +319,12 @@ pub(crate) fn cancel_before_start(directory: &Path, receipt: &mut ExecutionRecei
 
 /// The supervisor holds this file open across the wait. A matching path
 /// alone cannot identify its controls after a disconnect or directory move.
+pub(crate) fn admission_target(directory: &Path) -> Result<storage::FileTarget> {
+    storage::FileTarget::ambient(&directory.join("owner.lock"))
+}
+
 pub(crate) fn admission_owner(directory: &Path) -> Result<String> {
-    storage::FileTarget::ambient(&directory.join("owner.lock"))?.identity()
+    admission_target(directory)?.identity()
 }
 
 pub(crate) fn owner_attached(directory: &Path, owner: &str) -> Result<bool> {
@@ -337,6 +341,14 @@ pub(crate) fn owner_attached(directory: &Path, owner: &str) -> Result<bool> {
 
 /// A queued job can pause before crossing its backend's native launch boundary.
 pub(crate) fn await_admission(directory: &Path, receipt: &mut ExecutionReceipt) -> Result<()> {
+    await_queued(directory, receipt, || Ok(()))
+}
+
+pub(crate) fn await_queued(
+    directory: &Path,
+    receipt: &mut ExecutionReceipt,
+    check_queue_dir: impl Fn() -> Result<()>,
+) -> Result<()> {
     let paused = || -> Result<bool> {
         Ok(!directory.join("cancel").exists() && pause_requested(directory)?)
     };
@@ -348,6 +360,7 @@ pub(crate) fn await_admission(directory: &Path, receipt: &mut ExecutionReceipt) 
         }
         loop {
             std::thread::sleep(Duration::from_millis(10));
+            check_queue_dir()?;
             if !paused()? {
                 if owner_attached(directory, &owner)? {
                     break;

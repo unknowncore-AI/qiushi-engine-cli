@@ -415,7 +415,8 @@ impl LocalResourcePool {
         backend: &BackendConfig,
     ) -> Result<ResourceLease> {
         let mut need = self.normalize(request)?;
-        let owner = job_control::admission_owner(directory)?;
+        let target = job_control::admission_target(directory)?;
+        let owner = target.identity()?;
         let id = lease_id(user_id, directory);
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
@@ -447,6 +448,8 @@ impl LocalResourcePool {
             pool: self.clone(),
             id,
             owner,
+            #[cfg(target_os = "linux")]
+            queue_dir: Some(target.directory),
             directory: directory.into(),
             check_on_drop: Some(backend.clone()),
         })
@@ -775,6 +778,8 @@ pub(crate) struct ResourceLease {
     pool: Arc<LocalResourcePool>,
     id: String,
     owner: String,
+    #[cfg(target_os = "linux")]
+    queue_dir: Option<Arc<cap_std::fs::Dir>>,
     directory: PathBuf,
     check_on_drop: Option<BackendConfig>,
 }
@@ -803,12 +808,35 @@ impl ResourceLease {
         self.set_ready(true)
     }
 
+    // The original directory can return after a move or an outage. Only a
+    // successful stat of the open directory itself can establish its removal.
+    fn check_queue_dir(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = &self.queue_dir {
+            use cap_std::fs::MetadataExt;
+            if dir.dir_metadata().is_ok_and(|meta| meta.nlink() == 0)
+                && !job_control::owner_attached(&self.directory, &self.owner)?
+            {
+                let id = self.directory.file_name().unwrap_or_default().to_string_lossy();
+                return Err(ExecutionError::Disconnected(id.into_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn admitted(mut self) -> Self {
+        self.queue_dir = None;
+        self
+    }
+
     fn wait_for_owner(&self) -> Result<()> {
         self.while_blocked(|| loop {
             let epoch = *self.pool.signal.0.lock().unwrap();
             if job_control::owner_attached(&self.directory, &self.owner)? {
                 return Ok(());
             }
+            self.check_queue_dir()?;
             self.pool.wait(epoch);
         })
     }
@@ -826,6 +854,7 @@ impl ResourceLease {
         let mut peers = peers::PeerWake::Unarmed;
         loop {
             let epoch = *self.pool.signal.0.lock().unwrap();
+            self.check_queue_dir()?;
             let paused = crate::job_control::pause_requested(&self.directory)?;
             let cancelled = self.directory.join("cancel").exists();
             let plan = if paused || cancelled {
@@ -852,7 +881,9 @@ impl ResourceLease {
                 return Ok(None);
             }
             let Some(plan) = plan else {
-                self.while_blocked(|| crate::job_control::await_admission(&self.directory, receipt))?;
+                self.while_blocked(|| {
+                    job_control::await_queued(&self.directory, receipt, || self.check_queue_dir())
+                })?;
                 seen_revision = None;
                 continue;
             };
