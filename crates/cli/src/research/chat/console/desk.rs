@@ -63,6 +63,24 @@ impl Place {
             .find(|x| x.0 == self)
             .map_or("Views", |x| x.1)
     }
+    fn shortcut(self) -> (&'static str, &'static str) {
+        match self {
+            Chat => ("", "主会话 对话 聊天"),
+            Study => ("F2", "研究 轨迹 步骤 智能体"),
+            Observer => ("F7", "旁路 观测 提问"),
+            Progress => ("F8", "进度 进展 报告"),
+            Files => ("F3", "文件 目录"),
+            Results => ("F4", "成果 结果 表格 曲线"),
+            Calls => ("F6", "工具 调用"),
+            Sessions => ("", "会话 切换"),
+            Projects => ("", "项目"),
+            Knowledge => ("", "知识库 资料"),
+            Extensions => ("", "扩展 插件"),
+            Environments => ("", "环境 解释器"),
+            Schedules => ("", "定时任务 计划"),
+            Chooser => ("F1", "视图"),
+        }
+    }
     fn area(self) -> Option<Area> {
         Some(match self {
             Knowledge => Area::Knowledge,
@@ -328,8 +346,13 @@ impl Page {
             DESTINATIONS
                 .iter()
                 .enumerate()
-                .filter(|(_, (_, name, desc))| matches(name) || matches(desc))
-                .map(|(i, (_, name, desc))| (i, format!("{name:15} {desc}")))
+                .filter(|(_, (target, name, desc))| {
+                    let (key, words) = target.shortcut();
+                    matches(name) || matches(desc) || matches(key) || matches(words)
+                })
+                .map(|(i, (target, name, desc))| {
+                    (i, format!("{name:14} {:3} {desc}", target.shortcut().0))
+                })
                 .collect()
         } else {
             self.items

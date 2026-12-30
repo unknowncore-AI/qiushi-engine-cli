@@ -156,7 +156,7 @@ impl Plot {
         let (lo, hi) = (number(self.min), number(self.max));
         a != b
             && lo != hi
-            && height >= 10
+            && height >= 5
             && width >= 30.max(lo.len().max(hi.len()) + a.len() + b.len() + 7)
     }
 
@@ -205,7 +205,11 @@ impl Plot {
     }
 
     pub(super) fn rows(&self, width: usize, height: usize) -> Vec<String> {
-        let mut rows = vec![String::new()];
+        let roomy = height >= 10;
+        let mut rows = Vec::with_capacity(height);
+        if roomy {
+            rows.push(String::new());
+        }
         let title = if self.grid {
             format!("Field   {} … {}", number(self.min), number(self.max))
         } else if self.labels.len() == 1 {
@@ -219,8 +223,10 @@ impl Plot {
             )
         };
         rows.push(paint(Tone::Accent, clip(&title, width)));
-        rows.extend(self.chart(width, height - 4));
-        rows.push(String::new());
+        rows.extend(self.chart(width, height - if roomy { 4 } else { 2 }));
+        if roomy {
+            rows.push(String::new());
+        }
         let count = format!("{}/{}", self.cursor + 1, self.coords.len());
         let point = self.readout(width - count.len() - 1);
         rows.push(format!(
@@ -475,6 +481,8 @@ mod tests {
     fn selected_series_and_grid_cells_refer_to_the_source() {
         let mut p =
             Plot::parse("angular.csv", "θ,Bare,Shell\n-4,2,0.19\n-1,1,0.3\n2,3,0.1").unwrap();
+        assert!(p.fits(37, 5));
+        assert_eq!(p.rows(37, 5).len(), 5);
         p.navigate(KeyCode::Char(']'));
         p.navigate(KeyCode::Up);
         assert_eq!(p.point(), ("Shell", -1., Some(0.3)));

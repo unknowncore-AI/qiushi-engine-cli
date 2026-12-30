@@ -4,6 +4,7 @@ mod desk;
 mod menu;
 mod plot;
 pub(in crate::research) mod projects;
+mod publications;
 mod resources;
 mod side;
 mod study;
@@ -570,7 +571,8 @@ impl Console {
             self.menu.index = 0;
         }
         let footer = usize::from(lines >= 3 && width >= 10);
-        let rules = usize::from(lines >= 6 && width >= 18);
+        let compact = self.workspace.is_some() && lines < 15;
+        let rules = usize::from(lines >= 6 && width >= 18 && !compact);
         let available = lines - footer - (if home { 2 } else { 1 }) * rules;
         let body = if self.workspace.is_some() {
             (lines / 3).min(4).min(available.saturating_sub(1))
@@ -585,9 +587,16 @@ impl Console {
             .home
             .as_ref()
             .map_or(0, |home| home.note.lines().count());
-        let height = (available - menu.len())
-            .saturating_sub(reserved)
-            .clamp(1, if home { 12 } else { 8 });
+        let height = (available - menu.len()).saturating_sub(reserved).clamp(
+            1,
+            if home {
+                12
+            } else if compact {
+                3
+            } else {
+                8
+            },
+        );
         let prompt = if self.editing.is_some() && width >= 16 {
             " Objective › "
         } else if self.prompt.chars().map(cells).sum::<usize>() + 2 < width {
@@ -626,7 +635,11 @@ impl Console {
             } else if self.saved.is_some() && !workspace.focused() {
                 "Esc back to draft".to_owned()
             } else {
-                workspace.hint(width).to_owned()
+                workspace.transcript.reading_hint().unwrap_or_else(|| {
+                    workspace
+                        .hint(width.saturating_sub(2), !self.text.is_empty())
+                        .to_owned()
+                })
             };
             if rules != 0 {
                 bottom.push(rule);
@@ -647,7 +660,13 @@ impl Console {
                     " ".repeat(prefix)
                 };
                 let input = if self.text.is_empty() {
-                    paint(Tone::Muted, clip(placeholder, width.saturating_sub(prefix)))
+                    let hint =
+                        if self.form.is_none() && self.editing.is_none() && width < prefix + 40 {
+                            "Message or / for commands"
+                        } else {
+                            placeholder
+                        };
+                    paint(Tone::Muted, clip(hint, width.saturating_sub(prefix)))
                 } else {
                     clip(
                         &self.text[row.clone()]
@@ -1225,13 +1244,16 @@ impl Console {
                             && self.recall.is_none()
                         {
                             if let Some(w) = &mut self.workspace {
-                                w.transcript.scroll(up, 1);
+                                w.scroll_chat(up, Some(1));
                                 return Ok(Input::Waiting);
                             }
                         }
                         if let Some(cursor) = self.view.vertical(&self.text, self.cursor, up) {
                             self.cursor = cursor;
-                        } else {
+                        } else if self.workspace.is_none()
+                            || self.text.is_empty()
+                            || self.recall.is_some()
+                        {
                             self.history(up);
                         }
                     }

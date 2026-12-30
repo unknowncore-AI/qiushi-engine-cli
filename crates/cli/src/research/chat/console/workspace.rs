@@ -4,6 +4,7 @@ use super::{
     clip,
     desk::{Action, Desk, Place, MAIN},
     paint,
+    publications::Publications,
     study::Study,
     trace::Trace,
     transcript::Transcript,
@@ -23,6 +24,7 @@ use Place::*;
 pub(super) struct Workspace {
     api: ResearchApi,
     roots: Value,
+    decisions: Value,
     title: String,
     issue: String,
     usage: String,
@@ -35,6 +37,7 @@ pub(super) struct Workspace {
     pub(super) desk: Desk,
     files: Option<Browser>,
     results: Option<Browser>,
+    publications: Option<Publications>,
     previous: Vec<String>,
     pub resume: String,
     pub(super) navigation: Option<Navigation>,
@@ -42,11 +45,12 @@ pub(super) struct Workspace {
 
 impl Workspace {
     pub(super) fn new(api: &ResearchApi, session: &Value, resume: String) -> Self {
-        let roots = serde_json::json!({"id":session["id"],"scope":session["scope"],
+        let roots = serde_json::json!({"id":session["id"],"scope":session["scope"],"steps":committed(session),
             "working_directory":session["working_directory"],"session_directory":session["session_directory"]});
         Self {
             api: api.clone(),
             roots,
+            decisions: session["decisions"].clone(),
             title: headline(session),
             issue: issue_hint(session),
             usage: statistics(session),
@@ -59,6 +63,7 @@ impl Workspace {
             desk: Desk::new(api, session),
             files: None,
             results: None,
+            publications: None,
             previous: Vec::new(),
             resume,
             navigation: None,
@@ -68,6 +73,9 @@ impl Workspace {
         self.place != Chat
     }
     pub(super) fn update(&mut self, session: &Value) {
+        if session["steps"].is_array() {
+            self.roots["steps"] = committed(session);
+        }
         if self.roots["working_directory"] != session["working_directory"]
             || self.roots["session_directory"] != session["session_directory"]
         {
@@ -75,10 +83,15 @@ impl Workspace {
             self.roots["session_directory"] = session["session_directory"].clone();
             self.files = None;
             self.results = None;
+            self.publications = None;
             if matches!(self.place, Files | Results) {
                 self.select(self.place);
             }
         }
+        if session["scope"].is_object() {
+            self.roots["scope"] = session["scope"].clone();
+        }
+        self.decisions = session["decisions"].clone();
         self.title = headline(session);
         self.issue = issue_hint(session);
         self.usage = statistics(session);
@@ -89,9 +102,16 @@ impl Workspace {
     }
     pub(super) fn poll(&mut self) -> bool {
         match self.place {
+            Chat => self.transcript.poll(&self.decisions),
             Calls => self.trace.as_mut().is_some_and(Trace::poll),
             Files => self.files.as_mut().is_some_and(Browser::poll),
-            Results => self.results.as_mut().is_some_and(Browser::poll),
+            Results => {
+                if let Some(list) = &mut self.publications {
+                    list.poll()
+                } else {
+                    self.results.as_mut().is_some_and(Browser::poll)
+                }
+            }
             p => self.desk.poll(p),
         }
     }
@@ -103,6 +123,7 @@ impl Workspace {
                     self.trace = Some(Trace::open(&self.api, field(&self.roots, "id")));
                 }
             }
+            Results if self.publications.is_some() => {}
             Files | Results => {
                 let browser = if place == Files {
                     &mut self.files
@@ -110,7 +131,9 @@ impl Workspace {
                     &mut self.results
                 };
                 if let Some(browser) = browser {
-                    browser.refresh();
+                    if old != Chooser {
+                        browser.refresh();
+                    }
                 } else {
                     *browser = Some(Browser::new(
                         self.api.clone(),
@@ -125,6 +148,7 @@ impl Workspace {
     }
     pub(super) fn open_result(&mut self, path: &str) {
         self.place = Results;
+        self.publications = None;
         self.results = Some(Browser::new(
             self.api.clone(),
             &self.roots,
@@ -151,10 +175,14 @@ impl Workspace {
         }
         self.focused()
     }
+    pub(super) fn scroll_chat(&mut self, older: bool, lines: Option<usize>) {
+        self.transcript
+            .read_back(&self.api, field(&self.roots, "id"), older, lines);
+    }
     pub(super) fn wheel(&mut self, _column: usize, older: bool) {
         let key = if older { KeyCode::Up } else { KeyCode::Down };
         match self.place {
-            Chat => self.transcript.scroll(older, 3),
+            Chat => self.scroll_chat(older, Some(3)),
             Study => self.move_study(key, 3),
             p if p.auxiliary() => self.desk.scroll(p, key),
             _ => {
@@ -237,7 +265,22 @@ impl Workspace {
                     self.navigate(action);
                 }
             }
-            Esc if self.focused() => self.select(Chat),
+            Char('s') if self.place == Results && key.modifiers.is_empty() => {
+                if self.publications.take().is_none() {
+                    self.publications = Some(Publications::open(&self.api, &self.roots));
+                }
+            }
+            _ if self.place == Results && self.publications.is_some() => {
+                if !self
+                    .publications
+                    .as_mut()
+                    .unwrap()
+                    .key(key, &self.api, &self.roots)
+                {
+                    self.publications = None;
+                }
+            }
+            Esc if self.place == Study => self.select(Chat),
             _ if self.place == Study => match key.code {
                 Enter => self.select(Calls),
                 Char('/') => {
@@ -253,10 +296,15 @@ impl Workspace {
                     &mut self.results
                 };
                 if let Some(view) = browser {
-                    view.key(key);
+                    if !view.key(key) && key.code == Esc {
+                        self.select(Chat);
+                    }
                 }
             }
-            PageUp | PageDown => self.transcript.page(key.code == PageUp),
+            PageUp | PageDown => self.scroll_chat(key.code == PageUp, None),
+            Up | Down if key.modifiers == KeyModifiers::SHIFT => {
+                self.scroll_chat(key.code == Up, Some(1))
+            }
             End | Esc if self.transcript.scrolled() && !editing => self.transcript.latest(),
             _ => return false,
         }
@@ -326,15 +374,21 @@ impl Workspace {
         }
         vec![badge + &title, line]
     }
-    pub(super) fn hint(&self, width: usize) -> &'static str {
-        if self.transcript.scrolled() {
-            "End latest   ↑↓ scroll   PgUp PgDn page"
-        } else if width >= 78 {
-            "← → views   F1 all   ↑↓ scroll   F6 tools   / commands   Ctrl+P drafts"
-        } else if width >= 43 {
-            "← → views   F1 all   ↑↓ scroll   / help"
+    pub(super) fn hint(&self, width: usize, editing: bool) -> &'static str {
+        if editing {
+            if width >= 64 {
+                "Enter send   Alt+Enter newline   PgUp PgDn read   F1/Tab views"
+            } else {
+                "Enter send   PgUp PgDn read"
+            }
+        } else if self.transcript.scrolled() {
+            "End latest   ↑↓ scroll   PgUp PgDn"
+        } else if width >= 76 {
+            "← → views   F1/Tab all   ↑↓ scroll   F6 tools   F7 Copilot   / commands"
+        } else if width >= 36 {
+            "← → views  F1/Tab all  ↑↓ scroll"
         } else {
-            "F1 views   ↑↓ scroll   / help"
+            "F1/Tab views   ↑↓ scroll"
         }
     }
     fn tabs(&self, width: usize) -> String {
@@ -346,14 +400,11 @@ impl Workspace {
                 return paint(Tone::Title, clip(self.place.label(), width));
             }
             used += label.len() + 2;
-            text.push_str(&paint(
-                if *place == self.place {
-                    Tone::Selected
-                } else {
-                    Tone::Muted
-                },
-                format!(" {label} "),
-            ));
+            if *place == self.place {
+                text.push_str(&paint(Tone::Selected, format!("[{label}]")));
+            } else {
+                text.push_str(&paint(Tone::Muted, format!(" {label} ")));
+            }
         }
         if used + 10 <= width {
             text.push_str(&paint(Tone::Muted, "   F1 All"));
@@ -370,7 +421,13 @@ impl Workspace {
                 self.study.rows(width, height, self.offset)
             }
             Files => self.files.as_mut().unwrap().rows(width, height),
-            Results => self.results.as_mut().unwrap().rows(width, height),
+            Results => {
+                if let Some(list) = &mut self.publications {
+                    list.rows(width, height)
+                } else {
+                    self.results.as_mut().unwrap().rows(width, height)
+                }
+            }
             Calls => self.trace.as_mut().unwrap().rows(width, height),
             place => self.desk.body(place, width, height),
         }
@@ -390,14 +447,16 @@ impl Workspace {
             _ => {
                 let hint = match self.place {
                     Calls => self.trace.as_ref().unwrap().hint(width),
+                    Study if w < 52 => "↑↓ read   Enter tools   Esc chat",
                     Study => "Enter tools   ↑↓ scroll   ← → views   Esc chat",
-                    Files if self.files.as_ref().is_some_and(Browser::plotting) => {
-                        "↑↓ point   [ ] series   p data   Backspace up   Esc chat"
+                    Results if self.publications.is_some() => {
+                        self.publications.as_ref().unwrap().hint()
                     }
-                    Results if self.results.as_ref().is_some_and(Browser::plotting) => {
-                        "↑↓ point   [ ] series   p data   Backspace up   Esc chat"
-                    }
-                    _ => "Enter open   ↑↓ move   Backspace up   ← → views   Esc chat",
+                    Results if w < 55 => "Current folder · s step files · Esc",
+                    Results => "Current folder   s step files   ← → views   Esc chat",
+                    Files if w < 55 => "Current files   ↑↓ move   Esc chat",
+                    Files => "Current files   ↑↓ move   ← → views   Esc chat",
+                    _ => unreachable!(),
                 };
                 (
                     vec![paint(Tone::Muted, clip(&format!("  {hint}"), w))],
@@ -417,7 +476,7 @@ impl Workspace {
                     .map(|s| format!("{margin}{s}")),
             );
         }
-        if h > 5 {
+        if h > 5 && (height >= 15 || self.api.shared.is_some()) {
             let label = if let Some(route) = &self.api.shared {
                 clip(&format!("─ Shared {}/{} ", route.owner, route.project), w)
             } else {
@@ -464,6 +523,16 @@ impl Workspace {
         Ok(())
     }
 }
+fn committed(session: &Value) -> Value {
+    session["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["status"] == "committed")
+        .map(|s| serde_json::json!({"id":s["id"],"run_id":s["run_id"],"ordinal":s["ordinal"]}))
+        .collect()
+}
+
 fn headline(session: &Value) -> String {
     let subject = display::subject(session);
     let goal = field(session, "goal").trim();

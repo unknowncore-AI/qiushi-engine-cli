@@ -19,10 +19,13 @@ ROOT = "Sessions/" + SESSION
 GOAL = "比较样品 A 与 B 的峰位，判断两组记录能否支持差异结论。"
 TITLE = "本地演示 · 样品对照"
 FILE = ROOT + "/deliverables/测量 B.csv"
+SAVED = ["wavelength_nm,A,B"]
 TABLE = ["wavelength_nm,A,B"]
 for nm in range(1480, 1581):
     a = math.exp(-0.5 * ((nm - 1524.3) / 6.0) ** 2)
     b = math.exp(-0.5 * ((nm - 1527.1) / 6.0) ** 2)
+    saved_b = math.exp(-0.5 * ((nm - 1526.0) / 6.0) ** 2)
+    SAVED.append(f"{nm},{a:.5f},{saved_b:.5f}")
     TABLE.append(f"{nm},{a:.5f},{b:.5f}")
 FILES = {
     FILE: "\n".join(TABLE) + "\n",
@@ -44,7 +47,8 @@ ANSWER = """## 样品对照  ·  本地演示
 
 滚轮或 ↑↓ 回看上方测量数据，End 返回这里。
 按 → 查看研究轨迹，再按 → 单独提问。Esc 回到研究会话。
-F1 切换项目、会话和资源。F4 后按 Enter 查看曲线，F6 检查工具调用。
+F1 或 Tab 切换项目、会话和资源。F6 查看工具。
+F4 打开结果，按 s 再回车看原始曲线，c 对比现稿。
 
 演示数据和观测回复由本地生成。输入 /exit 退出。"""
 
@@ -55,14 +59,17 @@ def seed():
     projects.message(study, "SessionSpirit", "两组数据的采样区间一致。先比较峰位，再检查仪器漂移。")
     projects.message(study, "Agent1", ANSWER)
     study.update(
-        steps=[dict(id="step-1", ordinal=1, status="running", role="Agent1", run_id="demo",
+        steps=[dict(id="step-1", ordinal=1, status="committed", role="Agent1", run_id="sample",
                     session_id=SESSION, phase="Explore", tool_count=1,
-                    outputs=dict(files=[dict(path=FILE, mode="current")]))],
+                    outputs=dict(files=[dict(path=FILE, mode="snapshot", snapshot_id="sample-v1",
+                                              snapshot_path="deliverables/测量 B.csv")])),
+               dict(id="step-2", ordinal=2, status="running", role="Agent2", run_id="demo",
+                    session_id=SESSION, phase="Explore", tool_count=0)],
         runs=[dict(id="prep", purpose="initial_dialogue", actor="SessionSpirit",
                    status="completed", location=dict(initial=True))],
         budget={"known_tokens_used": 18320},
-        main_run=dict(id="demo", actor="Agent1", status="running", kind="core",
-                      phase="Explore", step_number=1),
+        main_run=dict(id="demo", actor="Agent2", status="running", kind="core",
+                      phase="Explore", step_number=2),
     )
     projects.answer(SESSION, "目前的结论可靠吗？", "可以描述两条曲线的峰位差。缺少同期校准片，仍需排除仪器漂移。")
     projects.create("复核校准片的参考峰位和仪器漂移。", "spectra", "仪器漂移复核", "completed")
@@ -94,8 +101,15 @@ def lookup(path, query, body):
     file = query.get("path", [""])[0].rstrip("/")
     if path == "/v1/files":
         return listing(file)
-    if path == "/v1/files/read" and file in FILES:
-        data = FILES[file].encode()
+    if path == "/v1/files/read":
+        if "snapshot_id" in query:
+            if query["snapshot_id"] != ["sample-v1"] or file != "deliverables/测量 B.csv":
+                return None
+            data = ("\n".join(SAVED) + "\n").encode()
+        elif file in FILES:
+            data = FILES[file].encode()
+        else:
+            return None
         return dict(path=file, offset=0, data=list(data), total_bytes=len(data),
                     next_offset=len(data), truncated=False)
     if path.startswith(projects.SESSIONS + "/" + SESSION + "/"):

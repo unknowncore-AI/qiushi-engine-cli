@@ -1,5 +1,5 @@
-use super::{clip, display, paint, Tone, ToolState, Value, View};
-use std::{collections::VecDeque, ops::Range};
+use super::{clip, display, paint, ResearchApi, Tone, ToolState, Value, View};
+use std::{collections::VecDeque, ops::Range, sync::mpsc, thread};
 
 #[derive(Clone, Copy)]
 enum Style {
@@ -177,21 +177,25 @@ fn workspace_links(mut rest: &str, out: &mut Vec<char>) {
         let Some((path, after)) = target.split_once(')') else {
             break;
         };
-        let Some((prefix, label)) = before.rsplit_once('[') else {
-            break;
+        let decoded = percent_encoding::percent_decode_str(path).decode_utf8();
+        let literal = || {
+            path.is_empty()
+                || path.contains(['(', ' '])
+                || path
+                    .as_bytes()
+                    .windows(3)
+                    .any(|w| w.eq_ignore_ascii_case(b"%2f"))
+                || decoded.as_ref().map_or(true, |name| {
+                    name.contains('\\') || name.chars().any(char::is_control)
+                })
         };
-        let parsed = percent_encoding::percent_decode_str(path).decode_utf8();
-        let Ok(decoded) = parsed else { break };
-        if path.is_empty()
-            || path.contains(['(', ' '])
-            || decoded.chars().any(char::is_control)
-            || path
-                .as_bytes()
-                .windows(3)
-                .any(|w| w[0] == b'%' && w[1] <= b'7' && w != b"%20")
-        {
-            break;
-        }
+        let (Some((prefix, label)), Ok(decoded)) =
+            (before.rsplit_once('[').filter(|_| !literal()), decoded)
+        else {
+            out.extend(rest[..rest.len() - after.len()].chars());
+            rest = after;
+            continue;
+        };
         out.extend(prefix.chars());
         if !label.is_empty() && decoded.rsplit('/').next() != Some(label) {
             out.extend(label.chars());
@@ -216,6 +220,11 @@ pub(super) struct Transcript {
     dirty: bool,
     reveal: Option<usize>,
     expanded: bool,
+    before: Option<u64>,
+    pending: Option<mpsc::Receiver<Result<Value, String>>>,
+    history_error: Option<String>,
+    // Only apply the unconsumed scroll if the reader is still at the edge.
+    back: usize,
 }
 
 impl Transcript {
@@ -224,11 +233,13 @@ impl Transcript {
         let messages = session["conversation"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        let start = messages.len().saturating_sub(16);
-        if start > 0 || session["conversation_has_more"] == true {
-            log.push("Use /history for earlier messages.");
+        if session["conversation_has_more"] == true {
+            log.before = session["conversation_before"].as_u64();
+            if log.before.is_none() {
+                log.push("Use /history for earlier messages.");
+            }
         }
-        for message in &messages[start..] {
+        for message in messages {
             if !display::pending_message(session, message) {
                 log.push(&display::history_message(message, &session["decisions"]));
             }
@@ -382,8 +393,102 @@ impl Transcript {
         }
     }
 
-    pub(super) fn page(&mut self, older: bool) {
-        self.scroll(older, self.height.saturating_sub(1).max(1));
+    pub(super) fn read_back(
+        &mut self,
+        api: &ResearchApi,
+        id: &str,
+        older: bool,
+        lines: Option<usize>,
+    ) {
+        let lines = lines.unwrap_or_else(|| self.height.saturating_sub(1).max(1));
+        let old = self.top.unwrap_or(self.total.saturating_sub(self.height));
+        self.scroll(older, lines);
+        if !older {
+            self.back = 0;
+            return;
+        }
+        let Some(before) = self.before else { return };
+        if old > lines || self.pending.is_some() {
+            return;
+        }
+        self.back = lines - old;
+        self.history_error = None;
+        let api = api.clone();
+        let id = id.to_owned();
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        thread::spawn(move || {
+            let query = vec![
+                ("before", before.to_string()),
+                ("limit", "32".into()),
+                ("include_selections", "true".into()),
+            ];
+            let _ = tx.send(api.messages(&id, query).map_err(|e| e.to_string()));
+        });
+    }
+
+    pub(super) fn poll(&mut self, decisions: &Value) -> bool {
+        let Some(rx) = &self.pending else {
+            return false;
+        };
+        let page = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Read interrupted".into()),
+            Ok(result) => result,
+        };
+        self.pending = None;
+        if self.before.is_some() {
+            if let Err(error) = page.and_then(|page| self.prepend(&page, decisions)) {
+                self.history_error = Some(display::plain(&error));
+                self.back = 0;
+            }
+        }
+        true
+    }
+
+    fn prepend(&mut self, page: &Value, decisions: &Value) -> Result<(), String> {
+        let items = page["items"].as_array().ok_or("Missing messages")?;
+        let next = if page["has_more"] == true {
+            Some(
+                page["next_before"]
+                    .as_u64()
+                    .filter(|n| Some(*n) < self.before && !items.is_empty())
+                    .ok_or("Missing earlier message cursor")?,
+            )
+        } else {
+            None
+        };
+        self.before = next;
+        // Existing rows retain their old coordinates until layout reflows the page.
+        if self.back > 0 && self.total <= self.height {
+            self.top = Some(0);
+        }
+        self.reveal = self.reveal.map(|i| i + items.len());
+        for item in items.iter().rev() {
+            let mut m = Message::default();
+            m.append(&display::history_message(item, decisions));
+            m.finish_answer();
+            self.chars += m.text.len();
+            self.messages.push_front(m);
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn reading_hint(&self) -> Option<String> {
+        if self.top == Some(0) || self.total <= self.height {
+            if let Some(error) = &self.history_error {
+                return Some(if self.before.is_some() {
+                    format!("↑ retry · {error}")
+                } else {
+                    error.clone()
+                });
+            }
+            if self.pending.is_some() {
+                return Some("Loading earlier messages…".into());
+            }
+        }
+        None
     }
 
     pub(super) fn scroll(&mut self, older: bool, lines: usize) {
@@ -398,6 +503,7 @@ impl Transcript {
     }
 
     pub(super) fn latest(&mut self) {
+        self.back = 0;
         self.top = None;
         self.reveal = None;
     }
@@ -409,6 +515,8 @@ impl Transcript {
     fn layout(&mut self, width: usize) {
         // Keep the terminal's scrollback finite. Older messages remain available via /history.
         while self.messages.len() > 2048 || self.chars > 2_000_000 && self.messages.len() > 1 {
+            self.before = None;
+            self.history_error = Some("Scrollback full · /history for more".into());
             let old = self.messages.pop_front().unwrap();
             self.chars -= old.text.len();
             self.reveal = self.reveal.and_then(|i| i.checked_sub(1));
@@ -458,7 +566,18 @@ impl Transcript {
             .reveal
             .take()
             .map(|i| self.messages[i].start)
-            .or(anchor);
+            .or_else(|| {
+                anchor.map(|top| {
+                    if self.pending.is_some() {
+                        top
+                    } else {
+                        top.saturating_sub(self.back)
+                    }
+                })
+            });
+        if self.pending.is_none() {
+            self.back = 0;
+        }
         self.dirty = false;
     }
 
@@ -537,7 +656,7 @@ fn scrolling_keeps_the_reading_position_until_following_again() {
 
 #[test]
 fn completed_links_keep_their_directories_and_raw_views_stay_literal() {
-    let body = "**成果：** [图](workspace:///Sessions/S/plots/%E5%9B%BE%201.csv) [图](workspace:///Sessions/S/raw/%E5%9B%BE%201.csv)\n```\n[code](workspace:///a/b)\n```\nx**2 + y**2\n[x](workspace:///a%2Fb)\n[y](workspace:///a%1B%5B)";
+    let body = "**成果：** [图](workspace:///Sessions/S/plots/%E5%9B%BE%201.csv) [图](workspace:///Sessions/S/raw/%E5%9B%BE%201.csv)\n```\n[code](workspace:///a/b)\n```\nx**2 + y**2\n[x](workspace:///a%2Fb)\n[y](workspace:///a%1B%5B) [gain](workspace:///a/%23A%20%2850%25%29.csv) [z](workspace:///a%5Cb)";
     let text = format!("Spirit\n{body}");
     let mut log = Transcript::default();
     log.push(&text);
@@ -549,6 +668,8 @@ fn completed_links_keep_their_directories_and_raw_views_stay_literal() {
     assert!(readable[3].contains("[code](workspace:///a/b)"));
     assert!(readable[6].contains("%2F"));
     assert!(readable[7].contains("%1B"));
+    assert!(readable[7].contains("gain ‹a/#A (50%).csv›"));
+    assert!(readable[7].contains("%5C"));
     let mut stream = Transcript::default();
     let (start, end) = body.split_at(body.find("%E5").unwrap() + 2);
     stream.stream("r", "Spirit", start);
@@ -660,9 +781,43 @@ fn tool_rows_follow_the_call_and_keep_failures_visible() {
     for width in [8, 24, 40, 72] {
         for _ in 0..6 {
             assert_eq!(t.rows(width, 5).len(), 5);
-            t.page(true);
+            t.scroll(true, t.height.saturating_sub(1));
         }
         t.latest();
         t.toggle_tools();
     }
+}
+
+#[test]
+fn scrollback_extends_the_same_conversation_without_stealing_focus() {
+    use serde_json::json;
+    let message = |seq: u64| {
+        json!({"actor":"human","seq":seq,
+        "content":[{"type":"text","text":format!("measurement-{seq:02}")}]})
+    };
+    let session = json!({"conversation":(33..=112).map(message).collect::<Vec<_>>(),
+        "conversation_before":33, "conversation_has_more":true});
+    let mut t = Transcript::open(&session);
+    assert_eq!(t.messages.len(), 80);
+    t.rows(60, 5);
+    t.scroll(true, 500);
+    let first = t.rows(60, 5);
+    assert_eq!(first[1], "measurement-33");
+    let page =
+        json!({"items":(2..33).map(message).collect::<Vec<_>>(),"has_more":true,"next_before":2});
+    t.prepend(&page, &Value::Null).unwrap();
+    assert_eq!(t.rows(60, 5), first);
+    assert_eq!(t.before, Some(2));
+    assert!(t.prepend(&page, &Value::Null).is_err());
+    t.scroll(true, 3);
+    assert_eq!(t.rows(60, 5)[1], "measurement-32");
+    t.latest();
+    t.prepend(
+        &json!({"items":[message(1)],"has_more":false}),
+        &Value::Null,
+    )
+    .unwrap();
+    assert_eq!(t.rows(42, 5).last().unwrap(), "measurement-112");
+    assert!(!t.scrolled());
+    assert_eq!(t.before, None);
 }

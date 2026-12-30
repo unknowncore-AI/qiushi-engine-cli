@@ -64,12 +64,18 @@ fn load(files: &SessionFiles, path: &str, file: bool) -> Result<Content> {
         listing.entries.sort_by_key(folder_order);
         return Ok(Content::Folder(listing));
     }
-    let chunk = files.read(path)?;
+    preview(path, files.read(path)?)
+}
+
+fn preview(path: &str, chunk: aros_protocol::FileChunk) -> Result<Content> {
     if chunk.data.is_empty() {
         return Ok(Content::Notice("Empty file".into()));
     }
     let Some(text) = super::super::views::chunk_text(&chunk) else {
-        return Ok(Content::Notice(format!("Binary file · {}", size(chunk.total_bytes))));
+        return Ok(Content::Notice(format!(
+            "Binary file · {}",
+            size(chunk.total_bytes)
+        )));
     };
     Ok(Content::Text {
         chars: display::plain(text).replace('\t', "    ").chars().collect(),
@@ -150,6 +156,30 @@ impl Browser {
         browser
     }
 
+    pub(super) fn publication(
+        files: SessionFiles,
+        file: &display::PublishedFile<'_>,
+        current: bool,
+    ) -> Result<Self> {
+        let (path, request) = files.publication_request(file, current)?;
+        let path = path.to_owned();
+        let (send, receive) = mpsc::channel();
+        let page = Page::new(path.clone(), true);
+        thread::spawn(move || {
+            let content = super::super::views::read_chunk(request)
+                .and_then(|chunk| preview(&path, chunk))
+                .unwrap_or_else(|e| Content::Notice(display::plain(&e.to_string())));
+            let _ = send.send(content);
+        });
+        Ok(Self {
+            files: None,
+            parents: Vec::new(),
+            page,
+            pending: Some(receive),
+            height: 1,
+        })
+    }
+
     pub(super) fn refresh(&mut self) {
         if self.pending.is_some() {
             return;
@@ -196,10 +226,6 @@ impl Browser {
             .filter(|entry| matches!(entry.kind, EntryKind::Directory | EntryKind::File))
     }
 
-    pub(super) fn plotting(&self) -> bool {
-        self.page.plotting
-    }
-
     pub(super) fn key(&mut self, key: KeyEvent) -> bool {
         if key
             .modifiers
@@ -230,7 +256,8 @@ impl Browser {
             KeyCode::Down => (at + 1).min(limit),
             KeyCode::PageUp => at.saturating_sub(self.height),
             KeyCode::PageDown => (at + self.height).min(limit),
-            KeyCode::Backspace => {
+            KeyCode::Esc if self.parents.is_empty() => return false,
+            KeyCode::Backspace | KeyCode::Esc => {
                 if let Some(page) = self.parents.pop() {
                     self.pending = None;
                     self.page = page;
@@ -277,7 +304,7 @@ impl Browser {
             } else {
                 path
             };
-            rows.push(paint(Tone::Title, clip(&label, width)));
+            rows.push(paint(Tone::Title, clip(&display::plain(&label), width)));
         }
         self.height = (height - rows.len()).saturating_sub(1).max(1);
         let mut toggle = "";
@@ -352,7 +379,11 @@ impl Browser {
                 }
                 if count == 0 {
                     if let Some(files) = &self.files {
-                        for line in files.empty_folder(&self.page.path).lines().take(self.height) {
+                        for line in files
+                            .empty_folder(&self.page.path)
+                            .lines()
+                            .take(self.height)
+                        {
                             rows.push(paint(Tone::Muted, clip(line, width)));
                         }
                     }
@@ -399,8 +430,8 @@ impl Browser {
             } else {
                 ""
             };
-            let keys = if self.page.plotting && width < 36 {
-                format!("p data  b font  {back}{action}")
+            let keys = if self.page.plotting && width < 44 {
+                "↑↓ point  [] series  p data".to_owned()
             } else {
                 format!("{toggle}{open}{back}{action}")
             };
@@ -549,15 +580,29 @@ mod tests {
 
 #[test]
 fn steps_follow_their_numbers_and_other_folders_keep_their_order() {
-    let mut entries = ["Activity", "Step_100", "Step-000003", "Step_2", "Step_0", "goals"]
-        .map(|path| DirectoryEntry {
-            path: format!("trace/{path}"),
-            kind: EntryKind::Directory,
-            size_bytes: 0,
-        });
+    let mut entries = [
+        "Activity",
+        "Step_100",
+        "Step-000003",
+        "Step_2",
+        "Step_0",
+        "goals",
+    ]
+    .map(|path| DirectoryEntry {
+        path: format!("trace/{path}"),
+        kind: EntryKind::Directory,
+        size_bytes: 0,
+    });
     entries.sort_by_key(folder_order);
     assert_eq!(
         entries.each_ref().map(name),
-        ["Step_0", "Step_2", "Step-000003", "Step_100", "Activity", "goals"]
+        [
+            "Step_0",
+            "Step_2",
+            "Step-000003",
+            "Step_100",
+            "Activity",
+            "goals"
+        ]
     );
 }

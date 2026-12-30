@@ -673,6 +673,34 @@ impl SessionFiles {
             .then_some(relative)
     }
 
+    fn current_path<'a>(&self, file: &display::PublishedFile<'a>) -> Result<&'a str> {
+        let relative = self.session_relative(file.current_path);
+        if file.snapshot.is_some() && relative.is_none() {
+            return Err(
+                "Current file location is unavailable in this session. Use /outputs or /files."
+                    .into(),
+            );
+        }
+        if self.api.shared.is_some() {
+            return relative.ok_or_else(|| "This file is outside the shared session.".into());
+        }
+        Ok(file.current_path)
+    }
+
+    pub fn publication_request<'a>(
+        &self,
+        file: &display::PublishedFile<'a>,
+        current: bool,
+    ) -> Result<(&'a str, reqwest::blocking::RequestBuilder)> {
+        let request = self.file_request(true)?;
+        let (path, request) = if let Some(id) = file.snapshot.filter(|_| !current) {
+            (file.path, request.query(&[("snapshot_id", id)]))
+        } else {
+            (self.current_path(file)?, request)
+        };
+        Ok((path, request.query(&[("path", path)])))
+    }
+
     fn preview_output(&self, record: &Value, index: NonZeroUsize, current: bool) -> Result<String> {
         let number = record["ordinal"].as_u64().ok_or("Missing step number.")?;
         let file = display::file_references(record)
@@ -680,35 +708,23 @@ impl SessionFiles {
             .ok_or_else(|| {
                 format!("File not found. Use /outputs {number} to list the step files.")
             })?;
-        // A saved path belongs to its capture. Only an explicit request may switch
-        // to the live path, scoped to the original session even in a personal chat.
-        let relative = self.session_relative(file.current_path);
-        let mut request = self.file_request(true)?;
-        let (path, version, link) = if let Some(id) = file.snapshot.filter(|_| !current) {
-            request = request.query(&[("snapshot_id", id)]);
-            let link = if relative.is_some() {
+        let (path, request) = self.publication_request(&file, current)?;
+        let (version, link) = if file.snapshot.is_some() && !current {
+            let link = if self.session_relative(file.current_path).is_some() {
                 format!("\nCurrent file: /outputs {number} {index} current")
             } else {
                 String::new()
             };
-            (file.path, "snapshot", link)
+            ("snapshot", link)
         } else {
-            if file.snapshot.is_some() && relative.is_none() {
-                return Err(format!("Current file location is unavailable in this session. Use /outputs {number} or /files.").into());
-            }
-            let path = if self.api.shared.is_some() {
-                relative.ok_or("This file is outside the shared session.")?
-            } else {
-                file.current_path
-            };
             let link = if file.snapshot.is_some() {
                 format!("\nPublished snapshot: /outputs {number} {index}")
             } else {
                 String::new()
             };
-            (path, "current", link)
+            ("current", link)
         };
-        let chunk = read_chunk(request.query(&[("path", path)]))?;
+        let chunk = read_chunk(request)?;
         let body = format_preview_body(&chunk);
         Ok(display::plain(&format!(
             "Step {number} · {version} · {path}\n{body}{link}"
@@ -731,7 +747,7 @@ fn format_preview_body(chunk: &FileChunk) -> String {
     }
 }
 
-fn read_chunk(request: reqwest::blocking::RequestBuilder) -> Result<FileChunk> {
+pub(super) fn read_chunk(request: reqwest::blocking::RequestBuilder) -> Result<FileChunk> {
     let response = request.query(&[("max_bytes", 65536)]).send()?;
     Ok(crate::checked(response)?.json()?)
 }
@@ -852,7 +868,9 @@ mod tests {
         assert!(!empty.contains("/outputs"));
         record["trace"] = serde_json::json!({"previous_files_step": 2});
         let hint = step_files(&record, false).unwrap();
-        assert!(hint.contains("Step 5 lists no files") && hint.contains("\nEarlier files: /outputs 2"));
+        assert!(
+            hint.contains("Step 5 lists no files") && hint.contains("\nEarlier files: /outputs 2")
+        );
         record["trace"]["previous_files_step"] = serde_json::json!(5);
         assert!(!step_files(&record, false).unwrap().contains("/outputs"));
     }
