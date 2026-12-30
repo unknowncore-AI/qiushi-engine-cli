@@ -44,14 +44,14 @@ pub(super) const MAIN: &[Place] = &[Chat, Study, Observer, Progress, Files, Resu
 const DESTINATIONS: &[(Place, &str, &str)] = &[
     (Chat, "Chat", "Main conversation"),
     (Study, "Trajectory", "Steps and decisions"),
-    (Observer, "Observer", "Ask Copilot separately"),
-    (Progress, "Progress", "Findings and next steps"),
+    (Observer, "Observer", "Ask Copilot"),
+    (Progress, "Progress", "Findings and plans"),
     (Files, "Files", "Browse study files"),
-    (Results, "Results", "Deliverables and plots"),
+    (Results, "Results", "Deliverables, plots"),
     (Calls, "Tools", "Calls and outcomes"),
-    (Sessions, "Sessions", "Open or start a study"),
+    (Sessions, "Sessions", "Open or start"),
     (Projects, "Projects", "Choose or create"),
-    (Knowledge, "Knowledge", "Sources and passages"),
+    (Knowledge, "Knowledge", "Sources, passages"),
     (Extensions, "Extensions", "Skills and plugins"),
     (Environments, "Environments", "Available runtimes"),
     (Schedules, "Schedules", "Scheduled tasks"),
@@ -68,12 +68,12 @@ impl Place {
         match self {
             Chat => ("", "主研究 对话 聊天"),
             Study => ("F2", "研究 轨迹 步骤 智能体"),
-            Observer => ("F7", "旁路 观测 提问"),
-            Progress => ("F8", "进度 进展 报告"),
+            Observer => ("F7", "旁路 观测 提问 separately"),
+            Progress => ("F8", "进度 进展 报告 next steps"),
             Files => ("F3", "文件 目录"),
             Results => ("F4", "成果 结果 表格 曲线"),
             Calls => ("F6", "工具 调用"),
-            Sessions => ("", "会话 切换"),
+            Sessions => ("", "会话 切换 study"),
             Projects => ("", "项目"),
             Knowledge => ("", "知识库 资料"),
             Extensions => ("", "扩展 插件"),
@@ -282,6 +282,7 @@ struct Page {
     running_id: Option<String>,
     next_poll: Option<Instant>,
     follow: bool,
+    open_answer: Option<usize>,
 }
 impl Page {
     fn stop_request(&mut self) -> Option<Request> {
@@ -334,6 +335,13 @@ impl Page {
                 0
             };
             for (i, (tone, line)) in self.lines.iter().enumerate() {
+                if self.open_answer == Some(i) {
+                    // Keep the question in view when possible, but start a long answer
+                    // at its heading even when the question itself spans many screens.
+                    self.position = self.layout.len().saturating_sub(3.min(h / 4));
+                    self.follow = false;
+                    self.open_answer = None;
+                }
                 if matches!(tone, Tone::Reply) {
                     super::transcript::reply(line, w, &mut self.layout);
                     continue;
@@ -385,18 +393,38 @@ impl Page {
                 }
             }
         }
-        let last = self.layout.len().saturating_sub(h);
+        let total = self.layout.len();
+        let paged = total > h && h >= 4;
+        self.span = h - usize::from(paged);
+        let last = total.saturating_sub(self.span);
         self.position = if self.follow {
             last
         } else {
             self.position.min(last)
         };
-        self.layout
+        let mut rows: Vec<_> = self
+            .layout
             .iter()
             .skip(self.position)
-            .take(h)
+            .take(self.span)
             .cloned()
-            .collect()
+            .collect();
+        if paged {
+            let first = self.position + 1;
+            let end = self.position + self.span;
+            let keys = if first == 1 {
+                "PgDn ↓"
+            } else if end == total {
+                "PgUp ↑"
+            } else {
+                "PgUp ↑   PgDn ↓"
+            };
+            rows.push(paint(
+                Tone::Muted,
+                clip(&format!("{first}–{end} / {total}   {keys}"), w),
+            ));
+        }
+        rows
     }
     fn replace_items(&mut self, items: Vec<Item>) {
         let previous = std::mem::replace(&mut self.items, items);
@@ -484,7 +512,7 @@ impl Page {
             .min(choices.len().saturating_sub(self.span));
         // Headings never displace a destination or count as a selectable row.
         let grouped = place == Chooser && self.span >= choices.len() + 3;
-        let gaps = grouped && self.span >= choices.len() + 5;
+        let gaps = place == Chooser && self.span >= choices.len() + if grouped { 5 } else { 2 };
         let mut group = "";
         let widest = choices
             .iter()
@@ -498,7 +526,6 @@ impl Page {
         };
         let note_start = column + 2;
         let last_column = match place {
-            Chooser => note_start + 25,
             Extensions | Knowledge => {
                 note_start
                     + self
@@ -512,13 +539,15 @@ impl Page {
             _ => w,
         };
         for (index, &i) in choices.iter().enumerate().skip(top).take(self.span) {
-            if grouped {
+            if grouped || gaps {
                 let next = DESTINATIONS[i].0.group();
                 if next != group {
                     if gaps && !group.is_empty() {
                         rows.push(String::new());
                     }
-                    rows.push(paint(Tone::Title, clip(next, w)));
+                    if grouped {
+                        rows.push(paint(Tone::Title, clip(next, w)));
+                    }
                     group = next;
                 }
             }
@@ -547,17 +576,26 @@ impl Page {
                 line.push_str(&" ".repeat(column - used));
                 let value = clip(text, w - column);
                 used = column + value.width();
-                line.push_str(&paint(Tone::Muted, value));
+                let tone = if active && place == Chooser && column == note_start {
+                    Tone::Brand
+                } else {
+                    Tone::Muted
+                };
+                line.push_str(&paint(tone, value));
             };
-            if show_note {
+            if place == Chooser {
+                // Shortcuts stay aligned and visible before the optional description.
+                if show_key {
+                    append(note_start, key);
+                }
+                if w >= note_start + 12 {
+                    append(note_start + 4, note);
+                }
+            } else if show_note {
                 append(note_start, note);
-                if show_key && last_column + key.width() <= w {
-                    append(last_column, key);
-                } else if matches!(place, Extensions | Knowledge) && last_column + 14 <= w {
+                if matches!(place, Extensions | Knowledge) && last_column + 14 <= w {
                     append(last_column, &self.entries()[i].preview);
                 }
-            } else if show_key {
-                append(note_start, key);
             }
             rows.push(line);
         }
@@ -581,7 +619,8 @@ impl Page {
             _ => return,
         }
         .min(n);
-        self.follow = place == Observer && self.position == n;
+        self.open_answer = None;
+        self.follow = place == Observer && self.position == n && self.running_id.is_some();
     }
 }
 
@@ -784,6 +823,9 @@ impl Desk {
             }
             Ok(Data::Conversation(reply)) => {
                 page.older = reply.older;
+                if page.follow && page.before.is_none() && !reply.running {
+                    page.open_answer = reply.last_answer;
+                }
                 page.lines = reply.lines;
                 page.width = 0;
                 page.running_id = reply.running_id;
@@ -1068,7 +1110,11 @@ impl Desk {
             Chooser => (
                 " Find › ",
                 "Filter views",
-                "↑↓ select   Enter open   Esc back",
+                if w < 44 {
+                    "↑↓ select  Enter open  F1/Esc back"
+                } else {
+                    "↑↓ select   Enter open   F1 or Esc back"
+                },
             ),
             Projects if p.creation.is_some() => (
                 " New project › ",
@@ -1094,7 +1140,7 @@ impl Desk {
                 "",
                 "",
                 if w < 47 {
-                    "Enter ask   Ctrl+R refresh   Esc chat"
+                    "Enter ask Copilot  Ctrl+R refresh  Esc"
                 } else {
                     "Enter ask Copilot   Ctrl+R refresh   Esc chat"
                 },
@@ -1151,6 +1197,56 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcuts_survive_a_narrow_menu_and_search() {
+        let mut page = Page {
+            span: 14,
+            ..Default::default()
+        };
+        for query in ["", "旁路", "F7"] {
+            page.editor = Editor::default();
+            page.editor.insert(query);
+            let mut rows = Vec::new();
+            page.render_list(Chooser, &page.list(Chooser), 39, &mut rows);
+            assert!(rows.len() <= page.span);
+            let observer = rows.iter().find(|s| s.contains("Observer")).unwrap();
+            assert!(observer.contains("F7") && observer.contains("Ask Copilot"));
+        }
+    }
+
+    #[test]
+    fn long_answer_opens_at_its_start_and_refresh_keeps_the_readers_place() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let mut desk = Desk::new(&api, &serde_json::json!({"id":"A"}));
+        desk.pages.entry(Observer).or_default().follow = true;
+        let receive = |desk: &mut Desk| {
+            let (tx, rx) = mpsc::channel();
+            desk.pages.get_mut(&Observer).unwrap().pending = Some(rx);
+            let data = serde_json::json!({"items":[
+                {"actor":"human","content":"earlier"},
+                {"actor":"copilot","state":"complete","content":"old text\n".repeat(30)},
+                {"actor":"human","content":"Which batch?"},
+                {"actor":"copilot","state":"complete",
+                 "content":format!("## First batch\n\n{}Last detail", "note\n\n".repeat(20))}
+            ]});
+            tx.send(Ok(Data::Conversation(side::conversation(&data).unwrap())))
+                .unwrap();
+            assert!(desk.poll(Observer));
+            desk.body(Observer, 40, 14)
+        };
+        let start = receive(&mut desk).join("\n");
+        assert!(start.contains("Which batch?") && start.contains("First batch"));
+        assert!(start.contains("PgDn") && !start.contains("Last detail"));
+        desk.scroll(Observer, KeyCode::PageDown);
+        let middle = desk.body(Observer, 40, 14);
+        assert_eq!(receive(&mut desk), middle);
+        desk.scroll(Observer, KeyCode::End);
+        assert!(receive(&mut desk).join("\n").contains("Last detail"));
+    }
 
     #[test]
     fn refreshing_a_filtered_list_keeps_the_selected_id_or_requires_a_new_choice() {

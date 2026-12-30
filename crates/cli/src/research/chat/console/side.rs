@@ -11,6 +11,7 @@ pub(super) enum Channel {
 
 pub(super) struct Thread {
     pub(super) lines: Vec<(Tone, String)>,
+    pub(super) last_answer: Option<usize>,
     pub(super) older: Option<u64>,
     pub(super) running: bool,
     pub(super) running_id: Option<String>,
@@ -49,12 +50,13 @@ fn reference(item: &Value) -> Option<String> {
     })
 }
 
-fn conversation(page: &Value) -> Result<Thread> {
+pub(super) fn conversation(page: &Value) -> Result<Thread> {
     let items = page["items"]
         .as_array()
         .ok_or("Missing Copilot conversation.")?;
     let mut lines = Vec::new();
     let mut running_id = None;
+    let mut last_answer = None;
     if items.is_empty() {
         lines.push((Tone::Muted, "Questions here stay out of Chat.".into()));
     }
@@ -67,7 +69,8 @@ fn conversation(page: &Value) -> Result<Thread> {
             "copilot" => (Tone::Brand, "Copilot".to_owned()),
             _ => return Err("Unknown sender in Copilot conversation.".into()),
         };
-        if message["actor"] == "copilot" {
+        last_answer = (message["actor"] == "copilot").then_some(lines.len());
+        if last_answer.is_some() {
             if let Some(step) = message["step_ordinal"].as_u64() {
                 label.push_str(&format!(" · Step {step}"));
             }
@@ -112,6 +115,7 @@ fn conversation(page: &Value) -> Result<Thread> {
     }
     Ok(Thread {
         lines,
+        last_answer,
         older: page["next_cursor"].as_u64(),
         running: running_id.is_some(),
         running_id,

@@ -82,7 +82,7 @@ pub(super) fn progress_lines(data: &Value) -> Vec<(Tone, String)> {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
-            lines.push((Tone::Normal, summary.trim().to_owned()));
+            lines.push((Tone::Reply, summary.trim().to_owned()));
         }
         if let Some(focus) = landscape
             .get("focus")
@@ -151,9 +151,9 @@ pub(super) fn progress_lines(data: &Value) -> Vec<(Tone, String)> {
         }
     }
     if matches!(state, "running" | "waiting" | "pending_create" | "failed") {
-        if !lines.is_empty() {
-            lines.push((Tone::Normal, String::new()));
-        }
+        // A saved report can outlive a failed refresh. Make the distinction
+        // visible before the reader interprets any of its findings.
+        let saved = std::mem::take(&mut lines);
         let tone = if state == "failed" {
             Tone::Star
         } else {
@@ -172,6 +172,10 @@ pub(super) fn progress_lines(data: &Value) -> Vec<(Tone, String)> {
             if !detail.is_empty() {
                 lines.push((Tone::Normal, detail.to_owned()));
             }
+        }
+        if !saved.is_empty() {
+            lines.push((Tone::Normal, String::new()));
+            lines.extend(saved);
         }
     }
     for (_, line) in &mut lines {
@@ -361,6 +365,7 @@ mod tests {
         assert!(formatted.contains("✓ Derived analytical dispersion relation"));
         assert!(formatted.contains("› Sweep +/-5 nm grating depth"));
         assert!(formatted.contains("Progress observer · running"));
+        assert!(formatted.find("Progress observer · running") < formatted.find("Tracer overview"));
 
         let origin = serde_json::json!({
             "origin": {"session_id": "S100", "step_id": "step_4", "working_directory": "Research/fork-a"},
