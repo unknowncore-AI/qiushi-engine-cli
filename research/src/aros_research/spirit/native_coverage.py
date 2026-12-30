@@ -87,14 +87,12 @@ class NativeCoverage:
             self._lineage.popleft()
             self._position += 1
 
-    def _messages(self, run, snapshots):
+    def _messages(self, run, captures):
         self._load_through(self._through[run["id"]])
         result = {}
         # read_steps already loaded these captures from this Session and Run.
         # A continuation can hide a capture of the same revision; in that
         # case consult the exact saved source, never the continuation's spec.
-        captures = {(origin["snapshot_id"], snap["revision"]): snap["spec"]
-                    for origin, snap in snapshots if "snapshot_id" in origin and "spec" in snap}
         for ref, supplied in self._refs.get(run["id"], []):
             if not supplied:
                 continue
@@ -114,11 +112,18 @@ class NativeCoverage:
                 result.setdefault(key, view)
         return result
 
-    def match(self, run, message, *, snapshots=()):
-        if run["id"] not in self._through or run["spec"].get("domain", {}).get("session_id") != self.session_id:
-            return None
+    def tracks(self, run):
+        return (run["id"] in self._through
+                and run["spec"].get("domain", {}).get("session_id") == self.session_id)
+
+    def lookup(self, run, captures):
+        if not self.tracks(run):
+            return {}
         key = (run["id"], encode(run["spec"]["scope"]))
         if key not in self.loaded:
-            self.loaded[key] = self._messages(run, snapshots)
-        if self.loaded[key]:
-            return self.loaded[key].get((message["message_id"], message_digest(message)))
+            self.loaded[key] = self._messages(run, captures)
+        return self.loaded[key]
+
+    def match(self, run, message):
+        if records := self.lookup(run, {}):
+            return records.get((message["message_id"], message_digest(message)))

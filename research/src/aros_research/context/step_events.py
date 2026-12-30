@@ -15,7 +15,7 @@ from .compiler import actor_label
 from .history_selection import history_step_is_complete
 from .measurement import history_size, measure
 from .meta_trace import output_object, result_source, result_text
-from .native_source import inherited_steps, reference, snapshots as native_snapshots
+from .native_source import inherited_steps, iter_snapshots, reference, snapshots as native_snapshots
 
 
 INTRO = (
@@ -79,11 +79,15 @@ def _goal_receipt(event, arguments):
 
 
 def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=None):
+    from aros_research.spirit.native_coverage import message_digest
+
     prefix = {message["message_id"] for message in run["spec"]["messages"]}
     # Message IDs are local to a Run. Only an inherited prefix can repeat
     # earlier observations from another Run belonging to this Step.
     emitted = prefix.intersection(seen) if seen is not None else set()
     events, calls = [], {}
+    tracked = coverage is not None and coverage.tracks(run)
+    captures, candidates_for_memory = {}, []
 
     def needed(message):
         mid = message["message_id"]
@@ -94,6 +98,12 @@ def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=No
         return mid not in prefix or message["role"] == "tool" or message.get("tool_calls")
 
     for origin, snapshot in snapshots:
+        if tracked and "snapshot_id" in origin and "spec" in snapshot:
+            # A later capture can vouch for a message first seen here.
+            # Keep its owner, never the cumulative prompt or conversation.
+            spec = snapshot["spec"]
+            captures[(origin["snapshot_id"], snapshot["revision"])] = {
+                "domain": spec["domain"], "scope": spec["scope"]}
         spirit_message, spirit_result = _spirit_result(run, snapshot)
         candidates = enumerate(snapshot.get("messages", []))
         if run["kind"] == "branch":
@@ -166,12 +176,15 @@ def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=No
                 # context projections. Assistant prose is not execution proof.
                 continue
             emitted.add(mid)
-            covered = (coverage.match(run, message, snapshots=snapshots)
-                       if coverage is not None and event["kind"] != "human_input" else None)
-            if covered:
-                event = _reference(event, arguments=False)
-                event["represented_by"] = covered
+            if tracked and event["kind"] != "human_input":
+                candidates_for_memory.append((len(events), (mid, message_digest(message))))
             events.append(event)
+    if candidates_for_memory:
+        represented = coverage.lookup(run, captures)
+        for index, key in candidates_for_memory:
+            if key in represented:
+                events[index] = _reference(events[index], arguments=False)
+                events[index]["represented_by"] = represented[key]
     if seen is not None:
         seen.update(emitted)
     return events
@@ -257,7 +270,7 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
             if row is None:
                 raise KeyError(dialogue["id"])
             run = {**row, "spec": json.loads(row["spec"])}
-            events = _run_events(run, native_snapshots(service, run, session_id), conversation,
+            events = _run_events(run, iter_snapshots(service, run, session_id), conversation,
                                  visible_conversation_ids, coverage=coverage)
             yield {"kind": "dialogue_source", "session_id": session_id,
                    "run_id": run["id"], "runs": [_run_source(run)], "events_available": len(events)}, events
@@ -272,10 +285,11 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
         for run in rows:
             if run["id"] in excluded_run_ids or run["receipt_message_id"] in seen:
                 continue
-            snapshots = native_snapshots(service, run, session_id, through=through)
             if through is None:
                 run["spec"] = json.loads(run["spec"])
+                snapshots = iter_snapshots(service, run, session_id)
             else:
+                snapshots = native_snapshots(service, run, session_id, through=through)
                 if not snapshots:
                     continue
                 frozen = snapshots[-1][1]

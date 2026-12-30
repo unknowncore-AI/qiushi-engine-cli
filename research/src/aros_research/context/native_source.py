@@ -1,6 +1,7 @@
 """Expand exact native observations through Knowledge without another archive."""
 from copy import deepcopy
 from contextlib import closing
+from heapq import merge
 import json
 
 from aros_research.core.run_identity import registered, same_owner
@@ -131,21 +132,27 @@ def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_i
 
 
 def snapshots(service, run, session_id, *, through=None):
-    """Reuse native captures and the organizer's original cut, in revision order."""
-    saved = {}
-    for origin, snapshot in _continuation_snapshots(service, session_id, run["id"], through=through):
-        if snapshot["revision"] <= run["revision"]:
-            saved.setdefault(snapshot["revision"], (origin, snapshot))
-    for row in service.store.all("""SELECT id,revision,snapshot FROM research_native_snapshots
+    return list(iter_snapshots(service, run, session_id, through=through))
+
+
+def iter_snapshots(service, run, session_id, *, through=None):
+    """Merge sources in revision order. Decode only the winning copy of each cut."""
+    organized = ((snap["revision"], origin, snap) for origin, snap in
+                 _continuation_snapshots(service, session_id, run["id"], through=through)
+                 if snap["revision"] <= run["revision"])
+    rows = service.db.execute("""SELECT id,revision,snapshot FROM research_native_snapshots
             WHERE session_id=:session AND run_id=:run AND revision<=:revision
                 AND (CAST(:cut AS TEXT) IS NULL OR created_at<=:cut) ORDER BY revision""",
-            {"session": session_id, "run": run["id"], "revision": run["revision"], "cut": through}):
-        if row["revision"] not in saved:
-            saved[row["revision"]] = ({"snapshot_id": row["id"]}, json.loads(row["snapshot"]))
-    if through is None and run["revision"] not in saved and run["snapshot"]:
-        latest = run["snapshot"] if isinstance(run["snapshot"], dict) else json.loads(run["snapshot"])
-        saved.setdefault(latest["revision"], ({}, latest))
-    return [saved[revision] for revision in sorted(saved)]
+            {"session": session_id, "run": run["id"], "revision": run["revision"], "cut": through})
+    captured = ((row["revision"], {"snapshot_id": row["id"]}, row["snapshot"]) for row in rows)
+    live = [(run["revision"], {}, run["snapshot"])] if through is None and run.get("snapshot") else []
+    # For ties keep the organizer's original cut, then the pinned capture,
+    # then the live Run. A fork never reads a later live tail.
+    previous = None
+    for revision, origin, raw in merge(organized, captured, live, key=lambda item: item[0]):
+        if revision != previous:
+            previous = revision
+            yield origin, raw if isinstance(raw, dict) else json.loads(raw)
 
 
 def _organizer_source(service, ref, caller):
