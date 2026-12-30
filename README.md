@@ -128,6 +128,7 @@ qiushi resume --pick
 | `/new` · `/switch` | Start another study or open the study picker. The previous session keeps its state. |
 | `/to ` | Select Spirit, a Core agent or the default route with ↑ ↓ and Enter |
 | `/trace` · `/tool N` | List saved calls across runs and inspect one outcome, including after reconnecting |
+| **F6** | Inspect saved tool calls, arguments and results |
 | **F5** · `/activity` | Expand or fold earlier successful tool calls in the live conversation |
 | **F2** · **F3** · **F4** | Open Trajectory, Files or Results |
 | **F1** or **Tab** · **Esc** | Find any view or return to the conversation |
@@ -145,15 +146,19 @@ Open a result directly with `qiushi chat --session "$ID" --result scattering.csv
 
 For CSV and TSV files, t switches between a table and the original text. Use [ and ] to scroll across columns. When a plot is available, p switches between the plot and its data. A truncated preview skips the last incomplete record in the table. Open the text to see the entire preview.
 
-The conversation shows live tool activity alongside replies. A running call (›) updates in place with its outcome. F5 expands grouped successes (✓). Failures (!) and waits (…) stay separate. Chat uses the full terminal. The top line shows the product, study ID and current goal. The bottom line shows the run state and available token counts. Press F2 for the full goal and exact counts, including input, output, cache reads and cache writes when reported. A plus sign marks a partial count. A dash means no value was reported. Completed replies format headings, code, links and tables. Your own text stays literal. The trajectory shows the objective, active work, decisions and recent steps. Open a view with F1, type to filter, then press Enter. Esc takes you back. Each study keeps its main draft, recipient and Copilot draft while this client is open.
+Chat shows the study ID and goal at the top. The bottom line keeps the current step and agent in view when space allows. Press F2 for the full goal, decisions, recent steps and exact usage. A plus sign marks a partial count. A dash means the service did not report that value.
 
-The conversation shows live tool activity alongside replies. A running call (›) updates in place with its outcome. F5 expands grouped successes (✓). Failures (!) and waits (…) stay separate. Chat uses the full terminal. The trajectory shows the objective, active work, decisions and recent steps. Press F1 or Tab, filter views in English or Chinese and press Enter. Scroll to the top of Chat to load older messages. Esc takes you back. Each study keeps its main draft, recipient and Copilot draft while this client is open.
+Scroll with the wheel or PgUp and PgDn. At the top, scrolling further loads earlier messages. End returns to live updates. Complete paragraphs, code blocks and tables take shape as the reply arrives. Your own input stays literal.
+
+A running call (›) updates in place. F5 expands groups of successful calls (✓) from the same run. Failures (!) and waits (…) stay visible. In F6, select a saved call and press Enter for its arguments and result. Use ← and → for pages when available.
+
+Press F1 or Tab, filter views in English or Chinese and press Enter. Esc takes you back. Each study keeps its main draft, recipient and Copilot draft while this client stays open.
 
 Use F7 to ask Copilot a question separately from the main conversation. Ctrl+T stops only the current Copilot reply. You can type the next question while Copilot is sending. If delivery is uncertain, Ctrl+P in Observer switches between the unconfirmed question and the new draft. Retry the original unchanged to reuse its request ID. F8 shows the saved progress report. Press Enter there to ask a follow-up in Observer.
 
 In Results, press s for files listed by committed steps. Use [ and ] to change steps, then Enter to open a file. For a snapshot, c switches between the saved version and the file at its current location. A missing snapshot stays missing even if the folder contains a file with the same name. Esc returns to the list, then to the folder.
 
-On the welcome screen, use Ctrl+G for projects or Ctrl+R for recent studies. In a session, open Projects or Sessions from F1. Select a project before starting a study there. In All projects, Ctrl+N starts a study without a project. Creating projects and studies is available in personal workspaces.
+On the welcome screen, use Ctrl+G for projects or Ctrl+R for recent studies. You can filter the list while it loads or press Esc to return to your draft. In a session, open Projects or Sessions from F1. Select a project before starting a study there. In All projects, Ctrl+N starts a study without a project. Creating projects and studies is available in personal workspaces.
 
 Use F1 to browse Knowledge or Extensions. Prefix a Knowledge query with `?` to search indexed text. In a personal workspace, Environments and Schedules also show the host's current settings. These views are read-only.
 
