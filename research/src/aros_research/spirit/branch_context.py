@@ -119,7 +119,8 @@ def _delivery(service, result, run, branch, refs):
     # bodies and arguments remain readable at the exact cut that produced them.
     reader = reader_name(run["spec"])
     remaining = 16_384
-    for message in reversed(messages):
+    for index in reversed(range(len(messages))):
+        message = messages[index]
         if _json_room(message, remaining) >= 0:
             size = len(encode(message))
             if size <= remaining:
@@ -127,7 +128,12 @@ def _delivery(service, result, run, branch, refs):
                 continue
         mid = message["message_id"]
         ref = refs.get(mid) or reference({**result["native_ref"], "message_id": mid})
-        message["content"] = [{"type": "text", "text": f"Full observation via {reader}: " + encode({"ref": ref})}]
-        for call in message.get("tool_calls", []):
-            call.pop("arguments", None)
+        messages[index] = compact_observation(message, reader, ref)
+    return result
+
+
+def compact_observation(message, reader, ref):
+    result = dict(message, content=[{"type": "text", "text": f"Full observation via {reader}: " + encode({"ref": ref})}])
+    if message.get("tool_calls"):
+        result["tool_calls"] = [{k: v for k, v in call.items() if k != "arguments"} for call in message["tool_calls"]]
     return result

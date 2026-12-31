@@ -14,14 +14,14 @@ from aros_research.views import conversation, step_view
 
 
 class CaptureProjectionTests(unittest.TestCase):
-    def prepare_step(self):
+    def prepare_step(self, *, tools=None):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         db = connect(Path(root.name) / "research.sqlite")
         self.addCleanup(db.close)
         service = ResearchService(db, None)
         sid = service.create_session(goal="Compare observations.", scope={"user_id": "u", "workspace_id": "w"},
-            workspace_root=root.name, model={"model": "fixture"}, sync_instruction_files=False)["id"]
+            workspace_root=root.name, model={"model": "fixture"}, tools=tools, sync_instruction_files=False)["id"]
         service.start_loop(sid, include_snapshot=False)
         run = admit_step(service, sid, execution_allowed=True)
         step = service.store.require("research_runs", run)["step_id"]
@@ -362,6 +362,72 @@ class CaptureProjectionTests(unittest.TestCase):
         observe(service, dict(parent, status="completed", revision=3, messages=parent["messages"] + [json.loads(wire["payload"])]))
         delivered, = observations()
         self.assertEqual(delivered["kind"], "input_observation")
+
+    def test_fork_reads_only_the_tools_returned_by_the_branch_before_commit(self):
+        from aros_research.context.native_source import read_source
+        from aros_research.context.step_events import read_steps
+        from aros_research.core.dispatch import consume, observe
+        from aros_research.source_tools import READ_SOURCE_TOOL
+
+        for received in (True, False):
+            with self.subTest(received=received):
+                service, sid, run, step, _ = self.prepare_step(tools=[READ_SOURCE_TOOL])
+                spec = json.loads(service.store.require("research_runs", run)["spec"])
+                parent = dict(spec=spec, status="running", revision=1, messages=spec["messages"], turn_count=0, last_event_seq=1)
+                observe(service, parent)
+                service.gateway = Mock(spec=["get", "capabilities", "snapshot_workspace", "restore_workspace"])
+                service.gateway.get.return_value = parent
+                service.gateway.capabilities.return_value = {"workspace_snapshots": True}
+                service.gateway.snapshot_workspace.side_effect = lambda root, _: dict(relative_path=root, snapshot_id="files")
+                service.gateway.restore_workspace.return_value = {}
+                question = service.message(sid, "Check the calibration.")
+                task = service.response_to_message(sid, question["id"])
+                branch = service.store.require("research_branches", task["branch_id"])
+                sub = json.loads(service.store.require("research_runs", branch["run_id"])["spec"])
+                sample = [{"message_id": "probe", "role": "assistant", "content": [], "tool_calls": [
+                    {"name": "read", "tool_call_id": "sensor", "arguments": {"path": "sample.txt"}}]},
+                    {"message_id": "measured", "role": "tool", "tool_call_id": "sensor",
+                     "content": [{"type": "text", "text": "1,2,3\n" * 3000 + "Exclude 5 K."}],
+                     "provider_extensions": {"is_error": True}}]
+                source = dict(parent, spec=sub, messages=sub["messages"] + sample)
+                if received:
+                    observe(service, source)
+                    with service.store.transaction(sid):
+                        service.store.preserve_native_snapshot(sid, sub["run_id"], 1)
+                    source.update(context_version=1, messages=[])
+                reply = {"content": [{"type": "text", "text": "See the calibration record."}]}
+                observe(service, dict(source, revision=2, status="completed", result=reply,
+                                      messages=source["messages"] + [dict(reply, role="assistant", message_id="answer")]))
+                service.merge_branch(branch["id"])
+                receipt = service.store.one("SELECT payload FROM research_outbox WHERE command_id=:id",
+                                            {"id": "branch-result:" + branch["id"]})
+                wire = json.loads(receipt["payload"])
+                answer = {"content": [{"type": "text", "text": json.dumps({"Deep-Reasoning": "Check limits.",
+                    "Research-Relay": {"state": "Continue", "tx_task": "Measure", "rx_task": "Verify"}})}]}
+                observe(service, dict(parent, status="completed", revision=2, result=answer,
+                                      messages=parent["messages"] + ([wire] if received else [])))
+                consume(service, run)
+                child = fork(service, sid, step, command_id="child")
+                caller = {"domain": {"session_id": child["id"]}, "scope": spec["scope"]}
+                state = service.context_state(child["id"])
+                events = [event for _, group in read_steps(service, state, visible_conversation_ids=set()) for event in group]
+                result, = [event for event in events if event["kind"] in ("tool_result", "input_observation")]
+                if received:
+                    self.assertEqual(result["kind"], "input_observation")
+                    returned = json.loads(result["content"][0]["text"].split("\n", 1)[1])
+                    sent = next(m for m in returned["messages"] if m["message_id"] == "measured")
+                    ref = json.loads(sent["content"][0]["text"].split(": ", 1)[1])["ref"]
+                    self.assertIn("snapshot_id", ref)
+                else:
+                    self.assertEqual(result["kind"], "tool_result")
+                    ref = result["source"]["read_ref"]
+                original = json.loads(read_source(service, ref, caller=caller)["text"])
+                self.assertEqual(original["content"], sample[1]["content"])
+                self.assertTrue(original["is_error"])
+                with self.assertRaises(KeyError):
+                    read_source(service, dict(ref, revision=2, message_id="answer"), caller=caller)
+                with self.assertRaises(KeyError):
+                    read_source(service, ref, caller={**caller, "scope": dict(spec["scope"], user_id="other")})
 
     def test_source_search_and_media_refs_use_the_same_saved_observation(self):
         from aros_research.core.dispatch import observe

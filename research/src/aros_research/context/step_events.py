@@ -16,7 +16,7 @@ from .compiler import actor_label
 from .history_selection import history_step_is_complete
 from .measurement import history_exceeds, history_size, measure
 from .meta_trace import output_object, result_source, result_text
-from .native_source import inherited_steps, iter_snapshots, reference
+from .native_source import inherited_branch_tools, inherited_steps, iter_snapshots, reference, returned_tool
 
 
 INTRO = (
@@ -79,7 +79,7 @@ def _goal_receipt(event, arguments):
         return receipt["revision"]
 
 
-def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=None):
+def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=None, returned=None):
     from aros_research.spirit.native_coverage import message_digest
 
     prefix, emitted = None, set()
@@ -110,14 +110,15 @@ def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=No
         spirit_message, spirit_result = _spirit_result(run, snapshot)
         candidates = enumerate(snapshot.get("messages", []))
         if run["kind"] == "branch":
-            candidates = ((i, m) for i, m in candidates if m["message_id"] not in prefix)
+            candidates = ((i, m) for i, m in candidates if m["message_id"] not in prefix
+                          and (returned is None or m["message_id"] in returned["messages"]))
         originals = [(index, message) for index, message in candidates if needed(message)]
         projected = project({"run_id": run["id"], "revision": snapshot["revision"],
                              "messages": [message for _, message in originals]})["messages"]
         projected = {message["message_id"]: message for message in projected}
         for index, original in originals:
             message = projected.get(original["message_id"])
-            if message is None:
+            if message is None or (returned and not returned_tool(returned, snapshot, origin, message)):
                 continue
             source = _ref(run, snapshot, message, index, origin)
             for call in message.get("tool_calls", []):
@@ -225,7 +226,7 @@ STEP_RUNS = """SELECT r.id,r.actor,r.kind,r.step_id,r.revision,r.status,{payload
     FROM research_runs r LEFT JOIN research_branches b ON r.kind='branch'
         AND b.run_id=r.id AND b.session_id=r.session_id AND b.status='merged'
     WHERE r.session_id=:session AND r.step_id=:step AND (
-        r.kind IN ('core','spirit') OR (:current=1 AND b.receipt_message_id IS NOT NULL AND EXISTS (
+        r.kind IN ('core','spirit') OR (b.receipt_message_id IS NOT NULL AND EXISTS (
             SELECT 1 FROM research_outbox o JOIN research_runs parent ON parent.id=o.run_id
             WHERE o.command_id='branch-result:' || b.id AND o.run_id=b.source_run_id
                 AND parent.step_id=r.step_id AND parent.status IN ('completed','failed','cancelled')
@@ -320,17 +321,26 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
                   "runs": []}
         events, seen = [], set()
         rows = service.store.all(STEP_RUNS.format(payload=payload),
-            {"session": session_id, "step": step["id"], "current": int(through is None)})
+            {"session": session_id, "step": step["id"]})
         for run in rows:
             if run["id"] in excluded_run_ids or run["receipt_message_id"] in seen:
                 continue
+            returned = None
             if through is None:
                 snapshots = _current_snapshots(service, session_id, run)
             else:
-                snapshots = _frozen_snapshots(run, iter_snapshots(service, run, session_id, through=through))
-            events.extend(_run_events(run, snapshots, conversation, visible_conversation_ids, seen=seen,
-                                      coverage=coverage if session_id == session["id"] else None))
-            if "spec" in run:
+                if run["kind"] == "branch":
+                    returned = inherited_branch_tools(service, inherited, session_id, step["id"],
+                                                       run["id"], session["scope"])
+                    if not returned:
+                        continue
+                    run["revision"] = returned["revision"]
+                cuts = iter_snapshots(service, run, session_id, through=through, returned=returned)
+                snapshots = _frozen_snapshots(run, cuts)
+            additions = _run_events(run, snapshots, conversation, visible_conversation_ids, seen=seen,
+                                    returned=returned, coverage=coverage if session_id == session["id"] else None)
+            events.extend(additions)
+            if "spec" in run and (not returned or additions):
                 source["runs"].append(_run_source(run))
         source["events_available"] = len(events)
         yield source, events
