@@ -18,6 +18,55 @@ def message(key, role, text, **fields):
 
 
 class ContextInputsTests(TestCase):
+    def test_adopted_context_keeps_additions_and_reuses_the_saved_messages(self):
+        from unittest.mock import Mock
+        from aros_research.continuation import ContinuationService
+        from aros_research.ttcs._runs import encode
+
+        path = Path(self.enterContext(TemporaryDirectory())) / "continuation.sqlite"
+        gateway, publisher = Mock(), Mock()
+        gateway.get.return_value = {
+            "spec": {"run_id": "run", "scope": {"user_id": "owner"}, "model": {}, "messages": []},
+            "messages": [message("first", "user", "Retain the full original question."),
+                         message("past", "assistant", "Earlier observation"),
+                         message("last", "assistant", "Latest measurement")],
+            "turn_count": 2, "last_event_seq": 5, "revision": 5,
+            "status": "waiting", "waiting_reason": "context_limit"}
+        publisher.publish_text.return_value = {"object_id": "memory", "version_id": "first"}
+        service = ContinuationService(path, gateway, publisher)
+        service.submit("job", run_id="run", model={}, budget={}, memory_target_tokens=256,
+                       source_message_ids=["past"])
+        current = gateway.get.return_value
+        correction = message("later", "user", "Exclude the second reading only below 15 K.")
+        current["messages"].append(correction)
+        current["revision"] += 1
+        gateway.update_context.side_effect = ConnectionError("Receipt lost")
+        with self.assertRaises(ConnectionError):
+            service.apply("job")
+        issued = gateway.update_context.call_args.kwargs
+        service = ContinuationService(path, gateway, publisher)
+        self.assertEqual(service._row("job")["record"]["command"], issued)
+        gateway.update_context.side_effect = None
+        gateway.update_context.return_value = {"spec": current["spec"], "context_source_ref": issued["source_ref"],
+                                               "revision": 7, "context_version": 1, "turn_count": 2}
+        applied = service.apply("job")
+        self.assertEqual(applied["status"], "applied")
+        self.assertEqual(gateway.update_context.call_args.kwargs, issued)
+        record = service._row("job")["record"]
+        command = record["command"]
+        self.assertNotIn("messages", command)
+        self.assertEqual(command["command_id"], issued["command_id"])
+        self.assertIn(correction, command["additional_messages"])
+        messages = {m["message_id"]: m for m in record["snapshot"]["messages"]}
+        for item in command["additional_messages"]:
+            self.assertNotIn(item["message_id"], messages)
+            messages[item["message_id"]] = item
+        selected = json.loads(record["publication"]["text"])["selected_messages"]
+        self.assertEqual(encode([messages[m["message_id"]] for m in selected]), encode(issued["messages"]))
+        self.assertEqual(service.apply("job"), applied)
+        self.assertEqual(gateway.update_context.call_count, 2)
+        publisher.publish_text.assert_called_once()
+
     def test_admission_recheck_preserves_goal_attribution_budget_and_concurrent_input(self):
         from aros_research.spirit.dialogue import _dialogue_source
 

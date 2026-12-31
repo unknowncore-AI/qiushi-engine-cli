@@ -603,11 +603,19 @@ class ContinuationService:
             if (receipt["spec"]["run_id"] != row["run_id"]
                     or receipt.get("context_source_ref") != row["record"]["source_ref"]):
                 raise Conflict("context update receipt does not identify this adoption")
+            # The published selection already records the exact message order.
+            # Keep full commands until adoption, then share unchanged bodies with the archive.
+            archived = {item["message_id"]: item for item in row["record"]["snapshot"]["messages"]}
+            additions = [item for item in row["record"]["command"]["messages"]
+                         if encode(archived.get(item["message_id"])) != encode(item)]
             with transaction(self.path, write=True, owner=("continuation", row["run_id"])) as db:
                 latest = db.execute("SELECT status,record FROM continuation_jobs WHERE job_id=:job_id", {"job_id": job_id}).fetchone()
                 record = json.loads(latest["record"])
                 if latest["status"] == "applying" and all(
                         record.get(key) == row["record"][key] for key in ("generation", "publication", "command")):
+                    del record["command"]["messages"]
+                    if additions:
+                        record["command"]["additional_messages"] = additions
                     record["receipt"] = {key: receipt.get(key) for key in
                         ("revision", "context_version", "context_source_ref", "turn_count", "status", "waiting_reason")}
                     record.pop("error", None)
