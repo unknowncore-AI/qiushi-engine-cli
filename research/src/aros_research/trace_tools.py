@@ -51,7 +51,7 @@ def page(service, session_id, *, name=None, before=None, limit=20):
         for key in ("actor", "kind", "step_id")}) for item in value["items"] if item["run_id"] in owners]}
 
 
-def read(service, session_id, run_id, tool_call_id, *, offset=None, summary=False):
+def read(service, session_id, run_id, tool_call_id, *, offset=None, summary=False, links=True):
     owner = service.store.one("SELECT session_id,actor,kind FROM research_runs WHERE id=:run", {"run": run_id})
     if owner is None or owner["session_id"] != session_id:
         raise KeyError(run_id)
@@ -75,15 +75,96 @@ def read(service, session_id, run_id, tool_call_id, *, offset=None, summary=Fals
         else:
             record = {**record, "related_traces": []}
         name = record["name"]
+    if not links:
+        return record
     if name == "knowledge":
         traces = _knowledge_traces(service, session_id, run_id, tool_call_id)
         if traces:
             record = {**record, "related_traces": traces}
-    if owner["actor"] == "Knowledge" and owner["kind"] == "auxiliary":
-        parent = _requested_by(service, session_id, run_id)
+    elif name == "ttcs" and not offset:
+        record = {**record, **_scaling_links(service, session_id, run_id, tool_call_id)}
+    if owner["kind"] == "auxiliary":
+        parent = None
+        if owner["actor"] == "Knowledge":
+            parent = _requested_by(service, session_id, run_id)
+        elif owner["actor"].startswith("TTCS/") and not offset:
+            parent = _scaling_request(service, session_id, run_id)
         if parent:
             record = {**record, "requested_by": parent}
     return record
+
+
+def _scaling_results(service, session_id, run_id, call_id=None):
+    """Keep the submitted call intact. Resolve physical Runs from published work."""
+    from .support_results import FINAL_RECEIPT
+
+    params = {"session": session_id, "run": run_id}
+    if call_id is not None:
+        params["call"] = call_id
+        selection = "w.origin_run_id=:run AND w.tool_call_id=:call"
+    else:
+        # Colons can occur in both IDs. A prefix only narrows the candidates.
+        # The published Run reference below establishes membership.
+        domain = json_text(service.db.dialect, "child.control_data", "spec", "domain", "id")
+        prefix = "'ttcs:' || w.task_id || ':'"
+        selection = f"""EXISTS (SELECT 1 FROM research_runs child WHERE child.id=:run
+            AND child.session_id=w.session_id AND substr({domain},1,length({prefix}))={prefix})"""
+    rows = service.db.execute(f"""SELECT w.task_id,w.origin_run_id,w.tool_call_id,r.result
+        FROM research_support_work w JOIN research_support_results r ON r.work_id=w.id
+        WHERE w.session_id=:session AND w.kind='ttcs' AND {selection} AND {FINAL_RECEIPT}
+        ORDER BY r.created_at DESC,r.id DESC""", params)
+    for row in rows:
+        task = json.loads(row["result"])
+        if not task.get("terminal") or task.get("task_id") != row["task_id"]:
+            continue
+        branches = task.get("branches", [])
+        # Old receipts saved run_id directly. A staged branch can own several Runs.
+        ids = {}
+        fallback = [*branches, *([task["integration"]] if task.get("integration") else [])]
+        for item in task.get("runs") or fallback:
+            ref = item.get("trace_ref") or {}
+            if ref.get("task_id", row["task_id"]) != row["task_id"]:
+                continue
+            target = ref.get("run_id") or item.get("run_id")
+            if target:
+                ids[target] = None
+        if call_id is None and run_id not in ids:
+            continue
+        yield row, list(ids), {"status": task.get("status", "unknown"), "total": len(branches),
+            "completed": sum(branch.get("status") == "completed" for branch in branches)}
+
+
+def _scaling_links(service, session_id, run_id, call_id):
+    result = next(_scaling_results(service, session_id, run_id, call_id), None)
+    if not result:
+        return {}
+    _, ids, status = result
+    paths = {}
+    for start in range(0, len(ids), 256):
+        batch = ids[start:start + 256]
+        parameters = {f"r{i}": key for i, key in enumerate(batch)}
+        selected = ",".join(":" + key for key in parameters)
+        rows = service.db.execute(f"""SELECT child.id AS target,o.payload
+            FROM research_runs child JOIN research_outbox o ON o.session_id=child.session_id
+              AND o.command_id='trace-native:' || child.session_id || ':' || child.id
+            WHERE child.session_id=:session AND child.id IN ({selected})
+              AND child.kind='auxiliary' AND child.actor LIKE 'TTCS/%' AND o.operation='trace_export'""",
+            {"session": session_id, **parameters})
+        for row in rows:
+            if path := _first_turn(row, session_id):
+                paths[row["target"]] = path
+    return {"scaling_result": status, "related_traces": [paths[key] for key in ids if key in paths]}
+
+
+def _scaling_request(service, session_id, run_id):
+    for row, _, _ in _scaling_results(service, session_id, run_id):
+        parent = service.store.one("""SELECT parent.id AS target,o.payload FROM research_runs parent
+            JOIN research_outbox o ON o.session_id=parent.session_id
+              AND o.command_id='trace-native:' || parent.session_id || ':' || parent.id
+            WHERE parent.session_id=:session AND parent.id=:parent AND o.operation='trace_export'""",
+            {"session": session_id, "parent": row["origin_run_id"]})
+        if parent:
+            return _request(parent, session_id, row["tool_call_id"], "ttcs")
 
 
 def _knowledge_edges(service, session_id, run_id, call_id=None):
@@ -125,27 +206,32 @@ def _requested_by(service, session_id, run_id):
     if len(rows) != 1:
         return None
     row, = rows
+    return _request(row, session_id, row["tool_call_id"], "knowledge")
+
+
+def _request(row, session_id, call, name):
     index = _published_index(row, session_id)
-    call = row["tool_call_id"]
     tool = index.get("tools", {}).get(call, {})
     turn = index.get("turns", {}).get(tool.get("turn"), {})
-    if tool.get("name") == "knowledge" and turn.get("page_available") and call in turn.get("tool_ids", []):
+    if tool.get("name") == name and turn.get("page_available") and call in turn.get("tool_ids", []):
         return {"kind": "trace_tool", "path": index["directory"] + "/" + turn["directory"] + ".md",
                 "call": turn["tool_ids"].index(call) + 1}
 
 
+def _first_turn(row, session_id):
+    index = _published_index(row, session_id)
+    turns = (turn for turn in index.get("turns", {}).values() if turn.get("page_available"))
+    first = min(turns, key=lambda turn: turn["ordinal"], default=None)
+    if first:
+        return index["directory"] + "/" + first["directory"] + ".md"
+
+
 def _knowledge_traces(service, session_id, run_id, call_id):
-    paths = []
-    for row in _knowledge_edges(service, session_id, run_id, call_id):
-        index = _published_index(row, session_id)
-        turns = (turn for turn in index.get("turns", {}).values() if turn.get("page_available"))
-        first = min(turns, key=lambda turn: turn["ordinal"], default=None)
-        if first:
-            paths.append(index["directory"] + "/" + first["directory"] + ".md")
-    return list(dict.fromkeys(paths))
+    rows = _knowledge_edges(service, session_id, run_id, call_id)
+    return list(dict.fromkeys(path for row in rows if (path := _first_turn(row, session_id))))
 
 
-def read_turn(service, session_id, path, call, *, cwd=None, offset=None):
+def read_turn(service, session_id, path, call, *, cwd=None, offset=None, links=True):
     """Resolve a numbered call through the acknowledged turn, never through editable Markdown."""
     from .trace_files import trace_directory
 
@@ -200,7 +286,7 @@ def read_turn(service, session_id, path, call, *, cwd=None, offset=None):
     call_id = turn["tool_ids"][call - 1]
     if index["tools"][call_id]["turn"] != turn_id:
         raise missing
-    return read(service, session_id, row["id"], call_id, offset=offset)
+    return read(service, session_id, row["id"], call_id, offset=offset, links=links)
 
 
 def _display_fragments(record):
@@ -253,7 +339,10 @@ def read_source(service, caller, arguments):
     if not session_id or domain.get("kind") == "observer" or not registered(service, session_id, caller):
         raise KeyError("No Session trace available to this Run")
     cwd = caller.get("working_directory", ".")
-    record = read_turn(service, session_id, ref["path"], ref["call"], cwd=cwd)
+    # A continuation already has the assignment links. A fresh search may
+    # start at any character position and should still show the surrounding work.
+    record = read_turn(service, session_id, ref["path"], ref["call"], cwd=cwd,
+                       links=not offset or bool(arguments.get("query")))
     body = {"name": record["call"]["name"], "arguments": record["call"]["arguments"],
             "result": record.get("result")}
     page = json_page(body, offset, min(limit, 32768), arguments.get("query"))
@@ -261,5 +350,6 @@ def read_source(service, caller, arguments):
     return {"ref": ref, "media_type": "application/json", "offset_unit": "characters",
             "working_directory": record.get("working_directory", "."),
             **({"requested_by": {**parent, "path": model_location(parent["path"], cwd)}} if parent else {}),
+            **({"scaling_result": record["scaling_result"]} if "scaling_result" in record else {}),
             **({"related_traces": [model_location(path, cwd) for path in record["related_traces"]]}
                if record.get("related_traces") else {}), **page}

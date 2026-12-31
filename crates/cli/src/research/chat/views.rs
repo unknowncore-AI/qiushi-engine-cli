@@ -620,9 +620,16 @@ pub(super) fn call_detail(
         let text = tool_page(&record, &format!("#{seq}  {actor}"), &seq.to_string())?;
         return Ok((text, record["next_offset"].as_u64()));
     }
+    let saved = record.get("record").unwrap_or(&record);
+    let at_submit =
+        if saved["call"]["name"] == "ttcs" && saved["call"]["arguments"]["action"] == "submit" {
+            "At submission  "
+        } else {
+            ""
+        };
     let mut text = format!(
-        "#{seq}  {actor}  ·  {}",
-        super::streams::saved_tool(record.get("record").unwrap_or(&record))
+        "#{seq}  {actor}  ·  {at_submit}{}",
+        super::streams::saved_tool(saved)
     );
     related_traces(&mut text, &record);
     let label = if record["partial"] == true {
@@ -635,6 +642,19 @@ pub(super) fn call_detail(
 }
 
 fn related_traces(text: &mut String, record: &Value) {
+    let published = &record["scaling_result"];
+    if let (Some(status), Some(done), Some(total)) = (
+        published["status"].as_str(),
+        published["completed"].as_u64(),
+        published["total"].as_u64(),
+    ) {
+        text.push_str(&format!(
+            "\nPublished result  {done}/{total} branches completed"
+        ));
+        if status != "completed" {
+            text.push_str(&format!("  ·  {}", display::plain(status)));
+        }
+    }
     let request = &record["requested_by"];
     if let (Some(path), Some(call)) = (request["path"].as_str(), request["call"].as_u64()) {
         text.push_str(&format!(
@@ -957,6 +977,25 @@ fn files(api: &ResearchApi, session: &Value, root: FileRoot, subdir: &str) -> Re
 mod tests {
     use super::*;
     use crate::research::SharedProjectRoute;
+
+    #[test]
+    fn scaling_receipt_keeps_original_counts_separate_from_published_work() {
+        let page = serde_json::json!({
+            "name":"ttcs", "status":"completed", "text":"Arguments\n{}\nResult\n0/3 at submission",
+            "scaling_result":{"status":"completed", "completed":3, "total":3},
+            "related_traces":["Sessions/S/trace/Step_2/TTCS-Generator_1/Turn_1.md"]
+        });
+        let detail = tool_page(&page, "#4", "4").unwrap();
+        assert!(detail.contains("Published result  3/3 branches completed"));
+        assert!(detail.contains("TTCS-Generator_1/Turn_1.md"));
+        assert!(detail.ends_with("0/3 at submission"));
+        let mut failed = page;
+        failed["scaling_result"]["status"] = "failed".into();
+        failed["scaling_result"]["completed"] = 2.into();
+        assert!(tool_page(&failed, "#4", "4")
+            .unwrap()
+            .contains("2/3 branches completed  ·  failed"));
+    }
 
     #[test]
     fn turn_and_sequence_lookups_share_related_traces() -> Result<()> {

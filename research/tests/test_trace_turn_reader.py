@@ -390,6 +390,52 @@ class TurnReaderTests(TestCase):
         self.assertEqual(child_record, {**self.calls[child, "paper"], "requested_by": ref})
         self.assertEqual(trace_tools.display_page(child_record, 0)["requested_by"], ref)
 
+    def test_saved_submission_links_published_scaling_runs_in_both_directions(self):
+        parent = self.export(self.run, [("first", "read"), ("launch", "ttcs")])
+        task = self.run + ":launch"
+        support_results.register(self.service, "ttcs", task, session_id=self.sid,
+                                 origin_run_id=self.run, tool_call_id="launch")
+        paths = {}
+        for run, branch in [("b", "team:1"), ("a", "team:2"), ("unreported", "extra")]:
+            register_related_run(self.service, {**self.spec, "run_id": run,
+                "domain": {**self.spec["domain"], "kind": "research_task", "id": f"ttcs:{task}:{branch}"}},
+                "TTCS/Verifier")
+            paths[run] = self.export(run, [("local", "read")])
+        original = self.calls[self.run, "launch"]
+        self.assertEqual(trace_tools.read_turn(self.service, self.sid, parent, 2), original)
+        # A partial report cannot close an assignment.
+        support_results.report_ttcs(self.service, task, "team:1", "b", "report", "First observation")
+        self.assertEqual(trace_tools.read_turn(self.service, self.sid, parent, 2), original)
+        receipt = {"task_id": task, "terminal": True, "status": "completed",
+            "branches": [{"status": "completed"}, {"status": "completed"}],
+            "runs": [{"trace_ref": {"kind": "ttcs_run", "run_id": "a", "task_id": task}},
+                     {"run_id": "b"}, {"run_id": "b"},
+                     {"trace_ref": {"kind": "ttcs_run", "run_id": "unreported", "task_id": task + ":other"}}]}
+        support_results.publish(self.service, "ttcs", task, receipt, source_version="complete")
+        saved = trace_tools.read_turn(self.service, self.sid, parent, 2)
+        self.assertEqual(saved["scaling_result"], {"status": "completed", "completed": 2, "total": 2})
+        self.assertEqual(saved["result"], original["result"])
+        self.assertEqual(saved["related_traces"], [paths["a"], paths["b"]])
+        self.assertNotIn("requested_by", trace_tools.read_turn(self.service, self.sid, paths["unreported"], 1))
+        request = {"kind": "trace_tool", "path": parent, "call": 2}
+        page = trace_tools.read_turn(self.service, self.sid, paths["a"], 1, offset=0)
+        self.assertEqual(page["requested_by"], request)
+        view = self.read(request)
+        self.assertEqual(view["scaling_result"], saved["scaling_result"])
+        self.assertEqual(json.loads(view["text"])["result"], original["result"])
+        first = self.read(request, limit=100)
+        self.assertEqual(first["related_traces"], view["related_traces"])
+        rest = self.read(request, offset=first["next_offset"])
+        self.assertNotIn("related_traces", rest)
+        self.assertNotIn("scaling_result", rest)
+        self.assertEqual(first["text"] + rest["text"], view["text"])
+        search = self.read(request, offset=1, query="波长")
+        self.assertEqual(search["related_traces"], view["related_traces"])
+        for linked in view["related_traces"]:
+            answer = self.read({**request, "path": linked, "call": 1})
+            self.assertEqual(answer["requested_by"]["call"], 2)
+            self.assertEqual(self.read(answer["requested_by"])["text"], view["text"])
+
     def test_live_knowledge_child_links_to_the_exact_request_after_parent_export(self):
         child = "live-child"
         register_related_run(self.service, {**self.spec, "run_id": child,
