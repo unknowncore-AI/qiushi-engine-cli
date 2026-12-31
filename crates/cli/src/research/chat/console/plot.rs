@@ -1,6 +1,7 @@
 //! Plot complete numeric tables in the file browser and the local optics study.
 //! Navigation always indexes the input table, independently of display resolution.
 use super::{clip, paint, Tone};
+use crate::research::terminal::colors_enabled;
 use crossterm::event::KeyCode;
 use unicode_width::UnicodeWidthStr;
 
@@ -409,8 +410,7 @@ impl Plot {
     }
 
     fn field(&self, width: usize, height: usize) -> Vec<String> {
-        let colors = std::env::var_os("NO_COLOR").is_none()
-            && std::env::var("TERM").as_deref() != Ok("dumb");
+        let colors = colors_enabled();
         let rgb = matches!(
             std::env::var("COLORTERM").as_deref(),
             Ok("truecolor" | "24bit")

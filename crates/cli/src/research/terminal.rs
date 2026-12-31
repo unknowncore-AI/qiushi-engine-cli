@@ -53,8 +53,12 @@ static PALETTE: LazyLock<Palette> = LazyLock::new(|| {
     }
 });
 
+pub(super) fn colors_enabled() -> bool {
+    !matches!(*PALETTE, Palette::Plain)
+}
+
 pub(super) fn paint(tone: Tone, value: impl std::fmt::Display) -> String {
-    if matches!(*PALETTE, Palette::Plain) || matches!(tone, Tone::Normal) {
+    if !colors_enabled() || matches!(tone, Tone::Normal) {
         return value.to_string();
     }
     let text = style(value);
