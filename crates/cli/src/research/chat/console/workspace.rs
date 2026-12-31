@@ -118,6 +118,7 @@ impl Workspace {
     pub(super) fn select(&mut self, place: Place) {
         self.tabs.clear();
         self.body_rows = 0..0;
+        self.input_rows = 0..0;
         self.reading = false;
         let old = std::mem::replace(&mut self.place, place);
         match place {
@@ -396,14 +397,33 @@ impl Workspace {
         }
     }
     fn tabs(&mut self, width: usize, row: usize, pad: usize) -> String {
+        const COMPACT: &[Place] = &[Chat, Study, Progress];
+        const ALL: &str = "F1 All";
+        let names = |places: &[Place]| places.iter().map(|p| p.label().width() + 2).sum::<usize>();
+        let one = [self.place];
+        let choices = [MAIN, COMPACT]
+            .into_iter()
+            .find(|places| places.contains(&self.place) && names(places) + ALL.len() + 2 <= width)
+            .unwrap_or(&one);
+        if names(choices) > width || !MAIN.contains(&self.place) {
+            return paint(Tone::Brand, clip(self.place.label(), width));
+        }
+        let keys = choices
+            .iter()
+            .map(|p| match p.shortcut() {
+                "" => 0,
+                key => key.len() + 1,
+            })
+            .sum::<usize>();
+        let show_keys = names(choices) + keys + ALL.len() + 2 <= width;
         let mut text = String::new();
         let mut used = 0;
-        for place in MAIN {
-            let label = place.label();
-            if used + label.width() + 2 > width || !MAIN.contains(&self.place) {
-                self.tabs.clear();
-                return paint(Tone::Brand, clip(self.place.label(), width));
-            }
+        for place in choices {
+            let label = if show_keys && !place.shortcut().is_empty() {
+                format!("{} {}", place.shortcut(), place.label())
+            } else {
+                place.label().to_owned()
+            };
             let start = pad + used;
             used += label.width() + 2;
             self.tabs.push((row, start..pad + used, *place));
@@ -413,10 +433,10 @@ impl Workspace {
                 text.push_str(&paint(Tone::Muted, format!(" {label} ")));
             }
         }
-        if used + 10 <= width {
-            self.tabs
-                .push((row, pad + used + 3..pad + used + 9, Chooser));
-            text.push_str(&paint(Tone::Muted, "   F1 All"));
+        if used + 2 + ALL.len() <= width {
+            let start = pad + used + 2;
+            self.tabs.push((row, start..start + ALL.len(), Chooser));
+            text.push_str(&paint(Tone::Muted, format!("  {ALL}")));
         }
         text
     }
@@ -487,10 +507,10 @@ impl Workspace {
         });
         let body_end = h - usize::from(scope.is_some());
         self.tabs.clear();
-        if self.focused() && h >= 4 {
+        if h >= 13 || self.focused() && h >= 4 {
             frame.push(format!("{margin}{}", self.tabs(inner, frame.len(), pad)));
         }
-        if h >= 13 {
+        if self.focused() && h >= 13 {
             frame.push(String::new());
         }
         self.body_rows = frame.len()..body_end;
@@ -568,6 +588,15 @@ fn only_visible_tabs_accept_clicks() {
         &"http://localhost/".parse().unwrap(),
     );
     let mut w = Workspace::new(&api, &Value::Null, String::new());
+    let tabs = w.tabs(77, 1, 1);
+    assert!(tabs.contains("F2 Trajectory") && tabs.contains("F8 Progress"));
+    w.click(1, 11);
+    assert_eq!(w.place, Study);
+    w.select(Chat);
+    let tabs = w.tabs(37, 1, 1);
+    assert!(tabs.contains("Trajectory") && tabs.contains("Progress") && tabs.contains("F1 All"));
+    w.click(1, 34);
+    assert_eq!(w.place, Chooser);
     w.select(Study);
     w.tabs(80, 1, 1);
     w.click(0, 3);

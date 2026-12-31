@@ -127,12 +127,16 @@ def _delta(data):
 
 
 def _readme(state):
-    if state.get("layout") == "turns":
+    if state.get("layout") in {"turns", "compact"}:
         lines = [f"# {state['actor']}", "", f"Status: {state['status']}", ""]
         inputs = [f"- [Context {version}]({item['path']})"
                   for version, item in sorted(state.get("contexts", {}).items(), key=lambda item: int(item[0]))
                   if item.get("path")]
-        inputs.extend(f"- [{item['role'].title()} input]({item['path']})" for item in state.get("inputs", []))
+        inputs.extend(f"- [{item['role'].title()} input]({item['path']})" for item in state.get("inputs", []) if item.get("path"))
+        # Compact tools live in the Run ledger, without per-tool folders.
+        # Only input links belong in this index. Status lives on the Turn.
+        if state.get("layout") == "compact":
+            return "\n".join([f"# {state['actor']} · Inputs", "", *inputs, ""])
         if inputs:
             lines.extend(["## Inputs", "", *inputs, ""])
         turns = sorted(state["turns"].values(), key=lambda item: item["ordinal"])
@@ -424,15 +428,13 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
             state["context_event"] = seq
             state["contexts"][str(data["context_version"])] = {"message_count": data["message_count"]}
         state["event_cursor"] = seq
-        if compact and kind in {"created", "message_added", "context_changed"}:
-            files["README.md"] = _readme(state)
         if compact or state.get("layout") == "turns":
             _compact_turn_files(state, files, changed_files, kind, dirty, previous_turn, tool and tool["turn"])
         else:
             changed_files.update(files)
     for turn_id in dirty:
         _publish_page(state, turn_id, changed_files)
-    if events and not compact:
+    if events and (not compact or any(path.startswith("Inputs/") for path in changed_files)):
         changed_files["README.md"] = _readme(state)
     return changed_files, state
 

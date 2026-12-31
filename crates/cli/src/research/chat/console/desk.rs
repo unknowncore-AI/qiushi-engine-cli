@@ -80,7 +80,7 @@ impl Place {
             _ => "Research",
         }
     }
-    fn shortcut(self) -> &'static str {
+    pub(super) fn shortcut(self) -> &'static str {
         match self {
             Study => "F2",
             Files => "F3",

@@ -26,3 +26,32 @@ class CompactTraceTests(unittest.TestCase):
         self.assertIn("[User input](Inputs/00000003-user.md)", files["README.md"])
         self.assertIn("[Context 0](Inputs/Context-000000.md)", files["README.md"])
         self.assertEqual(state["inputs"], [{"path": "Inputs/00000003-user.md", "role": "user", "event": 3}])
+
+    def test_completed_tool_then_reply_keeps_input_links_across_reopen(self):
+        import json
+        events = [
+            self.event(1, "created", spec={"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Find the resonance."}]}]}),
+            self.event(2, "turn_started", turn_id="a", turn_count=1),
+            self.event(3, "message_added", message={"role": "assistant",
+                "tool_calls": [{"name": "read", "tool_call_id": "c"}]}),
+            self.event(4, "tool_completed", result={"tool_call_id": "c", "content": []}),
+            self.event(5, "turn_started", turn_id="b", turn_count=2),
+            self.event(6, "message_added", message={"role": "assistant",
+                "content": [{"type": "text", "text": "Peak at 1550 nm."}]}),
+        ]
+        def render(state, batch):
+            return trace_native.render(state, batch, run_id="run", actor="Verifier", layout="compact")
+        files, state = render(None, events[:4])
+        tail, reopened = render(json.loads(json.dumps(state)), events[4:])
+        self.assertNotIn("README.md", tail)
+        self.assertEqual((files | tail, reopened), render(None, events))
+        self.assertIn("read · completed", files["Turn_1.md"])
+        self.assertIn("1550 nm", tail["Turn_2.md"])
+        self.assertIn("Inputs/Context-000000.md", files["README.md"])
+        # An older compact index can record an input event without an exported file.
+        reopened["inputs"].append({"role": "user", "event": 7})
+        more, _ = render(reopened, [self.event(8, "message_added", message={
+            "role": "user", "content": [{"type": "text", "text": "Check the units."}]})])
+        self.assertIn("Inputs/00000008-user.md", more["README.md"])
+        self.assertNotIn("00000007-user.md", more["README.md"])

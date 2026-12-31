@@ -85,7 +85,7 @@ impl Actions {
                     }
                     Action::Retry(previous) => {
                         let request = if let Some(previous) = previous {
-                            api.session(&session).and_then(|snapshot| {
+                            api.workspace(&session).and_then(|snapshot| {
                                 if reply::current(&snapshot).map(|run| field(run, "id"))
                                     == previous.reply.as_deref()
                                 {

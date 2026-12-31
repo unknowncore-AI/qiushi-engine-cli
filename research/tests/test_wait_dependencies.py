@@ -100,6 +100,47 @@ class WaitDependencies(TestCase):
         self.assertEqual(result["status"], "human_input")
         self.assertEqual(result["human_message"]["id"], message["id"])
 
+    def test_mixed_waits_release_the_current_turn_in_either_order(self):
+        from aros_research.core.dispatch import observe
+        from aros_research.support_results import wait_notice
+
+        peer = self.observe(self.session())
+        snapshot = self.runs[peer["id"]]
+        condition = {"not_before": 4000000000}
+        watch = {"name": "session", "tool_call_id": "watch",
+                 "arguments": {"action": "wait_for", "condition": condition}}
+        lookup = {"name": "knowledge", "tool_call_id": "lookup",
+                  "arguments": {"request": "Identify independent measurements."}}
+        request = {"message_id": "request", "role": "assistant", "tool_calls": [watch, lookup]}
+        snapshot.update(messages=[request], revision=1)
+        observe(self.service, snapshot)
+        self.assertEqual(self.wait(peer, **condition)["status"], "waiting_for_condition")
+        receipt = {"message_id": "response", "role": "tool", "tool_call_id": "lookup"}
+        snapshot.update(messages=[request, receipt], revision=2)
+        observe(self.service, snapshot)
+        yielded = self.wait(peer, **condition)
+        self.assertEqual(yielded["status"], "support_update")
+        self.assertEqual(yielded["reason"], "another_wait_returned")
+        self.assertLess(yielded["observed"]["time"], condition["not_before"])
+        self.assertEqual(self.wait(peer, **condition), yielded)
+        self.assertEqual(self.wait(peer, "later", **condition)["status"], "waiting_for_condition")
+
+        for kind in ("ttcs", "knowledge"):
+            other = dict(lookup, name=kind, arguments={"action": "wait", "task_id": "study"})
+            snapshot["messages"] = [dict(request, tool_calls=[other, watch]),
+                                    dict(receipt, tool_call_id="watch")]
+            notice = wait_notice(self.service, snapshot["spec"], kind, "study", snapshot=snapshot)
+            self.assertEqual(notice, {"task_id": "study", "terminal": False, "status": "support_update",
+                                      "reason": "another_wait_returned"})
+
+    def test_one_wait_preserves_all_of_its_conditions(self):
+        peer = self.observe(self.session())
+        first, second = (self.observe(self.session())["id"] for _ in range(2))
+        self.runs[first]["status"] = "completed"
+        self.assertEqual(self.wait(peer, run_ids=[first, second])["status"], "waiting_for_condition")
+        self.runs[second]["status"] = "completed"
+        self.assertEqual(self.wait(peer, run_ids=[first, second])["status"], "ready")
+
     def test_wait_distinguishes_a_goal_edit_from_a_message_with_the_same_text(self):
         from aros_research.human_identity import human_request
 
