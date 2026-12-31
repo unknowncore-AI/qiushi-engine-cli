@@ -67,6 +67,18 @@ async fn directory_batch_keeps_the_single_path_scope_order_and_first_error() {
 
     let note = scope.root().join("work/材料 #1/saved");
     fs::write(&note, b"original").unwrap();
+    let blocked = json!({"path":"work/材料 #1/saved/child"});
+    let (status, error) = post(&app, &scope, single, blocked.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "invalid_request");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(
+        post(&app, &scope, batch, json!([blocked, last])).await,
+        (status, error)
+    );
+    assert_eq!(fs::read(&note).unwrap(), b"original");
+    assert!(!scope.root().join("work/notes").exists());
+
     let inputs = json!([first, last, first]);
     let (status, entries) = post(&app, &scope, batch, inputs.clone()).await;
     assert_eq!(status, StatusCode::OK);
