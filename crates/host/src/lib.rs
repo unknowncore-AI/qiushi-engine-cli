@@ -66,6 +66,21 @@ use error::{blocking, blocking_json, json_response};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::{TcpListener, TcpStream};
 
+pub fn bind_http(address: SocketAddr) -> std::io::Result<TcpListener> {
+    use tokio::net::TcpSocket;
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    // Simultaneous client launches can fill Tokio's default queue before accept runs.
+    // The kernel clamps the request to its configured connection backlog.
+    socket.listen(4096)
+}
+
 pub fn http_listener(listener: TcpListener) -> impl Listener<Io = TcpStream, Addr = SocketAddr> {
     listener.tap_io(|connection| {
         if let Err(error) = connection.set_nodelay(true) {

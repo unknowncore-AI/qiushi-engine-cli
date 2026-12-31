@@ -218,7 +218,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(phase = "controls", elapsed_ms = started.elapsed().as_millis(), "Preparing local Host");
     host = host.with_controls(args.data_dir.join("control.sqlite"), scope, profiles)?;
     tracing::info!(phase = "listener", elapsed_ms = started.elapsed().as_millis(), "Preparing local Host");
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    let listener = aros_host::bind_http(args.listen)?;
     let origin = args.public_origin.unwrap_or_else(|| {
         format!(
             "http://{}",
