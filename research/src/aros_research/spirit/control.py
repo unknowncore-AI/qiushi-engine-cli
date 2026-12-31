@@ -276,7 +276,7 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
         return tool(service, session_id, arguments, actor=actor, run_id=run_id, tool_call_id=tool_call_id)
     if action == "read":
         from .session_read import read
-        content = read(service, session_id, arguments, run)
+        content = read(service, session_id, arguments, run, for_model=True)
         return {"status": "completed", "result": tool_result(tool_call_id, content)}
     if action not in {"start_loop", "continue_research"}:
         raise ValueError("Unsupported Session action")

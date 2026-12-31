@@ -439,6 +439,9 @@ def _session_read_view(view, session, humans):
     for row in result["human_messages"]:
         if not isinstance(row, dict):
             continue
+        if current and row.get("goal_reference") == "goal":
+            row["goal_reference"] = result["goal_reference"]
+            continue
         if (current and row.get("kind") == "original_goal"
                 and row.get("content") == [{"type": "text", "text": session["goal"]}]):
             row.pop("content")

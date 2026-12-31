@@ -26,6 +26,54 @@ class SessionMethodTests(unittest.TestCase):
                                              run_id=self.run, tool_call_id=key)
         return json.loads(result["result"]["content"][0]["text"])
 
+    def test_session_read_shares_only_the_goal_on_its_own_page(self):
+        from unittest.mock import Mock
+        from aros_research.human_identity import human_request
+        from aros_research.spirit.session_read import read
+
+        correction = "Keep the sign. " + "Calibration varies with temperature. " * 120
+        for revision, actor in enumerate(("first", "second"), 1):
+            with human_request(actor):
+                self.service.revise_goal(self.sid, correction, reason="Calibration",
+                    expected_revision=revision, command_id=actor, include_snapshot=False)
+        self.service.gateway = Mock()
+        self.service.gateway.budget_group.return_value = {"usage": {"known_total_tokens": 0}}
+        run = self.service.store.require("research_runs", self.run)
+        plain = read(self.service, self.sid, {}, run)
+        latest = self.invoke("latest", "read", limit=1)
+        message, = latest["human_messages"]
+        self.assertEqual(message["id"], plain["human_messages"][-1]["id"])
+        self.assertEqual(message["human_user_id"], "second")
+        self.assertEqual(json.dumps(latest).count(correction), 1)
+        self.assertEqual(latest[message["goal_reference"]], correction)
+        self.assertNotIn("content", message)
+        original, earlier = self.invoke("older", "read", before=latest["next_before"])["human_messages"]
+        self.assertEqual(original["goal_reference"], "original_goal")
+        self.assertEqual(earlier, plain["human_messages"][1])
+        self.assertEqual(earlier["human_user_id"], "first")
+        self.assertEqual(plain["human_messages"][-1]["content"], earlier["content"])
+        self.assertEqual(read(self.service, self.sid, {}, run)["human_messages"], plain["human_messages"])
+        spec = json.loads(run["spec"])
+        tool = next(item for item in spec["tools"] if item["name"] == "session")
+        del tool["input_schema"]["properties"]["before"]
+        old = read(self.service, self.sid, {}, dict(run, spec=json.dumps(spec)), for_model=True)
+        self.assertEqual(old["human_messages"], plain["human_messages"])
+
+    def test_read_preserves_goal_messages_with_attached_materials(self):
+        from aros_research.spirit.session_read import read
+
+        scope = {"user_id": "u", "workspace_id": "w"}
+        selected = {"scope": scope, "ref": {"origin": "research", "object_id": "data", "version_id": "v2"}}
+        run = {"spec": self.service.store.require("research_runs", self.run)["spec"]}
+        root = self.service.store.require("research_sessions", self.sid)["workspace_root"]
+        for attachments in (dict(briefing_references=["notes.md"]),
+                            dict(sources=[selected], source_validator=lambda session, sources: sources)):
+            sid = self.service.create_session("Compare noise", workspace_root=root, scope=scope,
+                model={"model": "local"}, sync_instruction_files=False, **attachments)["id"]
+            original = read(self.service, sid, {}, run)["human_messages"]
+            self.assertIn("content", original[0])
+            self.assertEqual(read(self.service, sid, {}, run, for_model=True)["human_messages"], original)
+
     def test_only_fresh_contexts_adopt_the_revision_for_their_role(self):
         self.assertTrue(instruction_files.path(self.service, self.sid, "core").endswith("/trace/AGENTS.md"))
         self.assertEqual(self.invoke("initial", "methods")["spirit"]["content"], "")
