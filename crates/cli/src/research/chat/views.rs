@@ -596,7 +596,10 @@ pub(super) fn call_detail(
 ) -> Result<(String, Option<u64>)> {
     let seq = item["sequence"].as_u64().ok_or("Missing call number.")?;
     let actor = display::actor(field(item, "actor"));
-    let query = offset.map(|n| ("offset", n.to_string()));
+    let query = offset.map_or_else(
+        || ("view", "summary".to_owned()),
+        |n| ("offset", n.to_string()),
+    );
     let record = api.request(
         &[
             "sessions",
@@ -605,7 +608,7 @@ pub(super) fn call_detail(
             item["run_id"].as_str().ok_or("Missing run ID.")?,
             item["tool_call_id"].as_str().ok_or("Missing call ID.")?,
         ],
-        query.as_slice(),
+        &[query],
         None,
     )?;
     if offset.is_some() {
@@ -619,10 +622,15 @@ pub(super) fn call_detail(
     }
     let mut text = format!(
         "#{seq}  {actor}  ·  {}",
-        super::streams::saved_tool(&record)
+        super::streams::saved_tool(record.get("record").unwrap_or(&record))
     );
     related_traces(&mut text, &record);
-    text.push_str(&format!("\nArguments and result  /tool {seq} --raw"));
+    let label = if record["partial"] == true {
+        "Full arguments and result"
+    } else {
+        "Arguments and result"
+    };
+    text.push_str(&format!("\n{label}  /tool {seq} --raw"));
     Ok((text, None))
 }
 
@@ -696,8 +704,9 @@ fn trace(
     if page.items.is_empty() && page.next.is_none() {
         return Ok("No saved tool calls on this page.".into());
     }
-    let mut rows =
-        vec!["Saved calls · newest first    /tool <number> for arguments and results".into()];
+    let mut rows = vec![
+        "Saved calls · newest first    /tool <number> for summary, add --raw for full I/O".into(),
+    ];
     rows.extend(page.items.iter().map(|item| call_row(item, usize::MAX)));
     if let Some(next) = page.next {
         rows.push(format!("Earlier calls  /trace {next}"));

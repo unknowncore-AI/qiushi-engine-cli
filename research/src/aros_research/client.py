@@ -464,6 +464,10 @@ class HttpHarnessClient:
     def read_tool_call(self, run_id, tool_call_id):
         return self._json(self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe=""))
 
+    def read_tool_summary(self, run_id, tool_call_id):
+        path = self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe="")
+        return self._json(path + "?summary=true")
+
     def read_tool_page(self, run_id, tool_call_id, offset):
         path = self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe="")
         return self._json(path + "?" + urlencode({"display_offset": offset}))

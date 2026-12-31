@@ -51,13 +51,15 @@ def page(service, session_id, *, name=None, before=None, limit=20):
         for key in ("actor", "kind", "step_id")}) for item in value["items"] if item["run_id"] in owners]}
 
 
-def read(service, session_id, run_id, tool_call_id, *, offset=None):
+def read(service, session_id, run_id, tool_call_id, *, offset=None, summary=False):
     owner = service.store.one("SELECT session_id,actor,kind FROM research_runs WHERE id=:run", {"run": run_id})
     if owner is None or owner["session_id"] != session_id:
         raise KeyError(run_id)
     if offset is None:
-        record = service.gateway.read_tool_call(run_id, tool_call_id)
-        name = record["call"]["name"]
+        preview = getattr(service.gateway, "read_tool_summary", None) if summary else None
+        record = (preview or service.gateway.read_tool_call)(run_id, tool_call_id)
+        # An older Host ignores the summary query and returns the full call.
+        name = record.get("record", record)["call"]["name"]
     else:
         if not 0 <= offset < 2**63:
             raise ValueError("Use the offset from the previous /tool page")

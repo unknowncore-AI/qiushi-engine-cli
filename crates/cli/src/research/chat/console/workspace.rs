@@ -179,6 +179,14 @@ impl Workspace {
                     return Some((line, column.saturating_sub(self.input_indent)));
                 }
             }
+        } else if self.place == Calls && self.body_rows.contains(&row) {
+            if let Some(trace) = &mut self.trace {
+                trace.click(
+                    row - self.body_rows.start,
+                    &self.api,
+                    field(&self.roots, "id"),
+                );
+            }
         }
         None
     }

@@ -64,6 +64,8 @@ mod tool_page;
 #[derive(Deserialize)]
 struct ToolRead {
     display_offset: Option<usize>,
+    #[serde(default)]
+    summary: bool,
 }
 
 async fn read_tool_call(
@@ -76,6 +78,8 @@ async fn read_tool_call(
             if let Some(page) = tool_page::read(&record, offset)? {
                 return Ok(Json(page).into_response());
             }
+        } else if query.summary {
+            return Ok(Json(tool_page::summary(record)).into_response());
         }
         Ok(Json(record).into_response())
     }).await

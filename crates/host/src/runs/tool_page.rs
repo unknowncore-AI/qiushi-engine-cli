@@ -8,6 +8,39 @@ use std::io::{self, Write};
 
 const LIMIT: usize = 32 * 1024;
 
+// Only the terminal's summary opts in to this view. Never expose a
+// shortened record as the original I/O to a client or a model.
+#[derive(Serialize)]
+pub(super) struct Summary {
+    record: RunToolRecord,
+    partial: bool,
+}
+
+pub(super) fn summary(mut record: RunToolRecord) -> Summary {
+    let mut partial = false;
+    // A file write is identified by the destination and its receipt.
+    if matches!(record.call.name.as_str(), "write" | "write_file") {
+        if let Some(fields) = record.call.arguments.as_object_mut() {
+            partial = fields.remove("content").is_some();
+        }
+    }
+    // Keep every structured response the CLI parses (up to 512 KiB).
+    // Longer text can only contribute to its 128 KiB plain text preview.
+    if let Some(result) = &mut record.result {
+        for block in &mut result.content {
+            if let ContentBlock::Text { text } = block {
+                if text.len() > 512 * 1024 {
+                    text.truncate(text.floor_char_boundary(128 * 1024));
+                    // A JSON prefix must never be parsed as a complete result.
+                    text.push_str("\n…");
+                    partial = true;
+                }
+            }
+        }
+    }
+    Summary { record, partial }
+}
+
 struct Window {
     skip: usize,
     bytes: Vec<u8>,
@@ -101,6 +134,51 @@ mod tests {
     use super::*;
     use aros_protocol::ToolResult;
     use serde_json::json;
+
+    #[test]
+    fn summaries_drop_file_bodies_and_keep_complete_small_structured_results() {
+        let mut record = RunToolRecord::default();
+        record.call.name = "write".into();
+        record.call.arguments = json!({"path":"测量.csv","content":"abc".repeat(400000)});
+        let mut result = ToolResult {
+            is_error: true,
+            ..Default::default()
+        };
+        let small = format!(r#"{{"error":"{}"}}"#, "a".repeat(200000));
+        result.content.push(ContentBlock::Text {
+            text: small.clone(),
+        });
+        record.result = Some(result);
+        let saved = summary(record.clone());
+        assert!(saved.partial);
+        assert_eq!(saved.record.call.arguments, json!({"path":"测量.csv"}));
+        assert_eq!(saved.record.result, record.result);
+        assert!(record.call.arguments["content"].is_string());
+
+        record.call.name = "read".into();
+        record.call.arguments = json!({"path":"测量.csv"});
+        assert!(!summary(record.clone()).partial);
+        let long = format!("λ{}end", "测量🔭".repeat(90000));
+        record.result.as_mut().unwrap().content[0] = ContentBlock::Text { text: long.clone() };
+        let preview = summary(record.clone());
+        assert!(preview.partial);
+        let result = preview.record.result.unwrap();
+        assert!(result.is_error);
+        let ContentBlock::Text { text } = &result.content[0] else {
+            panic!()
+        };
+        assert!(text.len() <= 128 * 1024 + "\n…".len());
+        assert!(long.starts_with(text.strip_suffix("\n…").unwrap()));
+        let mut offset = 0;
+        let mut joined = String::new();
+        loop {
+            let page = read(&record, offset).unwrap().unwrap();
+            joined.push_str(&page.text);
+            let Some(next) = page.next_offset else { break };
+            offset = next;
+        }
+        assert!(joined.contains(&long));
+    }
 
     #[test]
     fn windows_join_to_the_complete_rendering_even_inside_a_string() {

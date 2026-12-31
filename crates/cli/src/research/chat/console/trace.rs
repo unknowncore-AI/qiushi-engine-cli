@@ -19,6 +19,8 @@ pub(super) struct Trace {
     // The first page has no cursor. Save only the cursors of older pages.
     cursors: Vec<u64>,
     selected: usize,
+    // Body row zero is the header. Only rows in the last drawn page are clickable.
+    visible: std::ops::Range<usize>,
     height: usize,
     detail: Option<Detail>,
     // Empty means the summary. Only keep offsets for the open call.
@@ -57,6 +59,7 @@ impl Trace {
             self.offsets.clear();
         }
         let (send, receive) = mpsc::channel();
+        self.visible = 0..0;
         self.error = None;
         self.pending = Some(receive);
         thread::spawn(move || {
@@ -105,6 +108,20 @@ impl Trace {
         true
     }
 
+    fn entry_at(&self, row: usize) -> Option<usize> {
+        if self.pending.is_some() || self.detail.is_some() || self.error.is_some() {
+            return None;
+        }
+        self.visible.clone().nth(row.checked_sub(1)?)
+    }
+
+    pub(super) fn click(&mut self, row: usize, api: &ResearchApi, id: &str) {
+        if let Some(index) = self.entry_at(row) {
+            self.selected = index;
+            self.key(KeyCode::Enter, api, id);
+        }
+    }
+
     pub(super) fn key(&mut self, key: KeyCode, api: &ResearchApi, id: &str) -> bool {
         use KeyCode::*;
         if matches!(key, Esc | Backspace) {
@@ -115,7 +132,10 @@ impl Trace {
             return self.detail.take().is_some();
         }
         if key == Char('r') {
-            self.load(api, id);
+            // Key repeat must not spawn a reader and discard the current response.
+            if self.pending.is_none() {
+                self.load(api, id);
+            }
             return true;
         }
         if key == Left && self.offsets.pop().is_some() {
@@ -198,6 +218,7 @@ impl Trace {
     }
 
     pub(super) fn rows(&mut self, width: usize, height: usize) -> Vec<String> {
+        self.visible = 0..0;
         self.height = height.saturating_sub(1).max(1);
         if self.pending.is_some() {
             return vec![paint(Tone::Muted, clip("Loading saved calls…", width))];
@@ -245,6 +266,7 @@ impl Trace {
             .selected
             .saturating_sub(self.height / 2)
             .min(len.saturating_sub(self.height));
+        self.visible = top..len.min(top + height.saturating_sub(1));
         let page = self.cursors.len() + 1;
         let more = if self.page.next.is_some() {
             "   → older"
@@ -295,6 +317,33 @@ impl Trace {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mouse_follows_the_last_visible_page_until_the_next_draw() {
+        let mut trace = Trace {
+            selected: 8,
+            ..Default::default()
+        };
+        trace.page.items = (0..12).map(|i| json!({"sequence": i})).collect();
+        trace.rows(32, 5);
+        assert_eq!(trace.entry_at(0), None);
+        assert_eq!(trace.entry_at(1), Some(6));
+        assert_eq!(trace.entry_at(4), Some(9));
+        assert_eq!(trace.entry_at(5), None);
+        trace.selected = 11;
+        assert_eq!(trace.entry_at(1), Some(6));
+        trace.rows(20, 3);
+        assert_eq!(trace.entry_at(1), Some(10));
+        assert_eq!(trace.entry_at(2), Some(11));
+        trace.rows(20, 1);
+        assert_eq!(trace.entry_at(1), None);
+        trace.rows(20, 3);
+        trace.pending = Some(mpsc::channel().1);
+        assert_eq!(trace.entry_at(1), None);
+        trace.pending = None;
+        trace.detail = Some(Detail::default());
+        assert_eq!(trace.entry_at(1), None);
+    }
 
     #[test]
     fn refresh_keeps_the_selected_call_when_new_work_arrives() {

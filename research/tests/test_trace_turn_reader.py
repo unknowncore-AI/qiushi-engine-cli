@@ -206,6 +206,24 @@ class TurnReaderTests(TestCase):
         self.gateway.read_tool_call.assert_not_called()
         self.assertEqual(self.app.dispatch("GET", url + by_number.split("?")[0]), record)
 
+    def test_summary_is_explicit_and_keeps_original_and_paged_reads_separate(self):
+        self.export(self.run, [("blue", "read")])
+        original = self.calls[self.run, "blue"]
+        summary = {"record": {**original, "result": {"content": []}}, "partial": True}
+        self.gateway.read_tool_summary = Mock(side_effect=[summary, original])
+        url = f"/v1/research/sessions/{self.sid}/tool-history/{self.run}/blue"
+        other = self.session()
+        with self.assertRaises(KeyError):
+            trace_tools.read(self.service, other, self.run, "blue", summary=True)
+        self.gateway.read_tool_summary.assert_not_called()
+        self.assertEqual(self.app.dispatch("GET", url + "?view=summary"), summary)
+        self.assertEqual(self.app.dispatch("GET", url + "?view=summary"), original)
+        self.gateway.read_tool_call.assert_not_called()
+        self.assertEqual(self.app.dispatch("GET", url), original)
+        self.assertEqual(self.app.dispatch("GET", url + "?view=summary&offset=0"),
+                         trace_tools.display_page(original, 0))
+        self.assertEqual(self.gateway.read_tool_summary.call_count, 2)
+
     def test_a_single_long_field_is_escaped_lazily_without_changing_page_offsets(self):
         class Observed(str):
             def __getitem__(self, key):
@@ -364,6 +382,11 @@ class TurnReaderTests(TestCase):
         self.assertNotIn("related_traces", trace_tools.read_turn(self.service, self.sid, path, 2))
         child_record = trace_tools.read_turn(self.service, self.sid, child_path, 1)
         ref = {"kind": "trace_tool", "path": path, "call": 1}
+        self.gateway.read_tool_summary = lambda run, call: {"record": self.calls[run, call], "partial": False}
+        parent_summary = trace_tools.read(self.service, self.sid, self.run, "lookup", summary=True)
+        child_summary = trace_tools.read(self.service, self.sid, child, "paper", summary=True)
+        self.assertEqual(parent_summary["related_traces"], [child_path])
+        self.assertEqual(child_summary["requested_by"], ref)
         self.assertEqual(child_record, {**self.calls[child, "paper"], "requested_by": ref})
         self.assertEqual(trace_tools.display_page(child_record, 0)["requested_by"], ref)
 
