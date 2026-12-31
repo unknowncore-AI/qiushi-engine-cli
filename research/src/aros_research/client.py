@@ -96,6 +96,13 @@ def sse_events(stream: BinaryIO) -> Iterator[dict[str, Any]]:
         yield event
 
 
+def host_metadata(gateway) -> HostCapabilities:
+    """Skip tool definitions on HTTP reads without changing in-process gateways."""
+    if isinstance(gateway, HttpHarnessClient):
+        return gateway.capabilities(include_tools=False)
+    return gateway.capabilities()
+
+
 class HttpHarnessClient:
     def __init__(self, base_url: str = "http://127.0.0.1:8780", timeout: float = 30, *, bearer_token: str | None = None):
         self.base_url = base_url.rstrip("/")
@@ -201,6 +208,10 @@ class HttpHarnessClient:
             query["snapshot_id"] = snapshot_id
         return self._open("/v1/files/content?" + urlencode(query))
 
+    def snapshot_text(self, snapshot_id, path, *, offset, limit):
+        return self._json("/v1/files/text?" + urlencode({
+            "snapshot_id": snapshot_id, "path": path, "offset": offset, "max_bytes": limit}))
+
     def file_stat(self, path):
         return self._json("/v1/files/stat?" + urlencode({"path": path}))
 
@@ -284,8 +295,6 @@ class HttpHarnessClient:
             if exc.status not in (404, 405) or exc.error.get("code") != "http_error":
                 raise exc
             return self.snapshot_workspace(relative_path, command_id), None
-        except HarnessError as exc:
-            raise
         return result["snapshot"], result["files"]
 
     def _workspace_snapshot(self, path, payload):
@@ -371,7 +380,7 @@ class HttpHarnessClient:
 
     def job_inbox(self, session_id, *, after=0, limit=100):
         if self._job_result_inbox is None:
-            self.capabilities()
+            self.capabilities(include_tools=False)
         if not self._job_result_inbox:
             return {"items": [], "has_more": False, "next_after": after}
         return self._json("/v1/jobs/inbox?" + urlencode({"session_id": session_id, "after": after, "limit": limit}))
@@ -518,3 +527,88 @@ class HttpHarnessClient:
 
     def tool_history(self, scope, session_id, *, name=None, before=None, limit=20, exclude_observers=False):
         query = {"user_id": scope["user_id"], "workspace_id": scope["workspace_id"],
+                 "session_id": session_id, "limit": limit, "exclude_observers": str(exclude_observers).lower()}
+        query.update({key: value for key, value in (("name", name), ("before", before)) if value is not None})
+        return self._json("/v1/runs/tool-history?" + urlencode(query))
+
+    def read_input_page(self, run_id, *, event=None, offset=0, limit=8192):
+        query = {"offset": offset, "limit": limit}
+        if event is not None:
+            query["event"] = event
+        return self._json(self._run_path(run_id) + "/input-page?" + urlencode(query))
+
+    def read_tool_call(self, run_id, tool_call_id):
+        return self._json(self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe=""))
+
+    def read_tool_summary(self, run_id, tool_call_id):
+        path = self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe="")
+        return self._json(path + "?summary=true")
+
+    def read_tool_source(self, run_id, tool_call_id, offset, limit):
+        path = self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe="")
+        return self._json(path + "?" + urlencode({"source_offset": offset, "source_limit": limit}))
+
+    def read_tool_page(self, run_id, tool_call_id, offset):
+        path = self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe="")
+        return self._json(path + "?" + urlencode({"display_offset": offset}))
+
+    def tool_statistics(self, scope, session_id, *, name=None, exclude_observers=False):
+        query = {"user_id": scope["user_id"], "workspace_id": scope["workspace_id"],
+                 "session_id": session_id, "exclude_observers": str(exclude_observers).lower()}
+        if name is not None:
+            query["name"] = name
+        return self._json("/v1/runs/tool-history/stats?" + urlencode(query))
+
+    def model_dependencies(self, waiting_run_id, tool_call_id, run_ids):
+        return self._json(self._run_path(waiting_run_id) + "/model-dependencies",
+                          {"tool_call_id": tool_call_id, "run_ids": list(run_ids)})
+
+    def update_budget(self, run_id, budget, command_id, *, expected_revision=None):
+        payload = {"command_id": command_id, "budget": budget}
+        if expected_revision is not None:
+            payload["expected_revision"] = expected_revision
+        return self._json(self._run_path(run_id) + "/budget", payload)
+
+    def update_model(self, run_id, model, command_id, *, fallback_models=(), expected_revision=None):
+        payload = {"command_id": command_id, "model": model, "fallback_models": list(fallback_models)}
+        if expected_revision is not None:
+            payload["expected_revision"] = expected_revision
+        return self._json(self._run_path(run_id) + "/model", payload)
+
+    def update_context_policy(self, run_id, context_policy, command_id, *, expected_revision=None):
+        payload = {"command_id": command_id, "context_policy": context_policy}
+        if expected_revision is not None:
+            payload["expected_revision"] = expected_revision
+        return self._json(self._run_path(run_id) + "/context-policy", payload)
+
+    def tool_result(self, run_id: str, result: ToolResult, command_id: str) -> RunSnapshot:
+        return self._json(self._run_path(run_id) + "/tool-results", {
+            "command_id": command_id, "result": result,
+        })
+
+    def deliver_tool_result(self, run_id: str, result: ToolResult, command_id: str) -> None:
+        self._json(self._run_path(run_id) + "/tool-results?ack=true", {
+            "command_id": command_id, "result": result,
+        })
+
+    def events(self, run_id: str, after: int = 0) -> list[RunEvent]:
+        return list(self.iter_events(run_id, after))
+
+    def iter_events(self, run_id: str, after: int = 0) -> Iterator[RunEvent]:
+        """Read the Host's fixed history tail without retaining earlier events."""
+        return self._event_stream(run_id, after)
+
+    def iter_work_events(self, run_id: str, after: int = 0) -> Iterator[RunEvent]:
+        return self._event_stream(run_id, after, view="work")
+
+    def iter_receipt_events(self, run_id: str, after: int = 0) -> Iterator[RunEvent]:
+        return self._event_stream(run_id, after, projection="receipts")
+
+    def _event_stream(self, run_id: str, after: int, **options: str) -> Iterator[RunEvent]:
+        for event, _ in self.iter_event_frames(run_id, after, **options):
+            yield event
+
+    def iter_event_frames(self, run_id: str, after: int = 0, **options: str) -> Iterator[tuple[RunEvent, int]]:
+        query = urlencode({"after": after, "follow": "false", **options})
+        with self._open(self._run_path(run_id) + "/events?" + query, stream=True) as stream:
+            yield from _sse_frames(stream)
