@@ -82,53 +82,88 @@ def _observer_owner(service, session_id, caller, run_id):
     return {"scope": json.loads(source["scope"]), "domain": json.loads(source["domain"])}
 
 
-def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_id=None, through=None, observer=None):
+def _saved_snapshot(db, run_id, job_id):
+    row = db.execute("SELECT record FROM continuation_jobs WHERE run_id=:run AND job_id=:job",
+                     {"run": run_id, "job": job_id}).fetchone()
+    return json.loads(row["record"]).get("snapshot") if row else None
+
+
+def _ordered_jobs(db, run_id, owners):
+    """Order by the source revision, breaking ties in the continuation owner's insertion order."""
+    if len(owners) == 1:
+        return owners.items()
+    jobs, order = list(owners), []
+    for offset in range(0, len(jobs), 200):
+        values = {f"job{i}": value for i, value in enumerate(jobs[offset:offset + 200])}
+        names = ",".join(":" + key for key in values)
+        for row in db.execute(f"SELECT job_id,rowid FROM continuation_jobs "
+                              f"WHERE run_id=:run AND job_id IN ({names})", {**values, "run": run_id}):
+            key = row["job_id"]
+            position = owners[key]
+            if position is None:
+                # Older requests and a crash before the first job receipt may
+                # lack a cursor. Retain only their order, never all the bodies.
+                position = (_saved_snapshot(db, run_id, key) or {}).get("revision")
+            if position is not None:
+                order.append((position, row["rowid"], key))
+    return ((key, position) for position, _, key in sorted(order))
+
+
+def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_id=None, through=None, observer=None,
+                            max_revision=None):
     if observer:
-        owners = [job_id]
+        owners = {job_id: None}
     else:
         values = {"session": session_id, "run": run_id, "cut": through}
         condition = ""
+        saved = json_text(service.db.dialect, "job", "source_cursor", "revision")
+        if service.db.dialect == "postgresql":
+            saved = rf"CASE WHEN strpos(job, '\u0000') = 0 THEN {saved} END"
         if job_id is not None:
             condition = "AND id=:job"
             values["job"] = job_id
+            saved = "NULL"
         elif revision is not None:
-            saved = json_text(service.db.dialect, "job", "source_cursor", "revision")
-            if service.db.dialect == "postgresql":
-                saved = rf"CASE WHEN strpos(job, '\u0000') = 0 THEN {saved} END"
             condition = f"AND COALESCE({saved},:revision)=:revision"
             values["revision"] = str(revision)
-        owners = [row["id"] for row in service.store.all(f"""SELECT id FROM research_context_requests
+            saved = "NULL"
+        owners = {}
+        for row in service.db.execute(f"""SELECT id,{saved} AS position FROM research_context_requests
             WHERE session_id=:session AND run_id=:run AND (CAST(:cut AS TEXT) IS NULL OR created_at<=:cut)
-            {condition}""", values)]
+            {condition}""", values):
+            position = row["position"]
+            owners[row["id"]] = int(position) if position and position.isdecimal() else revision
     if not owners:
-        return []
+        return
     # ResearchApplication uses sibling domain targets with the same storage
     # owner. Do not instantiate ContinuationService: reads must not migrate it.
     research_target = service.db.target
     target = research_target.storage.target(research_target.local_path.with_name("continuation.sqlite"), "continuation")
     if target.storage.kind == "sqlite" and not target.local_path.is_file():
-        return []
-    with closing(connect(target)) as db:
+        return
+    with closing(connect(target)) as db, db.session():
         present = (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='continuation_jobs'").fetchone()
                    if db.dialect == "sqlite" else db.execute("SELECT to_regclass('continuation_jobs')").fetchone()[0])
         if not present:
-            return []
-        result = []
-        for offset in range(0, len(owners), 200):
-            values = {f"job{i}": value for i, value in enumerate(owners[offset:offset + 200])}
-            names = ",".join(":" + key for key in values)
-            for row in db.execute(f"SELECT job_id,record,rowid FROM continuation_jobs "
-                                  f"WHERE run_id=:run AND job_id IN ({names})", {**values, "run": run_id}):
-                snapshot = json.loads(row["record"]).get("snapshot")
-                if not snapshot or (revision is not None and snapshot.get("revision") != revision):
+            return
+        previous = None
+        for key, position in _ordered_jobs(db, run_id, owners):
+            # A retry only loses its place after an earlier copy of this
+            # revision passed the owner checks. Direct reads name their job.
+            if max_revision is not None and position is not None:
+                if position > max_revision:
+                    break
+                if position == previous:
                     continue
-                spec = snapshot.get("spec", {})
-                if observer and not same_owner(spec, observer):
-                    continue
-                if spec.get("run_id") == run_id and spec.get("domain", {}).get("session_id") == session_id:
-                    result.append((row["rowid"], {"continuation_job_id": row["job_id"]}, snapshot))
-        return [(origin, snapshot) for _, origin, snapshot in
-                sorted(result, key=lambda item: (item[2]["revision"], item[0]))]
+            snapshot = _saved_snapshot(db, run_id, key)
+            if not snapshot or (revision is not None and snapshot.get("revision") != revision):
+                continue
+            spec = snapshot.get("spec", {})
+            if observer and not same_owner(spec, observer):
+                continue
+            if spec.get("run_id") == run_id and spec.get("domain", {}).get("session_id") == session_id:
+                previous = snapshot["revision"]
+                yield {"continuation_job_id": key}, snapshot
 
 
 def snapshots(service, run, session_id, *, through=None):
@@ -138,7 +173,7 @@ def snapshots(service, run, session_id, *, through=None):
 def iter_snapshots(service, run, session_id, *, through=None):
     """Merge sources in revision order. Decode only the winning copy of each cut."""
     organized = ((snap["revision"], origin, snap) for origin, snap in
-                 _continuation_snapshots(service, session_id, run["id"], through=through)
+                 _continuation_snapshots(service, session_id, run["id"], through=through, max_revision=run["revision"])
                  if snap["revision"] <= run["revision"])
     rows = service.db.execute("""SELECT id,revision,snapshot FROM research_native_snapshots
             WHERE session_id=:session AND run_id=:run AND revision<=:revision
