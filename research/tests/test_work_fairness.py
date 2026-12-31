@@ -136,6 +136,39 @@ class WorkFairnessTests(unittest.TestCase):
                     self.assertEqual(counts, {("a", "knowledge"): 16, ("a", "ttcs"): 16,
                                               ("b", sibling_kind): 32})
 
+    def test_collection_deadline_survives_a_gap_before_discovery(self):
+        from aros_research.loop_work import LoopWorkBusy
+
+        for kind, handler in (("session", "_advance_session"), ("main_tools", "_advance_tools")):
+            for requested in (False, True):
+                with self.subTest(kind=kind, requested=requested), patch("aros_research.worker.time") as clock:
+                    worker = ResearchWorker(Application(), workers=1, interval=1)
+                    self.addCleanup(worker.close)
+                    worker._discovery_sources = lambda: {"pending": lambda: []}
+                    worker.poll_at[("discover", "pending")] = 200
+                    worker._submit = lambda _, key: worker._advance(key)
+                    key = (kind, "id")
+                    worker.requested.add(key)
+                    clock.monotonic.return_value = 100
+                    attempts = []
+
+                    def locked(_):
+                        attempts.append(clock.monotonic())
+                        raise LoopWorkBusy("held")
+
+                    def next_turn(_):
+                        clock.monotonic.return_value += 0.25
+                        if clock.monotonic() == 100.5:
+                            worker.discovered["pending"] = {key}
+                            if requested:
+                                worker.requested.add(key)
+                        elif clock.monotonic() > 101:
+                            worker.stopped.set()
+
+                    with patch.object(worker, handler, locked), patch.object(worker.changed, "wait", next_turn):
+                        worker._run()
+                    self.assertEqual(attempts, [100, 100.5 if requested else 101])
+
     def test_first_collection_uses_one_poll_interval_without_blocking_explicit_input(self):
         worker = ResearchWorker(Application(), workers=2, interval=1)
         self.addCleanup(worker.close)

@@ -149,7 +149,9 @@ class ResearchWorker:
                     pending.update(self.requested)
                     now = time.monotonic()
                     selected = self._select(pending, now, resolve="requests" in sources)
-                    self.poll_at = {key: value for key, value in self.poll_at.items() if key in pending or key in self.active}
+                    # An initial request can precede the scan that discovers the same work.
+                    self.poll_at = {key: value for key, value in self.poll_at.items()
+                                    if key in self.work_at or (value > now and key[0] in {"session", "main_tools"})}
                     self.active.update(selected)
                     self.requested.difference_update(selected)
                     for source, items in self.discovered.items():
@@ -288,7 +290,7 @@ class ResearchWorker:
         if scope is None and key[0] in {"acquisition", "knowledge_search", "knowledge_overview", "knowledge_synthesis", "knowledge_user_task", "knowledge_semantic", "knowledge_maintenance"}:
             scope = json.loads(key[1])["scope"]
         if scope is not None:
-            return ("material", *(scope.get(field) for field in ("user_id", "workspace_id", "project_id")))
+            return ("material", scope.get("user_id"), scope.get("workspace_id"), scope.get("project_id"))
         return ("unscoped",)
 
     def _discovery_sources(self):
