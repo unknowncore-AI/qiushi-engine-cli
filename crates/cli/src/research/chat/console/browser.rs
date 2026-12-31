@@ -22,9 +22,16 @@ enum Read {
     Previous(u64),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Folder,
+    File,
+    Input,
+}
+
 struct Page {
     path: String,
-    file: bool,
+    source: Source,
     position: usize,
     visible_entries: Option<(std::ops::Range<usize>, usize)>,
     raw: bool,
@@ -87,8 +94,18 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn load(files: &SessionFiles, path: &str, file: bool, offset: u64) -> Result<Content> {
-    if !file {
+fn load(files: &SessionFiles, path: &str, source: Source, offset: u64) -> Result<Content> {
+    if source == Source::Input {
+        let (text, next) = files.input_at(path, offset)?;
+        return Ok(Content::Text {
+            chars: display::plain(&text).chars().collect(),
+            view: View::default(),
+            width: 0,
+            next,
+            plot: None,
+        });
+    }
+    if source == Source::Folder {
         let mut listing = files.list(path, 10_000)?;
         order_entries(&mut listing.entries);
         return Ok(Content::Folder(listing));
@@ -144,10 +161,10 @@ fn text_page(path: &str, chunk: &aros_protocol::FileChunk) -> Result<Content> {
 }
 
 impl Page {
-    fn new(path: String, file: bool) -> Self {
+    fn new(path: String, source: Source) -> Self {
         Self {
             path,
-            file,
+            source,
             position: 0,
             visible_entries: None,
             raw: false,
@@ -181,7 +198,7 @@ impl Browser {
         root: FileRoot,
         initial: Option<&str>,
     ) -> Self {
-        let mut page = Page::new(String::new(), false);
+        let mut page = Page::new(String::new(), Source::Folder);
         let files = match SessionFiles::new(api, session, root) {
             Ok(files) => Some(files),
             Err(error) => {
@@ -199,9 +216,11 @@ impl Browser {
         if let Some(path) = initial.filter(|_| browser.files.is_some()) {
             browser.parents.push(browser.page);
             for (i, _) in path.match_indices('/') {
-                browser.parents.push(Page::new(path[..i].into(), false));
+                browser
+                    .parents
+                    .push(Page::new(path[..i].into(), Source::Folder));
             }
-            browser.page = Page::new(path.into(), true);
+            browser.page = Page::new(path.into(), Source::File);
         }
         browser.refresh();
         browser
@@ -213,7 +232,10 @@ impl Browser {
 
     fn trace_file(&self) -> Option<(&str, &str)> {
         let path = &self.page.path;
-        if !self.page.file || !path.starts_with("trace/") || path.chars().any(char::is_control) {
+        if self.page.source != Source::File
+            || !path.starts_with("trace/")
+            || path.chars().any(char::is_control)
+        {
             return None;
         }
         // Session tool history only resolves Runs registered to this study.
@@ -242,6 +264,20 @@ impl Browser {
         (first || input && file.ends_with(".md")).then_some(self.page.path.as_str())
     }
 
+    pub(super) fn reading_input(&self) -> bool {
+        self.page.source == Source::Input
+    }
+
+    pub(super) fn open_input(&mut self) {
+        let Some(path) = self.input_path() else {
+            return;
+        };
+        let child = Page::new(path.into(), Source::Input);
+        self.pending = None;
+        self.parents.push(std::mem::replace(&mut self.page, child));
+        self.refresh();
+    }
+
     pub(super) fn turn_path(&self) -> Option<&str> {
         let (_, file) = self.trace_file()?;
         let ordinal = file
@@ -260,7 +296,7 @@ impl Browser {
         };
         let (send, receive) = mpsc::channel();
         let path = self.page.path.clone();
-        let file = self.page.file;
+        let source = self.page.source;
         let offset = match read {
             Read::Refresh => self.page.offsets.last().copied().unwrap_or(0),
             Read::Restart => 0,
@@ -269,7 +305,7 @@ impl Browser {
         self.page.read_error = None;
         self.pending = Some((read, receive));
         thread::spawn(move || {
-            let content = load(&files, &path, file, offset)
+            let content = load(&files, &path, source, offset)
                 .unwrap_or_else(|e| Content::ReadError(e.to_string()));
             let _ = send.send(content);
         });
@@ -409,7 +445,11 @@ impl Browser {
                     } else {
                         format!("{}/{}", self.page.path, name(entry))
                     };
-                    let child = Page::new(path, entry.kind == EntryKind::File);
+                    let source = match entry.kind {
+                        EntryKind::File => Source::File,
+                        _ => Source::Folder,
+                    };
+                    let child = Page::new(path, source);
                     self.parents.push(std::mem::replace(&mut self.page, child));
                     self.refresh();
                 }
@@ -662,7 +702,7 @@ mod tests {
             parents: Vec::new(),
             pending: None,
             height: 1,
-            page: Page::new("trace/Step_2/Knowledge_1/Turn_10.md".into(), true),
+            page: Page::new("trace/Step_2/Knowledge_1/Turn_10.md".into(), Source::File),
         };
         assert_eq!(
             browser.turn_path(),
@@ -674,16 +714,16 @@ mod tests {
             "trace/Step_2/Knowledge_1/Inputs/00000043-user.md",
             "trace/Step-000002/SessionSpirit-01/Context-000000.md",
         ] {
-            browser.page = Page::new(path.into(), true);
+            browser.page = Page::new(path.into(), Source::File);
             assert_eq!(browser.input_path(), Some(path));
         }
-        browser.page.file = false;
+        browser.page.source = Source::Folder;
         assert_eq!(browser.input_path(), None);
         assert_eq!(browser.turn_path(), None);
         let legacy = "trace/Step-000002/SessionSpirit-01/Turn-000010.md";
-        browser.page = Page::new(legacy.into(), true);
+        browser.page = Page::new(legacy.into(), Source::File);
         assert_eq!(browser.turn_path(), Some(legacy));
-        browser.page.file = false;
+        browser.page.source = Source::Folder;
         assert_eq!(browser.turn_path(), None);
         for path in [
             "workspace/Turn_1.md",
@@ -697,7 +737,7 @@ mod tests {
             "trace/Step_2/Summary.md",
             "trace/Turn_notes.md",
         ] {
-            browser.page = Page::new(path.into(), true);
+            browser.page = Page::new(path.into(), Source::File);
             assert_eq!(browser.turn_path(), None);
             assert_eq!(browser.input_path(), None);
         }
@@ -757,6 +797,35 @@ mod tests {
     }
 
     #[test]
+    fn closing_the_original_input_restores_the_turn_even_with_a_read_in_flight() {
+        let path = "trace/Step_1/Agent1_1/Turn_1.md";
+        let mut browser = Browser {
+            files: None,
+            parents: Vec::new(),
+            pending: None,
+            height: 3,
+            page: Page {
+                position: 17,
+                offsets: vec![0, 300],
+                ..Page::new(path.into(), Source::File)
+            },
+        };
+        browser.open_input();
+        assert!(browser.reading_input());
+        assert!(browser.input_path().is_none() && browser.turn_path().is_none());
+        assert_eq!(browser.page.offsets, [0]);
+        browser.open_input();
+        assert_eq!(browser.parents.len(), 1);
+        let (send, receive) = mpsc::channel();
+        browser.pending = Some((Read::Next(8192), receive));
+        assert!(browser.up());
+        assert!(send.send(Content::Notice("late".into())).is_err());
+        assert_eq!(browser.turn_path(), Some(path));
+        assert_eq!(browser.page.position, 17);
+        assert_eq!(browser.page.offsets, [0, 300]);
+    }
+
+    #[test]
     fn earlier_rows_stay_readable_after_a_failed_page_turn() {
         let content = b"one\ntwo\nthree\nfour\nfive\nsix";
         let mut browser = Browser {
@@ -766,7 +835,7 @@ mod tests {
             height: 1,
             page: Page {
                 content: page_of(content, 0, 14),
-                ..Page::new("data.csv".into(), true)
+                ..Page::new("data.csv".into(), Source::File)
             },
         };
         let receive = |read, content| {
@@ -809,7 +878,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        let mut page = Page::new("scan.csv".into(), true);
+        let mut page = Page::new("scan.csv".into(), Source::File);
         page.content = Content::Text {
             chars: text.chars().collect(),
             view: View::default(),
@@ -849,7 +918,7 @@ mod tests {
             parents: vec![],
             page: Page {
                 content: folder(&[]),
-                ..Page::new(String::new(), false)
+                ..Page::new(String::new(), Source::Folder)
             },
             pending: None,
             height: 1,
@@ -869,7 +938,7 @@ mod tests {
             page: Page {
                 content: folder(&["a", "b", "c", "d", "测量结果.csv", "f"]),
                 position: 3,
-                ..Page::new("deliverables".into(), false)
+                ..Page::new("deliverables".into(), Source::Folder)
             },
             pending: None,
             height: 1,
@@ -893,7 +962,7 @@ mod tests {
             parents: Vec::new(),
             page: Page {
                 content: folder(&["report.txt"]),
-                ..Page::new(String::new(), false)
+                ..Page::new(String::new(), Source::Folder)
             },
             pending: Some((Read::Refresh, receive)),
             height: 10,

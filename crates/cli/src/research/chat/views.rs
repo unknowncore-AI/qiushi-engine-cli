@@ -273,16 +273,8 @@ impl View {
                 return trace(api, id, Some(number + 1), Some((number, offset)))
             }
             Self::Input { path, offset } => {
-                let page = api.request(
-                    &["sessions", id, "trace-input"],
-                    &[("path", path.clone()), ("offset", offset.to_string())],
-                    None,
-                )?;
-                let mut text = page["text"]
-                    .as_str()
-                    .ok_or("Missing saved input.")?
-                    .to_owned();
-                if let Some(next) = page["next_offset"].as_u64() {
+                let (mut text, next) = input_page(api, id, &path, offset)?;
+                if let Some(next) = next {
                     text.push_str(&format!("\n\nContinue  /input {path} --offset {next}"));
                 }
                 return Ok(text);
@@ -778,9 +770,31 @@ pub(super) enum FileRoot {
     Results,
 }
 
+fn input_page(
+    api: &ResearchApi,
+    id: &str,
+    path: &str,
+    offset: u64,
+) -> Result<(String, Option<u64>)> {
+    let mut page = api.request(
+        &["sessions", id, "trace-input"],
+        &[("path", path.to_owned()), ("offset", offset.to_string())],
+        None,
+    )?;
+    let Value::String(text) = page["text"].take() else {
+        return Err("Missing saved input.".into());
+    };
+    let next = page["next_offset"].as_u64();
+    if next.is_some_and(|n| n <= offset) {
+        return Err("Saved input did not advance.".into());
+    }
+    Ok((text, next))
+}
+
 #[derive(Clone)]
 pub(super) struct SessionFiles {
     api: ResearchApi,
+    session: String,
     root: String,
     results_at: Option<&'static str>,
 }
@@ -824,9 +838,14 @@ impl SessionFiles {
         };
         Ok(Self {
             api,
+            session: field(session, "id").to_owned(),
             root,
             results_at,
         })
+    }
+
+    pub fn input_at(&self, path: &str, offset: u64) -> Result<(String, Option<u64>)> {
+        input_page(&self.api, &self.session, path, offset)
     }
 
     pub fn empty_folder(&self, relative: &str) -> &'static str {

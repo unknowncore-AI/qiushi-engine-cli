@@ -90,7 +90,7 @@ impl Workspace {
         }
         self.files.as_ref()?.turn_path()
     }
-    pub(super) fn input_path(&self) -> Option<&str> {
+    fn input_path(&self) -> Option<&str> {
         if self.place != Files || self.show_personal {
             return None;
         }
@@ -362,6 +362,16 @@ impl Workspace {
                     self.navigate(action);
                 }
             }
+            Char('i' | 'I')
+                if self.input_path().is_some()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(view) = &mut self.files {
+                    view.open_input();
+                }
+            }
             Char('w' | 'W')
                 if self.place == Files
                     && self.api.shared.is_none()
@@ -505,6 +515,16 @@ impl Workspace {
                     }
                     Study if w < 49 => "Enter tools   ↑↓ scroll   Esc chat",
                     Study => "Enter tools   ↑↓ scroll   ← → views   Esc chat",
+                    Files
+                        if !self.show_personal
+                            && self.files.as_ref().is_some_and(Browser::reading_input) =>
+                    {
+                        if w < 44 {
+                            "Original input   Esc back"
+                        } else {
+                            "Original input   PgUp PgDn scroll   Esc back"
+                        }
+                    }
                     Files if self.input_path().is_some() && self.turn_path().is_some() => {
                         "I original input   T tool call   Esc back"
                     }

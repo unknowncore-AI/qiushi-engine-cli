@@ -1346,13 +1346,6 @@ impl Console {
                 self.dirty = true;
                 let options = self.menu_options();
                 if let Some(w) = &mut self.workspace {
-                    if matches!(key.code, KeyCode::Char('i' | 'I')) && !control && !alt {
-                        if let Some(path) = w.input_path() {
-                            let command = format!("/input {path}");
-                            w.select(desk::Place::Chat);
-                            return Ok(Input::Line(command));
-                        }
-                    }
                     if matches!(key.code, KeyCode::Char('t' | 'T'))
                         && !control
                         && !alt
