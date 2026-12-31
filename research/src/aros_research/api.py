@@ -396,6 +396,7 @@ class ResearchApplication:
                         raise ApiError(403, "owner_required", "Only the project owner can open original Run inputs")
                     from .trace_tools import read_input
                     return read_input(service, session_id, query.get("path", [""])[0],
+                        run_id=query.get("run_id", [None])[0],
                         offset=int(query.get("offset", ["0"])[0]), limit=int(query.get("limit", ["8192"])[0]))
                 if parts[2:3] == ["tool-history"] and method == "GET":
                     from . import trace_tools

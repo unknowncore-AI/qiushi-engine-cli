@@ -138,6 +138,20 @@ class TurnReaderTests(TestCase):
             "name": "read", "arguments": {"ref": ref, **options}})
         return json.loads(response["content"][0]["text"])
 
+    def test_owner_can_open_a_registered_runs_first_input_before_file_export(self):
+        self.gateway.get = Mock(side_effect=AssertionError("loaded the whole Run"))
+        self.gateway.read_input_page = Mock(return_value={"text": "波🌐"})
+        route = f"/v1/research/sessions/{self.sid}/trace-input?" + urlencode(
+            {"run_id": self.run, "offset": 19, "limit": 2})
+        self.assertEqual(self.app.dispatch("GET", route)["text"], "波🌐")
+        self.gateway.read_input_page.assert_called_once_with(self.run, event=None, offset=19, limit=2)
+        self.gateway.read_input_page.reset_mock()
+        with self.assertRaises(KeyError):
+            self.app.dispatch("GET", route.replace(f"/{self.sid}/", f"/{self.session()}/"))
+        with self.assertRaises(ValueError):
+            self.app.dispatch("GET", route + "&path=Turn_1.md")
+        self.gateway.read_input_page.assert_not_called()
+
     def test_original_inputs_follow_the_saved_boundary_without_fetching_a_snapshot(self):
         self.gateway.get = Mock(side_effect=AssertionError("loaded the whole Run"))
         self.gateway.read_input_page = Mock(return_value={"text": "测🌐", "next_offset": 5})
@@ -189,9 +203,10 @@ class TurnReaderTests(TestCase):
         url = route.replace("/research/sessions/", f"/research/projects/{project}/shared/sessions/")
         for role in ("editor", "viewer"):
             access = shared.ProjectAccess("peer", "researcher", "lab", project, role)
-            with self.assertRaises(ApiError) as error:
-                self.app.dispatch("GET", url, project_access=access)
-            self.assertEqual(error.exception.status, 403)
+            for target in (url, url.split("?")[0] + "?" + urlencode({"run_id": self.run})):
+                with self.assertRaises(ApiError) as error:
+                    self.app.dispatch("GET", target, project_access=access)
+                self.assertEqual(error.exception.status, 403)
         self.gateway.read_input_page.assert_not_called()
         owner = shared.ProjectAccess("researcher", "researcher", "lab", project, "owner")
         self.assertEqual(self.app.dispatch("GET", url, project_access=owner)["text"], "测🌐")

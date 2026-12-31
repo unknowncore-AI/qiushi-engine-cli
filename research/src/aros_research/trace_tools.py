@@ -386,9 +386,19 @@ def _trace_page(service, session_id, path, cwd, *, call=None):
     return index, page
 
 
-def read_input(service, session_id, path, *, cwd=None, offset=0, limit=8192, caller=None):
+def read_input(service, session_id, path, *, run_id=None, cwd=None, offset=0, limit=8192, caller=None):
     if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
         raise ValueError("Use a nonnegative offset and positive character limit")
+    limit = min(limit, 32768)
+    if run_id is not None:
+        # The owner's Run view can precede file export. Only the initial
+        # input is addressed by Run. Later inputs need a published page.
+        if path or caller is not None:
+            raise ValueError("Choose a trace path or a Run")
+        if not service.store.one("SELECT id FROM research_runs WHERE session_id=:session AND id=:run",
+                                 {"session": session_id, "run": run_id}):
+            raise KeyError("No matching Run in this Session")
+        return service.gateway.read_input_page(run_id, event=None, offset=offset, limit=limit)
     index, page = _trace_page(service, session_id, path, cwd)
     if caller and caller["domain"].get("kind") == "research_task" and caller["run_id"] != index["run_id"]:
         # A delegated task does not inherit the other agents' assembled inputs.
@@ -406,7 +416,7 @@ def read_input(service, session_id, path, *, cwd=None, offset=0, limit=8192, cal
         if len(matching) != 1:
             raise KeyError("Choose the first Turn or a saved input from this Session")
         event, = matching
-    return service.gateway.read_input_page(index["run_id"], event=event, offset=offset, limit=min(limit, 32768))
+    return service.gateway.read_input_page(index["run_id"], event=event, offset=offset, limit=limit)
 
 
 def read_turn(service, session_id, path, call, *, cwd=None, offset=None, links=True, source=None):
