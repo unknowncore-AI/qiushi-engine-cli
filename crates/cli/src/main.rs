@@ -24,6 +24,7 @@ mod universe;
 
 const USER_ENV: &str = "ORIGO_USER_ID";
 const WORKSPACE_ENV: &str = "ORIGO_WORKSPACE_ID";
+const PRODUCT_MARK: &str = "Q↗ ";
 const PRODUCT: &str = "Qiushi Engine CLI";
 
 // Keep copyable commands usable for installations that still have only the original launcher.

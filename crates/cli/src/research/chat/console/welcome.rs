@@ -228,13 +228,26 @@ impl Welcome {
         } else {
             "Step 1 · Direct"
         };
-        let product = clip(crate::PRODUCT, w);
-        let mut rows = vec![format!("  {}", paint(Tone::Brand, &product))];
-        let mut remaining = w - product.width();
-        if remaining >= start.width() + 3 {
-            rows[0].push_str(&format!("   {}", paint(Tone::Accent, start)));
-            remaining -= start.width() + 3;
+        let name = if width >= crate::PRODUCT.width() + crate::PRODUCT_MARK.width() {
+            crate::PRODUCT
+        } else {
+            crate::PRODUCT
+                .split_whitespace()
+                .next()
+                .unwrap_or(crate::PRODUCT)
+        };
+        let product = format!("{}{name}", crate::PRODUCT_MARK);
+        let mut remaining = width - product.width();
+        let mut title = paint(Tone::Brand, product);
+        if remaining > start.width() {
+            let gap = (remaining - start.width()).min(3);
+            title.push_str(&" ".repeat(gap));
+            title.push_str(&paint(Tone::Accent, start));
+            remaining -= start.width() + gap;
         }
+        let indent = remaining.min(2);
+        let mut rows = vec![" ".repeat(indent) + &title];
+        remaining -= indent;
         if let Some(label) = &self.project {
             if label.width() + 5 <= remaining {
                 rows[0].push_str(&format!(
@@ -395,6 +408,14 @@ fn recent_studies_require_a_reply_before_showing_an_empty_state() {
     };
     let page = |home: &Welcome| home.header(41, 7, &[], false).join("\n");
     let loading = page(&welcome);
+    let title = |width| welcome.header(width, 7, &[], false).remove(0);
+    assert!(title(12).contains(&format!(
+        "{}{}",
+        crate::PRODUCT_MARK,
+        crate::PRODUCT.split_whitespace().next().unwrap()
+    )));
+    assert!(title(20).contains(&format!("{}{}", crate::PRODUCT_MARK, crate::PRODUCT)));
+    assert!(title(37).contains("Step 0 · Spirit"));
     for label in [
         "Step 0 · Spirit",
         "Workspace",
