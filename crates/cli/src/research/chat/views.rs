@@ -972,7 +972,7 @@ impl SessionFiles {
         read_chunk(request)
     }
 
-    fn session_relative<'a>(&self, path: &'a str) -> Option<&'a str> {
+    pub(super) fn session_relative<'a>(&self, path: &'a str) -> Option<&'a str> {
         let root = self.root.trim_end_matches(['/', '\\']);
         let (prefix, suffix) = path.split_at_checked(root.len())?;
         if !prefix.split(['/', '\\']).eq(root.split(['/', '\\'])) {
