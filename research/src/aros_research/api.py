@@ -422,7 +422,8 @@ class ResearchApplication:
                                      previous_files=query.get("previous_files", ["0"])[0] == "1")
                 if len(parts) >= 3 and parts[2] in {"trajectory", "progress", "copilot"}:
                     from .observers.api import dispatch as observers
-                    result = observers(self, service, method, session_id, parts[2:], query, payload, command_id)
+                    result = observers(self, service, method, session_id, parts[2:], query, payload, command_id,
+                                       viewer=project_access is not None and project_access.role == "viewer")
                     if result is not None:
                         return result
                 if parts[2:] == ["explanations", "export"] and method == "GET":

@@ -225,6 +225,71 @@ class TurnReaderTests(TestCase):
         self.assertIn("/Step_1/", path)
         self.assertEqual(trace_tools.read_turn(self.service, self.sid, path, 1), self.calls[child, "scan"])
 
+    def test_shared_viewer_copilot_remains_read_only_in_a_reopened_worker(self):
+        from aros_research.observers import copilot
+
+        project = self.service.organization.save_project(scope=self.scope, title="Calibration")["id"]
+        session_projects.move(self.service, self.sid, expected_project_id=None, target_project_id=project,
+                              command_id="share-for-review")
+        self.service.db.execute("UPDATE research_runs SET status='running' WHERE id=:run", {"run": self.run})
+        tools = [{"name": name, "description": name, "input_schema": {"type": "object"}}
+                 for name in ("read", "write", "edit")]
+        main = {**self.spec, "tools": tools, "allowed_tools": ["read", "write", "edit"], "external_tools": []}
+        self.gateway.get = Mock(return_value={"spec": main, "messages": main["messages"],
+                                             "revision": 1, "status": "running"})
+        self.gateway.create = Mock(side_effect=lambda spec, command: {
+            "spec": spec, "status": "completed", "revision": 1, "messages": spec["messages"],
+            "result": {"content": [{"type": "text", "text": "Check the reference spectrum."}]}})
+        self.gateway.ensure_directory = Mock()
+        self.gateway.usage = Mock(return_value={})
+        url = f"/v1/research/projects/{project}/shared/sessions/{self.sid}/copilot"
+
+        def ask(actor, role, command):
+            return self.app.dispatch("POST", url, {"text": "What needs checking?", "command_id": command},
+                project_access=shared.ProjectAccess(actor, "researcher", "lab", project, role))["answer"]["id"]
+
+        question = ask("reader", "viewer", "read-only")
+        self.assertEqual(ask("reader", "viewer", "read-only"), question)
+        with self.app.service() as worker:
+            answer = copilot.advance(worker, question)
+        self.assertEqual(answer["content"], "Check the reference spectrum.")
+        spec = self.gateway.create.call_args.args[0]
+        self.assertEqual(set(spec["allowed_tools"]), {"read", "research_read"})
+        self.assertEqual({tool["name"] for tool in spec["tools"]}, {"read", "research_read"})
+        self.assertEqual(spec["write_scope"]["roots"], [])
+        self.gateway.ensure_directory.assert_not_called()
+
+        edit = ask("collaborator", "editor", "edit")
+        with self.app.service() as worker:
+            self.assertEqual(copilot.advance(worker, edit)["state"], "complete")
+        spec = self.gateway.create.call_args.args[0]
+        self.assertEqual(set(spec["allowed_tools"]), {"read", "write", "edit", "research_read"})
+        scratch, = spec["write_scope"]["roots"]
+        self.assertTrue(scratch.startswith(f"Sessions/{self.sid}/memory/copilot/"))
+        self.gateway.ensure_directory.assert_called_once_with(scratch)
+
+        # A subsequent question by the same person may inherit an editor's
+        # prefix, but its tools must follow the new request.
+        prior = {"spec": spec, "messages": spec["messages"], "revision": 1, "status": "completed"}
+        first = self.gateway.get.return_value
+        self.gateway.get.side_effect = lambda run: first if run == self.run else prior
+        follow = ask("collaborator", "viewer", "follow-up")
+        with self.app.service() as worker:
+            self.assertEqual(copilot.advance(worker, follow)["state"], "complete")
+        follow_spec = self.gateway.create.call_args.args[0]
+        self.assertEqual(set(follow_spec["allowed_tools"]), {"read", "research_read"})
+        self.assertEqual(follow_spec["write_scope"]["roots"], [])
+        self.assertIn("read-only", follow_spec["messages"][-1]["content"][0]["text"])
+        self.gateway.ensure_directory.assert_called_once_with(scratch)
+
+        prior = {**prior, "spec": follow_spec, "messages": follow_spec["messages"]}
+        restored = ask("collaborator", "editor", "restored")
+        with self.app.service() as worker:
+            self.assertEqual(copilot.advance(worker, restored)["state"], "complete")
+        restored_spec = self.gateway.create.call_args.args[0]
+        self.assertEqual(restored_spec["write_scope"]["roots"], [scratch])
+        self.assertEqual(set(restored_spec["allowed_tools"]), set(spec["allowed_tools"]))
+
     def test_moving_project_changes_viewer_access_without_rewriting_the_run(self):
         path = self.export(self.run, [("blue", "read")])
         original = self.calls[self.run, "blue"]

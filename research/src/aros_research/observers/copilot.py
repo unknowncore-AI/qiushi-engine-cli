@@ -122,6 +122,7 @@ def _thread(service, question):
         rows = service.store.all(entries("actor,content,refs,state,seq", "seq<:seq") + " ORDER BY seq", params)
         thread["history"] = [{"actor": row["actor"], "text": row["content"], "refs": json.loads(row["refs"]),
                               "state": row["state"]} for row in rows]
+    thread["source"] = json.loads(thread["source"] or "null")
     return thread
 
 
@@ -294,7 +295,7 @@ def _context(service, session_id, thread, source, main, prefix, question_id):
         derived = [item for item in checkpoint.get("derived_message_ids", []) if item in present]
         derived.extend(item["message_id"] for item in messages
                        if item["message_id"].startswith("continuation-memory-"))
-        update = _main_update(json.loads(thread["source"] or "null"), source, main, prefix, question_id)
+        update = _main_update(thread["source"], source, main, prefix, question_id)
         if update:
             messages.append(update)
             derived.append(update["message_id"])
@@ -313,7 +314,7 @@ def _context(service, session_id, thread, source, main, prefix, question_id):
     return messages, derived, continued
 
 
-def ask(service, session_id, text, *, refs=(), command_id):
+def ask(service, session_id, text, *, refs=(), command_id, viewer=False):
     if not isinstance(text, str) or not text.strip():
         raise ValueError("Ask a nonempty question")
     if not isinstance(command_id, str) or not command_id.strip():
@@ -333,8 +334,9 @@ def ask(service, session_id, text, *, refs=(), command_id):
                 {"session": session_id, "user": current_user_id() or ""}):
             raise Conflict("Copilot is answering the current question")
         target = _main_target(service, session_id)
-        # This pins the selected Main, not a native snapshot captured at click time.
-        source = encode({"run_id": target}) if target else None
+        # The worker may reopen this question without the original project request.
+        # Pin the selected Main and the viewer restriction until it freezes the Run.
+        source = encode({"run_id": target, "viewer": viewer}) if target or viewer else None
         stamp = now()
         service.db.execute("""INSERT INTO research_observer_copilot_messages
             (id,session_id,human_user_id,actor,content,refs,state,command_id,created_at,source)
@@ -434,7 +436,14 @@ def _prepare(service, answer):
     messages, derived, continued = _context(service, session_id, thread, source, main, prefix, question_id)
     native = continued or main
     spec = native["spec"].copy() if native else None
-    native_tools = runs.read_tools(service) if spec is None else _side_tools(spec)
+    # A viewer's tool subset belongs to that answer. On the same Main a
+    # later editor can use the original tools again without losing the thread.
+    tool_source = spec
+    if main and continued and (thread["source"] or {}).get("run_id") == source["run_id"]:
+        tool_source = main["spec"]
+    native_tools = runs.read_tools(service) if tool_source is None else _side_tools(tool_source)
+    if target and target.get("viewer"):
+        native_tools = [tool for tool in native_tools if tool["name"] in runs.READ_TOOLS]
     directory = spec.get("working_directory", session["working_directory"]) if spec else session["working_directory"]
     pointed = _pointed(service, session_id, json.loads(question["refs"]), directory,
                        human_user_id=question["human_user_id"])
@@ -452,7 +461,9 @@ def _prepare(service, answer):
             "final_turns": 2, "context_reserve_tokens": 4096, "close_at_working_target": False}
 
     first_seq = thread["first_seq"]
-    scratch = support_directory(session_id, "memory", session_root=session["session_directory"]) + f"/copilot/C{first_seq}"
+    scratch = None
+    if "write" in allowed or "edit" in allowed:
+        scratch = support_directory(session_id, "memory", session_root=session["session_directory"]) + f"/copilot/C{first_seq}"
     # Establish the side assignment once. Successor answers keep that exact
     # prefix and append the human's next question, not another full assignment.
     tail = ""
@@ -463,14 +474,16 @@ def _prepare(service, answer):
     if continued is None or not assignment_present:
         if not assignment_present:
             tail = PROMPT + "\n\n"
-        if "write" in allowed or "edit" in allowed:
+        if scratch:
             tail += ("Your writable area: " + model_location(scratch, directory)
                      + ". Other research paths retain the Main working-directory meaning.\n")
         tail += ("The research root is " + model_location(".", directory) + ".\n"
                 + "Earlier files remain at their recorded paths. Use the research trace for further Main detail.\n")
-    elif ("write" in allowed or "edit" in allowed) and continued["spec"].get("write_scope", {}).get("roots") != [scratch]:
+    elif scratch and continued["spec"].get("write_scope", {}).get("roots") != [scratch]:
         tail = ("Your writable area: " + model_location(scratch, directory)
                 + ". Earlier files remain at their recorded paths.\n")
+    if not scratch and continued and continued["spec"].get("write_scope", {}).get("roots"):
+        tail += "This answer is read-only. The earlier writable area no longer applies.\n"
     if continued is None and source and source.get("step_ordinal") is not None:
         tail += f"Current research Step: {source['step_ordinal']}.\n"
     messages.append(_question(question, tail, pointed))
@@ -496,7 +509,7 @@ def _prepare(service, answer):
                             messages=messages, model=model, fallback_models=fallbacks, source_spec=spec,
                             tools=() if spec else [RESEARCH_READ], native_tools=() if spec else native_tools,
                             allowed_tools=allowed,
-                            write_roots=[scratch], checkpoint=checkpoint)
+                            write_roots=[scratch] if scratch else [], checkpoint=checkpoint)
         source_json = encode(source) if source else None
         service.db.execute("""UPDATE research_observer_copilot_messages SET run_id=:run,source=:source,
             input_message_count=:count,input_context_version=0,error=NULL WHERE id=:id""",

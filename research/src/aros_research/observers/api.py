@@ -50,7 +50,7 @@ def source(service, session_id, payload):
         offset=payload.get("offset", 0), limit=payload.get("limit", 65536))
 
 
-def dispatch(application, service, method, session_id, rest, query, payload, command_id):
+def dispatch(application, service, method, session_id, rest, query, payload, command_id, *, viewer=False):
     if rest == ["trajectory"] and method == "GET":
         return trajectory(service, session_id, query)
     if rest == ["progress"] and method == "GET":
@@ -67,7 +67,8 @@ def dispatch(application, service, method, session_id, rest, query, payload, com
         cursors = {key: int(query[key][0]) for key in ("after", "before", "limit") if key in query}
         return copilot.conversation(service, session_id, **cursors)
     if rest == ["copilot"] and method == "POST":
-        result = copilot.ask(service, session_id, payload.get("text"), refs=payload.get("refs", []), command_id=command_id)
+        result = copilot.ask(service, session_id, payload.get("text"), refs=payload.get("refs", []),
+                             command_id=command_id, viewer=viewer)
         application.wake(None)
         return result
     if len(rest) == 3 and rest[0] == "copilot" and rest[2] == "stop" and method == "POST":
