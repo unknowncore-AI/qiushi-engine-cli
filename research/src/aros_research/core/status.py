@@ -186,8 +186,9 @@ def activity(service, session_ids):
         {json_text(dialect, 'r.control_data', 'snapshot', 'error')} AS run_error,
         r.capacity_request,r.context_error,r.delegated_error,r.child_id,r.child_reason,
         review.id AS waiting_review_id,review.step_id AS waiting_step_id,
-        (SELECT error FROM research_outbox o WHERE o.run_id=r.id AND o.state='pending'
-            AND o.error IS NOT NULL ORDER BY o.seq LIMIT 1) AS delivery_error
+        (SELECT o.error FROM research_outbox o
+            WHERE o.session_id=r.session_id AND o.run_id=r.id AND o.state='pending'
+                AND o.error IS NOT NULL ORDER BY o.seq LIMIT 1) AS delivery_error
         FROM research_sessions s
         LEFT JOIN research_loops active_loop ON active_loop.id=s.current_loop
         LEFT JOIN research_events ending ON ending.seq=CASE WHEN active_loop.status='completed' THEN (

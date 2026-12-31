@@ -34,6 +34,32 @@ class DelegatedAllowanceTests(unittest.TestCase):
 
         return service, runs, parent, child, wait
 
+    def test_delivery_error_follows_the_selected_run_within_its_session(self):
+        from aros_research.views import progress
+
+        service, _, parent, child, _ = self.session()
+        sid = child["domain"]["session_id"]
+        other = service.create_session("Measure", scope={"user_id": "u", "workspace_id": "w"},
+            workspace_root=service.store.require("research_sessions", sid)["workspace_root"],
+            model={"model": "fixture"}, sync_instruction_files=False)["id"]
+
+        def failed(owner, run, command):
+            service.store.enqueue(owner, run, "input", {}, command)
+            service.db.execute("UPDATE research_outbox SET error=:error WHERE command_id=:command",
+                               {"error": command, "command": command})
+
+        failed(other, parent, "other-session")
+        failed(sid, child["run_id"], "delegated")
+        self.assertIsNone(progress(service, sid)["main_run"]["delivery_error"])
+        failed(sid, parent, "earlier")
+        failed(sid, parent, "later")
+        listed = {s["id"]: s["main_run"] for s in service.list_sessions()}
+        self.assertIsNone(listed[other])
+        self.assertEqual(listed[sid]["id"], parent)
+        self.assertEqual(listed[sid]["delivery_error"], "earlier")
+        service.db.execute("UPDATE research_outbox SET state='done' WHERE command_id='earlier'")
+        self.assertEqual(progress(service, sid)["main_run"]["delivery_error"], "later")
+
     def test_loop_reserves_one_allowance_and_waits_for_concurrent_budget_edit(self):
         from contextlib import nullcontext
         from types import SimpleNamespace
