@@ -8,7 +8,7 @@ from aros_research.core import models
 from aros_research.core.service import TERMINAL
 from aros_research.core.store import encode, identity, now
 from aros_research.source_tools import file_reader
-from aros_research.external_tools import ExternalTools
+from aros_research.external_tools import ExternalTools, can_advance_tools
 
 ACTORS = {"progress": "Memory/Progress", "copilot": "Copilot"}
 READ_TOOLS = ("read", "list", "image", "search", "glob", "grep")
@@ -113,14 +113,44 @@ def submit(service, row):
     return service.gateway.create(spec, "observer-create:" + row["run_id"], **options)
 
 
+def _streaming(service, row, checkpoint):
+    """A live model can advance its trace without publishing a new Run revision."""
+    if row["status"] != "running" or checkpoint.get("context_job_id") or checkpoint.get("context_recovery"):
+        return None
+    run_id, session = row["run_id"], row["session_id"]
+    saved = json.loads(row["snapshot"] or "null")
+    if not saved or saved.get("status") != "running":
+        return None
+    state = service.gateway.state(run_id)
+    if state["run_id"] != run_id:
+        raise ValueError("Harness state belongs to another Run")
+    through = state.get("last_event_seq")
+    if (not state.get("active_attempt_id") or through is None
+            or (state.get("domain") or {}).get("session_id") != session
+            or state["status"] != "running" or state["revision"] != saved["revision"]
+            or not can_advance_tools(state) or service.gateway.pending_tools(run_id)):
+        return None
+    trace = service.store.one("SELECT payload FROM research_outbox WHERE command_id=:id",
+                              {"id": f"trace-native:{session}:{run_id}"})
+    if not trace or json.loads(trace["payload"]).get("through_event") != through:
+        from aros_research.trace_files import enqueue_native
+        enqueue_native(service, run_id=run_id, through_event=through,
+                       actor=ACTORS[row["role"]], target_session_id=session)
+    return {**saved, "context_recovery": checkpoint.get("context_recovery")}
+
+
 def advance(service, run_id, handlers):
     """Submit or observe native work and deliver its tools."""
-    row = service.store.one("SELECT * FROM research_observer_runs WHERE run_id=:run", {"run": run_id})
+    row = service.store.one("""SELECT run_id,session_id,role,owner_id,status,snapshot,checkpoint,
+        CASE WHEN status='pending_create' THEN spec END AS spec
+        FROM research_observer_runs WHERE run_id=:run""", {"run": run_id})
     if row["status"] in TERMINAL:
         return json.loads(row["snapshot"])
     checkpoint = json.loads(row["checkpoint"])
     if row["status"] == "pending_create":
         snapshot = submit(service, row)
+    elif (saved := _streaming(service, row, checkpoint)) is not None:
+        return saved
     else:
         snapshot = service.gateway.get(run_id)
     if ExternalTools(service.gateway, handlers, state_path=service.db.target).advance(snapshot):

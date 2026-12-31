@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import Mock, patch
 
 from aros_research import spectrum_sources
 from aros_research.core.dispatch import admit_step, prepare_run
@@ -22,6 +23,35 @@ class ProgressRecovery(TestCase):
         self.service = ResearchService(db, None)
         self.sid = self.service.create_session("Check the residuals.", scope={"user_id": "u", "workspace_id": "w"},
             workspace_root=str(root), model={"model": "fixture"}, sync_instruction_files=False)["id"]
+
+    def test_running_observer_advances_the_trace_only_when_new_events_arrive(self):
+        service = self.service
+        service.gateway = gateway = Mock()
+        with service.store.transaction(self.sid):
+            run_id = runs.create(service, self.sid, role="progress", owner_id="tracer", messages=[], model={"model": "test"})
+        state = {"run_id": run_id, "revision": 3, "status": "running", "last_event_seq": 4,
+                 "active_attempt_id": "request", "domain": {"kind": "observer", "session_id": self.sid}}
+        gateway.state.return_value = state
+        gateway.create.return_value = gateway.get.return_value = {
+            "spec": {"run_id": run_id, "domain": state["domain"], "model": {"model": "test"}},
+            "status": "running", "revision": 3, "last_event_seq": 4, "messages": []}
+        gateway.pending_tools.return_value = []
+        first = runs.advance(service, run_id, {})
+        with patch.object(service.store, "transaction", wraps=service.store.transaction) as transaction:
+            self.assertEqual(runs.advance(service, run_id, {}), first)
+            transaction.assert_not_called()
+        state["last_event_seq"] = 8
+        self.assertEqual(runs.advance(service, run_id, {}), first)
+        gateway.get.assert_not_called()
+        trace = service.store.one("SELECT payload FROM research_outbox WHERE command_id=:id",
+                                  {"id": f"trace-native:{self.sid}:{run_id}"})
+        self.assertEqual(json.loads(trace["payload"])["through_event"], 8)
+
+        gateway.pending_tools.return_value = [{"tool_call_id": "read-1"}]
+        gateway.get.side_effect = TimeoutError("Read interrupted")
+        with self.assertRaises(TimeoutError):
+            runs.advance(service, run_id, {})
+        gateway.get.assert_called_once_with(run_id)
 
     def test_superseded_review_cannot_hide_its_replacement(self):
         service, sid = self.service, self.sid
