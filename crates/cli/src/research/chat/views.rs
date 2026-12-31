@@ -59,7 +59,15 @@ pub(super) enum View {
     Jobs,
     Trace(Option<u64>),
     Tool(u64),
-    Files { root: FileRoot, path: String },
+    TurnTool {
+        path: String,
+        call: NonZeroUsize,
+        offset: u64,
+    },
+    Files {
+        root: FileRoot,
+        path: String,
+    },
 }
 
 impl View {
@@ -120,12 +128,36 @@ impl View {
             }),
             "/jobs" if arg.is_empty() => Self::Jobs,
             "/trace" if arg.is_empty() => Self::Trace(None),
+            "/tool" if arg.contains(char::is_whitespace) => {
+                let usage = "Use /tool <Turn file> <call number>. Calls start at 1.";
+                // Split from the right so spaces and Windows separators are literal.
+                let (head, last) = arg.rsplit_once(char::is_whitespace).ok_or(usage)?;
+                let (path, number, offset) = match head.trim_end().strip_suffix(" --offset") {
+                    Some(target) => {
+                        let (path, number) = target
+                            .trim_end()
+                            .rsplit_once(char::is_whitespace)
+                            .ok_or(usage)?;
+                        (path, number, last.parse().map_err(|_| usage)?)
+                    }
+                    None => (head, last, 0),
+                };
+                let path = path.trim_end();
+                if !path.ends_with(".md") || path.chars().any(char::is_control) {
+                    return Err(usage.into());
+                }
+                Self::TurnTool {
+                    path: path.into(),
+                    call: number.parse().map_err(|_| usage)?,
+                    offset,
+                }
+            }
             "/trace" | "/tool" => {
                 let number = arg
                     .parse::<u64>()
                     .ok()
                     .filter(|&n| n > 0 && n < i64::MAX as u64)
-                    .ok_or("Use /trace to find a call, then /tool followed by its number.")?;
+                    .ok_or("Use /tool <number> from /trace or /tool <Turn file> <call number>.")?;
                 if name == "/trace" {
                     Self::Trace(Some(number))
                 } else {
@@ -205,6 +237,18 @@ impl View {
             }
             Self::Trace(before) => return trace(api, id, before, None),
             Self::Tool(number) => return trace(api, id, Some(number + 1), Some(number)),
+            Self::TurnTool { path, call, offset } => {
+                let page = api.request(
+                    &["sessions", id, "tool-history", "turn"],
+                    &[
+                        ("path", path.clone()),
+                        ("call", call.to_string()),
+                        ("offset", offset.to_string()),
+                    ],
+                    None,
+                )?;
+                return turn_detail(&page, &path, call);
+            }
             _ => {}
         }
         let session = api.workspace(id)?;
@@ -299,6 +343,7 @@ impl View {
             Self::History(_)
             | Self::Trace(_)
             | Self::Tool(_)
+            | Self::TurnTool { .. }
             | Self::Jobs
             | Self::Progress
             | Self::Branch(_)
@@ -514,10 +559,49 @@ pub(super) fn call_detail(api: &ResearchApi, id: &str, item: &Value) -> Result<S
         &[],
         None,
     )?;
-    Ok(format!(
+    let mut text = format!(
         "#{seq}  {actor}  ·  {}",
         super::streams::saved_tool(&record)
-    ))
+    );
+    related_traces(&mut text, &record);
+    Ok(text)
+}
+
+fn related_traces(text: &mut String, record: &Value) {
+    if let Some(paths) = record["related_traces"]
+        .as_array()
+        .filter(|p| !p.is_empty())
+    {
+        text.push_str("\nRelated traces");
+        for path in paths.iter().filter_map(Value::as_str) {
+            text.push_str("\n  ");
+            text.push_str(&display::plain(path));
+        }
+    }
+}
+
+// The service pages the saved JSON. Keep its byte offset even if the terminal
+// removes control characters or wraps the page differently.
+fn turn_detail(page: &Value, path: &str, call: NonZeroUsize) -> Result<String> {
+    let mut text = display::plain(&format!(
+        "{path}  ·  call {call}  ·  {}  {}",
+        field(page, "name"),
+        field(page, "status")
+    ));
+    if let Some(cwd) = page["working_directory"].as_str() {
+        text.push_str(&format!("\nWorking directory  {}", display::plain(cwd)));
+    }
+    related_traces(&mut text, page);
+    let body = page["text"].as_str().ok_or("Missing saved tool page.")?;
+    text.push_str("\n\n");
+    text.push_str(&display::plain(body));
+    if let Some(next) = page["next_offset"].as_u64() {
+        text.push_str(&format!(
+            "\n\nContinue  /tool {} {call} --offset {next}",
+            display::plain(path)
+        ));
+    }
+    Ok(text)
 }
 
 fn trace(
@@ -790,6 +874,95 @@ fn files(api: &ResearchApi, session: &Value, root: FileRoot, subdir: &str) -> Re
 mod tests {
     use super::*;
     use crate::research::SharedProjectRoute;
+
+    #[test]
+    fn turn_and_sequence_lookups_share_related_traces() -> Result<()> {
+        use axum::{extract::Query, routing::get, Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        const FILE: &str = r"Sessions\S 光 #1\trace\Step_2\Knowledge_1\Turn_1.md";
+        const RELATED: &str = "Sessions/S 光 #1/trace/Step_2/Knowledge_3/Turn_1.md";
+        const START: &str = "Arguments\n{\n  \"content\": \"拟合 α🌐";
+        const END: &str = "\"\n}\n\nResult\n{\n  \"text\": \"已保存\"\n}";
+        let record = || {
+            json!({
+                "call":{"name":"write","arguments":{"path":"fit.txt","content":"fitted α"}},
+                "result":{"content":[{"type":"text","text":"saved"}]},
+                "status":"completed", "related_traces":[RELATED]
+            })
+        };
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let listener = server.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let base = format!("http://{}/", listener.local_addr()?).parse()?;
+        let app = Router::new()
+            .route("/v1/research/sessions/S/tool-history/turn",
+                get(move |Query(query): Query<HashMap<String, String>>| async move {
+                    assert_eq!(query["path"], FILE);
+                    assert_eq!(query["call"], "2");
+                    let (text, next) = match query["offset"].parse::<usize>().unwrap() {
+                        0 => (START, Some(START.len())),
+                        n if n == START.len() => (END, None),
+                        _ => panic!("wrong byte offset"),
+                    };
+                    Json(json!({"name":"write", "status":"completed",
+                        "working_directory":"Sessions/S 光 #1/workspace", "related_traces":[RELATED],
+                        "text":text, "next_offset":next}))
+                }))
+            .route("/v1/research/sessions/S/tool-history", get(|| async {
+                Json(json!({"items":[{"sequence":42, "actor":"Agent3", "run_id":"r", "tool_call_id":"c"}]}))
+            }))
+            .route("/v1/research/sessions/S/tool-history/r/c", get(move || async move { Json(record()) }));
+        server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
+        let inspect = |line: &str| {
+            View::parse(line)?
+                .unwrap()
+                .read(&api, "S", &Value::Null, &mut Default::default())
+        };
+        let turn = inspect(&format!("/tool {FILE} 2"))?;
+        assert!(turn.contains("write") && turn.contains("Sessions/S 光 #1/workspace"));
+        assert!(turn.contains(RELATED));
+        let (first, continuation) = turn.split_once("\n\nContinue  ").unwrap();
+        assert!(first.ends_with(START));
+        assert_eq!(
+            continuation,
+            format!("/tool {FILE} 2 --offset {}", START.len())
+        );
+        let last = inspect(continuation)?;
+        assert!(last.ends_with(END) && !last.contains("Continue  "));
+        let sequence = inspect("/tool 42")?;
+        assert!(sequence.starts_with("#42  Actuator") && sequence.contains(RELATED));
+        assert!(!sequence.contains("fitted α"));
+        Ok(())
+    }
+
+    #[test]
+    fn turn_commands_preserve_paths_and_require_positive_call_numbers() -> Result<()> {
+        for path in [
+            "trace/Step_2/Agent1_1/Turn_3.md",
+            "Step_2/Knowledge_1/Turn_1.md",
+        ] {
+            assert!(matches!(
+                View::parse(&format!("/tool {path} 12"))?,
+                Some(View::TurnTool { path: selected, call, offset: 0 }) if selected == path && call.get() == 12
+            ));
+        }
+        for line in [
+            "/tool 0",
+            "/tool 1 2",
+            "/tool Turn_1.md",
+            "/tool Turn_1.md 0",
+            "/tool Turn_1.md x",
+            "/tool Turn_1.md 1 --offset -1",
+        ] {
+            assert!(View::parse(line).is_err(), "{line}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn retry_hint_requires_an_actionable_handoff() {

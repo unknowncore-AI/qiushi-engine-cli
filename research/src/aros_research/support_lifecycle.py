@@ -52,6 +52,18 @@ def _ttcs(owner, research, work, blocked, publish_results, blockers):
     return collection["result"]["status"], row["id"]
 
 
+def knowledge_collector(application, research):
+    """A wait, End or cancellation may collect the final Run before the worker."""
+    from .knowledge import KnowledgeService
+    from .support_api import SupportAPI
+
+    def observe(snapshot, actor):
+        research.observe_related_run(snapshot, actor)
+
+    return KnowledgeService(SupportAPI(application).universe(), state_path=application.db_target("knowledge"),
+                            gateway=application.gateway, on_run_observed=observe)
+
+
 def _knowledge(owner, research, work, blocked, publish_results, blockers):
     # Agent tasks retain their logical identity when a new native task succeeds
     # the old one. Legacy submissions have only their original task identity.
@@ -88,8 +100,8 @@ def _knowledge(owner, research, work, blocked, publish_results, blockers):
             if state["status"] not in TERMINAL:
                 blocked.extend(blockers(state, task["spec"], "knowledge"))
                 return state["status"], None
-    # No execution/recovery callbacks are installed on this collector. Only
-    # terminal results can reach here; paused work never dispatches or resumes.
+    # Only terminal results reach this collector. It observes the Run without
+    # dispatching tools or resuming paused work.
     receipt = (owner.tasks().current_receipt(work["task_id"], scope=task["spec"]["scope"],
                                             session_id=work["session_id"])
                if binding else owner.collect(task_id))
@@ -178,10 +190,7 @@ def refresh_works(application, research, works, *, publish_results=True, budget_
                     from .ttcs import TTCSService
                     owners[kind] = TTCSService(application.db_target(kind), application.gateway)
                 else:
-                    from .knowledge import KnowledgeService
-                    from .support_api import SupportAPI
-                    owners[kind] = KnowledgeService(SupportAPI(application).universe(),
-                        state_path=application.db_target(kind), gateway=application.gateway)
+                    owners[kind] = knowledge_collector(application, research)
                     stack.callback(owners[kind].close)
             return owners[kind]
 

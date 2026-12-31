@@ -118,7 +118,7 @@ def _allowed(method, tail):
             return method == "POST"
         if len(rest) == 3 and rest[0] == "tool-history":
             return method == "GET"
-        if rest == ["tool-history", "stats"]:
+        if rest in (["tool-history", "stats"], ["tool-history", "turn"]):
             return method == "GET"
         if rest == ["explanations", "config"]:
             return method in {"GET", "PUT"}

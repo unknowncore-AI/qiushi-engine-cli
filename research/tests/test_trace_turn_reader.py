@@ -1,0 +1,170 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock
+from urllib.parse import urlencode
+
+from aros_research import session_projects, shared, support_results, trace_files, trace_tools
+from aros_research.api import ApiError, ResearchApplication
+from aros_research.client import HarnessError
+from aros_research.core.dispatch import admit_step, register_related_run
+from aros_research.tools import ResearchTools
+from aros_research.workspace_layout import model_location, tool_location
+
+
+class TurnReaderTests(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.files, self.events, self.calls = {}, {}, {}
+        self.gateway = SimpleNamespace(
+            events=lambda run, after: self.events[run][after:],
+            read_text=self.read_file, write_text=self.files.__setitem__,
+            read_tool_call=Mock(side_effect=lambda run, call: self.calls[run, call]))
+        self.app = ResearchApplication(self.root, self.gateway)
+        self.service = self.enterContext(self.app.service())
+        self.scope = {"user_id": "researcher", "workspace_id": "lab"}
+        self.sid = self.session()
+        self.service.start_loop(self.sid, include_snapshot=False)
+        self.run = admit_step(self.service, self.sid, execution_allowed=True)
+        self.spec = json.loads(self.service.store.require("research_runs", self.run)["spec"])
+        self.reader = ResearchTools(self.root, self.gateway, self.service)
+
+    def read_file(self, path):
+        if path not in self.files:
+            raise HarnessError(404, {"message": "File not found"})
+        return self.files[path]
+
+    def session(self):
+        return self.service.create_session("Compare spectra", scope=self.scope, workspace_root=str(self.root),
+            model={"model": "fixture"}, tools=[], sync_instruction_files=False)["id"]
+
+    def export(self, run, calls):
+        before = set(self.files)
+        events = self.events[run] = []
+
+        def emit(kind, **data):
+            events.append({"seq": len(events) + 1, "run_id": run, "kind": kind, "data": data})
+
+        emit("turn_started", turn_id="measurement", turn_count=1)
+        for ident, name in calls:
+            call = {"name": name, "arguments": {"file": ident}, "tool_call_id": ident}
+            emit("tool_requested", **call)
+            result = {"tool_call_id": ident, "content": [{"type": "text", "text": "波长 " * 1200 + ident}]}
+            self.calls[run, ident] = {"call": call, "result": result, "run_id": run}
+        for ident, _ in reversed(calls):
+            emit("tool_completed", result=self.calls[run, ident]["result"])
+        emit("completed")
+        command = trace_files.enqueue_native(self.service, run_id=run, through_event=len(events))
+        trace_files.advance(self.service, command)
+        return next(key for key in self.files if key.endswith("Turn_1.md") and key not in before)
+
+    def read(self, ref, caller=None, **options):
+        response = self.reader.read_source({"spec": caller or self.spec}, {"tool_call_id": "lookup",
+            "name": "read", "arguments": {"ref": ref, **options}})
+        return json.loads(response["content"][0]["text"])
+
+    def test_parallel_results_follow_request_order_and_page_without_the_file_body(self):
+        path = self.export(self.run, [("blue", "read"), ("red", "read")])
+        self.assertIn("2. read · completed", self.files[path])
+        self.assertNotIn("波长", self.files[path])
+        self.files[path] = "Edited Markdown cannot change the saved call."
+        ref = {"kind": "trace_tool", "path": path.split("/trace/")[1], "call": 2}
+        offset, text = 0, ""
+        while offset is not None:
+            page = self.read(ref, offset=offset, limit=511)
+            text += page["text"]
+            offset = page["next_offset"]
+        self.assertEqual(json.loads(text)["result"], self.calls[self.run, "red"]["result"])
+        self.assertIn("波长", self.read(ref, query="波长", limit=20)["text"])
+        for alias in (path, path.replace("/", "\\"), "trace/" + ref["path"], tool_location(path)):
+            target = f"/v1/research/sessions/{self.sid}/tool-history/turn?" + urlencode({"path": alias, "call": 1})
+            self.assertEqual(self.app.dispatch("GET", target), self.calls[self.run, "blue"])
+        tail = ["sessions", self.sid, "tool-history", "turn"]
+        self.assertTrue(shared._allowed("GET", tail))
+        self.assertFalse(shared._allowed("POST", tail))
+
+    def test_no_fallback_to_other_sessions_observers_or_unpublished_calls(self):
+        path = self.export(self.run, [("blue", "read")])
+        other = self.session()
+        with self.assertRaises(KeyError):
+            trace_tools.read_turn(self.service, other, path, 1)
+        ref = {"kind": "trace_tool", "path": path, "call": 1}
+        for changes in ({"path": "../" + path}, {"call": True}, {"call": 0}, {"call": 2},
+                        {"path": path.replace("Turn_1", "Turn_2")}, {"path": path.replace(self.sid, other)}):
+            with self.assertRaises((KeyError, ValueError)):
+                self.read({**ref, **changes})
+        for domain in ({"kind": "observer"}, {"session_id": other}):
+            with self.assertRaises(KeyError):
+                self.read(ref, {**self.spec, "domain": {**self.spec["domain"], **domain}})
+        self.gateway.read_tool_call.assert_not_called()
+
+    def test_terminal_pages_preserve_multibyte_tool_io(self):
+        path = self.export(self.run, [("blue", "read")])
+        record = self.calls[self.run, "blue"]
+        record["call"]["arguments"]["input"] = "测量🔬\n" * 5600
+        record["result"]["content"][0]["text"] = "波长 µm" * 7800
+        base = f"/v1/research/sessions/{self.sid}/tool-history/turn?" + urlencode({"path": path, "call": 1})
+        offset, pages = 0, []
+        while offset is not None:
+            page = self.app.dispatch("GET", base + f"&offset={offset}")
+            self.assertNotIn("result", page)
+            size = len(page["text"].encode())
+            self.assertLessEqual(size, 32768)
+            self.assertGreater(size, 0)
+            pages.append(page["text"])
+            if page["next_offset"] is not None:
+                self.assertEqual(page["next_offset"], offset + size)
+            offset = page["next_offset"]
+        self.assertGreater(len(pages), 3)
+        args, result = "".join(pages).removeprefix("Arguments\n").split("\n\nResult\n")
+        self.assertEqual(json.loads(args), record["call"]["arguments"])
+        self.assertEqual(json.loads(result), record["result"])
+        for invalid in (-1, len("".join(pages).encode()), len(args.split("测")[0].encode()) + len("Arguments\n") + 1):
+            with self.assertRaises(ValueError):
+                trace_tools.display_page(record, invalid)
+
+    def test_moving_project_changes_viewer_access_without_rewriting_the_run(self):
+        path = self.export(self.run, [("blue", "read")])
+        original = self.calls[self.run, "blue"]
+        first, second = [self.service.organization.save_project(scope=self.scope, title=title)["id"]
+                         for title in ("Spectrometer", "Publication")]
+
+        def lookup(project):
+            access = shared.ProjectAccess("colleague", "researcher", "lab", project, "viewer")
+            base = f"/v1/research/projects/{project}/shared/sessions/{self.sid}/tool-history/turn?"
+            return self.app.dispatch("GET", base + urlencode({"path": path, "call": 1}), project_access=access)
+
+        session_projects.move(self.service, self.sid, expected_project_id=None, target_project_id=first,
+                              command_id="share-study")
+        self.assertEqual(lookup(first), original)
+        session_projects.move(self.service, self.sid, expected_project_id=first, target_project_id=second,
+                              command_id="move-study")
+        with self.assertRaises(ApiError) as denied:
+            lookup(first)
+        self.assertEqual(denied.exception.status, 404)
+        self.gateway.read_tool_call.assert_called_once()
+        self.assertEqual(lookup(second), original)
+        page = self.read({"kind": "trace_tool", "path": path, "call": 1})
+        self.assertEqual(json.loads(page["text"])["result"], original["result"])
+
+    def test_parent_receipt_finds_only_its_published_background_child(self):
+        path = self.export(self.run, [("lookup", "knowledge"), ("other", "knowledge")])
+        child = "saved-child"
+        register_related_run(self.service, {**self.spec, "run_id": child,
+            "domain": {**self.spec["domain"], "kind": "research_task", "id": "research-job"}}, "Knowledge")
+        support_results.register(self.service, "knowledge", "task", session_id=self.sid,
+                                 origin_run_id=self.run, tool_call_id="lookup")
+        support_results.publish(self.service, "knowledge", "task", {"run_id": child}, source_version="final")
+        self.assertNotIn("related_traces", trace_tools.read_turn(self.service, self.sid, path, 1))
+        child_path = self.export(child, [("paper", "read")])
+        for cwd in (self.spec["working_directory"], ".", "Optics/测量/run"):
+            caller = {**self.spec, "working_directory": cwd}
+            parent = {"kind": "trace_tool", "path": model_location(path, cwd), "call": 1}
+            linked, = self.read(parent, caller)["related_traces"]
+            self.assertEqual(linked, model_location(child_path, cwd))
+            result = self.read({**parent, "path": linked}, caller)
+            self.assertEqual(json.loads(result["text"])["result"], self.calls[child, "paper"]["result"])
+        self.assertNotIn("related_traces", trace_tools.read_turn(self.service, self.sid, path, 2))
+        self.assertEqual(trace_tools.read_turn(self.service, self.sid, child_path, 1), self.calls[child, "paper"])

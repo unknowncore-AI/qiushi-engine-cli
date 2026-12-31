@@ -209,6 +209,16 @@ impl Browser {
         self.request(Read::Refresh);
     }
 
+    pub(super) fn turn_path(&self) -> Option<&str> {
+        let path = &self.page.path;
+        if !self.page.file || !path.starts_with("trace/") || path.chars().any(char::is_control) {
+            return None;
+        }
+        let file = path.rsplit('/').next()?;
+        let ordinal = file.strip_prefix("Turn_")?.strip_suffix(".md")?;
+        ordinal.parse::<u64>().ok().map(|_| path.as_str())
+    }
+
     fn request(&mut self, read: Read) {
         if self.pending.is_some() {
             return;
@@ -593,6 +603,31 @@ fn entry_row(entry: &DirectoryEntry, width: usize, selected: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_shortcut_only_uses_numbered_turn_files_in_the_session_trace() {
+        let mut browser = Browser {
+            files: None,
+            parents: Vec::new(),
+            pending: None,
+            height: 1,
+            page: Page::new("trace/Step_2/Knowledge_1/Turn_10.md".into(), true),
+        };
+        assert_eq!(
+            browser.turn_path(),
+            Some("trace/Step_2/Knowledge_1/Turn_10.md")
+        );
+        browser.page.file = false;
+        assert_eq!(browser.turn_path(), None);
+        for path in [
+            "workspace/Turn_1.md",
+            "trace/Step_2/Summary.md",
+            "trace/Turn_notes.md",
+        ] {
+            browser.page = Page::new(path.into(), true);
+            assert_eq!(browser.turn_path(), None);
+        }
+    }
 
     fn folder(names: &[&str]) -> Content {
         Content::Folder(DirectoryListing {

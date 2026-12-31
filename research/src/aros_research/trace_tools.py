@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import json
+from urllib.parse import unquote
+
+from .storage.sql import json_text
+from .workspace_layout import model_location
 
 
 def statistics(service, session_id, *, name=None):
@@ -46,8 +50,128 @@ def page(service, session_id, *, name=None, before=None, limit=20):
 
 
 def read(service, session_id, run_id, tool_call_id):
-    service.store.require("research_sessions", session_id)
     owner = service.store.one("SELECT session_id FROM research_runs WHERE id=:run", {"run": run_id})
     if owner is None or owner["session_id"] != session_id:
         raise KeyError(run_id)
-    return service.gateway.read_tool_call(run_id, tool_call_id)
+    record = service.gateway.read_tool_call(run_id, tool_call_id)
+    if record["call"]["name"] == "knowledge":
+        traces = _knowledge_traces(service, session_id, run_id, tool_call_id)
+        if traces:
+            return {**record, "related_traces": traces}
+    return record
+
+
+def _knowledge_traces(service, session_id, run_id, call_id):
+    """Follow the recorded assignment, including background replies after the parent returned."""
+    result_run = json_text(service.db.dialect, "result.result", "run_id")
+    task = json_text(service.db.dialect, "child.control_data", "spec", "domain", "id")
+    # A cancellation or a live task has no published result. The logical
+    # assignment remains the same when a continuation creates another Run.
+    rows = service.store.all(f"""SELECT o.payload FROM research_support_work w
+        JOIN research_runs child ON child.session_id=w.session_id AND child.actor='Knowledge'
+          AND ({task}='knowledge:' || w.task_id OR EXISTS (
+            SELECT 1 FROM research_support_results result
+            WHERE result.work_id=w.id AND child.id={result_run}))
+        JOIN research_outbox o ON o.session_id=w.session_id
+            AND o.command_id='trace-native:' || w.session_id || ':' || child.id
+        WHERE w.session_id=:session AND w.origin_run_id=:run AND w.tool_call_id=:call
+          AND w.kind='knowledge' AND child.kind='auxiliary' AND o.operation='trace_export'
+        ORDER BY o.seq""", {"session": session_id, "run": run_id, "call": call_id})
+    paths = []
+    for row in rows:
+        index = json.loads(row["payload"]).get("projection") or {}
+        turns = (turn for turn in index.get("turns", {}).values() if turn.get("page_available"))
+        first = min(turns, key=lambda turn: turn["ordinal"], default=None)
+        if first and index.get("source_session") == index.get("target_session") == session_id:
+            paths.append(index["directory"] + "/" + first["directory"] + ".md")
+    return list(dict.fromkeys(paths))
+
+
+def read_turn(service, session_id, path, call, *, cwd=None):
+    """Resolve a numbered call through the acknowledged turn, never through editable Markdown."""
+    from .trace_files import trace_directory
+
+    if not isinstance(path, str) or type(call) is not int or call < 1:
+        raise ValueError("Choose a Turn file and a call number starting at 1")
+    root = trace_directory(service, session_id)
+    if path.startswith("workspace:///"):
+        path = unquote(path.removeprefix("workspace:///"))
+    path = path.replace("\\", "/")
+    prefixes = [root + "/", "trace/"]
+    if cwd:
+        prefixes.insert(0, model_location(root, cwd) + "/")
+    # Accept exactly the location given to this Run, including ../trace.
+    # Never resolve a free-form path against the host filesystem.
+    relative = next((path[len(prefix):] for prefix in prefixes if path.startswith(prefix)), path)
+    directory, _, page = relative.rpartition("/")
+    if not directory or any(part in {"", ".", ".."} for part in relative.split("/")):
+        raise ValueError("Use the path below this Session's trace directory")
+    # Only registered Research Runs in the current Session are readable. An
+    # inherited page or a private observer export is not such a Run.
+    saved = json_text(service.db.dialect, "o.payload", "projection", "directory")
+    rows = service.store.all(f"""SELECT r.id,o.payload FROM research_runs r
+        JOIN research_outbox o ON o.session_id=r.session_id
+          AND o.command_id='trace-native:' || r.session_id || ':' || r.id
+        WHERE r.session_id=:session AND o.operation='trace_export' AND {saved}=:directory LIMIT 2""",
+        {"session": session_id, "directory": root + "/" + directory})
+    missing = KeyError("No saved tool call at this position in the Session trace")
+    if len(rows) != 1:
+        raise missing
+    row, = rows
+    index = json.loads(row["payload"])["projection"]
+    if (index.get("run_id") != row["id"] or index.get("source_session") != session_id
+            or index.get("target_session") != session_id):
+        raise missing
+    turns = [(key, turn) for key, turn in index["turns"].items()
+             if turn.get("page_available") and turn["directory"] + ".md" == page]
+    if len(turns) != 1 or call > len(turns[0][1].get("tool_ids", [])):
+        raise missing
+    turn_id, turn = turns[0]
+    call_id = turn["tool_ids"][call - 1]
+    if index["tools"][call_id]["turn"] != turn_id:
+        raise missing
+    return read(service, session_id, row["id"], call_id)
+
+
+def display_page(record, offset):
+    """Bound each terminal response, keeping byte offsets on UTF-8 boundaries."""
+    call = record["call"]
+    arguments = json.dumps(call["arguments"], ensure_ascii=False, indent=2)
+    result = json.dumps(record.get("result"), ensure_ascii=False, indent=2)
+    body = f"Arguments\n{arguments}\n\nResult\n{result}".encode()
+    if offset < 0 or offset >= len(body) or body[offset] & 0xc0 == 0x80:
+        raise ValueError("Use the offset from the previous /tool page")
+    end = min(offset + 32768, len(body))
+    while end < len(body) and body[end] & 0xc0 == 0x80:
+        end -= 1
+    return {"name": call["name"], "status": record.get("status"),
+            "working_directory": record.get("working_directory", "."),
+            "related_traces": record.get("related_traces", []),
+            "text": body[offset:end].decode(), "next_offset": end if end < len(body) else None}
+
+
+def read_source(service, caller, arguments):
+    """Read one Session tool receipt in character pages without reinserting it into every context."""
+    from .context.native_source import text_page
+    from .core.run_identity import registered
+    from .core.store import encode
+
+    ref = arguments["ref"]
+    if set(ref) != {"kind", "path", "call"} or arguments.keys() - {"ref", "offset", "limit", "query"}:
+        raise ValueError("A trace_tool ref needs path and call. Use offset, limit or query to read it.")
+    offset, limit = arguments.get("offset", 0), arguments.get("limit", 8192)
+    if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
+        raise ValueError("Use a nonnegative offset and positive character limit")
+    domain = caller["domain"]
+    session_id = domain.get("session_id")
+    if not session_id or domain.get("kind") == "observer" or not registered(service, session_id, caller):
+        raise KeyError("No Session trace available to this Run")
+    cwd = caller.get("working_directory", ".")
+    record = read_turn(service, session_id, ref["path"], ref["call"], cwd=cwd)
+    body = {"name": record["call"]["name"], "arguments": record["call"]["arguments"],
+            "result": record.get("result")}
+    page = text_page(encode(body), offset, min(limit, 32768), arguments.get("query"))
+    return {"ref": ref, "media_type": "application/json", "offset_unit": "characters",
+            "working_directory": record.get("working_directory", "."),
+            **({"related_traces": [model_location(path, cwd) for path in record["related_traces"]]}
+               if record.get("related_traces") else {}), **page}

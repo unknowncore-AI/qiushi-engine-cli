@@ -77,6 +77,12 @@ impl Workspace {
     pub(super) fn focused(&self) -> bool {
         self.place != Chat
     }
+    pub(super) fn turn_path(&self) -> Option<&str> {
+        if self.place != Files || self.show_personal {
+            return None;
+        }
+        self.files.as_ref()?.turn_path()
+    }
     pub(super) fn update(&mut self, session: &Value) {
         if self.roots["working_directory"] != session["working_directory"]
             || self.roots["session_directory"] != session["session_directory"]
@@ -405,6 +411,7 @@ impl Workspace {
                     Calls => self.trace.as_ref().unwrap().hint(width),
                     Study if w < 49 => "Enter tools   ↑↓ scroll   Esc chat",
                     Study => "Enter tools   ↑↓ scroll   ← → views   Esc chat",
+                    Files if self.turn_path().is_some() => "T /tool   type call number   Esc back",
                     Files if self.show_personal && w < 49 => "Workspace   W session   Esc back",
                     Files if self.show_personal => "Workspace   W session   Esc back   ← → views",
                     Files if self.api.shared.is_none() && w < 49 => {

@@ -33,7 +33,7 @@ Commands   /jobs lists executions   /pause and /cancel affect the whole study
 Delivery   /retry (reply)  /pending  /retry-send [id]  /discard-send <id>
 Recipients Agent1, Agent2, Agent3, Agent4, Spirit or all
 
-Views      F1 views   ← → switch   F2 trajectory   F7 Observer   F3 files   F4 results   Esc return\nPlots      ↑↓ point   PgUp / PgDn jump   p data or plot\nReading    Click chat for ↑↓ scroll   Wheel or PgUp / PgDn page   End follow\nDrafts     ↑↓ edit lines or recall messages   Ctrl+P / Ctrl+N include commands   Ctrl+O commands\nActivity   F5 tools and files   F6 inspect calls   Enter details   Esc back\nTrace      /trace [before]   /tool <number>\nType / for common commands or keep typing to find any command. Use ↑↓ to select, Tab to complete or Esc to close.\nEnter sends. Alt+Enter adds a line.
+Views      F1 views   ← → switch   F2 trajectory   F7 Observer   F3 files   F4 results   Esc return\nPlots      ↑↓ point   PgUp / PgDn jump   p data or plot\nReading    Click chat for ↑↓ scroll   Wheel or PgUp / PgDn page   End follow\nDrafts     ↑↓ edit lines or recall messages   Ctrl+P / Ctrl+N include commands   Ctrl+O commands\nActivity   F5 tools and files   F6 inspect calls   Enter details   Esc back\nTrace      /trace [before]   /tool <number>   /tool <Turn file> <call number>\nTurn file  F3 open a Turn, then T and its call number. Example  /tool Step_2/Knowledge_1/Turn_1.md 1\nType / for common commands or keep typing to find any command. Use ↑↓ to select, Tab to complete or Esc to close.\nEnter sends. Alt+Enter adds a line.
 Sending a message in a paused workspace also requests continuation.
 Use // to send a leading slash. /exit or Ctrl+C detaches.";
 

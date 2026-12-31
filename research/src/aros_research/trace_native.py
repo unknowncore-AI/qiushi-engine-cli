@@ -222,10 +222,10 @@ def _turn_page(state, turn_id, fragments):
             lines.extend(["### Reasoning", "", reasoning, ""])
         if output:
             lines.extend(["### Response", "", output, ""])
-    for call_id in turn.get("tool_ids", []):
+    for position, call_id in enumerate(turn.get("tool_ids", []), 1):
         tool = state["tools"][call_id]
         if state.get("layout") == "compact":
-            lines.append(f"- {tool['name']} · {tool['status']}")
+            lines.append(f"{position}. {tool['name']} · {tool['status']}")
             continue
         lines.extend([f"### {tool['name']} · {tool['status']}", ""])
         links = []
