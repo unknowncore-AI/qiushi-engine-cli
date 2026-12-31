@@ -71,11 +71,24 @@ pub(super) fn default_workspace(data_dir: &Path) -> Result<PathBuf> {
     if let Some(root) = super::product::associated_workspace(data_dir)? {
         return Ok(root);
     }
-    let previous = data_dir.join("workspace");
-    if previous.try_exists()? {
-        return Ok(previous);
+    let workspace = data_dir.join("workspace");
+    if workspace.try_exists()? {
+        return Ok(workspace);
     }
-    Ok(data_dir.join("Research"))
+    let research = data_dir.join("Research");
+    if control_names_fold_case(data_dir)? && !super::workspace::has_layout(&research)? {
+        return Ok(workspace);
+    }
+    Ok(research)
+}
+
+fn control_names_fold_case(root: &Path) -> Result<bool> {
+    let service = root.join("service");
+    if !service.try_exists()? {
+        return Ok(cfg!(any(windows, target_os = "macos")));
+    }
+    let alternate = root.join("Service");
+    Ok(alternate.try_exists()? && same_file::is_same_file(service, alternate)?)
 }
 
 pub(super) fn prepare_workspace(config: &Config) -> Result<()> {
@@ -505,9 +518,32 @@ pub(super) fn same_requested(args: &UpArgs, config: &Config) -> Result<bool> {
 fn standalone_research_root_keeps_an_existing_installation() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path();
-    assert_eq!(default_workspace(root).unwrap(), root.join("Research"));
+    fs::create_dir(root.join("service")).unwrap();
+    let research = root.join("Research");
+    fs::create_dir_all(research.join("Sessions")).unwrap();
+    assert_eq!(default_workspace(root).unwrap(), research);
     let previous = root.join("workspace");
     fs::create_dir_all(previous.join("Sessions")).unwrap();
     assert_eq!(default_workspace(root).unwrap(), previous);
-    assert!(!root.join("Research").exists());
+}
+
+#[test]
+fn standalone_workspace_is_separate_from_research_state() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path();
+    fs::create_dir(root.join("service")).unwrap();
+    let selected = default_workspace(root).unwrap();
+    assert!(!selected.exists());
+    let state = root.join("research");
+    fs::create_dir(&state).unwrap();
+    let expected = if root.join("Research").exists() {
+        "workspace"
+    } else {
+        "Research"
+    };
+    assert_eq!(selected, root.join(expected));
+    fs::create_dir(&selected).unwrap();
+    assert!(!same_file::is_same_file(&selected, &state).unwrap());
+    assert_eq!(default_workspace(root).unwrap(), selected);
+    assert!(super::workspace::select(&state, root, None).is_err());
 }

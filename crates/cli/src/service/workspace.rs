@@ -6,6 +6,10 @@ use std::{fs, io::Read, path::Path};
 const LAYOUT_LOCK: &str = "System/state/workspace-layout.lock";
 const OWNER: &str = "System/state/workspace.owner";
 
+pub(super) fn has_layout(root: &Path) -> Result<bool> {
+    Ok(root.join(LAYOUT_LOCK).try_exists()? || root.join("Sessions").is_dir())
+}
+
 pub(super) fn select(
     root: &Path,
     data_dir: &Path,
@@ -32,14 +36,16 @@ pub(super) fn select(
     }
     let saved = old.filter(|config| config.workspace == workspace);
     let identity = saved.and_then(|config| config.workspace_identity.clone());
-    // Older installations created the layout lock or, before that migration,
-    // the Sessions directory. A nonempty mount point alone proves neither.
     let initial = saved.is_none() && bound.is_none();
-    if !initial
-        && identity.is_none()
-        && !workspace.join(LAYOUT_LOCK).try_exists()?
-        && !workspace.join("Sessions").is_dir()
-    {
+    if initial {
+        let state = data_dir.join("research");
+        if state.try_exists()? && same_file::is_same_file(&workspace, &state)? {
+            return Err(format!(
+                "{} is reserved for Research service state. Reopen the original --data-dir or choose a separate --workspace.",
+                workspace.display()
+            ).into());
+        }
+    } else if identity.is_none() && !has_layout(&workspace)? {
         return Err(format!(
             "The saved workspace at {} is missing. Reconnect the original storage before starting.",
             workspace.display()

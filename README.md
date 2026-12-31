@@ -312,7 +312,7 @@ Changing directories affects relative filenames you supply to the CLI. It does n
 
 ### Choose storage
 
-The installed executable and Python environment stay in the installation prefix. Data defaults to `$XDG_STATE_HOME/origo-cli` when `XDG_STATE_HOME` is absolute, otherwise `~/.local/state/origo-cli`. New installations store research files in `Research/` inside Data. Upgrades keep existing storage, including `workspace/` and explicit paths. Run `qiushi service status` to find the active location.
+The installed executable and Python environment stay in the installation prefix. Data defaults to `$XDG_STATE_HOME/origo-cli` when `XDG_STATE_HOME` is absolute, otherwise `~/.local/state/origo-cli`. New installations store files in `Research/` inside Data, or in `workspace/` on case-insensitive volumes to keep them separate from the service's `research/` directory. Upgrades keep existing storage and explicit paths. Run `qiushi service status` to find the active location.
 
 ```text
 Research/
