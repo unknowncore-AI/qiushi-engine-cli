@@ -403,7 +403,10 @@ class ResearchApplication:
                             before=int(query["before"][0]) if "before" in query else None,
                             limit=int(query.get("limit", ["20"])[0]))
                     if len(parts) == 5:
-                        return trace_tools.read(service, session_id, parts[3], parts[4])
+                        record = trace_tools.read(service, session_id, parts[3], parts[4])
+                        if "offset" in query:
+                            return trace_tools.display_page(record, int(query["offset"][0]))
+                        return record
                 if action == "origin" and method == "GET":
                     from .history import inherited, origin_summary
                     service.store.require("research_sessions", session_id)
