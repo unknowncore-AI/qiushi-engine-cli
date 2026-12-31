@@ -3,10 +3,41 @@ from __future__ import annotations
 
 import json
 
+from sqlalchemy.exc import DataError
+
 from aros_research.human_identity import current_user_id
-from aros_research.storage.sql import json_text
+from aros_research.storage.sql import json_array_length, json_text
 from . import copilot
 from .lineage import lineage
+
+
+def _observer_rows(service, session_id):
+    dialect = service.db.dialect
+    parameters = {"session": session_id, "human": current_user_id() or ""}
+    query = """SELECT r.run_id,r.role,r.status,r.created_at,
+        m.question_id,m.source,q.content AS question,COALESCE(m.input_message_count,{message_count}) AS input_message_count,
+        {targets} AS explanation_targets
+        FROM research_observer_runs r
+        LEFT JOIN research_observer_copilot_messages m ON m.run_id=r.run_id
+        LEFT JOIN research_observer_copilot_messages q ON q.id=m.question_id
+        LEFT JOIN research_progress_jobs p ON p.run_id=r.run_id
+        WHERE r.session_id=:session AND (r.role='progress' OR
+            (r.role='copilot' AND COALESCE(m.human_user_id,'')=:human))
+        ORDER BY r.created_at,r.run_id"""
+
+    def read(spec, request):
+        return service.store.all(query.format(message_count=json_array_length(dialect, spec, "messages"),
+            targets=json_text(dialect, request, "step_explanations")), parameters)
+
+    if dialect != "postgresql" or not service.db.in_transaction:
+        try:
+            return read("r.spec", "p.request")
+        except DataError as error:
+            if getattr(error.orig, "sqlstate", None) != "22P05":
+                raise
+    # PostgreSQL cannot decode NUL anywhere in the JSON. Only the array length
+    # and ordinal numbers are used here. Never substitute in source text.
+    return read(r"replace(r.spec,'\u0000','\ufffd')", r"replace(p.request,'\u0000','\ufffd')")
 
 
 def trajectory(service, session_id, query):
@@ -15,19 +46,7 @@ def trajectory(service, session_id, query):
     if query.get("since", [None])[0] == cursor:
         return {"session_id": session_id, "unchanged": True, "cursor": cursor}
     observers = []
-    dialect = service.db.dialect
-    message_count = ("jsonb_array_length(CAST(r.spec AS jsonb)->'messages')" if dialect == "postgresql"
-                     else "json_array_length(r.spec,'$.messages')")
-    for row in service.store.all(f"""SELECT r.run_id,r.role,r.status,r.created_at,
-        m.question_id,m.source,q.content AS question,COALESCE(m.input_message_count,{message_count}) AS input_message_count,
-        {json_text(dialect, 'p.request', 'step_explanations')} AS explanation_targets
-        FROM research_observer_runs r
-        LEFT JOIN research_observer_copilot_messages m ON m.run_id=r.run_id
-        LEFT JOIN research_observer_copilot_messages q ON q.id=m.question_id
-        LEFT JOIN research_progress_jobs p ON p.run_id=r.run_id
-        WHERE r.session_id=:session AND (r.role='progress' OR
-            (r.role='copilot' AND COALESCE(m.human_user_id,'')=:human))
-        ORDER BY r.created_at,r.run_id""", {"session": session_id, "human": current_user_id() or ""}):
+    for row in _observer_rows(service, session_id):
         targets = sorted({item["ordinal"] for item in json.loads(row["explanation_targets"] or "[]")})
         title = " ".join((row["question"] or "").split())
         if len(title) > 120:
