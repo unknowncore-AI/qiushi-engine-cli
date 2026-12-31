@@ -3,10 +3,8 @@ from __future__ import annotations
 
 import json
 
-from sqlalchemy.exc import DataError
-
 from aros_research.human_identity import current_user_id
-from aros_research.storage.sql import json_array_length, json_text
+from aros_research.storage.sql import json_array_length, json_text, read_json_metadata
 from . import copilot
 from .lineage import lineage
 
@@ -29,15 +27,7 @@ def _observer_rows(service, session_id):
         return service.store.all(query.format(message_count=json_array_length(dialect, spec, "messages"),
             targets=json_text(dialect, request, "step_explanations")), parameters)
 
-    if dialect != "postgresql" or not service.db.in_transaction:
-        try:
-            return read("r.spec", "p.request")
-        except DataError as error:
-            if getattr(error.orig, "sqlstate", None) != "22P05":
-                raise
-    # PostgreSQL cannot decode NUL anywhere in the JSON. Only the array length
-    # and ordinal numbers are used here. Never substitute in source text.
-    return read(r"replace(r.spec,'\u0000','\ufffd')", r"replace(p.request,'\u0000','\ufffd')")
+    return read_json_metadata(service.db, read, "r.spec", "p.request")
 
 
 def trajectory(service, session_id, query):
