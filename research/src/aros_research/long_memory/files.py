@@ -78,13 +78,14 @@ def sync(memory, session_id, *, scope=None):
         bundle = memory.context(session_id)
         for module in MODULES:
             path = directory + "/Navigator/" + module + ".md"
+            if not bundle:
+                results.append({"path": path, "status": "unpublished"})
+                continue
             with transaction(memory.path) as db:
                 base = db.execute("SELECT * FROM long_memory_files WHERE session_id=:session AND module=:module",
                                   {"session": session_id, "module": module}).fetchone()
 
             def current():
-                if not bundle:
-                    return None
                 text = bundle.get("sparse", {}).get(module) or bundle.get("dense", {}).get(module)
                 return {"ref": bundle["ref"], "content": text} if text else None
 

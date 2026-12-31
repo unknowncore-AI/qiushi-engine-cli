@@ -24,6 +24,28 @@ class SessionMemoryLimits(TestCase):
             self.assertEqual(sync_files(app, service, sid)[0]["status"], "unpublished")
             gateway.read_text.assert_not_called()
 
+    def test_unpublished_navigator_preserves_existing_notes_until_the_first_publication(self):
+        from aros_research.long_memory.files import sync
+
+        root = self.enterContext(TemporaryDirectory())
+        gateway = Mock()
+        scope = {"user_id": "u", "workspace_id": "lab"}
+        gateway.budget_group.return_value = {"scope": scope}
+        memory = LongMemoryService(Path(root) / "history.sqlite", gateway, Mock())
+        memory.configure("lab", scope=scope, goal="Calibrate", model={"model": "fixture"},
+                         workspace_root=root, budget_group_id="lab", memory_directory="notes")
+        paths = ["notes/Navigator/" + name + ".md" for name in ("history", "evidence", "trajectory")]
+        gateway.read_text.return_value = "User notes before publication"
+        self.assertEqual(sync(memory, "lab"), [{"path": p, "status": "unpublished"} for p in paths])
+        gateway.read_text.assert_not_called()
+        bundle = {"ref": {"object_id": "history", "version_id": "first"},
+                  "dense": {"history": "First entry", "evidence": "Data", "trajectory": "Plan"}}
+        with patch.object(memory, "context", return_value=bundle):
+            self.assertEqual(sync(memory, "lab"), [{"path": p, "ref": bundle["ref"], "status": "conflict"}
+                                                   for p in paths])
+        self.assertEqual([call.args[0] for call in gateway.read_text.call_args_list], paths)
+        gateway.write_text.assert_not_called()
+
     def test_new_session_uses_navigator_defaults_and_reopen_keeps_the_saved_limits(self):
         from aros_research.api import ResearchApplication
         root = self.enterContext(TemporaryDirectory())
