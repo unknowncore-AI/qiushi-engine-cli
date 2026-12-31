@@ -270,7 +270,15 @@ def _received_file(spec, ref):
     for message in spec.get("messages", []):
         if message["message_id"] == "context-delivered-files" and message["role"] == "user":
             entries = json.loads(message["content"][0]["text"].partition("\n")[2])
-            return any(item["ref"] == ref for entry in entries for item in entry.get("published", []))
+            for entry in entries:
+                files = entry.get("published", [])
+                if "ref" in entry:
+                    if (entry["ref"]["message_id"] == ref["message_id"]
+                            and any(index == ref["artifact_index"] for index, _ in files)):
+                        return True
+                # Earlier directories carried the complete ref on each file.
+                elif any(item["ref"] == ref for item in files):
+                    return True
     return False
 
 

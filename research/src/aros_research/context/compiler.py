@@ -213,7 +213,9 @@ class ContextCompiler:
             if any("current" in entry for entry in deliveries):
                 labels.append("Use current links as written to read live files.")
             if any("published" in entry for entry in deliveries):
-                labels.append(f"Read published UTF-8 text with {read_call(tools)}. Offset and limit count bytes.")
+                labels.append(f"Read published UTF-8 text with {read_call(tools)}. Rows are [artifact_index,path]. "
+                              "Each ref opens its first row. Change only artifact_index for another row in that list. "
+                              "Offset and limit count bytes.")
             if any("snapshot" in entry for entry in deliveries):
                 labels.append("Snapshot names are relative to the research root. Where available, snapshot_id and "
                               "snapshot_paths identify the published copies in order.")

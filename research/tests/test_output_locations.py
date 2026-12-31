@@ -140,7 +140,8 @@ class OutputLocationTests(unittest.TestCase):
 
             def publish(version):
                 run = {"id": version, "kind": "core", "spec": {"working_directory": "lab"}}
-                result = outputs.authored(run, {"artifacts": [{"path": "../draft"}, {"path": "round.csv"}]},
+                artifacts = [{"path": "../draft"}, {"path": "round.csv"}, {"path": "absent"}, {"path": "角度.csv"}]
+                result = outputs.authored(run, {"artifacts": artifacts}, file_errors={"absent": "missing"},
                     checkpoint={"workspace_snapshot": {"snapshot_id": version, "relative_path": "lab"}})
                 mid = service.store.message(sid, "Agent1", [], recipient="Agent2", source_run_id=version)
                 outputs.associate(service, mid, result)
@@ -163,20 +164,36 @@ class OutputLocationTests(unittest.TestCase):
 
             directory, = [m for m in revised["messages"] if m["message_id"] == "context-delivered-files"]
             rows = json.loads(directory["content"][0]["text"].split("\n", 1)[1])
-            refs = [entry["published"][0]["ref"] for entry in rows]
+            refs = [entry["ref"] for entry in rows]
+            for row in rows:
+                self.assertEqual(row["published"], [[1, "lab/round.csv"], [3, "lab/角度.csv"]])
             self.assertEqual(refs, [{"kind": "published_file", "message_id": mid, "artifact_index": 1}
                                     for mid in (first, later)])
             for caller, ref in ((original, refs[1]), (other, refs[0]), (revised, {**refs[0], "artifact_index": 0}),
+                                (revised, {**refs[0], "artifact_index": 2}),
                                 ({**revised, "scope": {**revised["scope"], "user_id": "other"}}, refs[0])):
                 with self.assertRaises(KeyError):
                     read(caller, ref)
-            with self.assertRaises(ValueError):
-                read(revised, {**refs[0], "snapshot_id": "other"})
+            for invalid in ({**refs[0], "snapshot_id": "other"}, {**refs[0], "artifact_index": ""},
+                            {"kind": "published_file", "message_id": first}):
+                with self.assertRaises(ValueError):
+                    read(revised, invalid)
             gateway.snapshot_text.assert_not_called()
             for ref, version in zip(refs, ("before", "after")):
                 page = read(revised, ref)
                 self.assertEqual((page["text"], page["next_offset"]), ("°", None))
                 gateway.snapshot_text.assert_called_with(version, "round.csv", offset=7, limit=6)
+            read(revised, {**refs[1], "artifact_index": 3})
+            gateway.snapshot_text.assert_called_with("after", "角度.csv", offset=7, limit=6)
+
+            # A previously admitted Run retained the former per-file layout.
+            legacy, = [m for m in original["messages"] if m["message_id"] == "context-delivered-files"]
+            legacy["content"][0]["text"] = "Published copies\n" + json.dumps([
+                {"actor": "Agent1", "published": [{"ref": refs[0], "path": "lab/round.csv"}]}])
+            read(original, refs[0])
+            gateway.snapshot_text.assert_called_with("before", "round.csv", offset=7, limit=6)
+            with self.assertRaises(KeyError):
+                read(original, {**refs[0], "artifact_index": 3})
 
     def test_working_file_and_sibling_delivery_share_the_capture_root(self):
         root = "Projects/A #1"

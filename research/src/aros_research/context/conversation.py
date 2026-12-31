@@ -111,7 +111,8 @@ def delivered_files(session, actor, conversation, history, source, *, readable=F
                 entry.setdefault("current", []).append(tool_location(file["path"]))
                 continue
             if readable and (ref := published_ref(row, file)):
-                entry.setdefault("published", []).append({"path": file["path"], "ref": ref})
+                entry.setdefault("ref", ref)
+                entry.setdefault("published", []).append([file["artifact_index"], file["path"]])
                 continue
             entry.setdefault("snapshot", []).append(file["path"])
             if file.get("snapshot_id") and file.get("snapshot_path"):
