@@ -11,6 +11,7 @@ pub(super) enum Channel {
 
 pub(super) struct Thread {
     pub(super) lines: Vec<(Tone, String)>,
+    pub(super) last_id: Option<String>,
     pub(super) confirmed_command_id: Option<String>,
     pub(super) last_answer: Option<usize>,
     pub(super) older: Option<u64>,
@@ -127,6 +128,10 @@ pub(super) fn conversation(page: &Value) -> Result<Thread> {
     }
     Ok(Thread {
         lines,
+        last_id: items
+            .last()
+            .and_then(|item| item["id"].as_str())
+            .map(str::to_owned),
         confirmed_command_id: None,
         last_answer,
         older: page["next_cursor"].as_u64(),

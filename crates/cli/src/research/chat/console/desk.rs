@@ -302,6 +302,14 @@ pub(super) struct ObserverDraft {
     editor: Editor,
     other: Option<Editor>,
     submission: Option<Response>,
+    reading: Option<ObserverReading>,
+}
+
+struct ObserverReading {
+    last_id: String,
+    before: Option<u64>,
+    width: usize,
+    row: usize,
 }
 
 pub(super) struct ProjectDraft(Box<Page>);
@@ -328,6 +336,8 @@ struct Page {
     submitting: bool,
     older: Option<u64>,
     before: Option<u64>,
+    last_id: Option<String>,
+    restore: Option<ObserverReading>,
     running_id: Option<String>,
     next_poll: Option<Instant>,
     follow: bool,
@@ -485,6 +495,15 @@ impl Page {
 
     fn rows(&mut self, place: Place, w: usize, h: usize) -> Vec<String> {
         if self.width != w {
+            if !self.lines.is_empty() {
+                if let Some(saved) = self.restore.take().filter(|saved| {
+                    saved.width == w && self.last_id.as_ref() == Some(&saved.last_id)
+                }) {
+                    self.position = saved.row;
+                    self.follow = false;
+                    self.open_answer = None;
+                }
+            }
             self.layout.clear();
             self.width = w;
             let mut view = View::default();
@@ -826,7 +845,20 @@ impl Desk {
     }
     pub(super) fn take_observer(&mut self) -> Option<ObserverDraft> {
         let page = self.pages.remove(&Observer)?;
-        if !page.editor.has_draft() && page.other.is_none() && !page.submitting {
+        let reading = page.restore.or_else(|| {
+            if page.submitting || page.running_id.is_some() || page.follow && page.before.is_none()
+            {
+                return None;
+            }
+            Some(ObserverReading {
+                last_id: page.last_id?,
+                before: page.before,
+                width: page.width,
+                row: page.position,
+            })
+        });
+        if !page.editor.has_draft() && page.other.is_none() && !page.submitting && reading.is_none()
+        {
             return None;
         }
         // Keep in-flight writes with this study. A read is refreshed on re-entry.
@@ -834,6 +866,7 @@ impl Desk {
             editor: page.editor,
             other: page.other,
             submission: if page.submitting { page.pending } else { None },
+            reading,
         })
     }
     pub(super) fn restore_observer(&mut self, draft: ObserverDraft) {
@@ -842,6 +875,8 @@ impl Desk {
         page.other = draft.other;
         page.submitting = draft.submission.is_some();
         page.pending = draft.submission;
+        page.before = draft.reading.as_ref().and_then(|saved| saved.before);
+        page.restore = draft.reading;
     }
     pub(super) fn take_project(&mut self) -> Option<ProjectDraft> {
         let page = self.pages.remove(&Projects)?;
@@ -1047,6 +1082,7 @@ impl Desk {
                     page.accept_receipt(command_id);
                 }
                 page.older = reply.older;
+                page.last_id = reply.last_id;
                 if page.follow && page.before.is_none() && !reply.running {
                     page.open_answer = reply.last_answer;
                 }
@@ -1648,14 +1684,14 @@ mod tests {
         );
         let mut desk = Desk::new(&api, &serde_json::json!({"id":"A"}));
         desk.pages.entry(Observer).or_default().follow = true;
-        let receive = |desk: &mut Desk| {
+        let receive = |desk: &mut Desk, id: &str| {
             let (tx, rx) = mpsc::channel();
             desk.pages.get_mut(&Observer).unwrap().pending = Some(rx);
             let data = serde_json::json!({"items":[
                 {"actor":"human","content":"earlier"},
                 {"actor":"copilot","state":"complete","content":"old text\n".repeat(30)},
                 {"actor":"human","content":"Which batch?"},
-                {"actor":"copilot","state":"complete",
+                {"actor":"copilot","state":"complete","id":id,
                  "content":format!("## First batch\n\n{}Last detail", "note\n\n".repeat(20))}
             ]});
             tx.send(Ok(Data::Conversation(
@@ -1666,14 +1702,25 @@ mod tests {
             assert!(desk.poll(Observer));
             desk.body(Observer, 40, 14)
         };
-        let start = receive(&mut desk).join("\n");
+        let start = receive(&mut desk, "first").join("\n");
         assert!(start.contains("Which batch?") && start.contains("First batch"));
         assert!(start.contains("PgDn") && !start.contains("Last detail"));
         desk.scroll(Observer, KeyCode::PageDown);
         let middle = desk.body(Observer, 40, 14);
-        assert_eq!(receive(&mut desk), middle);
+        assert_eq!(receive(&mut desk, "first"), middle);
+        let reopen = |desk: &mut Desk, id: &str| {
+            let saved = desk.take_observer().unwrap();
+            desk.restore_observer(saved);
+            desk.pages.get_mut(&Observer).unwrap().follow = true;
+            assert!(desk.body(Observer, 40, 14).is_empty());
+            receive(desk, id)
+        };
+        assert_eq!(reopen(&mut desk, "first"), middle);
+        assert_eq!(reopen(&mut desk, "second").join("\n"), start);
         desk.scroll(Observer, KeyCode::End);
-        assert!(receive(&mut desk).join("\n").contains("Last detail"));
+        assert!(receive(&mut desk, "second")
+            .join("\n")
+            .contains("Last detail"));
     }
 
     #[test]
