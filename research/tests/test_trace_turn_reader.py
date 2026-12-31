@@ -125,6 +125,29 @@ class TurnReaderTests(TestCase):
             with self.assertRaises(ValueError):
                 trace_tools.display_page(record, invalid)
 
+    def test_a_single_long_field_is_escaped_lazily_without_changing_page_offsets(self):
+        class Observed(str):
+            def __getitem__(self, key):
+                if isinstance(key, slice):
+                    slices.append((key.start, key.stop))
+                return super().__getitem__(key)
+
+        slices = []
+        field = Observed(('λ"\\\n\t🔬\x00' * 18000) + 'end')
+        arguments = {"input": [None, 0, {}, True, [], 1.5]}
+        result = {"a": [{"sample": field}], "λ": "second"}
+        record = {"call": {"name": "read", "arguments": arguments}, "result": result}
+        page = trace_tools.display_page(record, 0)
+        self.assertTrue(slices)
+        self.assertLess(slices[-1][1], len(field))
+        pages = [page["text"]]
+        while page["next_offset"] is not None:
+            page = trace_tools.display_page(record, page["next_offset"])
+            pages.append(page["text"])
+        expected = ("Arguments\n" + json.dumps(arguments, indent=2, ensure_ascii=False) +
+                    "\n\nResult\n" + json.dumps(result, indent=2, ensure_ascii=False))
+        self.assertEqual("".join(pages), expected)
+
     def test_full_final_page_has_no_spurious_continuation(self):
         record = {"call": {"name": "read", "arguments": {}}, "result": ""}
         overhead = len(trace_tools.display_page(record, 0)["text"].encode())
@@ -187,10 +210,31 @@ class TurnReaderTests(TestCase):
             self.assertEqual(linked, model_location(child_path, cwd))
             result = self.read({**parent, "path": linked}, caller)
             self.assertEqual(json.loads(result["text"])["result"], self.calls[child, "paper"]["result"])
+            self.assertEqual(result["requested_by"], parent)
+            original = self.read(result["requested_by"], caller)
+            self.assertEqual(json.loads(original["text"])["arguments"], {"file": "lookup"})
             short = child_path.split("/trace/")[1]
             self.assertEqual(self.read({**parent, "path": short}, caller)["text"], result["text"])
         self.assertNotIn("related_traces", trace_tools.read_turn(self.service, self.sid, path, 2))
-        self.assertEqual(trace_tools.read_turn(self.service, self.sid, child_path, 1), self.calls[child, "paper"])
+        child_record = trace_tools.read_turn(self.service, self.sid, child_path, 1)
+        ref = {"kind": "trace_tool", "path": path, "call": 1}
+        self.assertEqual(child_record, {**self.calls[child, "paper"], "requested_by": ref})
+        self.assertEqual(trace_tools.display_page(child_record, 0)["requested_by"], ref)
+
+    def test_live_knowledge_child_links_to_the_exact_request_after_parent_export(self):
+        child = "live-child"
+        register_related_run(self.service, {**self.spec, "run_id": child,
+            "domain": {**self.spec["domain"], "kind": "research_task", "id": "knowledge:live"}}, "Knowledge")
+        support_results.register(self.service, "knowledge", "live", session_id=self.sid,
+                                 origin_run_id=self.run, tool_call_id="second")
+        child_path = self.export(child, [("paper", "read")])
+        self.assertNotIn("requested_by", trace_tools.read_turn(self.service, self.sid, child_path, 1))
+        path = self.export(self.run, [("first", "knowledge"), ("second", "knowledge")])
+        self.files[path] = "1. knowledge · completed"
+        record = trace_tools.read_turn(self.service, self.sid, child_path, 1)
+        self.assertEqual(record["requested_by"], {"kind": "trace_tool", "path": path, "call": 2})
+        self.assertEqual(trace_tools.read_turn(self.service, self.sid, path, 2)["related_traces"], [child_path])
+        self.assertNotIn("related_traces", trace_tools.read_turn(self.service, self.sid, path, 1))
 
     def test_custom_root_named_trace_keeps_its_full_path(self):
         sid = self.session(session_directory="trace", working_directory="trace")

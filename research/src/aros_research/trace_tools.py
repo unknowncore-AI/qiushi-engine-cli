@@ -52,39 +52,76 @@ def page(service, session_id, *, name=None, before=None, limit=20):
 
 
 def read(service, session_id, run_id, tool_call_id):
-    owner = service.store.one("SELECT session_id FROM research_runs WHERE id=:run", {"run": run_id})
+    owner = service.store.one("SELECT session_id,actor,kind FROM research_runs WHERE id=:run", {"run": run_id})
     if owner is None or owner["session_id"] != session_id:
         raise KeyError(run_id)
     record = service.gateway.read_tool_call(run_id, tool_call_id)
     if record["call"]["name"] == "knowledge":
         traces = _knowledge_traces(service, session_id, run_id, tool_call_id)
         if traces:
-            return {**record, "related_traces": traces}
+            record = {**record, "related_traces": traces}
+    if owner["actor"] == "Knowledge" and owner["kind"] == "auxiliary":
+        parent = _requested_by(service, session_id, run_id)
+        if parent:
+            record = {**record, "requested_by": parent}
     return record
 
 
-def _knowledge_traces(service, session_id, run_id, call_id):
-    """Follow the recorded assignment, including background replies after the parent returned."""
+def _knowledge_edges(service, session_id, run_id, call_id=None):
+    """Find the opposite end of a recorded assignment in this Session."""
     result_run = json_text(service.db.dialect, "result.result", "run_id")
     task = json_text(service.db.dialect, "child.control_data", "spec", "domain", "id")
     # A cancellation or a live task has no published result. The logical
     # assignment remains the same when a continuation creates another Run.
-    rows = service.store.all(f"""SELECT o.payload FROM research_support_work w
+    params = {"session": session_id, "run": run_id}
+    if call_id is None:
+        condition, target = "child.id=:run", "w.origin_run_id"
+    else:
+        params["call"] = call_id
+        condition, target = "w.origin_run_id=:run AND w.tool_call_id=:call", "child.id"
+    return service.store.all(f"""SELECT o.payload, w.tool_call_id, {target} AS target
+        FROM research_support_work w
         JOIN research_runs child ON child.session_id=w.session_id AND child.actor='Knowledge'
           AND ({task}='knowledge:' || w.task_id OR EXISTS (
             SELECT 1 FROM research_support_results result
             WHERE result.work_id=w.id AND child.id={result_run}))
+        JOIN research_runs parent ON parent.id=w.origin_run_id AND parent.session_id=w.session_id
         JOIN research_outbox o ON o.session_id=w.session_id
-            AND o.command_id='trace-native:' || w.session_id || ':' || child.id
-        WHERE w.session_id=:session AND w.origin_run_id=:run AND w.tool_call_id=:call
+            AND o.command_id='trace-native:' || w.session_id || ':' || {target}
+        WHERE w.session_id=:session AND {condition}
           AND w.kind='knowledge' AND child.kind='auxiliary' AND o.operation='trace_export'
-        ORDER BY o.seq""", {"session": session_id, "run": run_id, "call": call_id})
+        ORDER BY o.seq""", params)
+
+
+def _published_index(row, session_id):
+    index = json.loads(row["payload"]).get("projection") or {}
+    if (index.get("run_id") == row["target"]
+            and index.get("source_session") == index.get("target_session") == session_id):
+        return index
+    return {}
+
+
+def _requested_by(service, session_id, run_id):
+    rows = _knowledge_edges(service, session_id, run_id)
+    if len(rows) != 1:
+        return None
+    row, = rows
+    index = _published_index(row, session_id)
+    call = row["tool_call_id"]
+    tool = index.get("tools", {}).get(call, {})
+    turn = index.get("turns", {}).get(tool.get("turn"), {})
+    if tool.get("name") == "knowledge" and turn.get("page_available") and call in turn.get("tool_ids", []):
+        return {"kind": "trace_tool", "path": index["directory"] + "/" + turn["directory"] + ".md",
+                "call": turn["tool_ids"].index(call) + 1}
+
+
+def _knowledge_traces(service, session_id, run_id, call_id):
     paths = []
-    for row in rows:
-        index = json.loads(row["payload"]).get("projection") or {}
+    for row in _knowledge_edges(service, session_id, run_id, call_id):
+        index = _published_index(row, session_id)
         turns = (turn for turn in index.get("turns", {}).values() if turn.get("page_available"))
         first = min(turns, key=lambda turn: turn["ordinal"], default=None)
-        if first and index.get("source_session") == index.get("target_session") == session_id:
+        if first:
             paths.append(index["directory"] + "/" + first["directory"] + ".md")
     return list(dict.fromkeys(paths))
 
@@ -147,23 +184,43 @@ def read_turn(service, session_id, path, call, *, cwd=None):
     return read(service, session_id, row["id"], call_id)
 
 
-def _display_fragments(record):
-    encoder = json.JSONEncoder(ensure_ascii=False, indent=2)
-    yield "Arguments\n"
-    yield from encoder.iterencode(record["call"]["arguments"])
-    yield "\n\nResult\n"
-    yield from encoder.iterencode(record.get("result"))
+def _display_json(value, indent=""):
+    """Match json.dumps(indent=2, ensure_ascii=False) for native JSON values.
 
-
-def _display_bytes(record):
-    # A single native result string can span many pages. Do not encode a
-    # second complete copy or walk the remaining results to serve page one.
-    for text in _display_fragments(record):
-        if len(text) <= 8192:
-            yield text.encode()
+    JSONEncoder.iterencode still quotes an entire string at once. Escape
+    slices of a long field before encoding, so one page never needs its tail.
+    """
+    if isinstance(value, str):
+        if len(value) <= 8192:
+            yield json.encoder.encode_basestring(value)
         else:
-            for start in range(0, len(text), 8192):
-                yield text[start:start + 8192].encode()
+            yield '"'
+            for start in range(0, len(value), 8192):
+                yield json.encoder.encode_basestring(value[start:start + 8192])[1:-1]
+            yield '"'
+    elif isinstance(value, (list, dict)):
+        obj = isinstance(value, dict)
+        yield "{" if obj else "["
+        child = indent + "  "
+        items = value.items() if obj else ((None, item) for item in value)
+        for index, (key, item) in enumerate(items):
+            yield (",\n" if index else "\n") + child
+            if obj:
+                yield from _display_json(key)
+                yield ": "
+            yield from _display_json(item, child)
+        if value:
+            yield "\n" + indent
+        yield "}" if obj else "]"
+    else:
+        yield json.dumps(value)
+
+
+def _display_fragments(record):
+    yield "Arguments\n"
+    yield from _display_json(record["call"]["arguments"])
+    yield "\n\nResult\n"
+    yield from _display_json(record.get("result"))
 
 
 def display_page(record, offset):
@@ -171,7 +228,8 @@ def display_page(record, offset):
     limit = 32768
     page = bytearray()
     skip = offset
-    for chunk in _display_bytes(record):
+    for fragment in _display_fragments(record):
+        chunk = fragment.encode()
         if skip >= len(chunk):
             skip -= len(chunk)
             continue
@@ -187,6 +245,7 @@ def display_page(record, offset):
     return {"name": record["call"]["name"], "status": record.get("status"),
             "working_directory": record.get("working_directory", "."),
             "related_traces": record.get("related_traces", []),
+            **({"requested_by": record["requested_by"]} if "requested_by" in record else {}),
             "text": page[:end].decode(), "next_offset": offset + end if end < len(page) else None}
 
 
@@ -211,7 +270,9 @@ def read_source(service, caller, arguments):
     body = {"name": record["call"]["name"], "arguments": record["call"]["arguments"],
             "result": record.get("result")}
     page = text_page(encode(body), offset, min(limit, 32768), arguments.get("query"))
+    parent = record.get("requested_by")
     return {"ref": ref, "media_type": "application/json", "offset_unit": "characters",
             "working_directory": record.get("working_directory", "."),
+            **({"requested_by": {**parent, "path": model_location(parent["path"], cwd)}} if parent else {}),
             **({"related_traces": [model_location(path, cwd) for path in record["related_traces"]]}
                if record.get("related_traces") else {}), **page}

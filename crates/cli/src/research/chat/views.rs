@@ -568,6 +568,13 @@ pub(super) fn call_detail(api: &ResearchApi, id: &str, item: &Value) -> Result<S
 }
 
 fn related_traces(text: &mut String, record: &Value) {
+    let request = &record["requested_by"];
+    if let (Some(path), Some(call)) = (request["path"].as_str(), request["call"].as_u64()) {
+        text.push_str(&format!(
+            "\nRequested by  /tool {} {call}",
+            display::plain(path)
+        ));
+    }
     if let Some(paths) = record["related_traces"]
         .as_array()
         .filter(|p| !p.is_empty())
@@ -882,6 +889,7 @@ mod tests {
         use std::collections::HashMap;
 
         const FILE: &str = r"Sessions\S 光 #1\trace\Step_2\Knowledge_1\Turn_1.md";
+        const PARENT: &str = "Sessions/S 光 #1/trace/Step_2/Agent1_1/Turn_3.md";
         const RELATED: &str = "Sessions/S 光 #1/trace/Step_2/Knowledge_3/Turn_1.md";
         const START: &str = "Arguments\n{\n  \"content\": \"拟合 α🌐";
         const END: &str = "\"\n}\n\nResult\n{\n  \"text\": \"已保存\"\n}";
@@ -889,7 +897,8 @@ mod tests {
             json!({
                 "call":{"name":"write","arguments":{"path":"fit.txt","content":"fitted α"}},
                 "result":{"content":[{"type":"text","text":"saved"}]},
-                "status":"completed", "related_traces":[RELATED]
+                "status":"completed", "related_traces":[RELATED],
+                "requested_by":{"kind":"trace_tool","path":PARENT,"call":4}
             })
         };
         let server = tokio::runtime::Builder::new_multi_thread()
@@ -910,6 +919,7 @@ mod tests {
                     };
                     Json(json!({"name":"write", "status":"completed",
                         "working_directory":"Sessions/S 光 #1/workspace", "related_traces":[RELATED],
+                        "requested_by":{"kind":"trace_tool","path":PARENT,"call":4},
                         "text":text, "next_offset":next}))
                 }))
             .route("/v1/research/sessions/S/tool-history", get(|| async {
@@ -926,6 +936,7 @@ mod tests {
         let turn = inspect(&format!("/tool {FILE} 2"))?;
         assert!(turn.contains("write") && turn.contains("Sessions/S 光 #1/workspace"));
         assert!(turn.contains(RELATED));
+        assert!(turn.contains(&format!("Requested by  /tool {PARENT} 4")));
         let (first, continuation) = turn.split_once("\n\nContinue  ").unwrap();
         assert!(first.ends_with(START));
         assert_eq!(
@@ -937,6 +948,7 @@ mod tests {
         let sequence = inspect("/tool 42")?;
         assert!(sequence.starts_with("#42  Actuator") && sequence.contains(RELATED));
         assert!(!sequence.contains("fitted α"));
+        assert!(sequence.contains(&format!("Requested by  /tool {PARENT} 4")));
         Ok(())
     }
 
