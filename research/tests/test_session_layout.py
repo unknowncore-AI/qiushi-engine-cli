@@ -166,6 +166,49 @@ class SessionLayoutTests(unittest.TestCase):
             self.assertEqual(owner["session_id"], sid)
             self.assertEqual(json.loads(owner["owner_scope"]), scope)
 
+    def test_receipt_arriving_while_its_start_is_queued_waits_for_the_commit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager
+        from threading import Event
+        from aros_research.api import ApiError
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        app = ResearchApplication(root, None)
+        with app.service() as service:
+            sid = service.create_session("Inspect", scope={"user_id": "u", "workspace_id": "w"},
+                workspace_root=root, model={"model": "fixture"}, sync_instruction_files=False)["id"]
+        path = f"/v1/research/sessions/{sid}"
+        queued, release, reading = Event(), Event(), Event()
+        wait_for = app._loop_finished.wait_for
+
+        @contextmanager
+        def blocked():
+            queued.set()
+            self.assertTrue(release.wait(10))
+            yield
+
+        def observe(ready, timeout):
+            if not ready():
+                reading.set()
+            return wait_for(ready, timeout)
+
+        with patch.object(app._launches, "turn", blocked), patch.object(app._loop_finished, "wait_for", observe), \
+                ThreadPoolExecutor(2) as pool:
+            post = pool.submit(app.dispatch, "POST", path + "/loops?view=receipt", {"command_id": "queued:start"})
+            try:
+                self.assertTrue(queued.wait(5))
+                get = pool.submit(app.dispatch, "GET", path + "?view=loop_receipt&command_id=queued%3Astart")
+                self.assertTrue(reading.wait(5))
+                with self.assertRaises(ApiError):
+                    app.dispatch("GET", path + "?view=loop_receipt&command_id=other")
+                self.assertFalse(get.done())
+            finally:
+                release.set()
+            self.assertEqual(get.result(5), {**post.result(5), "command_id": "queued:start"})
+        self.assertFalse(app._loop_starts)
+        with app.service() as service:
+            self.assertEqual(len(service.store.all("SELECT id FROM research_loops")), 1)
+
     def test_launch_receipt_requires_the_same_default_start_and_current_loop(self):
         from dataclasses import replace
         from aros_research.api import ApiError

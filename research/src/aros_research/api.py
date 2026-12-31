@@ -36,6 +36,8 @@ class ResearchApplication:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.gateway = gateway
         self._pending_session_areas = {}
+        self._loop_starts = {}
+        self._loop_finished = threading.Condition()
         from .trace_tools import ScalingReceipts
         self.scaling_receipts = ScalingReceipts()
         self.wake = wake or (lambda _: None)
@@ -159,6 +161,23 @@ class ResearchApplication:
                 len(parts) == 3 and parts[0] == "sessions" and parts[2] in {"messages", "events", "usage", "runs"} or
                 len(parts) == 4 and parts[0] == "sessions" and parts[2] == "steps")
 
+    @contextmanager
+    def _starting_loop(self, session_id, command_id):
+        if not command_id or not isinstance(command_id, str):
+            yield
+            return
+        key = session_id, command_id
+        with self._loop_finished:
+            self._loop_starts[key] = self._loop_starts.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            with self._loop_finished:
+                self._loop_starts[key] -= 1
+                if not self._loop_starts[key]:
+                    del self._loop_starts[key]
+                    self._loop_finished.notify_all()
+
     def _loop_receipt(self, session_id, query, project_access):
         """Confirm a default start after a lost reply without issuing another command."""
         from .core.store import CommandConflict
@@ -170,6 +189,11 @@ class ResearchApplication:
         if len(keys) != 1 or not keys[0]:
             raise ApiError(400, "invalid_request", "Select one launch command")
         command_id = keys[0]
+        # The POST can outlive the client connection while queued for SQLite.
+        # Wait outside SQL, leaving time for the receipt read within the CLI's
+        # 30-second request. Only the committed command can confirm a start.
+        with self._loop_finished:
+            self._loop_finished.wait_for(lambda: (session_id, command_id) not in self._loop_starts, timeout=25)
         with self.service(sql_only=True) as service, read_snapshot(service.db):
             try:
                 saved = service.store.replay(command_id, "start_loop",
@@ -644,9 +668,10 @@ class ResearchApplication:
                                                     command_id="reply:" + result["id"])
                     elif action == "loops":
                         from .loop_compat import start_fields
-                        result = service.start_loop(session_id, command_id=command_id,
-                                                    include_snapshot=False, launch_queue=self._launches,
-                                                    **start_fields(payload))
+                        with self._starting_loop(session_id, command_id):
+                            result = service.start_loop(session_id, command_id=command_id,
+                                                        include_snapshot=False, launch_queue=self._launches,
+                                                        **start_fields(payload))
                     elif action == "control":
                         operation = payload.pop("action")
                         controls = {"pause": service.pause, "resume": service.resume,

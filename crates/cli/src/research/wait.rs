@@ -620,7 +620,7 @@ fn start_recovery(
     )
 }
 
-fn confirmed_launch(api: &ResearchApi, id: &str, start_id: &str) -> Option<Value> {
+fn confirmed_launch(api: &ResearchApi, id: &str, start_id: &str, receipt: bool) -> Option<Value> {
     let saved = api
         .request(
             &["sessions", id],
@@ -632,12 +632,21 @@ fn confirmed_launch(api: &ResearchApi, id: &str, start_id: &str) -> Option<Value
         )
         .ok()?;
     // A session view from an older service cannot identify the accepted command.
-    (saved["id"] == id
-        && saved["command_id"] == start_id
-        && saved["current_loop"]
+    if saved["id"] != id
+        || saved["command_id"] != start_id
+        || !saved["current_loop"]
             .as_str()
-            .is_some_and(|s| !s.is_empty()))
-    .then_some(saved)
+            .is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    if receipt {
+        return Some(saved);
+    }
+    // A one-shot launch must still print a complete Session. A later Loop
+    // may have replaced the confirmed one between the two reads.
+    let session = api.session(id).ok()?;
+    (session["id"] == id && session["current_loop"] == saved["current_loop"]).then_some(session)
 }
 
 pub(super) fn start(
@@ -663,8 +672,8 @@ pub(super) fn start(
                 || error
                     .downcast_ref::<crate::ApiFailure>()
                     .is_some_and(|failure| failure.status.is_server_error());
-            if receipt && uncertain {
-                if let Some(saved) = confirmed_launch(api, id, &start_id) {
+            if uncertain {
+                if let Some(saved) = confirmed_launch(api, id, &start_id, receipt) {
                     return Ok(saved);
                 }
             }
@@ -990,7 +999,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lost_launch_replies_use_one_read_and_never_resend_or_follow_another_command() -> Result<()> {
+    fn lost_launch_replies_never_resend_or_follow_another_command() -> Result<()> {
         use axum::{
             extract::Query,
             http::StatusCode,
@@ -1030,10 +1039,19 @@ mod tests {
             .route(
                 "/v1/research/sessions/S",
                 get(move |Query(q): Query<HashMap<String, String>>| async move {
+                    if q.is_empty() {
+                        reads.lock().unwrap().push("GET session".into());
+                        return Json(
+                            json!({"id":"S","current_loop":"A","original_goal":"Measure"}),
+                        );
+                    }
                     assert_eq!(q["view"], "loop_receipt");
                     let id = &q["command_id"];
                     reads.lock().unwrap().push(format!("GET {id}"));
                     Json(match id.as_str() {
+                        "moved:start" => {
+                            json!({"id":"S","command_id":id,"current_loop":"previous"})
+                        }
                         "wrong:start" => json!({"id":"another","command_id":id,"current_loop":"A"}),
                         "legacy:start" => json!({"id":"S","current_loop":"A"}),
                         "other:start" => {
@@ -1048,6 +1066,11 @@ mod tests {
         for key in ["ok", "lost #1"] {
             assert_eq!(start(&api, "S", key, false, true)?["current_loop"], "A");
         }
+        assert_eq!(
+            start(&api, "S", "one", false, false)?["original_goal"],
+            "Measure"
+        );
+        assert!(start(&api, "S", "moved", false, false).is_err());
         for key in ["deny", "wrong", "legacy", "other"] {
             let error = start(&api, "S", key, false, true).unwrap_err().to_string();
             assert!(error.contains(if key == "deny" {
@@ -1063,6 +1086,12 @@ mod tests {
                 "POST ok:start",
                 "POST lost #1:start",
                 "GET lost #1:start",
+                "POST one:start",
+                "GET one:start",
+                "GET session",
+                "POST moved:start",
+                "GET moved:start",
+                "GET session",
                 "POST deny:start",
                 "POST wrong:start",
                 "GET wrong:start",
