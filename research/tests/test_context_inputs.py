@@ -174,6 +174,40 @@ class ContextInputsTests(TestCase):
         spec = json.loads(service.store.require("research_runs", run["id"])["spec"])
         self.assertIn(correction, json.dumps(spec["messages"]))
 
+    def test_automatic_cut_keeps_answered_questions_with_their_exact_choices_when_they_fit(self):
+        from aros_research.continuation_sources import select_groups
+
+        def pair(key, name, arguments, result):
+            call = dict(tool_call_id=key, name=name, arguments=arguments)
+            return [message(key, "assistant", "", tool_calls=[call]),
+                    message(key + "-reply", "tool", json.dumps(result), tool_call_id=key)]
+
+        def archive(*groups):
+            live = pair("last", "read", {}, "Live reading")
+            snapshot = dict(spec=dict(messages=[]), messages=[m for group in groups for m in group] + live)
+            choices = _compressible(snapshot, None, set())
+            return select_groups(snapshot, {}, choices, {}, None)
+
+        answer = dict(status="resolved", decision_id="2", human_response="Delay",
+                      answers=[dict(question_id="signal", selected_options=["envelope"])])
+        choice = pair("choice", "active", dict(mode="decision", inquiry_id="2"), answer)
+        earlier = pair("other", "active", dict(mode="decision"), dict(answer, decision_id="1",
+                       answers=[dict(question_id="reference", selected_options=["phase"])]))
+        reading = pair("data", "read", {}, "measurement " * 300)
+        self.assertEqual(archive(earlier, choice, reading), [reading])
+        self.assertEqual(archive(pair("start", "session", dict(action="start_loop"), answer), reading), [reading])
+
+        # An unrelated tool can return the same text. A withdrawal has no answer.
+        copied = pair("copy", "read", {}, answer)
+        withdrawn = pair("cancelled", "active", dict(mode="decision"), dict(status="withdrawn", reason="Delay"))
+        # Both calls belong to one assistant message. Match each reply by its call ID.
+        withdrawn[0]["tool_calls"].extend(copied[0]["tool_calls"])
+        mixed = [withdrawn[0], copied[1], withdrawn[1]]
+        inquiry = pair("open", "active", dict(mode="inquiry"), dict(status="open", inquiry_id="3"))
+        self.assertEqual(archive(mixed, inquiry, choice, reading), [mixed, inquiry, reading])
+        large = pair("long", "active", dict(mode="decision"), dict(answer, human_response="x" * 10000))
+        self.assertEqual(archive(large, reading), [large])
+
     def test_a_correction_after_a_tool_does_not_consume_the_result(self):
         pair = [message("request", "assistant", "", tool_calls=[dict(tool_call_id="read")]),
                 message("output", "tool", "coefficient = 0.3", tool_call_id="read")]

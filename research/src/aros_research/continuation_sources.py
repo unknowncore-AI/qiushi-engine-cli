@@ -1,7 +1,33 @@
 """Select closed groups from the stopped Run without executing a model."""
+import json
+
 from .context.capacity import input_limit
 from .source_tools import name, read_call
 from .ttcs._runs import encode
+
+
+def _answered_question(group):
+    """Identify human answers delivered through a blocking tool call."""
+    questions = set()
+    for call in group[0].get("tool_calls", ()):
+        args = call.get("arguments")
+        if not isinstance(args, dict):
+            continue
+        if ((call.get("name") == "active" and args.get("mode") in ("decision", "decision_request"))
+                or (call.get("name") == "session" and args.get("action") in ("start_loop", "continue_research"))):
+            questions.add(call["tool_call_id"])
+    if not questions:
+        return False
+    for result in group[1:]:
+        if result["tool_call_id"] not in questions or result.get("is_error") or not result.get("content"):
+            continue
+        try:
+            reply = json.loads(result["content"][0].get("text", ""))
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if isinstance(reply, dict) and reply.get("status") == "resolved" and reply.get("human_response"):
+            return True
+    return False
 
 
 def select_groups(snapshot, model, candidates, retained, measure):
@@ -23,9 +49,14 @@ def select_groups(snapshot, model, candidates, retained, measure):
         size = len(encode(snapshot["messages"]).encode())
         reclaim = max(reclaim, size * (observed - limit) // observed)
 
+    # Never displace other evidence for a group that will have to move anyway.
+    remaining = total - reclaim
+
     def priority(pos):
         first = candidates[pos][0]
-        return first["role"] == "user" and first["message_id"] not in retained
+        if first["role"] == "user":
+            return first["message_id"] not in retained
+        return sizes[pos] <= remaining and _answered_question(candidates[pos])
 
     selected = set()
     for pos in sorted(range(len(candidates)), key=priority):
