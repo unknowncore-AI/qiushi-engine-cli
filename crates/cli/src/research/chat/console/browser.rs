@@ -214,7 +214,16 @@ impl Browser {
         if !self.page.file || !path.starts_with("trace/") || path.chars().any(char::is_control) {
             return None;
         }
-        let file = path.rsplit('/').next()?;
+        // Session tool history only resolves Runs registered to this study.
+        // Inherited Steps and observer conversations have distinct owners.
+        let (folder, file) = path.rsplit_once('/')?;
+        let actor = folder.rsplit('/').next()?;
+        if folder.starts_with("trace/Inherited/")
+            || actor.starts_with("Copilot_")
+            || actor.starts_with("Progress_")
+        {
+            return None;
+        }
         let ordinal = file.strip_prefix("Turn_")?.strip_suffix(".md")?;
         ordinal.parse::<u64>().ok().map(|_| path.as_str())
     }
@@ -621,6 +630,9 @@ mod tests {
         assert_eq!(browser.turn_path(), None);
         for path in [
             "workspace/Turn_1.md",
+            "trace/Inherited/S1/Step_1/Agent1_1/Turn_1.md",
+            "trace/Activity/Copilot_3/Turn_1.md",
+            "trace/Activity/Progress_2/Turn_1.md",
             "trace/Step_2/Summary.md",
             "trace/Turn_notes.md",
         ] {

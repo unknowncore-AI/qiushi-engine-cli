@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from urllib.parse import unquote
 
 from .storage.sql import json_text
@@ -109,11 +110,20 @@ def read_turn(service, session_id, path, call, *, cwd=None):
     # Only registered Research Runs in the current Session are readable. An
     # inherited page or a private observer export is not such a Run.
     saved = json_text(service.db.dialect, "o.payload", "projection", "directory")
+    parameters = {"session": session_id, "directory": root + "/" + directory}
+    step_filter = ""
+    step = re.fullmatch(r"Step[_-]([0-9]{1,18})", directory.partition("/")[0])
+    if step:
+        # Select candidates before inspecting the export JSON. Context and
+        # auxiliary Runs can be filed under a Step without owning a step_id.
+        parameters["ordinal"] = int(step[1])
+        step_filter = """AND (r.step_id IS NULL OR r.step_id=(
+            SELECT id FROM research_steps WHERE session_id=:session AND ordinal=:ordinal))"""
     rows = service.store.all(f"""SELECT r.id,o.payload FROM research_runs r
         JOIN research_outbox o ON o.session_id=r.session_id
           AND o.command_id='trace-native:' || r.session_id || ':' || r.id
-        WHERE r.session_id=:session AND o.operation='trace_export' AND {saved}=:directory LIMIT 2""",
-        {"session": session_id, "directory": root + "/" + directory})
+        WHERE r.session_id=:session {step_filter}
+          AND o.operation='trace_export' AND {saved}=:directory LIMIT 2""", parameters)
     missing = KeyError("No saved tool call at this position in the Session trace")
     if len(rows) != 1:
         raise missing
@@ -133,21 +143,47 @@ def read_turn(service, session_id, path, call, *, cwd=None):
     return read(service, session_id, row["id"], call_id)
 
 
+def _display_fragments(record):
+    encoder = json.JSONEncoder(ensure_ascii=False, indent=2)
+    yield "Arguments\n"
+    yield from encoder.iterencode(record["call"]["arguments"])
+    yield "\n\nResult\n"
+    yield from encoder.iterencode(record.get("result"))
+
+
+def _display_bytes(record):
+    # A single native result string can span many pages. Do not encode a
+    # second complete copy or walk the remaining results to serve page one.
+    for text in _display_fragments(record):
+        if len(text) <= 8192:
+            yield text.encode()
+        else:
+            for start in range(0, len(text), 8192):
+                yield text[start:start + 8192].encode()
+
+
 def display_page(record, offset):
-    """Bound each terminal response, keeping byte offsets on UTF-8 boundaries."""
-    call = record["call"]
-    arguments = json.dumps(call["arguments"], ensure_ascii=False, indent=2)
-    result = json.dumps(record.get("result"), ensure_ascii=False, indent=2)
-    body = f"Arguments\n{arguments}\n\nResult\n{result}".encode()
-    if offset < 0 or offset >= len(body) or body[offset] & 0xc0 == 0x80:
+    """One byte of lookahead distinguishes a full last page from a split character."""
+    limit = 32768
+    page = bytearray()
+    skip = offset
+    for chunk in _display_bytes(record):
+        if skip >= len(chunk):
+            skip -= len(chunk)
+            continue
+        page.extend(chunk[skip:skip + limit + 1 - len(page)])
+        if len(page) > limit:
+            break
+        skip = 0
+    if offset < 0 or not page or page[0] & 0xc0 == 0x80:
         raise ValueError("Use the offset from the previous /tool page")
-    end = min(offset + 32768, len(body))
-    while end < len(body) and body[end] & 0xc0 == 0x80:
+    end = min(limit, len(page))
+    while end < len(page) and page[end] & 0xc0 == 0x80:
         end -= 1
-    return {"name": call["name"], "status": record.get("status"),
+    return {"name": record["call"]["name"], "status": record.get("status"),
             "working_directory": record.get("working_directory", "."),
             "related_traces": record.get("related_traces", []),
-            "text": body[offset:end].decode(), "next_offset": end if end < len(body) else None}
+            "text": page[:end].decode(), "next_offset": offset + end if end < len(page) else None}
 
 
 def read_source(service, caller, arguments):

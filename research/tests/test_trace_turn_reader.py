@@ -40,7 +40,7 @@ class TurnReaderTests(TestCase):
         return self.service.create_session("Compare spectra", scope=self.scope, workspace_root=str(self.root),
             model={"model": "fixture"}, tools=[], sync_instruction_files=False)["id"]
 
-    def export(self, run, calls):
+    def export(self, run, calls, *, step_id=None):
         before = set(self.files)
         events = self.events[run] = []
 
@@ -56,7 +56,7 @@ class TurnReaderTests(TestCase):
         for ident, _ in reversed(calls):
             emit("tool_completed", result=self.calls[run, ident]["result"])
         emit("completed")
-        command = trace_files.enqueue_native(self.service, run_id=run, through_event=len(events))
+        command = trace_files.enqueue_native(self.service, run_id=run, through_event=len(events), step_id=step_id)
         trace_files.advance(self.service, command)
         return next(key for key in self.files if key.endswith("Turn_1.md") and key not in before)
 
@@ -124,6 +124,25 @@ class TurnReaderTests(TestCase):
         for invalid in (-1, len("".join(pages).encode()), len(args.split("测")[0].encode()) + len("Arguments\n") + 1):
             with self.assertRaises(ValueError):
                 trace_tools.display_page(record, invalid)
+
+    def test_full_final_page_has_no_spurious_continuation(self):
+        record = {"call": {"name": "read", "arguments": {}}, "result": ""}
+        overhead = len(trace_tools.display_page(record, 0)["text"].encode())
+        record["result"] = "a" * (32768 - overhead)
+        page = trace_tools.display_page(record, 0)
+        self.assertEqual(len(page["text"].encode()), 32768)
+        self.assertIsNone(page["next_offset"])
+        record["result"] += "🔬"
+        page = trace_tools.display_page(record, 0)
+        self.assertEqual(trace_tools.display_page(record, page["next_offset"])["text"], '🔬"')
+
+    def test_auxiliary_filed_under_a_step_without_owning_it(self):
+        child = "auxiliary"
+        domain = {**self.spec["domain"], "kind": "research_task", "id": "job", "step_id": None}
+        register_related_run(self.service, {**self.spec, "domain": domain, "run_id": child}, "Knowledge")
+        path = self.export(child, [("scan", "read")], step_id=self.spec["domain"]["step_id"])
+        self.assertIn("/Step_1/", path)
+        self.assertEqual(trace_tools.read_turn(self.service, self.sid, path, 1), self.calls[child, "scan"])
 
     def test_moving_project_changes_viewer_access_without_rewriting_the_run(self):
         path = self.export(self.run, [("blue", "read")])
