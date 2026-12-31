@@ -536,28 +536,56 @@ pub(super) fn calls(
     })
 }
 
-pub(super) fn call_row(item: &Value) -> String {
+pub(super) fn call_row(item: &Value, width: usize) -> String {
+    use super::super::terminal::clip;
+    use unicode_width::UnicodeWidthStr;
+
+    let seq = &item["sequence"];
     let actor = display::actor(field(item, "actor"));
     let status = if item["is_error"] == true {
         "failed"
     } else {
         field(item, "status")
     };
-    let mut row = format!(
-        "#{}  {status}  {actor} · {}",
-        item["sequence"],
-        field(item, "name")
-    );
+    let mut tool = field(item, "name").to_owned();
     if let Some(action) = item["action"].as_str() {
-        row.push_str(&format!(" {action}"));
+        tool.push_str(&format!(" {action}"));
     }
-    if let Some(title) = item["title"]
+    let title = item["title"]
         .as_str()
-        .filter(|t| !t.contains(['@', '?', '=']))
-    {
-        row.push_str(&format!("  {}", super::super::terminal::clip(title, 72)));
+        .filter(|t| !t.contains(['@', '?', '=']));
+    let mut full = format!("#{seq}  {status}  {actor} · {tool}");
+    if let Some(title) = title {
+        full.push_str(&format!("  {}", clip(title, 72)));
     }
-    row
+    if full.width() <= width {
+        return full;
+    }
+    // Keep the call number, failures and the distinguishing part of a
+    // filename visible. The detail header always carries the full actor.
+    let state = if status == "completed" { "✓" } else { status };
+    let mut short = format!("#{seq}  {state} {tool}");
+    if let Some(title) = title {
+        let space = width.saturating_sub(short.width() + 2);
+        let title = if title.width() > space
+            && matches!(
+                field(item, "name"),
+                "read" | "read_file" | "read_image" | "write" | "edit" | "files"
+            ) {
+            title
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(title)
+        } else {
+            title
+        };
+        short.push_str(&format!("  {title}"));
+    }
+    if short.width() + actor.width() + 3 <= width {
+        short.push_str(&format!(" · {actor}"));
+    }
+    short
 }
 
 pub(super) fn call_detail(
@@ -670,7 +698,7 @@ fn trace(
     }
     let mut rows =
         vec!["Saved calls · newest first    /tool <number> for arguments and results".into()];
-    rows.extend(page.items.iter().map(call_row));
+    rows.extend(page.items.iter().map(|item| call_row(item, usize::MAX)));
     if let Some(next) = page.next {
         rows.push(format!("Earlier calls  /trace {next}"));
     }
@@ -1007,6 +1035,27 @@ mod tests {
         assert_eq!(next, format!("/tool 42 --offset {}", START.len()));
         assert!(inspect(next)?.ends_with(END));
         Ok(())
+    }
+
+    #[test]
+    fn narrow_calls_distinguish_files_and_keep_failure_visible() {
+        use serde_json::json;
+        use unicode_width::UnicodeWidthStr;
+        let mut item = json!({"sequence":42,"actor":"Agent1","name":"read","status":"completed",
+            "title":"Sessions/one/workspace/data/原始数据.csv"});
+        for (path, name) in [
+            ("Sessions/one/workspace/data/原始数据.csv", "原始数据.csv"),
+            (r"Sessions\one\workspace\data\校准数据.csv", "校准数据.csv"),
+        ] {
+            item["title"] = json!(path);
+            let row = call_row(&item, 34);
+            assert!(row.starts_with("#42") && row.contains(name) && row.width() <= 34);
+            assert!(call_row(&item, 100).contains("Orchestrator"));
+        }
+        item["is_error"] = json!(true);
+        assert!(call_row(&item, 34).contains("failed"));
+        item["title"] = json!("path/user?key=private");
+        assert!(!call_row(&item, 22).contains("private"));
     }
 
     #[test]

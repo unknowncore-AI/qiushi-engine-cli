@@ -193,7 +193,7 @@ impl Trace {
             (false, true) => {
                 "↑↓ select   Enter summary   I original I/O   ← → pages   r refresh   Esc close"
             }
-            (false, false) => "Enter summary   I I/O   Esc back   ← → pages",
+            (false, false) => "Enter summary   I original   Esc back   ← → pages",
         }
     }
 
@@ -281,7 +281,10 @@ impl Trace {
             };
             rows.push(paint(
                 tone,
-                clip(&format!("{prefix}{}", views::call_row(item)), width),
+                clip(
+                    &format!("{prefix}{}", views::call_row(item, width.saturating_sub(4))),
+                    width,
+                ),
             ));
         }
         rows
