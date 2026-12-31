@@ -22,9 +22,9 @@ def dialogue(rid, results):
     return header, events
 
 
-def reading(groups, *, actor="Agent2", max_chars=None):
+def reading(groups, *, actor="Agent2", max_chars=None, tools=(), conversation=()):
     state = dict(id="s", mode="discovery", model={}, goal="Measure", original_goal="Measure",
-                 goal_revision=1, tools=[], conversation=[],
+                 goal_revision=1, tools=list(tools), conversation=list(conversation),
                  steps=[dict(head, status="committed") for head, _ in groups if head["kind"] == "step_source"],
                  context_dialogues=[head for head, _ in groups if head["kind"] == "dialogue_source"])
     messages, checkpoint = ContextCompiler().compile(state, actor=actor, step_event_source=lambda **kw: groups,
@@ -34,6 +34,60 @@ def reading(groups, *, actor="Agent2", max_chars=None):
 
 
 class EventReadingTests(TestCase):
+    def test_sibling_quotes_link_only_the_exact_receipt_in_the_same_parent(self):
+        from aros_research.core.store import encode
+        from aros_research.source_tools import READ_SOURCE_TOOL
+        from aros_research.spirit.observations import SCHEMA
+
+        def block(text):
+            return {"type": "text", "text": text}
+
+        text = "Original measurement Δ \0" * 35 + " valid only below 4 K"
+        observation = dict(role="tool", tool_call_id="probe", content=[block(text)], message_id="sample")
+        quote = encode({"messages": [dict(role="tool", tool_call_id="call-1", content=[block(text)])]})
+        received = dict(message_id="reply-c:b", role="user",
+                        content=[block("Session message from Agent1 (branch_result)"), block("Observed\n" + quote)])
+        answer = dict(message_id="response", role="assistant", content=[block("I disagree with the calibration.")])
+        header, _ = dialogue("parent", [])
+        header["runs"] = [dict(run_id="parent", kind="core", actor="Agent1")]
+        conversation = [dict(id="reply-" + rid, kind="branch_result", actor="Agent1", session_id="s",
+                             source_run_id=rid, content=[block("Answer " + rid)], seq=i)
+                        for i, rid in enumerate(("a", "c", "b"), 1)]
+
+        def render(*, first=observation, owner="parent", rows=conversation, tools=(READ_SOURCE_TOOL,)):
+            events = []
+            for rid, items in [("a", [observation]), ("c", [first]), ("b", [received, answer])]:
+                if items[0] is None:
+                    continue
+                result = dict(schema=SCHEMA, status="completed", run_id=rid, revision=5, messages=items)
+                message = dict(role="user", message_id="reply-" + rid, content=[block("Returned\n" + encode(result))])
+                run = dict(kind="core", id=owner if rid == "c" else "parent", spec={"messages": []})
+                events.extend(_run_events(run, [({"snapshot_id": "cut"}, dict(revision=9, messages=[message]))],
+                                          {}, set()))
+            saved = deepcopy(events)
+            view, _, _ = reading([(header, events)], tools=tools, conversation=rows)
+            self.assertEqual(events, saved)
+            newest = json.loads(view[-1]["content"][0]["text"].partition("\n")[2])
+            self.assertEqual(newest["messages"][1], answer)
+            quoted = newest["messages"][0]
+            self.assertEqual(quoted["content"][0], received["content"][0])
+            return quoted["content"][1]["text"], view
+
+        linked, view = render()
+        self.assertEqual(json.loads(linked.partition("\n")[2])["source"], {"read_ref": view[2]["source"]["read_ref"]})
+        self.assertEqual(view[2]["source"]["read_ref"]["message_id"], "reply-c")
+        for case, variant in {
+            "not received": dict(first=None),
+            "another parent": dict(owner="another"),
+            "no reader": dict(tools=[]),
+            "same text from another source": dict(rows=[conversation[0], conversation[2]]),
+            "different recipient": dict(rows=[conversation[0], dict(conversation[1], recipient="Agent3"), conversation[2]]),
+            "partial": dict(first=dict(observation, selection="reference_only")),
+            "updated condition": dict(first=dict(observation, content=[block(text.replace("below", "above"))])),
+        }.items():
+            with self.subTest(case=case):
+                self.assertEqual(render(**variant)[0], "Observed\n" + quote)
+
     def test_repeated_captures_keep_the_first_request_and_a_successors_own_result(self):
         request = dict(role="assistant", message_id="m", tool_calls=[
             dict(name="read", tool_call_id="probe", arguments={"path": "series.csv"})])

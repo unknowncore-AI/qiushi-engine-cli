@@ -463,6 +463,61 @@ def _session_read_view(view, session, humans):
         view["content"] = [{**blocks[0], "text": _json(result)}]
 
 
+def _branch_body(text, run):
+    try:
+        body = json.loads(text.partition("\n")[2])
+    except ValueError:
+        return None
+    if (isinstance(body, dict) and body.get("schema") == OBSERVATIONS_SCHEMA
+            and body.get("run_id") == run and body.get("status") == "completed"
+            and isinstance(body.get("messages"), list) and not any(
+                m.get("is_error") or m.get("selection") == "reference_only" for m in body["messages"])):
+        return body
+
+
+def _sibling_receipts(header, events, branches):
+    """Link a quoted sibling result only after both inputs reached the same Main."""
+    if len(branches) < 2:
+        return {}
+    mains = {r["run_id"] for r in header["runs"] if r.get("kind") in ("core", "spirit")}
+    received, shortened = {}, {}
+    for index, event in enumerate(events):
+        if event["kind"] != "input_observation" or event["selection"] != "complete":
+            continue
+        ref = event["source"]["read_ref"]
+        parent, mid = ref["run_id"], ref["message_id"]
+        run = branches.get((header["session_id"], mid))
+        blocks = event.get("content", [])
+        if not run or parent not in mains or not blocks:
+            continue
+        text = blocks[0].get("text", "")
+        received[parent, mid] = (ref, run, text)
+        if len(received) == 1 or ":" + run not in text or not (receipt := _branch_body(text, run)):
+            continue
+        changed = False
+        for item in receipt["messages"]:
+            key = item["message_id"]
+            if item["role"] != "user" or not key.endswith(":" + run) or len(item["content"]) < 2:
+                continue
+            sibling = received.get((parent, key.removesuffix(":" + run)))
+            if sibling is None or sibling[1] == run:
+                continue
+            ref, owner, original = sibling
+            quotation = item["content"][1]
+            label, _, body = quotation.get("text", "").partition("\n")
+            link = _json({"source": {"read_ref": ref}})
+            if len(body) <= len(link) or not (prior := _branch_body(original, owner)):
+                continue
+            # A sibling can have received a different projection of the same operation.
+            refs = [reference({**prior, "message_id": m["message_id"]}) for m in prior["messages"]]
+            if body == _json({"messages": model_messages(prior, read_refs=refs)}):
+                quotation["text"] = label + "\n" + link
+                changed = True
+        if changed:
+            shortened[index] = [{**blocks[0], "text": text.partition("\n")[0] + "\n" + _json(receipt)}, *blocks[1:]]
+    return shortened
+
+
 def _model_event(event, call_ids, publications, humans, session):
     view = dict(event)
 
@@ -536,7 +591,7 @@ def _result_text_key(view, run_id):
 
 def select_events(session, messages, history, source, *, actor):
     """Select observations within working input space; keep originals expandable."""
-    from aros_research.source_tools import name, read_call
+    from aros_research.source_tools import available as can_expand, name, read_call
     tools = session["tools"]
     reader = name(tools)
     instruction = ""
@@ -599,6 +654,10 @@ def select_events(session, messages, history, source, *, actor):
 
     if price("") is not None:
         publications, humans = _visible_conversation(session, messages)
+        branches = {(row["session_id"], row["id"]): row["source_run_id"]
+                    for row in chain(session.get("conversation", []), inherited.get("conversation", []))
+                    if row.get("kind") == "branch_result" and row.get("source_run_id")
+                    and row.get("session_id") and not row.get("recipient")} if can_expand(tools) else {}
         inherited_view = history.payload.get("inherited_context") or {}
         visible = ({m["message_id"] for m in messages}
                    | {m["id"] for m in inherited_view.get("conversation", [])})
@@ -628,8 +687,11 @@ def select_events(session, messages, history, source, *, actor):
             # Selection is newest first. Only an already admitted, fully
             # printed result in this group can serve as a text reference.
             printed = {}
+            receipts = _sibling_receipts(header, events, branches)
             for index in range(len(events) - 1, -1, -1):
                 for event in _candidates(events[index]):
+                    if index in receipts and event["selection"] == "complete":
+                        event = {**event, "content": receipts[index]}
                     view = _model_event(event, call_ids, publications, humans, local)
                     key = _result_text_key(view, event["source"].get("run_id"))
                     if key in printed and printed[key] != view["tool_call_id"]:
