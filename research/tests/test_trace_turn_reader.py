@@ -6,12 +6,53 @@ from unittest import TestCase
 from unittest.mock import Mock
 from urllib.parse import urlencode
 
-from aros_research import session_projects, shared, support_results, trace_files, trace_tools
+from aros_research import session_projects, shared, support_results, trace_files, trace_native, trace_tools
 from aros_research.api import ApiError, ResearchApplication
 from aros_research.client import HarnessError
 from aros_research.core.dispatch import admit_step, register_related_run
 from aros_research.tools import ResearchTools
 from aros_research.workspace_layout import model_location, tool_location
+
+
+class ParallelTurnExportTests(TestCase):
+    def test_one_late_result_only_rewrites_the_requesting_turn_after_reopen(self):
+        events = []
+
+        def emit(kind, **data):
+            events.append({"run_id": "r", "seq": len(events) + 1, "kind": kind, "data": data})
+
+        def render(previous, batch):
+            return trace_native.render(previous, batch, run_id="r", actor="Agent3", layout="compact")
+
+        for i in range(1, 33):
+            emit("turn_started", turn_id=f"t{i}", attempt_id=f"a{i}", turn_count=i)
+            emit("message_added", turn_id=f"t{i}", attempt_id=f"a{i}", message={"role": "assistant",
+                "content": [{"type": "text", "text": f"Sample {i}"}],
+                "tool_calls": [{"name": "read", "tool_call_id": f"c{i}"}]})
+        files, saved = render(None, events)
+        self.assertEqual(len(files), 32)
+        emit("tool_started", tool_call={"tool_call_id": "c2", "name": "read"})
+        started, state = render(json.loads(json.dumps(saved)), events[-1:])
+        self.assertEqual(set(started), {"Turn_2.md"})
+        self.assertIn("read · running", started["Turn_2.md"])
+        emit("tool_completed", result={"tool_call_id": "c2", "content": []})
+        done, state = render(state, events[-1:])
+        self.assertEqual(set(done), {"Turn_2.md"})
+        self.assertIn("Sample 2", done["Turn_2.md"])
+        self.assertIn("read · completed", done["Turn_2.md"])
+        self.assertNotIn("t2", state["pages"])
+        self.assertEqual(state["current_turn"], "t32")
+        self.assertEqual(saved["tools"]["c2"]["status"], "requested")
+        files.update(done)
+        start = len(events)
+        for i in reversed(range(1, 33)):
+            if i != 2:
+                emit("tool_completed", result={"tool_call_id": f"c{i}", "content": []})
+        emit("completed")
+        tail, state = render(state, events[start:])
+        files.update(tail)
+        self.assertEqual(state["pages"], {})
+        self.assertEqual((files, state), render(None, events))
 
 
 class TurnReaderTests(TestCase):

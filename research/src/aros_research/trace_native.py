@@ -244,7 +244,7 @@ def _publish_page(state, turn_id, files):
     turn["page_available"] = True
 
 
-def _compact_turn_files(state, fragments, files, kind, dirty):
+def _compact_turn_files(state, fragments, files, kind, dirty, previous_turn, tool_turn):
     """Publish one page per turn, keeping only active or still-running turn bodies.
 
     Fragment paths are internal keys. Retries share a page. New Session
@@ -253,9 +253,20 @@ def _compact_turn_files(state, fragments, files, kind, dirty):
     """
     pages = state.setdefault("pages", {})
     compact = state.get("layout") == "compact"
-    active = set(pages)
-    if state.get("current_turn"):
-        active.add(state["current_turn"])
+    current = state.get("current_turn")
+    # A late tool response belongs to its original page, even while another
+    # turn is streaming. Only a terminal transition can interrupt all attempts.
+    target = tool_turn or current
+    finished = compact and state["status"] in {"completed", "cancelled", "failed"}
+    closing = finished and kind in {"status_changed", "completed", "failed"}
+    if compact and not closing:
+        active = {target} if target else set()
+        if previous_turn and previous_turn != current:
+            active.add(previous_turn)  # Evict a finished page on a turn switch.
+    else:
+        active = set(pages)
+        if current:
+            active.add(current)
     for turn_id in active:
         turn = state["turns"][turn_id]
         prefix = turn["directory"] + "/"
@@ -276,12 +287,11 @@ def _compact_turn_files(state, fragments, files, kind, dirty):
             pages.setdefault(turn_id, {})
         status_changed = kind in {"message_added", "tool_requested", "tool_started", "tool_completed",
                                   "model_attempt_failed", "status_changed", "completed", "failed"}
-        if turn_id in pages and (changed or status_changed):
+        if turn_id in pages and (changed or status_changed and (not compact or closing or turn_id == target)):
             dirty.add(turn_id)
         # Only the final file for a batch can reach the workspace. Defer
         # formatting until a page is evicted or the batch is ready to write.
-        finished = compact and state["status"] in {"completed", "cancelled", "failed"}
-        if turn_id == state.get("current_turn") and not finished:
+        if turn_id == current and not finished:
             continue
         pending = any(state["tools"][call_id]["status"] in {"requested", "running"}
                       for call_id in turn.get("tool_ids", []))
@@ -328,6 +338,8 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
     dirty = set()
     for kind, parts, seq in _updates(events, run_id, state["event_cursor"]):
         files = {}
+        previous_turn = state.get("current_turn")
+        tool = None
         data = parts[0]
         if kind == "created":
             state["created_event"] = seq
@@ -416,7 +428,7 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                 state["contexts"][str(data["context_version"])] = {"message_count": data["message_count"]}
         state["event_cursor"] = seq
         if compact or state.get("layout") == "turns":
-            _compact_turn_files(state, files, changed_files, kind, dirty)
+            _compact_turn_files(state, files, changed_files, kind, dirty, previous_turn, tool and tool["turn"])
         else:
             changed_files.update(files)
     for turn_id in dirty:
