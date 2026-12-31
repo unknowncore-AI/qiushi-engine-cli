@@ -792,7 +792,9 @@ def _write_projected_file(service, command, previous, path, text):
 
     desired = _sha256(text)
     projection = previous.get("projection") or {}
-    receipt = projection.get("files", {}).get(path)
+    files = projection.get("files", {})
+    receipt = files.get(path)
+    protected = path in files and receipt is None
     last = receipt.get("sha256") if isinstance(receipt, dict) else receipt
     retry = bool(command.get("error")) or ":rebuild:" in command["command_id"]
     if last == desired and not retry:
@@ -807,14 +809,20 @@ def _write_projected_file(service, command, previous, path, text):
         except Exception as error:
             if getattr(error, "status", None) != 409:
                 raise
+            if protected:
+                return None
 
     existing = _read_existing(gateway, path)
     if existing is not None:
+        if protected:
+            return None
         actual = _sha256(existing)
-        if actual == desired:
-            return desired
         if "files" not in projection:
             last = _legacy_digest(service, previous, path)
+        if actual == desired:
+            # A lost reply can leave our own bytes in place. A fresh conflict
+            # with the same text is still an edit, not a confirmed write.
+            return desired if retry or actual == last else None
         if actual != last:
             return None
     if not native:
@@ -826,7 +834,8 @@ def _write_projected_file(service, command, previous, path, text):
     except Exception as error:
         if getattr(error, "status", None) != 409:
             raise
-        return desired if _read_existing(gateway, path) == text else None
+        # A concurrent edit won after we read the file.
+        return None
 
 
 def _save_projection(service, command, sources, legacy, receipt, check, *, done=False, source_ref=None):
@@ -909,8 +918,8 @@ def _advance(service, command_id, check):
         entries = list(files)
         previous = _previous_export(service, command, request, entries)
         prior = previous.get("projection") or {}
-        # An empty files map records that an edit was preserved. Legacy exports
-        # have no such field and must be matched to their exact source once.
+        # A null digest keeps an edited path protected even if a later export
+        # repeats that text. Only a confirmed write can reclaim a deleted file.
         receipt = {"files": {}}
         if "step_id" in request:
             receipt["write_order"] = prior.get("write_order", 0) + 1
@@ -931,11 +940,7 @@ def _advance(service, command_id, check):
                     known_sources.add(candidate)
                 continue
             path = candidate
-            digest = _write_projected_file(service, command, previous, path, text)
-            if digest is not None:
-                receipt["files"][path] = digest
-            else:
-                receipt["files"].pop(path, None)
+            receipt["files"][path] = _write_projected_file(service, command, previous, path, text)
             check()
         if legacy:
             from .trace_native import remove_legacy

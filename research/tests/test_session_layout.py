@@ -304,11 +304,19 @@ class SessionLayoutTests(unittest.TestCase):
         self.assertEqual(files[goals_root + "/current.md"], "Initial spectral bound")
         self.assertEqual(writes, [])
 
+        # A later goal may happen to repeat the edited text. No acknowledged
+        # write has taken ownership of the path in the meantime.
+        for revision, goal in [(4, "Initial spectral bound"), (5, "Another bound")]:
+            service.revise_goal(sid, goal, reason="Compare", expected_revision=revision - 1, command_id=f"g{revision}")
+            drain()
+            self.assertEqual(files[goals_root + "/current.md"], "Initial spectral bound")
+            self.assertEqual(writes, [])
+
         # Researcher edits current.md in the workspace; subsequent projection preserves the edit and skips unchanged original.md.
         authored_note = "Refined periodic boundary bound\n\nResearcher note: hold L >= 40 fixed.\n"
         files[goals_root + "/current.md"] = authored_note
         writes.clear()
-        service.revise_goal(sid, "L=80 estimate", reason="Scale", expected_revision=3, command_id="g4")
+        service.revise_goal(sid, "L=80 estimate", reason="Scale", expected_revision=5, command_id="g6")
         drain()
         self.assertEqual(files[goals_root + "/current.md"], authored_note)
         self.assertEqual(writes, [])
@@ -318,7 +326,7 @@ class SessionLayoutTests(unittest.TestCase):
 
         # Removing the edited workspace file allows the next projection to restore from SQL authority.
         del files[goals_root + "/current.md"]
-        service.revise_goal(sid, "Restored from authority", reason="Restore", expected_revision=4, command_id="g5")
+        service.revise_goal(sid, "Restored from authority", reason="Restore", expected_revision=6, command_id="g7")
         drain()
         self.assertEqual(files[goals_root + "/current.md"], "Restored from authority")
         self.assertEqual(writes, [goals_root + "/current.md"])
