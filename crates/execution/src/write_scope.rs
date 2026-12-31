@@ -492,15 +492,23 @@ fn local_argv(_read_root: &Path, roots: &[PathBuf], command: &[String], _termina
 
 #[cfg(windows)]
 fn local_argv(read_root: &Path, roots: &[PathBuf], command: &[String], terminal: bool) -> Result<Vec<String>> {
-    windows_argv(&crate::platform::psec_read_roots(read_root)?, roots, &[], command, terminal)
+    windows_argv(None, &crate::platform::psec_read_roots(read_root)?, roots, &[], command, terminal)
 }
 
 #[cfg(windows)]
-pub(crate) fn windows_argv(read_roots: &[PathBuf], roots: &[PathBuf], denied_roots: &[PathBuf], command: &[String], terminal: bool) -> Result<Vec<String>> {
+pub(crate) fn windows_argv(
+    supervisor: Option<&Path>,
+    read_roots: &[PathBuf],
+    roots: &[PathBuf],
+    denied_roots: &[PathBuf],
+    command: &[String],
+    terminal: bool,
+) -> Result<Vec<String>> {
     let read_roots: Vec<_> = read_roots.iter().filter(|path| !roots.contains(path)).collect();
     let current = std::env::current_exe()?;
-    let program = std::env::var_os("AROS_EXECUTION_SUPERVISOR")
-        .map(PathBuf::from)
+    let program = supervisor
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("AROS_EXECUTION_SUPERVISOR").map(PathBuf::from))
         .unwrap_or_else(|| {
             let sibling = current.with_file_name("aros-execution-supervisor.exe");
             if sibling.is_file() {

@@ -30,6 +30,8 @@ pub struct Workspace {
     pub(crate) write_roots: Option<Vec<PathBuf>>,
     pub(crate) write_directories: Arc<Vec<(PathBuf, Arc<cap_std::fs::Dir>)>>,
     pub(crate) process_policy: Arc<crate::ExecutionPolicy>,
+    #[cfg(windows)]
+    pub(crate) process_supervisor: Option<Arc<Path>>,
     pub(crate) process_grants: Arc<crate::policy::ProcessGrants>,
     pub(crate) process_aliases: Arc<Vec<crate::policy::ProcessPathAlias>>,
 }
@@ -80,6 +82,8 @@ impl Workspace {
             write_roots: None,
             write_directories: Arc::default(),
             process_policy: Arc::default(),
+            #[cfg(windows)]
+            process_supervisor: None,
             process_grants: Arc::default(),
             process_aliases: Arc::default(),
         })
@@ -107,6 +111,8 @@ impl Workspace {
             write_roots: self.write_roots.clone(),
             write_directories: self.write_directories.clone(),
             process_policy: self.process_policy.clone(),
+            #[cfg(windows)]
+            process_supervisor: self.process_supervisor.clone(),
             process_grants: self.process_grants.clone(),
             process_aliases: self.process_aliases.clone(),
         })

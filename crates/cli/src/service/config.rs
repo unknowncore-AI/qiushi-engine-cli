@@ -95,11 +95,12 @@ pub(super) fn prepare_workspace(config: &Config) -> Result<()> {
         python: config.python.clone(),
         python_paths: config.python_paths.clone(),
     }
-    .migrate_workspace(
+    .migrate_workspace_with_supervisor(
         &config.workspace,
         config
             .external_access
             .unwrap_or(aros_protocol::ExternalAccess::ReadWrite),
+        config.execution_supervisor.as_deref(),
     )?;
     if !output.status.success() {
         return Err(format!(
