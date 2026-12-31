@@ -780,9 +780,32 @@ impl ResearchApi {
     fn poll_update(&self, session: &str, cursor: &mut Cursor, first: bool) -> Result<PollUpdate> {
         let mut update = PollUpdate::default();
         let before = cursor.events;
-        self.event_page(session, cursor, u64::MAX, |_| Ok(()))?;
-        if first || cursor.more_messages || before != cursor.events {
-            update.messages = self.message_page(session, cursor, u64::MAX)?;
+        // Chat renders publications, not the event bodies. Keep the two
+        // positions separate so a burst cannot skip a pending message page.
+        let position = self.request(
+            &["sessions", session, "events"],
+            &[("view", "cursor".into()), ("after", before.to_string()), ("limit", "200".into())],
+            None,
+        )?;
+        if let Some(events) = position.as_array() {
+            // Older services ignore the cursor view and send an event page.
+            if let Some(last) = events.last() {
+                cursor.events = number(last, "seq")?;
+                if cursor.events <= before {
+                    return Err("research event cursor did not advance".into());
+                }
+            }
+            cursor.more_events = events.len() == 200;
+        } else {
+            cursor.events = before.max(number(&position, "last_event_seq")?);
+            cursor.more_events = false;
+        }
+        let through = position["last_message_seq"].as_u64();
+        let unread = through.is_some_and(|end| cursor.messages < end);
+        if first || cursor.more_messages || unread || before != cursor.events {
+            if unread || through.is_none() || cursor.more_messages {
+                update.messages = self.message_page(session, cursor, through.unwrap_or(u64::MAX))?;
+            }
             let snapshot = self.workspace(session)?;
             update.messages.retain(|item| !display::pending_message(&snapshot, item));
             update.lines = self.status_changes(&snapshot, cursor);
@@ -1714,6 +1737,45 @@ pub fn chat_scoped(
 mod startup_tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn a_chat_burst_drains_publications_without_replaying_events() -> Result<()> {
+        use axum::{extract::Query, routing::get, Json, Router};
+        use std::collections::HashMap;
+
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let listener = server.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let base = format!("http://{}/", listener.local_addr()?).parse()?;
+        let app = Router::new()
+            .route("/v1/research/sessions/S/events", get(|Query(query): Query<HashMap<String, String>>| async move {
+                assert_eq!(query["view"], "cursor");
+                let end = if query["after"] == "700" { 701 } else { 700 };
+                Json(json!({"last_event_seq":end, "last_message_seq":201}))
+            }))
+            .route("/v1/research/sessions/S/messages", get(|Query(query): Query<HashMap<String, String>>| async move {
+                let after = query["after"].parse::<u64>().unwrap();
+                assert!(after == 0 || after == 200);
+                let items: Vec<_> = (after + 1..=201.min(after + 200)).map(|seq| json!({"seq":seq})).collect();
+                Json(json!({"items":items, "has_more":after == 0}))
+            }))
+            .route("/v1/research/sessions/S", get(|| async { Json(json!({"id":"S","status":"running"})) }));
+        server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = ResearchApi::new(&Client::new(), &base);
+        let mut cursor = Cursor::default();
+        let page = api.poll_update("S", &mut cursor, false)?;
+        assert_eq!((page.messages.len(), cursor.events, cursor.messages), (200, 700, 200));
+        assert!(cursor.more_messages && !cursor.more_events);
+        let tail = api.poll_update("S", &mut cursor, false)?;
+        assert_eq!(tail.messages, [json!({"seq":201})]);
+        assert!(!cursor.more_messages);
+        cursor.events = 700;
+        let status = api.poll_update("S", &mut cursor, false)?;
+        assert!(status.snapshot.is_some() && status.messages.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn budget_removes_only_explicit_limits() {

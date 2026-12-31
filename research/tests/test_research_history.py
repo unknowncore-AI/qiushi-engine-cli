@@ -77,12 +77,29 @@ class SessionRunPageTests(TestCase):
         from aros_research.core.dispatch import admit_step
 
         root = Path(self.enterContext(TemporaryDirectory()))
-        self.service = self.enterContext(ResearchApplication(root, None).service())
+        self.app = ResearchApplication(root, None)
+        self.service = self.enterContext(self.app.service())
         self.sid = self.service.create_session("Measure drift", scope={"user_id": "u", "workspace_id": "w"},
             workspace_root=str(root), model={"model": "fixture"}, tools=[], sync_instruction_files=False)["id"]
         self.service.start_loop(self.sid, include_snapshot=False)
         self.main = admit_step(self.service, self.sid, execution_allowed=True)
         self.step = self.service.store.require("research_runs", self.main)["step_id"]
+
+    def test_watch_cursors_follow_this_session_even_when_only_activity_moves(self):
+        url = f"/v1/research/sessions/{self.sid}/events?view=cursor"
+        start = self.app.dispatch("GET", url)
+        with self.service.store.transaction(self.sid):
+            self.service.store.event(self.sid, "calculation", {"readings": "1.2 " * 10000})
+        current = self.app.dispatch("GET", url)
+        self.assertGreater(current["last_event_seq"], start["last_event_seq"])
+        self.assertEqual(current["last_message_seq"], start["last_message_seq"])
+        with self.service.store.transaction(self.sid):
+            self.service.store.message(self.sid, "human", [{"type": "text", "text": "Also compare the residuals."}])
+        final = self.app.dispatch("GET", url)
+        self.assertGreater(final["last_message_seq"], current["last_message_seq"])
+        self.assertEqual(final["last_event_seq"], self.service.store.event_cursor(self.sid))
+        self.assertEqual(final["last_message_seq"], self.service.store.one(
+            "SELECT MAX(seq) AS n FROM research_messages WHERE session_id=:sid", {"sid": self.sid})["n"])
 
     def test_page_and_activity_read_only_visible_legacy_titles(self):
         from unittest.mock import patch

@@ -510,8 +510,13 @@ class ResearchApplication:
                     return view(service, session_id)
                 if action == "events" and method == "GET":
                     if query.get("view") == ["cursor"]:
-                        service.store.require("research_sessions", session_id)
-                        return {"last_event_seq": service.store.event_cursor(session_id)}
+                        position = service.store.one("""SELECT
+                            (SELECT COALESCE(MAX(seq),0) FROM research_events WHERE session_id=:session) AS last_event_seq,
+                            (SELECT COALESCE(MAX(seq),0) FROM research_messages WHERE session_id=:session) AS last_message_seq
+                            FROM research_sessions WHERE id=:session""", {"session": session_id})
+                        if position is None:
+                            raise KeyError(session_id)
+                        return position
                     return service.events(session_id, after=int(query.get("after", ["0"])[0]),
                                           limit=int(query.get("limit", ["200"])[0]))
                 if action == "memory-sources" and method == "GET":
