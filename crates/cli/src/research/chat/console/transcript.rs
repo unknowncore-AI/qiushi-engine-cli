@@ -61,6 +61,7 @@ fn speaker(line: &str) -> Option<(Kind, String)> {
 enum Style {
     Text(Tone),
     Human(usize),
+    Folded(usize),
     Rendered(String),
 }
 
@@ -240,6 +241,11 @@ impl Message {
     }
 
     fn render(&self, (span, style): &Row, width: usize) -> String {
+        if let Style::Folded(count) = style {
+            let noun = if *count == 1 { "action" } else { "actions" };
+            let label = format!("  … {count} earlier {noun}   F5 expand");
+            return paint(Tone::Muted, clip(&label, width));
+        }
         if let Style::Rendered(row) = style {
             return row.clone();
         }
@@ -345,9 +351,9 @@ impl Transcript {
             {
                 return;
             }
+            // Keep the previous row offsets until layout restores the reading position.
             self.chars -= msg.text.len();
             msg.text.clear();
-            msg.rows.clear();
             msg
         } else {
             self.messages.push_back(Message::default());
@@ -614,18 +620,26 @@ impl Transcript {
                 start += 1;
             }
             previous_tool = is_tool;
-            if let Some(count) = message.tool.as_ref().and_then(|t| t.folded) {
-                message.start = start;
-                message.rows.clear();
-                start += usize::from(count != 0);
-                continue;
-            }
             // Anchor the first visible character across reflow or an earlier stream growing.
             let offset = self
                 .top
                 .and_then(|top| top.checked_sub(message.start))
                 .filter(|&i| !message.rows.is_empty() && i <= message.rows.len())
                 .map(|i| (i, message.rows.get(i).map_or(usize::MAX, |(r, _)| r.start)));
+            if let Some(count) = message.tool.as_ref().and_then(|t| t.folded) {
+                if offset.is_some() {
+                    // A newly hidden action belongs to the preceding summary row.
+                    anchor = Some(if count == 0 { start - 1 } else { start });
+                }
+                message.start = start;
+                message.rows.clear();
+                if count != 0 {
+                    message.rows.push((0..0, Style::Folded(count)));
+                    message.dirty = true; // Rewrap the original action on expansion.
+                    start += 1;
+                }
+                continue;
+            }
             if self.width != width {
                 message.rows.clear();
             }
@@ -717,14 +731,6 @@ impl Transcript {
             }
             if message.start > top + lines.len() {
                 lines.push(String::new());
-            }
-            if let Some(count) = message.tool.as_ref().and_then(|t| t.folded) {
-                if count > 0 && message.start >= top {
-                    let noun = if count == 1 { "action" } else { "actions" };
-                    let label = format!("  … {count} earlier {noun}   F5 expand");
-                    lines.push(paint(Tone::Muted, clip(&label, width)));
-                }
-                continue;
             }
             let skip = top.saturating_sub(message.start);
             for row in message.rows.iter().skip(skip) {
@@ -867,6 +873,51 @@ fn preceptor_and_spirit_keep_their_own_publications_even_when_identical() {
         assert!(!rows[0].contains("Spirit"));
         assert_eq!(rows.iter().filter(|s| s.contains("The forward")).count(), 2);
     }
+}
+
+#[test]
+fn folded_tool_rows_anchor_updates_resize_and_expansion() {
+    let mut log = Transcript::default();
+    log.push("Before\nLong history\nOther text");
+    for i in 1..=6 {
+        log.tool(
+            "r",
+            &i.to_string(),
+            &format!("read sample {i}"),
+            ToolState::Succeeded,
+        );
+    }
+    log.push("Following\nmore\nand more");
+    let rows = log.rows(50, 24);
+    let top = rows
+        .iter()
+        .position(|s| s.contains("3 earlier actions"))
+        .unwrap();
+    log.rows(50, 3);
+    log.scroll(true, rows.len() - 3 - top);
+    assert!(log.rows(50, 3)[0].contains("3 earlier actions"));
+    log.tool("r", "7", "fit", ToolState::Active);
+    assert!(log.rows(50, 3)[0].contains("3 earlier actions"));
+    assert!(log.rows(32, 3)[0].contains("3 earlier actions"));
+    log.toggle_tools();
+    assert!(log.rows(32, 3)[0].contains("read sample 1"));
+    log.scroll(false, 1);
+    assert!(log.rows(32, 3)[0].contains("read sample 2"));
+    log.toggle_tools();
+    assert!(log.rows(32, 3)[0].contains("3 earlier actions"));
+}
+
+#[test]
+fn completing_a_tool_preserves_its_position_while_reading() {
+    let mut log = Transcript::default();
+    log.push("Before\nLong history");
+    log.tool("r", "1", "read data", ToolState::Active);
+    log.push("Following\nmore\nand more");
+    log.rows(40, 2);
+    log.scroll(true, 3);
+    assert!(log.rows(40, 2)[0].contains("read data"));
+    log.tool("r", "1", "read data · denied", ToolState::Attention);
+    assert!(log.rows(40, 2)[0].contains("read data · denied"));
 }
 
 #[test]

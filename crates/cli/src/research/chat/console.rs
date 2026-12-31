@@ -1233,7 +1233,19 @@ impl Console {
 
     fn restore_draft(&mut self) {
         self.editing = None;
-        let draft = self.saved.take().unwrap_or_default();
+        let draft = self.saved.take().unwrap_or_else(|| {
+            // A recalled input borrows the editor until submission.
+            let (text, cursor) = self
+                .recall
+                .as_mut()
+                .and_then(|r| r.edits.remove(&None))
+                .unwrap_or_default();
+            SavedDraft {
+                text,
+                cursor,
+                ..SavedDraft::default()
+            }
+        });
         self.text = draft.text;
         self.cursor = draft.cursor;
         self.recall = draft.recall;
@@ -1672,6 +1684,37 @@ mod tests {
         assert_eq!(c.text.iter().collect::<String>(), "原问题\n补充");
         assert_eq!(c.cursor, 5);
         assert_eq!(c.history[0], "原问题");
+    }
+
+    #[test]
+    fn submitting_recalled_input_keeps_the_unsent_edit() {
+        let mut c = chat();
+        c.history.push("/activity".into());
+        c.handle(Event::Paste("测量\n草稿".into())).unwrap();
+        key(&mut c, KeyCode::Left);
+        for clear in [false, true] {
+            c.history(true);
+            assert_eq!(c.text.iter().collect::<String>(), "/activity");
+            if clear {
+                c.handle(Event::Key(KeyEvent::new(
+                    KeyCode::Char('u'),
+                    KeyModifiers::CONTROL,
+                )))
+                .unwrap();
+            }
+            let Input::Line(line) = key(&mut c, KeyCode::Enter) else {
+                panic!("expected input");
+            };
+            assert_eq!(line, if clear { "" } else { "/activity" });
+            assert_eq!(c.text.iter().collect::<String>(), "测量\n草稿");
+            assert_eq!(c.cursor, 4);
+        }
+        c.history.push("//literal".into());
+        c.history(true);
+        assert!(matches!(key(&mut c, KeyCode::Enter), Input::Line(s) if s == "//literal"));
+        assert_eq!(c.cursor, 4);
+        assert!(matches!(key(&mut c, KeyCode::Enter), Input::Line(s) if s == "测量\n草稿"));
+        assert!(c.text.is_empty());
     }
 
     #[test]
