@@ -616,6 +616,14 @@ impl ResearchApi {
         self.workspace_snapshot(session, &[("view", "workspace".into())])
     }
 
+    fn chat_workspace(&self, session: &str) -> Result<Value> {
+        // Chat displays session usage but never the per-reply counters.
+        self.workspace_snapshot(
+            session,
+            &[("view", "workspace".into()), ("include_work", "false".into())],
+        )
+    }
+
     fn watch_snapshot(&self, session: &str) -> Result<Value> {
         // Older services ignore the projection and return the full workspace.
         self.workspace_snapshot(
@@ -759,6 +767,7 @@ impl ResearchApi {
             &[
                 ("after", cursor.messages.to_string()),
                 ("limit", "200".into()),
+                ("include_work", "false".into()),
             ],
             None,
         )?;
@@ -815,7 +824,7 @@ impl ResearchApi {
                 update.messages = self.message_page(session, cursor, through.unwrap_or(u64::MAX))?;
             }
             let snapshot = if cursor.panel {
-                self.workspace(session)?
+                self.chat_workspace(session)?
             } else {
                 self.watch_snapshot(session)?
             };

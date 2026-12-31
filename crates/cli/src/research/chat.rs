@@ -284,7 +284,7 @@ pub(super) fn run(
     let data_dir = data_dir.as_deref();
     let state = crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?;
     let mut drafts = std::collections::HashMap::new();
-    let mut snapshot = api.workspace(&args.session)?;
+    let mut snapshot = api.chat_workspace(&args.session)?;
     let mut notice = None;
     loop {
         let selected = match conversation(
@@ -329,7 +329,7 @@ pub(super) fn run(
             }
         };
         if let Some(id) = selected {
-            match api.workspace(&id) {
+            match api.chat_workspace(&id) {
                 Ok(next) => {
                     args.session = id;
                     args.result = None;
@@ -340,7 +340,7 @@ pub(super) fn run(
                 Err(error) => notice = Some(format!("Could not open {id}. {error}")),
             }
         }
-        snapshot = api.workspace(&args.session)?;
+        snapshot = api.chat_workspace(&args.session)?;
     }
 }
 

@@ -24,6 +24,7 @@ pub(super) fn run(api: &ResearchApi, args: HistoryArgs) -> Result<()> {
     let mut query = vec![("limit", args.limit.to_string())];
     if !args.json {
         query.push(("include_selections", "true".into()));
+        query.push(("include_work", "false".into()));
     }
     for (name, cursor) in [("before", args.before), ("after", args.after)] {
         if let Some(cursor) = cursor {

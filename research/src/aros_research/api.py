@@ -388,7 +388,8 @@ class ResearchApplication:
                         return published_files(service, session_id, int(query["step"][0]) if "step" in query else None)
                     if not read_only:
                         self.prepare_session_areas(service, session_id)
-                    return detail(service, session_view(service, session_id, view=query.get("view", ["full"])[0]))
+                    return detail(service, session_view(service, session_id, view=query.get("view", ["full"])[0],
+                        include_work=query.get("include_work") != ["false"]))
                 if action == "runs" and method == "GET" and len(parts) == 3:
                     from .trace_history import page
                     return page(service, session_id,
@@ -503,6 +504,7 @@ class ResearchApplication:
                                         publication_run_id=publication[0] if publication else None,
                                         response_step_id=response_step[0] if response_step else None,
                                         include_selections=query.get("include_selections") == ["true"],
+                                        include_work=query.get("include_work") != ["false"],
                                         query=query.get("query", [None])[0],
                                         limit=int(query.get("limit", ["80"])[0]))
                 if action == "mode" and method in {"GET", "POST"}:

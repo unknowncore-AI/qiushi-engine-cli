@@ -63,15 +63,18 @@ def native_work(gateway, run_ids):
             if read is not None else {})
 
 
-def messages(service, session_id, items):
+def messages(service, session_id, items, *, include_work=True):
     authored = [item for item in items if item["actor"] != "human"
-                and item.get("source_run_id")]
+                and item.get("source_run_id") and (not item.get("step_id")
+                or (include_work and item.get("source_message_id")))]
     if not authored:
         return items
     locations = run_steps(service, session_id, [item["source_run_id"] for item in authored])
     for item in authored:
         if not item.get("step_id"):
             item["step_ordinal"] = (locations.get(item["source_run_id"]) or {}).get("step_ordinal")
+    if not include_work:
+        return items
     authored = [item for item in authored if item.get("source_message_id")]
     if not authored:
         return items

@@ -64,7 +64,8 @@ def _conversation_status(service, session_id):
 
 
 def conversation(service, session_id, *, before=None, after=None, limit=80, message_ids=None, query=None,
-                 publication_run_id=None, response_step_id=None, include_work=True, include_selections=False):
+                 publication_run_id=None, response_step_id=None, include_work=True, include_selections=False,
+                 defer_work=False):
     if limit < 1 or limit > 1000:
         raise ValueError("Page size must be between 1 and 1000")
     if before is not None and after is not None:
@@ -135,9 +136,9 @@ def conversation(service, session_id, *, before=None, after=None, limit=80, mess
     items = outputs.messages(service, items)
     from .spirit.publication_view import messages as published_messages
     items = published_messages(service, items, include_selections=include_selections)
-    if include_work:
+    if not defer_work:
         from .work_views import messages as message_work
-        items = message_work(service, session_id, items)
+        items = message_work(service, session_id, items, include_work=include_work)
     if not ascending:
         items.reverse()
     page = {"items": items, "has_more": more,
@@ -233,7 +234,7 @@ def watch(service, session_id):
         return session
 
 
-def session_view(service, session_id, *, view="full"):
+def session_view(service, session_id, *, view="full", include_work=True):
     if view not in {"full", "workspace"}:
         raise ValueError("Session view must be full or workspace")
     with read_snapshot(service.db):
@@ -254,7 +255,8 @@ def session_view(service, session_id, *, view="full"):
         from .run_statistics import step_counts
         step_counts(steps, runs)
         decisions = _decisions(service, session_id)
-        page = conversation(service, session_id, include_work=False)
+        # Resolve reply work outside this read transaction. Host may be busy.
+        page = conversation(service, session_id, defer_work=True)
         usage = service._usage(session_id, runs=runs)
         if view == "workspace":
             from .trace_history import activity as active_runs, summary
@@ -275,7 +277,7 @@ def session_view(service, session_id, *, view="full"):
         from .core.modes import view as mode_view
         session["mode_selection"] = mode_view(service, session_id)
     from .work_views import messages as message_work
-    session["conversation"] = message_work(service, session_id, session["conversation"])
+    session["conversation"] = message_work(service, session_id, session["conversation"], include_work=include_work)
     return session
 
 

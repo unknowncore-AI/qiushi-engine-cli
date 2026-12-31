@@ -136,6 +136,27 @@ class SessionRunPageTests(TestCase):
         self.assertEqual(final["last_message_seq"], self.service.store.one(
             "SELECT MAX(seq) AS n FROM research_messages WHERE session_id=:sid", {"sid": self.sid})["n"])
 
+    def test_reading_replies_without_counters_keeps_implicit_steps_and_avoids_host_work(self):
+        from unittest.mock import patch
+
+        with self.service.store.transaction(self.sid):
+            for n in (1, 2):
+                self.service.store.message(self.sid, "Agent1", [{"type": "text", "text": f"Reading {n}"}],
+                    source_run_id=self.main, source_message_id=f"answer-{n}", step_id=self.step if n == 1 else None)
+        work = {"as_of": "now", "started_at": "start", "messages": [
+            {"message_id": f"answer-{n}", "occurred_at": str(n), "known_total_tokens": count}
+            for n, count in [(1, 17), (2, 23)]]}
+        url = f"/v1/research/sessions/{self.sid}"
+        for suffix, key in (("/messages?limit=1", "items"), ("?view=workspace", "conversation")):
+            with patch("aros_research.work_views.native_work", return_value={self.main: work}) as read:
+                page = self.app.dispatch("GET", url + suffix)[key]
+                read.assert_called_once()
+                self.assertEqual(page[-1]["work"]["known_total_tokens"], 6)
+                self.assertEqual(page[-1]["step_ordinal"], 1)
+                lean = self.app.dispatch("GET", url + suffix + "&include_work=false")[key]
+                read.assert_called_once()
+                self.assertEqual(lean, [{k: v for k, v in message.items() if k != "work"} for message in page])
+
     def test_watch_follows_replies_and_decisions_without_rereading_the_conversation(self):
         from unittest.mock import patch
         from aros_research import views

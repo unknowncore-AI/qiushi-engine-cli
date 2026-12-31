@@ -243,6 +243,7 @@ impl View {
             let mut query = vec![
                 ("limit", "10".into()),
                 ("include_selections", "true".into()),
+                ("include_work", "false".into()),
             ];
             if let Some(seq) = before {
                 query.push(("before", seq.to_string()));
@@ -314,7 +315,7 @@ impl View {
             }
             api.request(&["sessions", id], &query, None)?
         } else {
-            api.workspace(id)?
+            api.chat_workspace(id)?
         };
         let decisions = || display::decisions(&session, &api.command_prefix());
         Ok(match self {
