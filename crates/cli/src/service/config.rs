@@ -2,7 +2,7 @@ use super::{platform, Result, UpArgs};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
-    net::TcpListener,
+    net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -265,6 +265,11 @@ pub(super) fn software_read_roots(config: &Config) -> Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
+pub(super) fn bind_port(service: &str, port: u16) -> Result<TcpListener> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .map_err(|cause| format!("Cannot bind {service} at 127.0.0.1:{port}: {cause}").into())
+}
+
 pub(super) fn resolve(
     data_dir: &Path,
     args: &UpArgs,
@@ -389,16 +394,19 @@ pub(super) fn resolve(
         .or_else(|| find_program(Path::new("aros-universe")).ok());
     let universe = universe.map(|path| find_program(&path)).transpose()?;
 
-    let host_port = TcpListener::bind((
-        "127.0.0.1",
-        args.port.or_else(|| old.map(|c| c.host_port)).unwrap_or(0),
-    ))?;
-    let research_port = TcpListener::bind((
-        "127.0.0.1",
-        args.research_port
-            .or_else(|| old.map(|c| c.research_port))
-            .unwrap_or(0),
-    ))?;
+    let host_port = args.port.or_else(|| old.map(|c| c.host_port)).unwrap_or(0);
+    let research_port = args
+        .research_port
+        .or_else(|| old.map(|c| c.research_port))
+        .unwrap_or(0);
+    if host_port != 0 && host_port == research_port {
+        return Err(format!("Host and Research cannot both use port {host_port}").into());
+    }
+    for (service, port) in [("Host", host_port), ("Research", research_port)] {
+        if port != 0 {
+            bind_port(service, port)?;
+        }
+    }
     let config = Config {
         personal_user_id,
         runtime_root,
@@ -415,8 +423,8 @@ pub(super) fn resolve(
         python_paths,
         universe,
         web_root,
-        host_port: host_port.local_addr()?.port(),
-        research_port: research_port.local_addr()?.port(),
+        host_port,
+        research_port,
         startup_timeout_secs: args.startup_timeout,
     };
     Ok((config, initial))
