@@ -969,11 +969,12 @@ PARKED_CORE_SQL = """(r.kind='core' AND r.status IN ('completed','failed','cance
 
 def pending_runs(service, session_id=None):
     selected = " AND r.session_id=:session" if session_id is not None else ""
+    branches = " AND b.session_id=:session" if session_id is not None else ""
     return service.store.all(f"""SELECT r.id,r.session_id,r.status,r.kind,r.revision,r.consumed FROM research_runs r
         WHERE r.kind!='auxiliary' AND r.status!='pending_create'
         AND r.id IN (SELECT r.id FROM research_runs r WHERE r.consumed=0{selected} AND NOT {PARKED_CORE_SQL}
             UNION ALL SELECT b.run_id FROM research_branches b
-            WHERE b.status IN ('completed','failed','cancelled')
+            WHERE b.status IN ('completed','failed','cancelled'){branches}
             AND NOT EXISTS(SELECT 1 FROM research_decisions d WHERE d.run_id=b.run_id AND d.status='pending'))
         AND NOT EXISTS(SELECT 1 FROM research_deleted_objects d
             WHERE d.kind='session' AND d.id=r.session_id AND d.deleted_at IS NOT NULL)

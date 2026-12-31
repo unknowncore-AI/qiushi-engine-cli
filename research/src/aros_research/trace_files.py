@@ -355,7 +355,7 @@ def _native_history(service, target_session_id, native_history):
     rows.extend(service.store.all(f"""SELECT DISTINCT r.id AS run_id,r.actor,r.step_id,r.created_at,
         {json_int(dialect, 'r.control_data', 'snapshot', 'last_event_seq')} AS through_event
         FROM research_outbox o JOIN research_steps s ON s.id={step_ref}
-        JOIN research_runs r ON r.step_id=s.id
+        JOIN research_runs r ON r.session_id=s.session_id AND r.step_id=s.id
         WHERE o.session_id=:session AND o.operation='trace_export' AND s.session_id!=:session
         AND r.snapshot IS NOT NULL ORDER BY r.created_at,r.id""", {"session": target_session_id}))
     seen = set()
