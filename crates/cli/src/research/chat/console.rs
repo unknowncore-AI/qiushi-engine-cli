@@ -556,6 +556,37 @@ impl Console {
         Ok(true)
     }
 
+    pub(super) fn suspend_workspace(&mut self) -> Result<()> {
+        execute!(
+            io::stdout(),
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            crossterm::cursor::Show,
+            LeaveAlternateScreen
+        )?;
+        terminal::disable_raw_mode()?;
+        self.interactive = false;
+        Ok(())
+    }
+    pub(super) fn resume_workspace(&mut self, error: Option<&str>) -> Result<()> {
+        terminal::enable_raw_mode()?;
+        self.interactive = true;
+        execute!(
+            io::stdout(),
+            EnableBracketedPaste,
+            terminal::EnterAlternateScreen,
+            mouse_capture()
+        )?;
+        if let Some(workspace) = &mut self.workspace {
+            workspace.resize();
+            if let Some(error) = error {
+                workspace.select(desk::Place::Chat);
+                workspace.transcript.inspect(&display::plain(error));
+            }
+        }
+        self.dirty = true;
+        Ok(())
+    }
     pub(super) fn detach(&mut self) -> Result<()> {
         if self.workspace.is_some() {
             execute!(

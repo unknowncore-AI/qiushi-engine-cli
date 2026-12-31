@@ -107,6 +107,7 @@ enum Observation {
 }
 struct Poller {
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     thread: thread::JoinHandle<()>,
 }
 impl Drop for Poller {
@@ -309,6 +310,23 @@ impl Opened {
         }))
     }
 
+    fn direct(
+        api: &ResearchApi,
+        id: &str,
+        state: &std::path::Path,
+        data_dir: Option<&std::path::Path>,
+    ) -> Result<Box<Self>> {
+        Self::read(api, id, state, false).map_err(|error| {
+            let (_, message) = reply::request_failure(error.as_ref());
+            let resume = api.resume_command(id, data_dir);
+            format!(
+                "Could not open session {}. {message}\nReturn with {resume}",
+                display::plain(id)
+            )
+            .into()
+        })
+    }
+
     pub(super) fn selected(
         api: &ResearchApi,
         id: &str,
@@ -346,81 +364,53 @@ pub(super) fn run(
 ) -> Result<()> {
     let data_dir = data_dir.map(std::path::absolute).transpose()?;
     let data_dir = data_dir.as_deref();
-    let state = match &initial {
-        Some(session) => session.state.clone(),
-        None => crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?,
-    };
-    let open = |id: &str| {
-        Opened::read(&api, id, &state, false).map_err(|error| {
-            let (_, message) = reply::request_failure(error.as_ref());
-            let resume = api.resume_command(id, data_dir);
-            format!(
-                "Could not open session {}. {message}\nReturn with {resume}",
-                display::plain(id)
-            )
-        })
-    };
     let mut current = match initial {
         Some(session) => session,
-        None => open(&args.session)?,
-    };
-    let mut notice = None;
-    loop {
-        let selected = match conversation(
-            &api,
-            &mut args,
-            data_dir,
-            &mut drafts.sessions,
-            *current,
-            notice.take(),
-        )? {
-            Navigation::Exit => return Ok(()),
-            Navigation::Open(next) => Some(next),
-            Navigation::New(scope, project_label) => {
-                let mut task = super::Goal {
-                    user: Some(scope.user_id),
-                    workspace: Some(scope.workspace_id),
-                    project: scope.project_id,
-                    mode: "discovery".into(),
-                    ..Default::default()
-                };
-                match super::home::read(
-                    &api,
-                    &mut task,
-                    data_dir,
-                    project_label,
-                    drafts,
-                    super::Entry::Prepare,
-                )? {
-                    super::home::Choice::Start(goal) => {
-                        task.input.goal = Some(goal);
-                        match super::prepare_study(&api, task) {
-                            Ok(id) => match open(&id) {
-                                Ok(next) => Some(next),
-                                Err(error) => {
-                                    notice = Some(error);
-                                    None
-                                }
-                            },
-                            Err(error) => {
-                                notice = Some(format!("Could not start the new study. {error}"));
-                                None
-                            }
-                        }
-                    }
-                    super::home::Choice::Resume(next) => Some(next),
-                    super::home::Choice::Exit => None,
-                }
-            }
-        };
-        if let Some(next) = selected {
-            args.session = field(&next.snapshot, "id").to_owned();
-            args.result = None;
-            args.to = None;
-            current = next;
-        } else {
-            current = open(&args.session)?;
+        None => {
+            let state = crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?;
+            Opened::direct(&api, &args.session, &state, data_dir)?
         }
+    };
+    while let Some(next) = conversation(&api, &mut args, data_dir, drafts, *current)? {
+        args.session = field(&next.snapshot, "id").to_owned();
+        args.result = None;
+        args.to = None;
+        current = next;
+    }
+    Ok(())
+}
+
+fn new_study(
+    api: &ResearchApi,
+    scope: super::Scope,
+    project_label: Option<String>,
+    data_dir: Option<&std::path::Path>,
+    state: &std::path::Path,
+    drafts: &mut Drafts,
+) -> Result<Option<Box<Opened>>> {
+    let mut task = super::Goal {
+        user: Some(scope.user_id),
+        workspace: Some(scope.workspace_id),
+        project: scope.project_id,
+        mode: "discovery".into(),
+        ..Default::default()
+    };
+    match super::home::read(
+        api,
+        &mut task,
+        data_dir,
+        project_label,
+        drafts,
+        super::Entry::Prepare,
+    )? {
+        super::home::Choice::Start(goal) => {
+            task.input.goal = Some(goal);
+            let id = super::prepare_study(api, task)
+                .map_err(|error| format!("Could not start the new study. {error}"))?;
+            Opened::direct(api, &id, state, data_dir).map(Some)
+        }
+        super::home::Choice::Resume(next) => Ok(Some(next)),
+        super::home::Choice::Exit => Ok(None),
     }
 }
 
@@ -510,10 +500,9 @@ fn conversation(
     api: &ResearchApi,
     args: &mut ChatArgs,
     data_dir: Option<&std::path::Path>,
-    drafts: &mut std::collections::HashMap<String, console::SessionDraft>,
+    drafts: &mut Drafts,
     opened: Opened,
-    notice: Option<String>,
-) -> Result<Navigation> {
+) -> Result<Option<Box<Opened>>> {
     let Opened {
         mut snapshot,
         state,
@@ -531,6 +520,7 @@ fn conversation(
     let (updates, receiver) = mpsc::sync_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let signal = stop.clone();
+    let paused = Arc::new(AtomicBool::new(false));
     let poll_api = api.clone();
     let poll_ms = args.poll_ms;
     let session_id = args.session.clone();
@@ -541,21 +531,24 @@ fn conversation(
         resume.insert_str(0, "PowerShell: ");
     }
     let full = !args.inline
-        && console.workspace(api, &snapshot, &resume, args.result.as_deref(), state)?;
+        && console.workspace(
+            api,
+            &snapshot,
+            &resume,
+            args.result.as_deref(),
+            state.clone(),
+        )?;
     if args.result.is_some() && !full {
         return Err(
             "Opening a result in the results view requires an interactive terminal.".into(),
         );
     }
-    if let Some(draft) = drafts.remove(&args.session) {
+    if let Some(draft) = drafts.sessions.remove(&args.session) {
         console.restore_session(draft, &mut args.to);
     } else if full && api.shared.is_none() {
         console.seed_history(&snapshot);
     }
     console.status(status_line);
-    if let Some(text) = notice {
-        console.write(&text)?;
-    }
     cursor.panel = full.then(|| Arc::new(console::Panel::new(&snapshot)));
     if !full {
         console.opening(&display::opening(&snapshot, &status, &api.command_prefix()))?;
@@ -577,6 +570,7 @@ fn conversation(
     let initial = snapshot;
     let poller = Poller {
         stop,
+        paused: paused.clone(),
         thread: thread::spawn(move || {
             let mut cursor = cursor;
             let mut streams = Streams::new(poll_api.clone(), signal.clone(), updates.clone());
@@ -584,6 +578,10 @@ fn conversation(
             drop(initial);
             let mut last_error = String::new();
             while !signal.load(Ordering::Acquire) {
+                if paused.load(Ordering::Acquire) {
+                    thread::park();
+                    continue;
+                }
                 let mut next = cursor.clone();
                 match poll_api.poll_update(&session_id, &mut next, !last_error.is_empty()) {
                     Ok(update) => {
@@ -656,7 +654,7 @@ fn conversation(
         console.write(&format!("{pending} unconfirmed commands retained on this device. /pending lists them; /retry-send repeats the original command identity."))?;
     }
     let mut closing = None;
-    loop {
+    let next_session = loop {
         for update in receiver.try_iter().take(64) {
             match update {
                 Observation::Workspace(mut snapshot, detail, lines) => {
@@ -732,12 +730,41 @@ fn conversation(
                 }
             }
         }
-        if closing.is_some() {
-            if actions.can_leave(full) {
-                break;
+        if let Some(next) = closing.take() {
+            if !actions.can_leave(full) {
+                closing = Some(next);
+                thread::sleep(Duration::from_millis(30));
+                continue;
             }
-            thread::sleep(Duration::from_millis(30));
-            continue;
+            match next {
+                Navigation::Exit => break None,
+                Navigation::Open(session) => break Some(session),
+                Navigation::New(scope, project) => {
+                    // An objective editor may temporarily revisit this conversation.
+                    // Share the drafts, but retain the original view and observation cursor.
+                    drafts.sessions.insert(
+                        args.session.clone(),
+                        console.session_draft(recipient.clone()),
+                    );
+                    poller.paused.store(true, Ordering::Release);
+                    console.suspend_workspace()?;
+                    let (next, error) =
+                        match new_study(api, scope, project, data_dir, &state, drafts) {
+                            Ok(next) => (next, None),
+                            Err(error) => (None, Some(error.to_string())),
+                        };
+                    console.resume_workspace(error.as_deref())?;
+                    if let Some(draft) = drafts.sessions.remove(&args.session) {
+                        console.restore_session(draft, recipient);
+                    }
+                    if next.is_some() {
+                        break next;
+                    }
+                    poller.paused.store(false, Ordering::Release);
+                    poller.thread.thread().unpark();
+                    continue;
+                }
+            }
         }
         let label = recipient
             .as_deref()
@@ -946,13 +973,14 @@ fn conversation(
             }
         };
         actions.submit(Action::Send(request))?;
-    }
-    let navigation = closing.unwrap_or(Navigation::Exit);
+    };
     if full {
-        drafts.insert(args.session.clone(), console.session_draft(args.to.clone()));
+        drafts
+            .sessions
+            .insert(args.session.clone(), console.session_draft(args.to.clone()));
     }
     let retained = outbox.pending()?;
-    if matches!(navigation, Navigation::Exit) || !retained.is_empty() {
+    if next_session.is_none() || !retained.is_empty() {
         console.detach()?;
     }
     if !retained.is_empty() {
@@ -962,7 +990,7 @@ fn conversation(
     if !full {
         console.write("Detached. Research remains in its current state.")?;
     }
-    Ok(navigation)
+    Ok(next_session)
 }
 
 fn command(
