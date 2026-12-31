@@ -20,6 +20,7 @@ SCHEMA = "research-native-trace-files.v1"
 PROJECTION_VERSION = 3
 EVENT_BATCH_SIZE = 128
 EVENT_BATCH_BYTES = 1024 * 1024
+COMPACT_INLINE_BYTES = 64 * 1024
 
 
 def _event_batches(gateway, run_id, after, through):
@@ -182,9 +183,19 @@ def _readme(state):
 def _context(state, files, version, messages):
     entry = state["contexts"].setdefault(str(version), {})
     entry["available"] = True
+    entry["message_count"] = len(messages)
     if messages:
         entry["path"] = ("" if state.get("layout") == "turns" else "Inputs/") + f"Context-{version:06d}.md"
-        files[entry["path"]] = input_text(messages, version)
+        body = input_text(messages, version)
+        if state.get("layout") == "compact" and len(body.encode("utf-8")) > COMPACT_INLINE_BYTES:
+            files[entry["path"]] = (f"# Context {version}\n\n"
+                                    "The full context remains in the owning Run and is opened on demand.\n\n"
+                                    f"- [Open Run]({state['run_ref']})\n"
+                                    f"- [Open event stream]({state['events_ref']})\n")
+            entry["inline"] = False
+        else:
+            files[entry["path"]] = body
+            entry["inline"] = True
 
 
 def _context_inputs(gateway, state, files):
@@ -192,9 +203,15 @@ def _context_inputs(gateway, state, files):
                if not entry.get("available")]
     if not pending:
         return
+    get_run = getattr(gateway, "get", None)
+    if not callable(get_run):
+        # Event-only gateways can still publish the compact turn projection.
+        # Leave the boundary marked unavailable instead of forcing a full Run
+        # reload or failing the rest of the export.
+        return
     # A snapshot is read only at a context boundary, never for ordinary output.
     # Original messages remain immutable in spec even after context replacement.
-    snapshot = gateway.get(state["run_id"])
+    snapshot = get_run(state["run_id"])
     for version, entry in pending:
         if version == 0:
             messages = snapshot["spec"]["messages"]
@@ -348,9 +365,11 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
         if kind == "created":
             state["created_event"] = seq
             state["status"] = "ready"
-            state["contexts"]["0"] = {}
-            if "messages" in (data.get("spec") or {}):
-                _context(state, files, 0, data["spec"]["messages"])
+            spec = data.get("spec") or {}
+            if state.get("layout") != "compact" or "messages" in spec:
+                state["contexts"]["0"] = {}
+            if "messages" in spec:
+                _context(state, files, 0, spec["messages"])
         elif kind == "turn_started":
             if not compact:
                 for old_turn in state["turns"].values():
@@ -396,7 +415,13 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                 # Compact traces still need a durable, discoverable copy of
                 # later inputs. Keep it separate from the one-page Turn file.
                 path = ("Input-" if state.get("layout") == "turns" else "Inputs/") + f"{seq:08d}-{name(message['role'])}.md"
-                files[path] = _blocks(message.get("content"))
+                body = _blocks(message.get("content"))
+                if state.get("layout") == "compact" and len(body.encode("utf-8")) > COMPACT_INLINE_BYTES:
+                    body = (f"# {message['role'].title()} input\n\n"
+                            "The full input remains in the owning Run and is opened on demand.\n\n"
+                            f"- [Open Run]({state['run_ref']})\n"
+                            f"- [Open event stream]({state['events_ref']})\n")
+                files[path] = body
                 state["inputs"].append({"path": path, "role": message["role"], "event": seq})
         elif kind in {"tool_requested", "tool_started"}:
             call = data.get("tool_call") or data.get("call") or data

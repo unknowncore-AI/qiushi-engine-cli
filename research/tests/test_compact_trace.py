@@ -27,6 +27,22 @@ class CompactTraceTests(unittest.TestCase):
         self.assertIn("[Context 0](Inputs/Context-000000.md)", files["README.md"])
         self.assertEqual(state["inputs"], [{"path": "Inputs/00000003-user.md", "role": "user", "event": 3}])
 
+    
+    def test_large_initial_context_keeps_a_lazy_source_pointer(self):
+        large = "Long input" * 20000
+        events = [
+            self.event(1, "created", spec={"messages": [
+                {"role": "user", "content": [{"type": "text", "text": large}]}
+            ]}),
+        ]
+        files, state = trace_native.render(None, events, run_id="run", actor="Knowledge", layout="compact")
+
+        pointer = files["Inputs/Context-000000.md"]
+        self.assertNotIn(large, pointer)
+        self.assertIn("[Open Run](/v1/runs/run)", pointer)
+        self.assertIn("[Open event stream](/v1/runs/run/events)", pointer)
+        self.assertFalse(state["contexts"]["0"]["inline"])
+
     def test_completed_tool_then_reply_keeps_input_links_across_reopen(self):
         import json
         events = [
