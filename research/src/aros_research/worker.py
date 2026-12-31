@@ -66,7 +66,6 @@ class ResearchWorker:
         self.work_at: dict[tuple[str, str], float] = {}
         self.fairness = {lane: WorkFairness() for lane in self.capacity}
         self.knowledge_demand: set[tuple[str, str]] = set()
-        self.prefer_demand = True
         self.knowledge_file_scan = {}
         self.discovery = PendingResearch(application, background_capacity=background_workers,
                                          work_snapshot=self._knowledge_work, requested_work=self._unscoped_work)
@@ -256,13 +255,13 @@ class ResearchWorker:
             heads = queue.heads(available)
             batch = fairness.prepare((owners[k] for k in heads), occupied[lane])
             while heads and available[lane] > 0:
-                key = min(heads, key=lambda k: (batch.order[owners[k]], (k in self.knowledge_demand) != self.prefer_demand,
+                key = min(heads, key=lambda k: (batch.order[owners[k]],
+                                                (k in self.knowledge_demand) == (owners[k] in fairness.last_demanded),
                                                 self.work_at[k], k not in self.requested, k))
                 selected.append(key)
                 available[lane] -= 1
-                batch.admitted(owners[key], drained=queue.remove(key), more=available[lane] > 0)
-                if lane == "background":
-                    self.prefer_demand = key not in self.knowledge_demand
+                batch.admitted(owners[key], drained=queue.remove(key), more=available[lane] > 0,
+                               demanded=key in self.knowledge_demand)
                 if available[lane]:
                     heads = queue.heads(available)
         for key in selected:

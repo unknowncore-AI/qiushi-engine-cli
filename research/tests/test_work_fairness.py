@@ -91,6 +91,27 @@ class WorkFairnessTests(unittest.TestCase):
             worker.active.clear()
         self.assertEqual(Counter(observed), {key: 10 for key in imports})
 
+    def test_other_projects_cannot_choose_between_a_projects_waits_and_background_work(self):
+        for slots in (1, 4):
+            for sibling_kind in ("knowledge", "ttcs"):
+                with self.subTest(slots=slots, sibling=sibling_kind):
+                    worker = ResearchWorker(Application(), workers=slots)
+                    self.addCleanup(worker.close)
+                    pending = set()
+                    for project, kinds in (("a", ("knowledge", "ttcs")), ("b", (sibling_kind,))):
+                        for kind in kinds:
+                            for i in range(slots):
+                                key = (kind, project + str(i))
+                                pending.add(key)
+                                worker.discovery.work_scopes[key] = {
+                                    "user_id": "u", "workspace_id": "lab", "project_id": project}
+                                if kind == "knowledge":
+                                    worker.knowledge_demand.add(key)
+                    counts = Counter((ident[0], kind) for tick in range(64 // slots)
+                                     for kind, ident in worker._select(pending, tick, resolve=False))
+                    self.assertEqual(counts, {("a", "knowledge"): 16, ("a", "ttcs"): 16,
+                                              ("b", sibling_kind): 32})
+
     def test_new_run_and_pause_do_not_wait_for_memory_storage_or_next_poll(self):
         app = Application()
         app.universe_executable = "configured"

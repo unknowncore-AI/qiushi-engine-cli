@@ -13,9 +13,11 @@ class WorkFairness:
         self.sequence = 0
         self.served = {}
         self.rounds = {}
+        self.last_demanded = set()
 
     def retain(self, scopes):
         retained = {group for scope in set(scopes) for group in groups(scope)}
+        self.last_demanded.intersection_update(retained)
         self.served = {group: self.served.get(group, self.sequence) for group in retained}
         parents = {group[:-1] for group in retained}
         self.rounds = {parent: self.rounds.get(parent, 0) for parent in parents}
@@ -61,8 +63,14 @@ class AdmissionOrder:
             for group in waiting:
                 self.rank[group][0] = False
 
-    def admitted(self, scope, *, drained, more):
+    def admitted(self, scope, *, drained, more, demanded):
         state = self.fairness
+        # A global alternation can coincide with project rotation and leave
+        # one class of work in a busy project permanently unserved.
+        if demanded:
+            state.last_demanded.add(scope)
+        else:
+            state.last_demanded.discard(scope)
         state.sequence += 1
         for group in groups(scope):
             state.served[group] = state.sequence
