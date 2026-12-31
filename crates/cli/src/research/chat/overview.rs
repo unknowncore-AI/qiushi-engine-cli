@@ -73,10 +73,7 @@ pub(super) fn progress_view(data: &Value) -> String {
 pub(super) fn progress_lines(data: &Value) -> Vec<(Tone, String)> {
     let mut lines = Vec::new();
     if let Some(landscape) = data["record"]["landscape"].as_object() {
-        let rev = data["record"]["revision"]
-            .as_u64()
-            .map_or_else(String::new, |r| format!(" · rev {r}"));
-        lines.push((Tone::Title, format!("Tracer overview{rev}")));
+        lines.push((Tone::Title, "Research progress · Tracer".into()));
         if let Some(summary) = landscape
             .get("summary")
             .and_then(Value::as_str)
@@ -360,12 +357,15 @@ mod tests {
             "update": {"state": "running"}
         });
         let formatted = progress_view(&progress);
-        assert!(formatted.contains("Tracer overview · rev 3"));
+        assert!(formatted.contains("Research progress") && !formatted.contains("rev 3"));
         assert!(formatted.contains("Focus · Check sensitivity"));
         assert!(formatted.contains("✓ Derived analytical dispersion relation"));
         assert!(formatted.contains("› Sweep +/-5 nm grating depth"));
         assert!(formatted.contains("Progress observer · running"));
-        assert!(formatted.find("Progress observer · running") < formatted.find("Tracer overview"));
+        assert!(
+            formatted.find("Progress observer · running").unwrap()
+                < formatted.find("Research progress · Tracer").unwrap()
+        );
 
         let origin = serde_json::json!({
             "origin": {"session_id": "S100", "step_id": "step_4", "working_directory": "Research/fork-a"},

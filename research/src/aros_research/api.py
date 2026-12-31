@@ -34,6 +34,8 @@ class ResearchApplication:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.gateway = gateway
         self._pending_session_areas = {}
+        from .trace_tools import ScalingReceipts
+        self.scaling_receipts = ScalingReceipts()
         self.wake = wake or (lambda _: None)
         self.universe_executable = universe_executable
         self.user_id = os.environ.get("AROS_USER_ID") if user_id is None else user_id
@@ -119,6 +121,7 @@ class ResearchApplication:
             from .support_controls import control as support_control
             from .knowledge.model_binding import bind_pending
             service = ResearchService(db, self.gateway,
+                                  scaling_receipts=self.scaling_receipts,
                                   shared_context=shared_context,
                                   history_context=(lambda session_id, **kwargs: selected(self, session_id, **kwargs)) if self.universe_executable else None,
                                   knowledge_context=(lambda scope, session_id, **kwargs: context_map(self, scope, session_id, **kwargs)) if self.universe_executable else None,
@@ -376,10 +379,21 @@ class ResearchApplication:
                     from .core.execution_control import detail
                     if query.get("view") == ["progress"]:
                         from .views import progress
-                        return detail(service, progress(service, session_id))
+                        after = int(query["events_after"][0]) if "events_after" in query else None
+                        return detail(service, progress(service, session_id, events_after=after))
+                    if query.get("view") == ["workspace"] and query.get("projection") == ["watch"]:
+                        from .views import watch
+                        return detail(service, watch(service, session_id))
+                    if query.get("view") == ["workspace"] and query.get("projection") == ["panel"]:
+                        return detail(service, session_view(service, session_id, view="workspace",
+                                                            include_work=False, panel=True))
+                    if query.get("view") == ["workspace"] and query.get("projection") == ["outputs"]:
+                        from .views import published_files
+                        return published_files(service, session_id, int(query["step"][0]) if "step" in query else None)
                     if not read_only:
                         self.prepare_session_areas(service, session_id)
-                    return detail(service, session_view(service, session_id, view=query.get("view", ["full"])[0]))
+                    return detail(service, session_view(service, session_id, view=query.get("view", ["full"])[0],
+                        include_work=query.get("include_work") != ["false"]))
                 if action == "runs" and method == "GET" and len(parts) == 3:
                     from .trace_history import page
                     return page(service, session_id,
@@ -388,8 +402,18 @@ class ResearchApplication:
                 if action == "usage" and method == "GET":
                     from .core.allowance import session_usage
                     return session_usage(service, session_id)
+                if action == "trace-input" and method == "GET":
+                    if project_access is not None and project_access.actor != project_access.owner:
+                        raise ApiError(403, "owner_required", "Only the project owner can open original Run inputs")
+                    from .trace_tools import read_input
+                    return read_input(service, session_id, query.get("path", [""])[0],
+                        run_id=query.get("run_id", [None])[0],
+                        offset=int(query.get("offset", ["0"])[0]), limit=int(query.get("limit", ["8192"])[0]))
                 if parts[2:3] == ["tool-history"] and method == "GET":
                     from . import trace_tools
+                    if parts[3:] == ["turn"]:
+                        return trace_tools.read_turn(service, session_id, query.get("path", [""])[0],
+                            int(query.get("call", ["0"])[0]), offset=int(query["offset"][0]) if "offset" in query else None)
                     if parts[3:] == ["stats"]:
                         return trace_tools.statistics(service, session_id, name=query.get("name", [None])[0])
                     if len(parts) == 3:
@@ -397,7 +421,8 @@ class ResearchApplication:
                             before=int(query["before"][0]) if "before" in query else None,
                             limit=int(query.get("limit", ["20"])[0]))
                     if len(parts) == 5:
-                        return trace_tools.read(service, session_id, parts[3], parts[4])
+                        return trace_tools.read(service, session_id, parts[3], parts[4],
+                            summary=query.get("view") == ["summary"], offset=int(query["offset"][0]) if "offset" in query else None)
                 if action == "origin" and method == "GET":
                     from .history import inherited, origin_summary
                     service.store.require("research_sessions", session_id)
@@ -416,7 +441,8 @@ class ResearchApplication:
                                      previous_files=query.get("previous_files", ["0"])[0] == "1")
                 if len(parts) >= 3 and parts[2] in {"trajectory", "progress", "copilot"}:
                     from .observers.api import dispatch as observers
-                    result = observers(self, service, method, session_id, parts[2:], query, payload, command_id)
+                    result = observers(self, service, method, session_id, parts[2:], query, payload, command_id,
+                                       viewer=project_access is not None and project_access.role == "viewer")
                     if result is not None:
                         return result
                 if parts[2:] == ["explanations", "export"] and method == "GET":
@@ -482,6 +508,7 @@ class ResearchApplication:
                                         publication_run_id=publication[0] if publication else None,
                                         response_step_id=response_step[0] if response_step else None,
                                         include_selections=query.get("include_selections") == ["true"],
+                                        include_work=query.get("include_work") != ["false"],
                                         query=query.get("query", [None])[0],
                                         limit=int(query.get("limit", ["80"])[0]))
                     # Older clients decode message outputs with a strict schema.
@@ -501,8 +528,8 @@ class ResearchApplication:
                     return view(service, session_id)
                 if action == "events" and method == "GET":
                     if query.get("view") == ["cursor"]:
-                        service.store.require("research_sessions", session_id)
-                        return {"last_event_seq": service.store.event_cursor(session_id)}
+                        from .views import positions
+                        return positions(service, session_id)
                     return service.events(session_id, after=int(query.get("after", ["0"])[0]),
                                           limit=int(query.get("limit", ["200"])[0]))
                 if action == "memory-sources" and method == "GET":

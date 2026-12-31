@@ -16,7 +16,8 @@ class BranchViewsTests(TestCase):
                 workspace_root=root, model={"model": "fixture"}, sync_instruction_files=False)["id"]
 
     def get(self, path):
-        return self.app.dispatch("GET", f"/v1/research/sessions/{self.sid}/{path}")
+        base = f"/v1/research/sessions/{self.sid}"
+        return self.app.dispatch("GET", base + (path if path.startswith("?") else "/" + path))
 
     def test_origin_summary_keeps_the_actual_last_ordinal_and_legacy_full_read(self):
         self.assertIsNone(self.get("origin?view=summary"))
@@ -77,6 +78,24 @@ class BranchViewsTests(TestCase):
         for entry in (previous(1), previous(3), previous(5), self.get("steps/s4?previous_files=1")):
             self.assertNotIn("previous_files_step", entry["trace"])
 
+        def files(suffix):
+            data = self.get("?view=workspace&projection=outputs" + suffix)
+            self.assertEqual(set(data), {"id", "session_directory", "working_directory", "steps"})
+            self.assertEqual(data["id"], self.sid)
+            return data["steps"]
+
+        latest, = files("")
+        self.assertEqual((latest["ordinal"], latest["trace"]["previous_files_step"]), (6, 5))
+        for number in (1, 2, 4, 5):
+            step, = files(f"&step={number}")
+            self.assertEqual(step["outputs"]["files"], previous(number)["outputs"]["files"])
+            self.assertNotIn("meta_trace", step)
+            self.assertNotIn("runs", step["trace"])
+        cancelled, = files("&step=3")
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertNotIn("outputs", cancelled)
+        self.assertEqual(files("&step=7"), [])
+
     def test_previous_files_can_skip_legacy_text_with_escaped_nul(self):
         with self.app.service() as service:
             service.start_loop(self.sid, include_snapshot=False)
@@ -91,6 +110,8 @@ class BranchViewsTests(TestCase):
                     "ordinal": ordinal, "run": f"run{ordinal}", "saved": encode(saved)})
         self.assertEqual(self.get("steps/s3?view=record&previous_files=1")["trace"]["previous_files_step"], 1)
         self.assertEqual(self.get("steps/s1?view=record")["outputs"]["label"], "original\0text")
+        step, = self.get("?view=workspace&projection=outputs&step=1")["steps"]
+        self.assertEqual(step["outputs"], {"files": [{"mode": "current", "path": "note.md"}]})
 
     def test_latest_results_continue_backwards_across_a_timestamp_tie(self):
         with self.app.service() as service:

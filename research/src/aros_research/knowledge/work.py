@@ -48,11 +48,11 @@ def _prune_positions(db, positions, table, field, pending, capacity):
         return
     # Inspect faster than new pages can add positions; keep every live cursor.
     keys = list(islice(positions, 2 * capacity))
-    values = {f"key_{index}": key for index, key in enumerate(keys)}
-    query = " UNION ALL ".join(
-        f"SELECT :{name} AS cursor_key WHERE EXISTS(SELECT 1 FROM {table} WHERE {pending} AND {field}=:{name})"
-        for name in values)
-    active = {row["cursor_key"] for row in db.execute(query, values)}
+    probes = ("SELECT jsonb_array_elements_text(CAST(:keys AS jsonb)) AS cursor_key"
+              if db.dialect == "postgresql" else "SELECT value AS cursor_key FROM json_each(:keys)")
+    query = f"""SELECT cursor_key FROM ({probes}) probe WHERE EXISTS(
+        SELECT 1 FROM {table} WHERE {pending} AND {field}=probe.cursor_key)"""
+    active = {row["cursor_key"] for row in db.execute(query, {"keys": json.dumps(keys)})}
     # Rotate retained positions without evicting unfinished owner pages.
     for key in keys:
         value = positions.pop(key)
@@ -279,8 +279,18 @@ class KnowledgeDiscovery:
         self.scope_through[source.name] = through
         return scopes
 
+    @classmethod
+    def _page(cls, db, source, positions):
+        # Each scope adds a UNION term and up to five binds. Keep SQLite
+        # statement limits independent of worker capacity and scope order.
+        batch = 128
+        rows = []
+        for start in range(0, len(positions), batch):
+            rows.extend(cls._page_batch(db, source, positions[start:start + batch]))
+        return rows
+
     @staticmethod
-    def _page(db, source, positions):
+    def _page_batch(db, source, positions):
         queries, values = [], {}
         for index, (scope, after, (through, cutoff), limit) in enumerate(positions):
             suffix = f" ORDER BY {source.cursor} LIMIT :limit_{index}"

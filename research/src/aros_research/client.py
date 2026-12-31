@@ -479,8 +479,26 @@ class HttpHarnessClient:
         query.update({key: value for key, value in (("name", name), ("before", before)) if value is not None})
         return self._json("/v1/runs/tool-history?" + urlencode(query))
 
+    def read_input_page(self, run_id, *, event=None, offset=0, limit=8192):
+        query = {"offset": offset, "limit": limit}
+        if event is not None:
+            query["event"] = event
+        return self._json(self._run_path(run_id) + "/input-page?" + urlencode(query))
+
     def read_tool_call(self, run_id, tool_call_id):
         return self._json(self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe=""))
+
+    def read_tool_summary(self, run_id, tool_call_id):
+        path = self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe="")
+        return self._json(path + "?summary=true")
+
+    def read_tool_source(self, run_id, tool_call_id, offset, limit):
+        path = self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe="")
+        return self._json(path + "?" + urlencode({"source_offset": offset, "source_limit": limit}))
+
+    def read_tool_page(self, run_id, tool_call_id, offset):
+        path = self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe="")
+        return self._json(path + "?" + urlencode({"display_offset": offset}))
 
     def tool_statistics(self, scope, session_id, *, name=None, exclude_observers=False):
         query = {"user_id": scope["user_id"], "workspace_id": scope["workspace_id"],
@@ -513,6 +531,11 @@ class HttpHarnessClient:
 
     def tool_result(self, run_id: str, result: ToolResult, command_id: str) -> RunSnapshot:
         return self._json(self._run_path(run_id) + "/tool-results", {
+            "command_id": command_id, "result": result,
+        })
+
+    def deliver_tool_result(self, run_id: str, result: ToolResult, command_id: str) -> None:
+        self._json(self._run_path(run_id) + "/tool-results?ack=true", {
             "command_id": command_id, "result": result,
         })
 

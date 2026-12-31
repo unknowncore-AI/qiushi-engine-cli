@@ -1,6 +1,7 @@
 """Expand exact native observations through Knowledge without another archive."""
 from copy import deepcopy
 from contextlib import closing
+from heapq import merge
 import json
 
 from aros_research.core.run_identity import registered, same_owner
@@ -81,71 +82,112 @@ def _observer_owner(service, session_id, caller, run_id):
     return {"scope": json.loads(source["scope"]), "domain": json.loads(source["domain"])}
 
 
-def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_id=None, through=None, observer=None):
+def _saved_snapshot(db, run_id, job_id):
+    row = db.execute("SELECT record FROM continuation_jobs WHERE run_id=:run AND job_id=:job",
+                     {"run": run_id, "job": job_id}).fetchone()
+    return json.loads(row["record"]).get("snapshot") if row else None
+
+
+def _ordered_jobs(db, run_id, owners):
+    """Order by the source revision, breaking ties in the continuation owner's insertion order."""
+    if len(owners) == 1:
+        return owners.items()
+    jobs, order = list(owners), []
+    for offset in range(0, len(jobs), 200):
+        values = {f"job{i}": value for i, value in enumerate(jobs[offset:offset + 200])}
+        names = ",".join(":" + key for key in values)
+        for row in db.execute(f"SELECT job_id,rowid FROM continuation_jobs "
+                              f"WHERE run_id=:run AND job_id IN ({names})", {**values, "run": run_id}):
+            key = row["job_id"]
+            position = owners[key]
+            if position is None:
+                # Older requests and a crash before the first job receipt may
+                # lack a cursor. Retain only their order, never all the bodies.
+                position = (_saved_snapshot(db, run_id, key) or {}).get("revision")
+            if position is not None:
+                order.append((position, row["rowid"], key))
+    return ((key, position) for position, _, key in sorted(order))
+
+
+def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_id=None, through=None, observer=None,
+                            max_revision=None):
     if observer:
-        owners = [job_id]
+        owners = {job_id: None}
     else:
         values = {"session": session_id, "run": run_id, "cut": through}
         condition = ""
+        saved = json_text(service.db.dialect, "job", "source_cursor", "revision")
+        if service.db.dialect == "postgresql":
+            saved = rf"CASE WHEN strpos(job, '\u0000') = 0 THEN {saved} END"
         if job_id is not None:
             condition = "AND id=:job"
             values["job"] = job_id
+            saved = "NULL"
         elif revision is not None:
-            saved = json_text(service.db.dialect, "job", "source_cursor", "revision")
-            if service.db.dialect == "postgresql":
-                saved = rf"CASE WHEN strpos(job, '\u0000') = 0 THEN {saved} END"
             condition = f"AND COALESCE({saved},:revision)=:revision"
             values["revision"] = str(revision)
-        owners = [row["id"] for row in service.store.all(f"""SELECT id FROM research_context_requests
+            saved = "NULL"
+        owners = {}
+        for row in service.db.execute(f"""SELECT id,{saved} AS position FROM research_context_requests
             WHERE session_id=:session AND run_id=:run AND (CAST(:cut AS TEXT) IS NULL OR created_at<=:cut)
-            {condition}""", values)]
+            {condition}""", values):
+            position = row["position"]
+            owners[row["id"]] = int(position) if position and position.isdecimal() else revision
     if not owners:
-        return []
+        return
     # ResearchApplication uses sibling domain targets with the same storage
     # owner. Do not instantiate ContinuationService: reads must not migrate it.
     research_target = service.db.target
     target = research_target.storage.target(research_target.local_path.with_name("continuation.sqlite"), "continuation")
     if target.storage.kind == "sqlite" and not target.local_path.is_file():
-        return []
-    with closing(connect(target)) as db:
+        return
+    with closing(connect(target)) as db, db.session():
         present = (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='continuation_jobs'").fetchone()
                    if db.dialect == "sqlite" else db.execute("SELECT to_regclass('continuation_jobs')").fetchone()[0])
         if not present:
-            return []
-        result = []
-        for offset in range(0, len(owners), 200):
-            values = {f"job{i}": value for i, value in enumerate(owners[offset:offset + 200])}
-            names = ",".join(":" + key for key in values)
-            for row in db.execute(f"SELECT job_id,record,rowid FROM continuation_jobs "
-                                  f"WHERE run_id=:run AND job_id IN ({names})", {**values, "run": run_id}):
-                snapshot = json.loads(row["record"]).get("snapshot")
-                if not snapshot or (revision is not None and snapshot.get("revision") != revision):
+            return
+        previous = None
+        for key, position in _ordered_jobs(db, run_id, owners):
+            # A retry only loses its place after an earlier copy of this
+            # revision passed the owner checks. Direct reads name their job.
+            if max_revision is not None and position is not None:
+                if position > max_revision:
+                    break
+                if position == previous:
                     continue
-                spec = snapshot.get("spec", {})
-                if observer and not same_owner(spec, observer):
-                    continue
-                if spec.get("run_id") == run_id and spec.get("domain", {}).get("session_id") == session_id:
-                    result.append((row["rowid"], {"continuation_job_id": row["job_id"]}, snapshot))
-        return [(origin, snapshot) for _, origin, snapshot in
-                sorted(result, key=lambda item: (item[2]["revision"], item[0]))]
+            snapshot = _saved_snapshot(db, run_id, key)
+            if not snapshot or (revision is not None and snapshot.get("revision") != revision):
+                continue
+            spec = snapshot.get("spec", {})
+            if observer and not same_owner(spec, observer):
+                continue
+            if spec.get("run_id") == run_id and spec.get("domain", {}).get("session_id") == session_id:
+                previous = snapshot["revision"]
+                yield {"continuation_job_id": key}, snapshot
 
 
 def snapshots(service, run, session_id, *, through=None):
-    """Reuse native captures and the organizer's original cut, in revision order."""
-    saved = {}
-    for origin, snapshot in _continuation_snapshots(service, session_id, run["id"], through=through):
-        if snapshot["revision"] <= run["revision"]:
-            saved.setdefault(snapshot["revision"], (origin, snapshot))
-    for row in service.store.all("""SELECT id,revision,snapshot FROM research_native_snapshots
+    return list(iter_snapshots(service, run, session_id, through=through))
+
+
+def iter_snapshots(service, run, session_id, *, through=None):
+    """Merge sources in revision order. Decode only the winning copy of each cut."""
+    organized = ((snap["revision"], origin, snap) for origin, snap in
+                 _continuation_snapshots(service, session_id, run["id"], through=through, max_revision=run["revision"])
+                 if snap["revision"] <= run["revision"])
+    rows = service.db.execute("""SELECT id,revision,snapshot FROM research_native_snapshots
             WHERE session_id=:session AND run_id=:run AND revision<=:revision
                 AND (CAST(:cut AS TEXT) IS NULL OR created_at<=:cut) ORDER BY revision""",
-            {"session": session_id, "run": run["id"], "revision": run["revision"], "cut": through}):
-        if row["revision"] not in saved:
-            saved[row["revision"]] = ({"snapshot_id": row["id"]}, json.loads(row["snapshot"]))
-    if through is None and run["revision"] not in saved and run["snapshot"]:
-        latest = run["snapshot"] if isinstance(run["snapshot"], dict) else json.loads(run["snapshot"])
-        saved.setdefault(latest["revision"], ({}, latest))
-    return [saved[revision] for revision in sorted(saved)]
+            {"session": session_id, "run": run["id"], "revision": run["revision"], "cut": through})
+    captured = ((row["revision"], {"snapshot_id": row["id"]}, row["snapshot"]) for row in rows)
+    live = [(run["revision"], {}, run["snapshot"])] if through is None and run.get("snapshot") else []
+    # For ties keep the organizer's original cut, then the pinned capture,
+    # then the live Run. A fork never reads a later live tail.
+    previous = None
+    for revision, origin, raw in merge(organized, captured, live, key=lambda item: item[0]):
+        if revision != previous:
+            previous = revision
+            yield origin, raw if isinstance(raw, dict) else json.loads(raw)
 
 
 def _organizer_source(service, ref, caller):
@@ -211,10 +253,97 @@ def text_page(text, offset, limit, query=None):
             "next_offset": end if end < len(text) else None}
 
 
+def json_fragments(value, indent=None):
+    """Emit sorted compact source JSON, or indented terminal JSON in field order.
+
+    JSONEncoder.iterencode still quotes an entire string at once. Escape
+    slices of a long field before encoding, so one page never needs its tail.
+    """
+    if isinstance(value, str):
+        if len(value) <= 8192:
+            yield json.encoder.encode_basestring(value)
+        else:
+            yield '"'
+            for start in range(0, len(value), 8192):
+                yield json.encoder.encode_basestring(value[start:start + 8192])[1:-1]
+            yield '"'
+    elif indent is None and isinstance(value, list) and len(value) >= 128:
+        # Keep the native encoder's throughput for tables. A source page
+        # needs the total length, so every row has to be counted anyway.
+        yield "["
+        for start in range(0, len(value), 128):
+            if start:
+                yield ","
+            yield encode(value[start:start + 128])[1:-1]
+        yield "]"
+    elif isinstance(value, (list, dict)):
+        obj = isinstance(value, dict)
+        yield "{" if obj else "["
+        child = None if indent is None else indent + "  "
+        items = value.items() if obj else ((None, item) for item in value)
+        if obj and indent is None:
+            items = sorted(items)
+        for index, (key, item) in enumerate(items):
+            if index:
+                yield ","
+            if child is not None:
+                yield "\n" + child
+            if obj:
+                yield from json_fragments(key if isinstance(key, str) else json.dumps(key))
+                yield ":" if indent is None else ": "
+            yield from json_fragments(item, child)
+        if value and indent is not None:
+            yield "\n" + indent
+        yield "}" if obj else "]"
+    else:
+        yield json.dumps(value)
+
+
+def _blocks(value, size):
+    parts, length = [], 0
+    for part in json_fragments(value):
+        parts.append(part)
+        length += len(part)
+        if length >= size:
+            yield "".join(parts)
+            parts, length = [], 0
+    if parts:
+        yield "".join(parts)
+
+
+def json_page(value, offset, limit, query=None):
+    """Keep the exact source length, match context and cursor without joining the document."""
+    if query is not None and (not isinstance(query, str) or not query):
+        raise ValueError("source query must be a nonempty string")
+    total, match, tail, page = 0, None, "", []
+    for block in _blocks(value, max(8192, len(query or ""))):
+        start = total
+        total += len(block)
+        if total <= offset:
+            continue
+        if query is not None and match is None:
+            # The first match may span blocks. Retain its possible prefix and
+            # enough preceding characters to center the match in the page.
+            start -= len(tail)
+            block = tail + block
+            position = block.find(query, max(0, offset - start))
+            if position < 0:
+                tail = block[-(len(query) + limit // 2):]
+                continue
+            match = start + position
+            offset = match_start(offset, match, len(query), limit)
+        if start < offset + limit:
+            page.append(block[max(0, offset - start):offset + limit - start])
+    end = offset + limit
+    return {"total_characters": total, "text": "".join(page), "offset": offset,
+            "next_offset": end if page and end < total else None,
+            **({"match_offset": match} if query is not None else {})}
+
+
 def _page(ref, spec, message, offset, limit, query):
     return {"ref": deepcopy(ref), "media_type": "application/json",
             "working_directory": spec.get("working_directory", "."),
-            "offset_unit": "characters", **text_page(encode(message), offset, limit, query)}
+            "offset_unit": "characters", **json_page(message, offset, limit, query)}
 
 
 def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, include_runtime=True, query=None):

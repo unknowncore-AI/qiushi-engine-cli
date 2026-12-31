@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 enum Read {
     Page(Calls),
-    Detail(String),
+    Detail(String, Option<u64>),
 }
 
 #[derive(Default)]
@@ -19,8 +19,12 @@ pub(super) struct Trace {
     // The first page has no cursor. Save only the cursors of older pages.
     cursors: Vec<u64>,
     selected: usize,
+    // Body row zero is the header. Only rows in the last drawn page are clickable.
+    visible: std::ops::Range<usize>,
     height: usize,
     detail: Option<Detail>,
+    // Empty means the summary. Only keep offsets for the open call.
+    offsets: Vec<u64>,
     pending: Option<mpsc::Receiver<Result<Read, String>>>,
     error: Option<String>,
 }
@@ -31,6 +35,7 @@ struct Detail {
     view: View,
     width: usize,
     top: usize,
+    next: Option<u64>,
 }
 
 fn tool_row(item: &Value, selected: bool, width: usize) -> String {
@@ -79,19 +84,23 @@ impl Trace {
         let api = api.clone();
         let session = id.to_owned();
         let before = self.cursors.last().copied();
+        let offset = self.offsets.last().copied();
         let item = self
             .detail
             .as_ref()
             .and_then(|_| self.page.items.get(self.selected).cloned());
         if self.detail.is_some() && item.is_none() {
             self.detail = None;
+            self.offsets.clear();
         }
         let (send, receive) = mpsc::channel();
+        self.visible = 0..0;
         self.error = None;
         self.pending = Some(receive);
         thread::spawn(move || {
             let result = match item {
-                Some(call) => views::call_detail(&api, &session, &call).map(Read::Detail),
+                Some(call) => views::call_detail(&api, &session, &call, offset)
+                    .map(|(text, next)| Read::Detail(text, next)),
                 None => views::calls(&api, &session, before, 32).map(Read::Page),
             };
             let _ = send.send(result.map_err(|e| e.to_string()));
@@ -119,8 +128,9 @@ impl Trace {
                     .unwrap_or(0);
                 self.page = page;
             }
-            Ok(Ok(Read::Detail(text))) => {
+            Ok(Ok(Read::Detail(text, next))) => {
                 self.detail = Some(Detail {
+                    next,
                     text: display::plain(&text)
                         .replace('\t', "    ")
                         .chars()
@@ -133,15 +143,37 @@ impl Trace {
         true
     }
 
+    fn entry_at(&self, row: usize) -> Option<usize> {
+        if self.pending.is_some() || self.detail.is_some() || self.error.is_some() {
+            return None;
+        }
+        self.visible.clone().nth(row.checked_sub(1)?)
+    }
+
+    pub(super) fn click(&mut self, row: usize, api: &ResearchApi, id: &str) {
+        if let Some(index) = self.entry_at(row) {
+            self.selected = index;
+            self.key(KeyCode::Enter, api, id);
+        }
+    }
+
     pub(super) fn key(&mut self, key: KeyCode, api: &ResearchApi, id: &str) -> bool {
         use KeyCode::*;
         if matches!(key, Esc | Backspace) {
             // Dropping the receiver also discards any late response.
             self.pending = None;
             self.error = None;
+            self.offsets.clear();
             return self.detail.take().is_some();
         }
         if key == Char('r') {
+            // Key repeat must not spawn a reader and discard the current response.
+            if self.pending.is_none() {
+                self.load(api, id);
+            }
+            return true;
+        }
+        if key == Left && self.offsets.pop().is_some() {
             self.load(api, id);
             return true;
         }
@@ -161,6 +193,22 @@ impl Trace {
             PageDown => *pos = (*pos + stride).min(last),
             Home => *pos = 0,
             End => *pos = last,
+            Char('i' | 'I') if !self.page.items.is_empty() => {
+                self.offsets = vec![0];
+                self.detail = Some(Detail::default());
+                self.load(api, id);
+            }
+            Right if self.detail.is_some() => {
+                let next = if self.offsets.is_empty() {
+                    Some(0)
+                } else {
+                    self.detail.as_ref().and_then(|d| d.next)
+                };
+                if let Some(offset) = next {
+                    self.offsets.push(offset);
+                    self.load(api, id);
+                }
+            }
             Enter if self.detail.is_none() && !self.page.items.is_empty() => {
                 self.detail = Some(Detail::default());
                 self.load(api, id);
@@ -191,26 +239,36 @@ impl Trace {
         if self.pending.is_some() {
             return "Esc back";
         }
-        if self.detail.is_some() {
-            return if width >= 64 {
-                "↑↓ scroll   PgUp PgDn jump   r refresh   Esc calls   F6 close"
-            } else if width >= 34 {
-                "Esc calls   ↑↓ scroll   r refresh"
+        if width < 50 {
+            return if self.detail.is_none() {
+                "Enter read  I original  ← →  Esc"
+            } else if !self.offsets.is_empty() {
+                "← back   → next   Esc calls"
             } else {
-                "Esc calls   ↑↓ read"
+                "→ I/O   Esc calls   ↑↓ read"
             };
         }
-        match (self.page.next.is_some() || !self.cursors.is_empty(), width) {
-            (true, 70..) => "↑↓ select   Enter inspect   ← newer   → older   r refresh   Esc back",
-            (true, 37..) => "Enter read  ← → pages  r load  Esc",
-            (true, _) => "Enter read  ← →  Esc",
-            (false, 50..) => "↑↓ select   Enter inspect   r refresh   Esc back",
-            (false, 34..) => "Enter read   r refresh   Esc back",
-            (false, _) => "Enter read   Esc back",
+        if !self.offsets.is_empty() {
+            return if self.detail.as_ref().is_some_and(|d| d.next.is_some()) {
+                "← back   → next   Esc calls   ↑↓ scroll   r refresh"
+            } else {
+                "← back   Esc calls   ↑↓ scroll   r refresh"
+            };
+        }
+        match (self.detail.is_some(), width >= 75) {
+            (true, true) => {
+                "→ arguments and result   ↑↓ scroll   PgUp PgDn   r refresh   Esc calls"
+            }
+            (true, false) => "→ I/O   Esc calls   ↑↓ scroll",
+            (false, true) => {
+                "↑↓ select   Enter summary   I original   ← → pages   r refresh   Esc back"
+            }
+            (false, false) => "Enter summary   I original   Esc back   ← → pages",
         }
     }
 
     pub(super) fn rows(&mut self, width: usize, height: usize) -> Vec<String> {
+        self.visible = 0..0;
         self.height = height.saturating_sub(1).max(1);
         if self.pending.is_some() {
             return vec![paint(Tone::Muted, clip("Loading saved calls…", width))];
@@ -230,7 +288,12 @@ impl Trace {
                 Tone::Muted,
                 clip(
                     &format!(
-                        "Call details   {}–{} / {}",
+                        "{}   {}–{} / {}",
+                        if self.offsets.is_empty() {
+                            "Call summary".to_owned()
+                        } else {
+                            format!("I/O   Page {}", self.offsets.len())
+                        },
                         d.top + 1,
                         (d.top + self.height).min(d.view.rows.len()),
                         d.view.rows.len()
@@ -253,6 +316,7 @@ impl Trace {
             .selected
             .saturating_sub(self.height / 2)
             .min(len.saturating_sub(self.height));
+        self.visible = top..len.min(top + height.saturating_sub(1));
         let page = self.cursors.len() + 1;
         let position = if self.cursors.is_empty() && self.page.next.is_none() {
             format!("{len} saved {}", if len == 1 { "call" } else { "calls" })
@@ -296,6 +360,33 @@ mod tests {
         assert!(tool_row(&entry, false, 100).contains("Orchestrator"));
         entry["title"] = json!("private?item=7");
         assert!(!tool_row(&entry, true, 100).contains("private"));
+    }
+
+    #[test]
+    fn mouse_follows_the_last_visible_page_until_the_next_draw() {
+        let mut trace = Trace {
+            selected: 8,
+            ..Default::default()
+        };
+        trace.page.items = (0..12).map(|i| json!({"sequence": i})).collect();
+        trace.rows(32, 5);
+        assert_eq!(trace.entry_at(0), None);
+        assert_eq!(trace.entry_at(1), Some(6));
+        assert_eq!(trace.entry_at(4), Some(9));
+        assert_eq!(trace.entry_at(5), None);
+        trace.selected = 11;
+        assert_eq!(trace.entry_at(1), Some(6));
+        trace.rows(20, 3);
+        assert_eq!(trace.entry_at(1), Some(10));
+        assert_eq!(trace.entry_at(2), Some(11));
+        trace.rows(20, 1);
+        assert_eq!(trace.entry_at(1), None);
+        trace.rows(20, 3);
+        trace.pending = Some(mpsc::channel().1);
+        assert_eq!(trace.entry_at(1), None);
+        trace.pending = None;
+        trace.detail = Some(Detail::default());
+        assert_eq!(trace.entry_at(1), None);
     }
 
     #[test]

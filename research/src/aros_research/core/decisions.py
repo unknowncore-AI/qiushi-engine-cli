@@ -166,27 +166,31 @@ def _answer_context(row):
     return context
 
 
-def annotate(service, sid, messages, *, for_model=False, include_selections=False):
+def annotate(service, sid, messages, *, for_model=False, include_selections=False, complete=False):
     """Join replies to their original publication, even on a reply-only page."""
     replies = {row["id"]: row for row in messages if row["kind"] == "decision_reply"}
-    if not replies and not any(row["kind"] in {"communication", "decision_request"}
-                               and row.get("actor", "human") != "human" for row in messages):
+    published = [row["id"] for row in messages if active_numbers.publication(row)]
+    if not replies and not published:
         return
-    numbers = active_numbers.numbers(service, sid)
+    questions, matched, origins = {}, {}, {}
+    if replies:
+        for kind, data, _ in _publication_events(service, sid, "decision_resolved"):
+            mid, did = data.get("message_id"), data["decision_id"]
+            if kind == "decision_requested":
+                questions[did] = mid
+            elif mid in replies:
+                matched[did] = replies[mid]
+                if questions.get(did):
+                    origins[mid] = questions[did]
+    if complete:
+        # The compiler already has every message in Session sequence order.
+        numbers = {mid: number for number, mid in enumerate(published, 1)}
+    else:
+        numbers = active_numbers.numbers(service, sid, [*published, *origins.values()])
     for row in messages:
-        if row["id"] in numbers:
-            row["active_number"] = numbers[row["id"]]
-    if not replies:
-        return
-    questions, matched = {}, {}
-    for kind, data, _ in _publication_events(service, sid, "decision_resolved"):
-        mid, did = data.get("message_id"), data["decision_id"]
-        if kind == "decision_requested":
-            questions[did] = mid
-        elif mid in replies:
-            matched[did] = replies[mid]
-            if questions.get(did) in numbers:
-                replies[mid]["active_number"] = numbers[questions[did]]
+        mid = origins.get(row["id"], row["id"])
+        if mid in numbers:
+            row["active_number"] = numbers[mid]
     if (for_model or include_selections) and matched:
         from .service import decoded
         params = {f"question{i}": key for i, key in enumerate(matched)}
@@ -234,7 +238,7 @@ def records(service, rows):
         params["session"] = sid
         messages = service.store.all(f"""SELECT id,actor,step_id,kind FROM research_messages
             WHERE session_id=:session AND id IN ({identifiers})""", params)
-        numbers = active_numbers.numbers(service, sid)
+        numbers = active_numbers.numbers(service, sid, candidates)
         for message in messages:
             decision = candidates[message["id"]]
             if (message["kind"] == "decision_request" and message["actor"] == decision["actor"]

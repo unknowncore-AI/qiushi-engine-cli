@@ -23,7 +23,8 @@ def snapshot_control_projection(snapshot):
     error = snapshot.get("error")
     value["error_code"] = error.get("code") if error else None
     value["error"] = json.dumps(error, ensure_ascii=True, separators=(",", ":")) if error is not None else None
-    value["spec"] = {"budget": (snapshot.get("spec") or {}).get("budget")}
+    spec = snapshot.get("spec") or {}
+    value["spec"] = {"budget": spec.get("budget"), "budget_group_id": spec.get("budget_group_id")}
     if snapshot.get("waiting_reason") in {"context_limit", "context_refresh"} and "messages" in snapshot:
         value.update(context_position(snapshot))
     return value

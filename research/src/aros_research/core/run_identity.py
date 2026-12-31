@@ -16,8 +16,12 @@ def same_owner(left, right):
 
 
 def registered(service, session_id, spec):
-    row = service.store.one("SELECT session_id,spec FROM research_runs WHERE id=:run", {"run": spec["run_id"]})
-    if row is None and spec.get("domain", {}).get("kind") == "observer":
+    # The Run's control record already owns the immutable scope and domain.
+    # Loading spec here would decode the original context on every page read.
+    row = service.store.one("SELECT session_id,control_data FROM research_runs WHERE id=:run", {"run": spec["run_id"]})
+    if row is not None:
+        return row["session_id"] == session_id and same_owner(json.loads(row["control_data"])["spec"], spec)
+    if spec.get("domain", {}).get("kind") == "observer":
         row = service.store.one("SELECT session_id,spec FROM research_observer_runs WHERE run_id=:run", {"run": spec["run_id"]})
     if row is None or row["session_id"] != session_id:
         return False

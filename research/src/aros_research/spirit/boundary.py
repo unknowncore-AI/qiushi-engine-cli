@@ -653,7 +653,7 @@ def prepare(service, session_id):
         latest_step = service.store.one(LATEST_STEP, {"session": session_id})
         if not latest_step or latest_step["id"] != step["id"] or _latest_run(service, step) != previous:
             return
-        session = service.context_state(session_id)
+        session = service.context_state(session_id, recheck="dialogue")
         if _dialogue_source(service, session, "SessionSpirit", "spirit", previous["id"] if previous else None) != prepared_source:
             return
         run = prepare_run(service, session, actor="SessionSpirit", kind="spirit", step=step, step_handoff=True,

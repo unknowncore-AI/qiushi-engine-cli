@@ -191,14 +191,14 @@ def admit_step(service, session_id, *, execution_allowed=None):
         prepared = StepInput(checkpoint, context_source)
     with service.store.transaction(session_id):
         current = service.store.one("SELECT status FROM research_steps WHERE session_id=:session AND status NOT IN ('committed','cancelled')", {"session": session_id})
-        if current and current["status"] != "continuation_ready":
+        if current and (prepared is not None or current["status"] != "continuation_ready"):
             return
         if not service.store.one("SELECT id FROM research_loops WHERE session_id=:session AND status='active'", {"session": session_id}):
             return
         if admission_blocked(service, session_id):
             return
         service.lifecycle.ensure_active("session", session_id)
-        session = service.context_state(session_id)
+        session = service.context_state(session_id, recheck="core" if prepared is not None else None)
         if prepared is not None and service.admission_context_source(session) != prepared.source:
             return
         if session["paused"] or session["cancelled"] or service._pending_decisions(session_id):
@@ -209,8 +209,8 @@ def admit_step(service, session_id, *, execution_allowed=None):
         active = next((row for row in session["steps"] if row["status"] not in {"committed", "cancelled"}), None)
         if active and active["status"] != "continuation_ready":
             return
-        usage = session["usage"]["known_total_tokens"]
-        token_exhausted = session["max_total_tokens"] is not None and usage >= session["max_total_tokens"]
+        token_exhausted = (session["max_total_tokens"] is not None
+                           and session["usage"]["known_total_tokens"] >= session["max_total_tokens"])
         loop_used = sum(step["loop_id"] == loop["id"] for step in session["steps"])
         steps_exhausted = session["max_steps"] is not None and len(session["steps"]) >= session["max_steps"]
         loop_exhausted = loop["max_steps"] is not None and loop_used >= loop["max_steps"]

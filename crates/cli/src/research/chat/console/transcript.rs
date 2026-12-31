@@ -89,7 +89,7 @@ struct Message {
 pub(super) fn reply(text: &str, width: usize, out: &mut Vec<String>) {
     let mut message = Message::default();
     message.append(text);
-    markdown::answer(&message.text, 0, width, &mut message.rows);
+    markdown::answer(&message.text, 0, width, true, &mut message.rows);
     out.extend(message.rows.iter().map(|r| message.render(r, width)));
 }
 
@@ -127,7 +127,7 @@ impl Message {
         msg
     }
 
-    fn layout(&mut self, width: usize) {
+    fn layout(&mut self, width: usize, expanded: bool) {
         let human = self.kind == Kind::Human;
         let indent = if human && width >= 6 { 2 } else { 0 };
         let mut view = View::default();
@@ -205,7 +205,7 @@ impl Message {
             }
         }
         if self.run.is_none() && matches!(self.kind, Kind::Answer { .. } | Kind::Files) {
-            markdown::answer(&self.text[start..], start, width, &mut self.rows);
+            markdown::answer(&self.text[start..], start, width, expanded, &mut self.rows);
         } else {
             view.layout(&self.text[start..], 0, width - indent, 1);
             for row in view.rows {
@@ -266,7 +266,7 @@ pub(super) struct Transcript {
     total: usize,
     top: Option<usize>,
     chars: usize,
-    dirty: bool,
+    dirty_from: Option<usize>,
     reveal: Option<usize>,
     expanded: bool,
     before: Option<u64>,
@@ -290,7 +290,7 @@ impl Transcript {
         }
         for message in messages {
             if !display::pending_message(session, message) {
-                log.push(&display::chat_message(message, &session["decisions"]));
+                log.push(&display::history_message(message, &session["decisions"]));
             }
         }
         log.push(&display::panel_questions(session));
@@ -309,10 +309,14 @@ impl Transcript {
         self.add(text, true);
     }
 
+    fn invalidate(&mut self, index: usize) {
+        self.dirty_from = Some(self.dirty_from.map_or(index, |old| old.min(index)));
+    }
+
     fn add(&mut self, text: &str, answer: bool) {
         let text = text.trim_matches('\n');
         if !text.is_empty() {
-            self.dirty = true;
+            self.invalidate(self.messages.len());
             let message = Message::new(text, answer);
             self.chars += message.text.len();
             self.messages.push_back(message);
@@ -357,12 +361,23 @@ impl Transcript {
         });
         msg.append(&format!("{} {text}", state.marker()));
         self.chars += msg.text.len();
-        self.dirty = true;
+        // A completion can merge or split earlier groups.
+        self.invalidate(0);
     }
 
     pub(super) fn toggle_tools(&mut self) {
         self.expanded = !self.expanded;
-        self.dirty = true;
+        for message in &mut self.messages {
+            if matches!(message.kind, Kind::Answer { .. } | Kind::Files)
+                && message
+                    .text
+                    .windows(6)
+                    .any(|w| w == ['F', 'i', 'l', 'e', ' ', '('])
+            {
+                message.dirty = true;
+            }
+        }
+        self.invalidate(0);
     }
 
     // Collapse only contiguous successes. A failure, an outstanding operation
@@ -400,13 +415,13 @@ impl Transcript {
         if text.is_empty() {
             return;
         }
-        self.dirty = true;
-        if let Some(message) = self
+        let at = self
             .messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.run.as_ref().is_some_and(|r| r.id == id))
-        {
+            .iter()
+            .rposition(|m| m.run.as_ref().is_some_and(|r| r.id == id))
+            .unwrap_or(self.messages.len());
+        self.invalidate(at);
+        if let Some(message) = self.messages.get_mut(at) {
             let before = message.text.len();
             message.append(text);
             self.chars += message.text.len() - before;
@@ -419,15 +434,17 @@ impl Transcript {
     }
 
     pub(super) fn finish(&mut self, id: &str) {
-        if let Some(message) = self
+        // A burst can finish a run before the next paint.
+        self.trim();
+        if let Some(at) = self
             .messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.run.as_ref().is_some_and(|r| r.id == id))
+            .iter()
+            .rposition(|m| m.run.as_ref().is_some_and(|r| r.id == id))
         {
+            let message = &mut self.messages[at];
             message.run = None;
             message.dirty = true;
-            self.dirty = true;
+            self.invalidate(at);
         }
     }
 
@@ -464,6 +481,7 @@ impl Transcript {
                 ("before", before.to_string()),
                 ("limit", "32".into()),
                 ("include_selections", "true".into()),
+                ("include_work", "false".into()),
             ];
             let _ = tx.send(api.messages(&id, query).map_err(|e| e.to_string()));
         });
@@ -507,11 +525,11 @@ impl Transcript {
         }
         self.reveal = self.reveal.map(|i| i + items.len());
         for item in items.iter().rev() {
-            let m = Message::new(&display::chat_message(item, decisions), true);
+            let m = Message::new(&display::history_message(item, decisions), true);
             self.chars += m.text.len();
             self.messages.push_front(m);
         }
-        self.dirty = true;
+        self.invalidate(0);
         Ok(())
     }
 
@@ -552,20 +570,45 @@ impl Transcript {
         self.top.is_some()
     }
 
-    fn layout(&mut self, width: usize) {
-        // Keep the terminal's scrollback finite. Older messages remain available via /history.
-        while self.messages.len() > 2048 || self.chars > 2_000_000 && self.messages.len() > 1 {
-            self.before = None;
-            self.history_error = Some("Scrollback full · /history for more".into());
+    fn trim(&mut self) {
+        // A delta is not a complete message. Move an expiring live reply into
+        // the retained window until it settles, even when every run is live.
+        for _ in 0..self.messages.len() {
+            if self.messages.len() <= 2048 && (self.chars <= 2_000_000 || self.messages.len() <= 1)
+            {
+                break;
+            }
             let old = self.messages.pop_front().unwrap();
-            self.chars -= old.text.len();
+            if old.run.is_some() {
+                self.messages.push_back(old);
+            } else {
+                self.chars -= old.text.len();
+                self.before = None;
+                self.history_error = Some("Scrollback full · /history for more".into());
+            }
             self.reveal = self.reveal.and_then(|i| i.checked_sub(1));
+            self.invalidate(0);
         }
-        self.fold_tools();
-        let mut previous_tool = false;
-        let mut start = 0;
-        let mut anchor = self.top.map(|_| 0);
-        for message in &mut self.messages {
+    }
+
+    fn layout(&mut self, width: usize) {
+        self.trim();
+        let from = self.dirty_from.take().unwrap_or(0);
+        let from = if self.width == width { from } else { 0 };
+        // Text deltas only move their message and the following rows. Keep the
+        // prefix intact, including any folded tool group before this reply.
+        let (mut start, mut previous_tool) = if from == 0 {
+            self.fold_tools();
+            (0, false)
+        } else {
+            let previous = &self.messages[from - 1];
+            (
+                previous.start + previous.rows.len(),
+                previous.tool.is_some(),
+            )
+        };
+        let mut anchor = self.top.map(|top| if from == 0 { 0 } else { top });
+        for message in self.messages.range_mut(from..) {
             let is_tool = message.tool.is_some();
             if start > 0 && !(is_tool && previous_tool) {
                 start += 1;
@@ -587,7 +630,7 @@ impl Transcript {
                 message.rows.clear();
             }
             if message.rows.is_empty() || message.dirty {
-                message.layout(width);
+                message.layout(width, self.expanded);
             }
             if let Some((i, ch)) = offset {
                 let row = if ch == usize::MAX {
@@ -623,7 +666,6 @@ impl Transcript {
         if self.pending.is_none() {
             self.back = 0;
         }
-        self.dirty = false;
     }
 
     pub(super) fn continued_speaker(&self, width: usize) -> Option<String> {
@@ -657,7 +699,7 @@ impl Transcript {
         if width == 0 || height == 0 {
             return Vec::new();
         }
-        if self.dirty || self.width != width {
+        if self.dirty_from.is_some() || self.width != width {
             self.layout(width);
         }
         self.height = height;
@@ -945,7 +987,11 @@ fn roles_are_local_to_a_turn_and_code_and_human_input_stay_literal() {
     assert!(text.contains("答复\n• 含有字段") && text.contains("│ **raw**"));
     assert!(!text.contains("~~~") && !text.contains("## 答复"));
     assert_eq!(text.matches("current").count(), 1);
-    assert!(text.contains("snapshot old") && text.matches("data/").count() == 3);
+    assert!(
+        text.contains("snapshot")
+            && !text.contains("snapshot old")
+            && text.matches("data/").count() == 3
+    );
 }
 
 #[test]
@@ -1055,4 +1101,64 @@ fn inline_triple_backticks_indented_code_quotes_and_wrapped_tools_keep_their_str
         .collect();
     assert!(wrapped[0].starts_with("  ✓ read "));
     assert!(wrapped[1].starts_with("    "));
+}
+
+#[test]
+fn compact_file_groups_expand_without_mixing_sources_or_exposing_storage_keys() {
+    let mut log = Transcript::default();
+    log.push("Spirit\nReady.\nFile (snapshot key-one): a.pdf\nFile (snapshot key-one): b.md\nFile (snapshot key-one): c.csv\nFile (snapshot key-one): d.py\nFile (snapshot key-two): other.csv\nFile (snapshot): separate.csv\nFile (current): now.csv");
+    for expanded in [false, true, false] {
+        let text = visible(&log.rows(60, 80).join("\n"));
+        assert_eq!(text.contains("d.py"), expanded);
+        assert_eq!(text.contains("+2 more  F5 expand"), !expanded);
+        assert!(text.contains("a.pdf") && text.contains("other.csv") && text.contains("now.csv"));
+        assert!(text.contains("separate.csv") && !text.contains("key-"));
+        log.toggle_tools();
+    }
+}
+
+#[test]
+fn live_replies_survive_scrollback_eviction_and_a_batched_finish() {
+    for paint in [true, false] {
+        let mut log = Transcript::default();
+        log.stream("a", "Spirit", "第一段");
+        log.stream("b", "Agent1", "报告");
+        for _ in 0..2048 {
+            log.push("note");
+        }
+        if paint {
+            log.rows(80, 22);
+        }
+        log.stream("a", "Spirit", "第二段");
+        log.finish("a");
+        log.stream("b", "Agent1", "完成");
+        log.finish("b");
+        let rows = log.rows(80, 22).join("\n");
+        assert!(rows.contains("第一段第二段"));
+        assert!(rows.contains("报告完成"));
+        assert_eq!(log.messages.len(), 2048);
+    }
+}
+
+#[test]
+fn appending_deltas_keeps_the_reading_anchor_and_does_not_mix_tool_runs() {
+    let mut log = Transcript::default();
+    for run in ["a", "b"] {
+        for i in 0..4 {
+            log.tool(run, &i.to_string(), run, ToolState::Succeeded);
+        }
+    }
+    log.stream("a", "Spirit", "第一行");
+    log.push("固定行\n第二行\n第三行");
+    log.stream("b", "Agent1", "draft");
+    let rows = log.rows(80, 20);
+    assert_eq!(rows.join("\n").matches("1 earlier action").count(), 2);
+    let anchor = rows.iter().position(|s| s == "固定行").unwrap();
+    log.rows(80, 3);
+    log.scroll(true, rows.len() - 3 - anchor);
+    for width in [80, 80, 40] {
+        log.stream("b", "Agent1", "text");
+        log.stream("a", "Spirit", "\n测量值");
+        assert_eq!(log.rows(width, 3), ["固定行", "第二行", "第三行"]);
+    }
 }

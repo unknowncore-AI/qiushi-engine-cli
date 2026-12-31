@@ -13,7 +13,19 @@ pub(super) fn active_main(run: &Value) -> bool {
 }
 
 pub(super) fn current(session: &Value) -> Option<&Value> {
-    session["runs"].as_array()?.iter().rev().find(|run| active_main(run))
+    // Research selects the blocking Run even when a newer dialogue is active.
+    // Only older servers without this field need a chronological fallback.
+    let mut active = session["runs"]
+        .as_array()?
+        .iter()
+        .rev()
+        .filter(|run| active_main(run));
+    if let Some(main) = session.get("main_run") {
+        let id = main["id"].as_str()?;
+        active.find(|run| run["id"] == id)
+    } else {
+        active.next()
+    }
 }
 
 fn model_wait(run: &Value) -> bool {
@@ -56,7 +68,7 @@ impl ResearchApi {
     }
 
     pub(super) fn reply_to_retry(&self, session: &str) -> Result<(String, u64)> {
-        let session = self.session(session)?;
+        let session = self.workspace(session)?;
         if field(&session, "status") == "paused" || !session["deleted_at"].is_null() {
             return Err(
                 "This conversation is paused or in the trash; its current reply was not resumed."
@@ -122,4 +134,25 @@ pub(super) fn observation_error(error: &(dyn std::error::Error + 'static)) -> St
         _ => "Could not update this conversation",
     };
     format!("{heading}: {error}\nExisting conversation and reading position are retained.")
+}
+
+#[test]
+fn a_newer_branch_does_not_redirect_a_blocked_reply() {
+    use serde_json::json;
+    let mut session = json!({
+        "main_run": {"id":"step","status":"waiting","waiting_reason":"configuration"},
+        "runs": [
+            {"id":"step","actor":"Agent3","kind":"core","status":"waiting","waiting_reason":"configuration"},
+            {"id":"parallel","actor":"SessionSpirit","kind":"dialogue","status":"running"}
+        ]
+    });
+    let selected = current(&session).unwrap();
+    assert_eq!(selected["id"], "step");
+    assert!(model_wait(selected));
+    session["runs"][0]["status"] = "completed".into();
+    assert!(current(&session).is_none());
+    session["main_run"] = Value::Null;
+    assert!(current(&session).is_none());
+    session.as_object_mut().unwrap().remove("main_run");
+    assert_eq!(current(&session).unwrap()["id"], "parallel");
 }

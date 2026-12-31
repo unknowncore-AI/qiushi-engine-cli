@@ -1008,10 +1008,11 @@ class SpiritMemory:
                 return {**view, "waiting_reason": "child_work", "child_work": children}
             self._continue_children(row, snapshot, children["messages"], children.get("initial_job_deliveries", ()))
             return self.get(job_id)
-        if self.app and self.get(job_id)["status"] == "published":
+        result = self.get(job_id)
+        if self.app and result["status"] == "published":
             from .memory_access import sync_files
             sync_files(self.app, service, row["session_id"])
-        return self.get(job_id)
+        return result
 
     def _accept_terminal(self, row, snapshot, *, check=None):
         service, job_id = self.service, row["id"]

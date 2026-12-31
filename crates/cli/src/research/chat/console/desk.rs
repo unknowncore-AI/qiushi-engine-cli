@@ -64,7 +64,7 @@ impl Place {
             .find(|x| x.0 == self)
             .map_or("Views", |x| x.1)
     }
-    fn shortcut(self) -> (&'static str, &'static str) {
+    fn shortcut_and_terms(self) -> (&'static str, &'static str) {
         match self {
             Chat => ("", "主研究 对话 聊天"),
             Study => ("F2", "研究 轨迹 步骤 智能体"),
@@ -97,6 +97,9 @@ impl Place {
             p if p.area().is_some() => "Workspace",
             _ => "Research",
         }
+    }
+    pub(super) fn shortcut(self) -> &'static str {
+        self.shortcut_and_terms().0
     }
     pub(super) fn auxiliary(self) -> bool {
         !matches!(self, Chat | Study | Files | Results | Calls)
@@ -135,6 +138,10 @@ struct Editor {
     chars: Vec<char>,
     cursor: usize,
     unconfirmed: Option<Question>,
+    view: View,
+    indent: usize,
+    questions: Vec<String>,
+    recall: Option<super::Recall>,
 }
 impl Editor {
     fn text(&self) -> String {
@@ -146,50 +153,62 @@ impl Editor {
             .filter(|question| question.text.chars().eq(self.chars.iter().copied()))
     }
     fn insert(&mut self, s: &str) {
-        let s: Vec<_> = s
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\t', " ")
-            .chars()
-            .filter(|c| !c.is_control() || *c == '\n')
-            .collect();
-        let n = s.len();
-        self.chars.splice(self.cursor..self.cursor, s);
-        self.cursor += n;
+        self.view.column = None;
+        super::paste_text(&mut self.chars, &mut self.cursor, s);
     }
-    fn edit(&mut self, key: KeyEvent) -> bool {
-        use KeyCode::*;
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    fn edit(&mut self, key: KeyEvent, place: Place) -> bool {
+        self.view.column = None;
+        if place == Observer {
+            return super::edit_text(&mut self.chars, &mut self.cursor, key);
+        }
+        // Filters and names are single fields. Ctrl+U clears the entire field.
         match key.code {
-            Char('u') if ctrl => {
-                self.chars.clear();
-                self.cursor = 0;
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                *self = Self::default()
             }
-            Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                self.chars.insert(self.cursor, ch);
-                self.cursor += 1;
+            KeyCode::Char(_)
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                return false
             }
-            Left if self.cursor > 0 => self.cursor = super::previous(&self.chars, self.cursor),
-            Right if self.cursor < self.chars.len() => {
-                self.cursor = super::following(&self.chars, self.cursor)
-            }
-            Home => self.cursor = 0,
-            End => self.cursor = self.chars.len(),
-            Backspace if self.cursor > 0 => {
-                let at = super::previous(&self.chars, self.cursor);
-                self.chars.drain(at..self.cursor);
-                self.cursor = at;
-            }
-            Delete if self.cursor < self.chars.len() => {
-                let end = super::following(&self.chars, self.cursor);
-                self.chars.drain(self.cursor..end);
-            }
-            _ => return false,
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.chars.len(),
+            _ => return super::edit_text(&mut self.chars, &mut self.cursor, key.code.into()),
         }
         true
     }
+    fn recall_question(&mut self, lines: &[(Tone, String)], older: bool) {
+        if let Some(cursor) = self.view.vertical(&self.chars, self.cursor, older) {
+            self.cursor = cursor;
+            return;
+        }
+        // Freeze this user's visible questions only during recall. Background
+        // refreshes and switching studies must not move the draft underneath it.
+        if self.recall.is_none() && older {
+            self.questions = lines
+                .iter()
+                .filter(|(tone, _)| matches!(tone, Tone::Question))
+                .map(|(_, text)| text.clone())
+                .collect();
+        }
+        super::Recall::navigate(
+            &self.questions,
+            &mut self.recall,
+            &mut self.chars,
+            &mut self.cursor,
+            older,
+            false,
+        );
+        self.view.column = None;
+        if self.recall.is_none() {
+            self.questions.clear();
+        }
+    }
+
     fn render(
-        &self,
+        &mut self,
         prompt: &str,
         placeholder: &str,
         width: usize,
@@ -203,7 +222,8 @@ impl Editor {
             ""
         };
         let room = width.saturating_sub(prompt.width()).max(1);
-        let mut view = View::default();
+        self.indent = prompt.width();
+        let view = &mut self.view;
         view.layout(
             &self.chars,
             self.cursor,
@@ -216,7 +236,10 @@ impl Editor {
         let indent = " ".repeat(prompt.width());
         for range in view.rows.iter().skip(view.top).take(height) {
             let prefix = if rows.is_empty() { prompt } else { &indent };
-            let value = self.chars[range.clone()].iter().collect::<String>();
+            let value = self.chars[range.clone()]
+                .iter()
+                .map(|&ch| if ch == '\t' { '⇥' } else { ch })
+                .collect::<String>();
             let empty = self.chars.is_empty();
             rows.push(composer(
                 prefix,
@@ -233,16 +256,24 @@ impl Editor {
 }
 
 enum Data {
-    Catalog(resources::Catalog),
+    Catalog(resources::Catalog, PageTurn),
     Lines(Vec<(Tone, String)>),
     List(Vec<Item>),
     Created(Item),
     Conversation(side::Thread),
-    Sent,
+    Sent(Option<String>),
     Stopped,
 }
+#[derive(Clone, Copy)]
+enum PageTurn {
+    Stay,
+    Forward,
+    Back,
+}
+
 enum Request {
     Read,
+    Browse(PageTurn),
     Ask(Question),
     Stop(String),
     Create(projects::Creation),
@@ -267,6 +298,8 @@ pub(super) struct ProjectDraft(Box<Page>);
 #[derive(Default)]
 struct Page {
     catalog: Option<resources::Catalog>,
+    // Each entry locates the next page and the row to restore when going back.
+    trail: Vec<(String, usize)>,
     detail: Option<usize>,
     editor: Editor,
     items: Vec<Item>,
@@ -290,6 +323,69 @@ struct Page {
     open_answer: Option<usize>,
 }
 impl Page {
+    fn cursor(&self, turn: PageTurn) -> Option<&str> {
+        match turn {
+            PageTurn::Forward => self.catalog.as_ref()?.next.as_deref(),
+            PageTurn::Stay => self.trail.last().map(|(key, _)| key.as_str()),
+            PageTurn::Back => self.trail.iter().rev().nth(1).map(|(key, _)| key.as_str()),
+        }
+    }
+
+    fn accept_catalog(&mut self, mut catalog: resources::Catalog, turn: PageTurn) {
+        // Commit navigation only after a successful read, so a retry starts at the same row.
+        match turn {
+            PageTurn::Forward => {
+                if let Some(key) = self.catalog.as_mut().and_then(|c| c.next.take()) {
+                    self.trail.push((key, self.position));
+                    self.position = 0;
+                }
+            }
+            PageTurn::Back => self.position = self.trail.pop().map_or(0, |(_, row)| row),
+            PageTurn::Stay => {}
+        }
+        if let Some(next) = &catalog.next {
+            if self.trail.iter().any(|(key, _)| key == next) {
+                catalog.next = None;
+            }
+        }
+        self.position = self.position.min(catalog.entries.len().saturating_sub(1));
+        self.catalog = Some(catalog);
+        self.detail = None;
+        self.lines.clear();
+        self.width = 0;
+    }
+
+    fn turn(&self, key: KeyCode) -> Option<PageTurn> {
+        match key {
+            KeyCode::PageDown
+                if self.position + 1 >= self.entries().len()
+                    && self.cursor(PageTurn::Forward).is_some() =>
+            {
+                Some(PageTurn::Forward)
+            }
+            KeyCode::PageUp if self.position == 0 && !self.trail.is_empty() => Some(PageTurn::Back),
+            _ => None,
+        }
+    }
+
+    fn ask_request(&mut self) -> Option<Request> {
+        if self.submitting {
+            return None;
+        }
+        if self.running_id.is_some() || self.before.is_some() || self.next_poll.is_some() {
+            self.notice = "Read the latest answer before asking again.".into();
+            return None;
+        }
+        if self.editor.chars.iter().all(|ch| ch.is_whitespace()) {
+            return None;
+        }
+        // Supersede only a refresh GET. A late read must not hide the send.
+        self.pending = None;
+        // The request owns this question. Further input belongs to a new draft,
+        // even if confirmation arrives after a switch to another study.
+        Some(Request::Ask(self.question()))
+    }
+
     fn stop_request(&mut self) -> Option<Request> {
         if self.submitting || self.before.is_some() {
             return None;
@@ -303,7 +399,9 @@ impl Page {
     fn swap_draft(&mut self) {
         let mut other = self.other.take().unwrap_or_default();
         std::mem::swap(&mut self.editor, &mut other);
-        self.other = (!other.chars.is_empty()).then_some(other);
+        self.other =
+            (!other.chars.is_empty() || other.recall.is_some() || other.unconfirmed.is_some())
+                .then_some(other);
     }
 
     fn question(&mut self) -> Question {
@@ -480,7 +578,7 @@ impl Page {
                 .iter()
                 .enumerate()
                 .filter(|(_, (target, name, desc))| {
-                    let (key, words) = target.shortcut();
+                    let (key, words) = target.shortcut_and_terms();
                     matches(name) || matches(desc) || matches(key) || matches(words)
                 })
                 .map(|(i, _)| i)
@@ -564,7 +662,7 @@ impl Page {
             let active = index == self.position && self.creation.is_none();
             let (name, note) = self.choice(place, i);
             let key = if place == Chooser {
-                DESTINATIONS[i].0.shortcut().0
+                DESTINATIONS[i].0.shortcut()
             } else {
                 ""
             };
@@ -658,6 +756,7 @@ impl Desk {
         if page.editor.chars.is_empty()
             && page.editor.unconfirmed.is_none()
             && page.other.is_none()
+            && page.editor.recall.is_none()
             && !page.submitting
         {
             return None;
@@ -704,6 +803,8 @@ impl Desk {
             // Another client may have moved this study while we were away.
             // Keep the search, but detach any read from the previous project.
             page.pending = None;
+            page.trail.clear();
+            page.position = 0;
         } else if page.detail.is_some() {
             return;
         }
@@ -719,7 +820,7 @@ impl Desk {
         if page.pending.is_some() {
             return;
         }
-        if place.area().is_some() {
+        if place.area().is_some() && !matches!(request, Request::Browse(_)) {
             page.catalog = None;
             page.detail = None;
             page.lines.clear();
@@ -729,25 +830,30 @@ impl Desk {
         let id = self.id.clone();
         let scope = self.scope.clone();
         let query = page.query.clone();
+        let turn = match request {
+            Request::Browse(turn) => turn,
+            _ => PageTurn::Stay,
+        };
+        let cursor = page.cursor(turn).map(str::to_owned);
         let project = self.project.as_ref().map(|p| p.id.clone());
         let before = page.before;
         let (tx, rx) = mpsc::channel();
         page.pending = Some(rx);
-        page.submitting = !matches!(request, Request::Read);
+        page.submitting = !matches!(request, Request::Read | Request::Browse(_));
         page.notice.clear();
         page.next_poll = None;
         thread::spawn(move || {
             let run = || -> Result<Data> {
                 match request {
                     Request::Ask(question) => {
-                        side::ask(
+                        let running = side::ask(
                             &api,
                             &id,
                             side::Channel::Discuss,
                             &question.text,
                             question.command_id,
                         )?;
-                        return Ok(Data::Sent);
+                        return Ok(Data::Sent(running));
                     }
                     Request::Stop(answer) => {
                         side::stop(&api, &id, &answer)?;
@@ -778,12 +884,16 @@ impl Desk {
                             )?))
                         }
                     }
-                    _ => Ok(Data::Catalog(resources::load(
-                        &api,
-                        &id,
-                        place.area().ok_or("Unknown view")?,
-                        &query,
-                    )?)),
+                    _ => Ok(Data::Catalog(
+                        resources::load(
+                            &api,
+                            &id,
+                            place.area().ok_or("Unknown view")?,
+                            &query,
+                            cursor.as_deref(),
+                        )?,
+                        turn,
+                    )),
                 }
             };
             let _ = tx.send(run().map_err(|e| display::plain(&e.to_string())));
@@ -809,7 +919,13 @@ impl Desk {
         page.notice.clear();
         match data {
             Err(e) => {
-                if submitted && page.editor.chars.is_empty() && page.other.is_some() {
+                if submitted
+                    && place == Observer
+                    && page.running_id.is_none()
+                    && page.editor.chars.is_empty()
+                    && page.editor.recall.is_none()
+                    && page.other.is_some()
+                {
                     page.swap_draft();
                 }
                 page.notice = e;
@@ -823,7 +939,7 @@ impl Desk {
                 page.items.retain(|old| old.id != item.id);
                 page.items.insert(0, item);
             }
-            Ok(Data::Catalog(catalog)) => page.catalog = Some(catalog),
+            Ok(Data::Catalog(catalog, turn)) => page.accept_catalog(catalog, turn),
             Ok(Data::List(items)) => {
                 page.replace_items(items);
             }
@@ -843,11 +959,13 @@ impl Desk {
                     page.next_poll = Some(Instant::now() + Duration::from_secs(1));
                 }
             }
-            Ok(result @ (Data::Sent | Data::Stopped)) => {
-                if matches!(result, Data::Sent) {
+            Ok(result @ (Data::Sent(_) | Data::Stopped)) => {
+                if let Data::Sent(running) = result {
                     page.other = None;
+                    page.running_id = running;
+                } else {
+                    page.running_id = None;
                 }
-                page.running_id = None;
                 page.before = None;
                 page.follow = true;
                 self.start(place, Request::Read);
@@ -866,12 +984,31 @@ impl Desk {
         }
         let page = self.pages.entry(place).or_default();
         if (place == Observer || !page.submitting) && page.detail.is_none() {
-            page.editor.insert(text);
+            if place != Observer && text.contains('\t') {
+                page.editor.insert(&text.replace('\t', " "));
+            } else {
+                page.editor.insert(text);
+            }
             if place.list() {
                 page.position = 0;
             }
         }
     }
+    pub(super) fn click_observer(&mut self, row: usize, column: usize) {
+        let Some(page) = self.pages.get_mut(&Observer) else {
+            return;
+        };
+        let editor = &mut page.editor;
+        if let Some(cursor) = editor.view.at_column(
+            &editor.chars,
+            editor.view.top + row,
+            column.saturating_sub(editor.indent),
+        ) {
+            editor.cursor = cursor;
+            editor.view.column = None;
+        }
+    }
+
     pub(super) fn scroll(&mut self, place: Place, key: KeyCode) {
         self.pages.entry(place).or_default().scroll(key, place);
     }
@@ -906,6 +1043,38 @@ impl Desk {
                 } else {
                     Chat
                 }))
+            }
+            Up | Down if place == Observer => {
+                let older = key.code == Up;
+                // The unconfirmed send is itself a draft. Switch to it at the
+                // edge of the editor so retry keeps the original command ID.
+                let switch = !page.submitting
+                    && page.editor.recall.is_none()
+                    && page.other.as_ref().is_some_and(|other| {
+                        if older {
+                            other.unconfirmed.is_some() && page.editor.unconfirmed.is_none()
+                        } else {
+                            page.editor.unconfirmed.is_some()
+                        }
+                    });
+                if switch
+                    && page
+                        .editor
+                        .view
+                        .vertical(&page.editor.chars, page.editor.cursor, older)
+                        .is_none()
+                {
+                    page.swap_draft();
+                } else {
+                    page.editor.recall_question(&page.lines, older);
+                }
+            }
+            PageUp | PageDown if place.area().is_some() => {
+                if let Some(turn) = page.turn(key.code) {
+                    self.start(place, Request::Browse(turn));
+                } else {
+                    page.scroll(key.code, place);
+                }
             }
             Up | Down | PageUp | PageDown => page.scroll(key.code, place),
             Home | End if page.editor.chars.is_empty() => page.scroll(key.code, place),
@@ -942,11 +1111,9 @@ impl Desk {
                 page.follow = true;
                 self.start(place, Request::Read);
             }
-            Enter if place == Observer && key.modifiers.contains(KeyModifiers::ALT) => {
-                page.editor.insert("\n")
-            }
             Enter if place == Progress => return Some(Action::Show(Observer)),
-            Enter if page.pending.is_some() => {
+            _ if place == Observer && super::line_break(key) => page.editor.insert("\n"),
+            Enter if page.pending.is_some() && place != Observer => {
                 page.notice = "Loading. Press Enter again when ready.".into();
             }
             Enter if page.creation.is_some() => {
@@ -975,11 +1142,8 @@ impl Desk {
                 });
             }
             Enter if place == Observer => {
-                if page.running_id.is_some() || page.before.is_some() || page.next_poll.is_some() {
-                    page.notice = "Read the latest answer before asking again.".into();
-                } else if page.editor.chars.iter().any(|ch| !ch.is_whitespace()) {
-                    let question = page.question();
-                    self.start(place, Request::Ask(question));
+                if let Some(request) = page.ask_request() {
+                    self.start(place, request);
                 }
             }
             Enter if place.area().is_some() => {
@@ -1003,12 +1167,14 @@ impl Desk {
                     }
                 } else {
                     page.query = query;
+                    page.trail.clear();
+                    page.catalog = None;
                     page.position = 0;
                     self.start(place, Request::Read);
                 }
             }
             _ if place != Progress => {
-                if page.editor.edit(key) && place.list() {
+                if page.editor.edit(key, place) && place.list() {
                     page.position = 0;
                 }
             }
@@ -1109,6 +1275,7 @@ impl Desk {
         place: Place,
         w: usize,
         h: usize,
+        reading: bool,
     ) -> (Vec<String>, Option<(usize, usize)>) {
         let p = self.pages.entry(place).or_default();
         if p.detail.is_some() {
@@ -1160,7 +1327,9 @@ impl Desk {
                 },
             ),
             Observer => {
-                let hint = if p.submitting {
+                let hint = if reading {
+                    "↑↓ scroll   Esc edit   End latest"
+                } else if p.submitting {
                     "Editing next question   Esc chat"
                 } else if p.editor.retry().is_some() && p.running_id.is_none() && p.before.is_none()
                 {
@@ -1184,7 +1353,7 @@ impl Desk {
                 } else if p.older.is_some() {
                     "Enter ask   Ctrl+O older   Ctrl+R refresh   Esc chat"
                 } else {
-                    "Enter ask   Ctrl+R refresh   Esc chat"
+                    "Enter ask   ↑↓ history   Ctrl+R refresh   Esc chat"
                 };
                 (" Copilot › ", "Ask about this study", hint)
             }
@@ -1195,6 +1364,18 @@ impl Desk {
                     _ if p.pending.is_some() => "Esc chat",
                     _ if p.query != p.editor.text() => "Enter search   Ctrl+U clear   Esc chat",
                     None => "Enter retry   Ctrl+R refresh   Esc chat",
+                    Some(_)
+                        if p.turn(KeyCode::PageDown).is_some()
+                            && p.turn(KeyCode::PageUp).is_some() =>
+                    {
+                        "PgUp previous   PgDn more   Esc chat"
+                    }
+                    Some(_) if p.turn(KeyCode::PageDown).is_some() => {
+                        "PgDn more   Ctrl+R refresh   Esc chat"
+                    }
+                    Some(_) if p.turn(KeyCode::PageUp).is_some() => {
+                        "PgUp previous   Ctrl+R refresh   Esc chat"
+                    }
                     Some(c) if c.entries.is_empty() => "Ctrl+R refresh   Esc chat",
                     Some(_) if w < 55 => "↑↓ select   Enter details   Esc chat",
                     Some(_) => "↑↓ select   Enter details   Ctrl+R refresh   Esc chat",
@@ -1204,9 +1385,14 @@ impl Desk {
         let mut rows = vec![];
         let mut cursor = None;
         if place != Progress && h >= 3 {
-            let (input, (col, row)) =
-                p.editor
-                    .render(name, placeholder, w, if h > 12 { 3 } else { 1 });
+            let height = if place == Observer {
+                (h / 3).clamp(1, 8)
+            } else if h > 12 {
+                3
+            } else {
+                1
+            };
+            let (input, (col, row)) = p.editor.render(name, placeholder, w, height);
             if place == Observer || !p.submitting {
                 cursor = Some((col, rows.len() + row));
             }
@@ -1237,6 +1423,89 @@ mod tests {
             assert!(rows.len() <= page.span);
             let observer = rows.iter().find(|s| s.contains("Observer")).unwrap();
             assert!(observer.contains("F7") && observer.contains("Ask Copilot"));
+        }
+    }
+
+    #[test]
+    fn browsing_restores_the_selected_row_across_empty_and_last_pages() {
+        let catalog = |n, key: &str| resources::Catalog {
+            entries: (0..n).map(|_| resources::Entry::default()).collect(),
+            next: (!key.is_empty()).then(|| key.to_string()),
+            ..Default::default()
+        };
+        let mut page = Page::default();
+        page.accept_catalog(catalog(5, "after5"), PageTurn::Stay);
+        assert!(page.turn(KeyCode::PageDown).is_none());
+        page.position = 4;
+        let next = page.turn(KeyCode::PageDown).unwrap();
+        assert_eq!(page.cursor(next), Some("after5"));
+        assert!(page.trail.is_empty());
+        page.accept_catalog(catalog(0, "after10"), next);
+        assert_eq!(page.cursor(PageTurn::Back), None);
+        assert_eq!(page.cursor(PageTurn::Stay), Some("after5"));
+        page.accept_catalog(catalog(1, ""), page.turn(KeyCode::PageDown).unwrap());
+        assert!(page.turn(KeyCode::PageDown).is_none());
+        assert_eq!(page.cursor(PageTurn::Back), Some("after5"));
+        page.accept_catalog(catalog(0, "after10"), page.turn(KeyCode::PageUp).unwrap());
+        page.accept_catalog(catalog(5, "after5"), page.turn(KeyCode::PageUp).unwrap());
+        assert_eq!(page.position, 4);
+        assert!(page.trail.is_empty());
+    }
+
+    #[test]
+    fn chat_and_copilot_edit_the_same_multiline_draft() {
+        use super::super::{Console, Workspace};
+        use crossterm::event::Event;
+        use KeyCode::*;
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let mut chat = Console::default();
+        chat.workspace = Some(Workspace::new(&api, &Value::Null, String::new()));
+        let mut desk = Desk::new(&api, &Value::Null);
+        let paste = "首行\r\n校准\te\u{301} 样品";
+        chat.handle(Event::Paste(paste.into())).unwrap();
+        desk.paste(Observer, paste);
+        let ctrl = KeyModifiers::CONTROL;
+        let plain = KeyModifiers::NONE;
+        for (code, modifiers, expected) in [
+            (Home, plain, "首行\n|校准\te\u{301} 样品"),
+            (Right, ctrl, "首行\n校准\t|e\u{301} 样品"),
+            (Right, plain, "首行\n校准\te\u{301}| 样品"),
+            (Backspace, plain, "首行\n校准\t| 样品"),
+            (Char('u'), ctrl, "首行\n| 样品"),
+            (Char('e'), ctrl, "首行\n 样品|"),
+            (Backspace, ctrl, "首行\n |"),
+            (Char('校'), plain, "首行\n 校|"),
+            (Char('w'), ctrl, "首行\n |"),
+            (Char('a'), ctrl, "首行\n| "),
+            (Char('k'), ctrl, "首行\n|"),
+            (Home, ctrl, "|首行\n"),
+            (End, ctrl, "首行\n|"),
+            (Left, plain, "首行|\n"),
+            (Left, plain, "首|行\n"),
+            (End, plain, "首行|\n"),
+            (Char('k'), ctrl, "首行|"),
+            (Char('j'), ctrl, "首行\n|"),
+            (Char('末'), plain, "首行\n末|"),
+            (Left, ctrl, "首行\n|末"),
+            (Delete, ctrl, "首行\n|"),
+            (Enter, KeyModifiers::ALT, "首行\n\n|"),
+            (Enter, KeyModifiers::SHIFT, "首行\n\n\n|"),
+        ] {
+            let key = KeyEvent::new(code, modifiers);
+            chat.handle(Event::Key(key)).unwrap();
+            desk.key(Observer, key);
+            let other = &desk.pages[&Observer].editor;
+            assert_eq!(
+                (&chat.text, chat.cursor),
+                (&other.chars, other.cursor),
+                "{key:?}"
+            );
+            let mut marked = chat.text.clone();
+            marked.insert(chat.cursor, '|');
+            assert_eq!(marked.iter().collect::<String>(), expected, "{key:?}");
         }
     }
 
@@ -1368,17 +1637,72 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         page.pending = Some(rx);
         desk.enter(Knowledge, Observer);
-        assert!(tx.send(Ok(Data::Catalog(Default::default()))).is_err());
+        assert!(tx
+            .send(Ok(Data::Catalog(Default::default(), PageTurn::Stay)))
+            .is_err());
         let (tx, rx) = mpsc::channel();
         desk.pages.get_mut(&Knowledge).unwrap().pending = Some(rx);
         tx.send(Err("Lookup unavailable".into())).unwrap();
         assert!(desk.poll(Knowledge));
         assert!(desk
-            .bottom(Knowledge, 80, 10)
+            .bottom(Knowledge, 80, 10, false)
             .0
             .join(" ")
             .contains("Enter retry"));
         assert!(desk.pages[&Knowledge].list(Knowledge).is_empty());
+    }
+
+    #[test]
+    fn picker_keeps_shortcuts_and_clears_the_whole_filter() {
+        let mut editor = Editor::default();
+        editor.insert("研究");
+        editor.edit(KeyCode::Left.into(), Chooser);
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        assert!(!editor.edit(ctrl('j'), Chooser));
+        assert_eq!(editor.text(), "研究");
+        assert!(editor.edit(ctrl('u'), Chooser));
+        assert_eq!(editor.text(), "");
+        assert_eq!(editor.cursor, 0);
+    }
+
+    #[test]
+    fn copilot_recalls_only_questions_and_restores_the_multiline_draft() {
+        let mut editor = Editor::default();
+        editor.insert("样本\n第二行");
+        let history = vec![
+            (Tone::Question, "原问题".into()),
+            (Tone::Reply, "回答".into()),
+        ];
+        let _ = editor.render("Ask ", "", 40, 3);
+        editor.recall_question(&history, true);
+        assert_eq!(editor.cursor, 2);
+        let _ = editor.render("Ask ", "", 40, 3);
+        editor.recall_question(&history, true);
+        assert_eq!(editor.text(), "原问题");
+        editor.insert("？");
+        let _ = editor.render("Ask ", "", 40, 3);
+        editor.recall_question(&[], false);
+        assert_eq!(editor.text(), "样本\n第二行");
+        assert_eq!(editor.cursor, 2);
+        let _ = editor.render("Ask ", "", 40, 3);
+        editor.recall_question(&history, true);
+        assert_eq!(editor.text(), "原问题？");
+    }
+
+    #[test]
+    fn asking_supersedes_a_refresh_but_never_an_in_flight_write() {
+        let (tx, rx) = mpsc::channel();
+        let mut page = Page {
+            pending: Some(rx),
+            submitting: true,
+            ..Default::default()
+        };
+        page.editor.insert("问题");
+        assert!(page.ask_request().is_none());
+        assert!(page.pending.is_some());
+        page.submitting = false;
+        assert!(matches!(page.ask_request(), Some(Request::Ask(q)) if q.text == "问题"));
+        assert!(tx.send(Err("late refresh".into())).is_err());
     }
 
     #[test]
@@ -1425,6 +1749,52 @@ mod tests {
     }
 
     #[test]
+    fn delayed_copilot_confirmation_never_overwrites_the_next_question() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://127.0.0.1:0/".parse().unwrap(),
+        );
+        let session = serde_json::json!({"id": "A"});
+        for success in [true, false] {
+            let mut desk = Desk::new(&api, &session);
+            desk.paste(Observer, "第一问");
+            let page = desk.pages.get_mut(&Observer).unwrap();
+            let Some(Request::Ask(sent)) = page.ask_request() else {
+                panic!()
+            };
+            let (tx, rx) = mpsc::channel();
+            page.pending = Some(rx);
+            page.submitting = true;
+            desk.paste(Observer, "下一");
+            desk.key(Observer, KeyCode::Char('问').into());
+            desk.key(Observer, KeyCode::Enter.into());
+            let mut reopened = Desk::new(&api, &session);
+            reopened.restore_observer(desk.take_observer().unwrap());
+            let result = if success {
+                Ok(Data::Sent(Some("answer".into())))
+            } else {
+                Err("lost".to_owned())
+            };
+            assert!(tx.send(result).is_ok());
+            assert!(reopened.poll(Observer));
+            let page = reopened.pages.get_mut(&Observer).unwrap();
+            assert_eq!(page.editor.text(), "下一问");
+            if success {
+                assert!(page.other.is_none());
+                assert!(page.ask_request().is_none());
+                assert_eq!(page.running_id.as_deref(), Some("answer"));
+            } else {
+                reopened.key(Observer, KeyCode::Up.into());
+                let page = reopened.pages.get_mut(&Observer).unwrap();
+                assert_eq!(page.editor.text(), "第一问");
+                assert_eq!(page.editor.retry().unwrap().command_id, sent.command_id);
+                reopened.key(Observer, KeyCode::Down.into());
+                assert_eq!(reopened.pages[&Observer].editor.text(), "下一问");
+            }
+        }
+    }
+
+    #[test]
     fn switching_preserves_the_observer_draft_and_unconfirmed_send() {
         let api = ResearchApi::new(
             &reqwest::blocking::Client::new(),
@@ -1450,7 +1820,7 @@ mod tests {
         assert!(rows[0].contains("response lost"));
         assert!(rows[1].contains("Keep the original command."));
         assert!(reopened
-            .bottom(Observer, 42, 18)
+            .bottom(Observer, 42, 18, false)
             .0
             .join(" ")
             .contains("Enter retry"));

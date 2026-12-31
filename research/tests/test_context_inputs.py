@@ -18,6 +18,113 @@ def message(key, role, text, **fields):
 
 
 class ContextInputsTests(TestCase):
+    def test_admission_recheck_preserves_goal_attribution_budget_and_concurrent_input(self):
+        from aros_research.spirit.dialogue import _dialogue_source
+
+        root = self.enterContext(TemporaryDirectory())
+        db = connect(Path(root) / "research.sqlite")
+        self.addCleanup(db.close)
+        service = ResearchService(db, None)
+        sid = service.create_session("Resolve two lines", scope=dict(user_id="u", workspace_id="w"),
+            workspace_root=root, model={"model": "fixture"}, max_total_tokens=12000,
+            sync_instruction_files=False)["id"]
+        service.start_loop(sid, include_snapshot=False)
+        run = admit_step(service, sid, execution_allowed=True)
+        with service.store.transaction(sid):
+            source = service.store.message(sid, "human", [{"type": "text", "text": "Allow drift."}])
+            db.execute("UPDATE research_runs SET usage=:usage WHERE id=:run",
+                       {"usage": json.dumps({"total_tokens": 137}), "run": run})
+        service.revise_goal(sid, "Fit both lines with drift", reason="Shared baseline",
+            expected_revision=1, source_message_id=source, author="Agent1", include_snapshot=False)
+        with service.store.transaction(sid):
+            service.store.message(sid, "human", [{"type": "text", "text": "More data " * 3000}])
+        full = service.context_state(sid)
+        core = service.context_state(sid, recheck="core")
+        dialogue = service.context_state(sid, recheck="dialogue")
+        branch = service.context_state(sid, recheck="branch")
+        self.assertEqual(core["goal_source"]["actor"], "Agent1")
+        self.assertNotIn("steps", branch)
+        for state in (core, dialogue, branch):
+            self.assertEqual(state["goal_source"], full["goal_source"])
+            self.assertEqual(state["usage"]["known_total_tokens"], 137)
+        self.assertNotIn("artifacts", core["steps"][0])
+        self.assertNotIn("More data", json.dumps(core["conversation"]))
+        self.assertNotIn("More data", json.dumps(dialogue["conversation"]))
+        self.assertIn("More data", json.dumps(full["conversation"]))
+        expected = service.admission_context_source(full)
+        self.assertEqual(service.admission_context_source(core), expected)
+        def spirit(state):
+            return _dialogue_source(service, state, "SessionSpirit", "spirit", None)
+        self.assertEqual(spirit(full), spirit(dialogue))
+        with service.store.transaction(sid):
+            service.store.message(sid, "human", [{"type": "text", "text": "Ignore the last sample."}])
+        self.assertNotEqual(service.admission_context_source(service.context_state(sid, recheck="core")), expected)
+        self.assertNotEqual(spirit(service.context_state(sid, recheck="dialogue")), spirit(full))
+
+    def test_dialogue_recheck_keeps_addressing_and_the_resolved_question(self):
+        from aros_research.spirit.dialogue import _dialogue_source
+
+        root = self.enterContext(TemporaryDirectory())
+        db = connect(Path(root) / "dialogue.sqlite")
+        self.addCleanup(db.close)
+        service = ResearchService(db, None)
+        sid = service.create_session("Calibrate the grid", scope=dict(user_id="u", workspace_id="w"),
+            workspace_root=root, model={"model": "fixture"}, sync_instruction_files=False)["id"]
+        with service.store.transaction(sid):
+            addressed = service.store.message(sid, "human", [{"type": "text", "text": "Check sidebands"}],
+                                               recipient="Agent2")
+            def edit(sources):
+                return service.store.message(sid, "Agent1", [{"type": "text", "text": "Earlier calibration"}],
+                    kind="goal_revision", source_message_id=addressed, sources=sources)
+
+            stale = edit([])
+            attached = edit([{"uri": "workspace:///Knowledge/reference.csv"}])
+        question = service.request_decision(sid, "Which grid?", ["1°", "2°"], actor="Agent1")
+        service.resolve_decision(question["id"], "2°")
+        original = service.context_state(sid)
+        checked = service.context_state(sid, recheck="dialogue")
+        self.assertTrue(any(m.get("in_reply_to") for m in original["conversation"]))
+        for actor in ("Agent1", "Agent2", "SessionSpirit"):
+            kind = "spirit" if actor == "SessionSpirit" else "dialogue"
+            source = _dialogue_source(service, original, actor, kind, None)
+            self.assertEqual(_dialogue_source(service, checked, actor, kind, None), source)
+            selected = {m["id"] for m in source["conversation"]}
+            self.assertEqual(addressed in selected, actor == "Agent2")
+            self.assertIn(attached, selected)
+            self.assertNotIn(stale, selected)
+        changed = deepcopy(checked)
+        next(m for m in changed["conversation"] if m.get("in_reply_to"))["in_reply_to"]["question"] = "Which offset?"
+        self.assertNotEqual(_dialogue_source(service, changed, "SessionSpirit", "spirit", None), source)
+
+    def test_spirit_retries_with_the_input_saved_during_preparation(self):
+        from unittest.mock import patch
+        from aros_research.spirit.dialogue import DialoguePreparationChanged, spirit
+
+        root = self.enterContext(TemporaryDirectory())
+        path = Path(root) / "research.sqlite"
+        db = connect(path)
+        self.addCleanup(db.close)
+        service = ResearchService(db, None)
+        sid = service.create_session("Locate the peak", scope=dict(user_id="u", workspace_id="w"),
+            workspace_root=root, model={"model": "fixture"}, sync_instruction_files=False)["id"]
+        second_db = connect(path)
+        self.addCleanup(second_db.close)
+        second = ResearchService(second_db, None)
+        correction = "Use the recalibrated wavelength 632.81 nm"
+
+        def saved_before_commit(*_):
+            second.message(sid, correction, command_id="correct-peak")
+            return False
+
+        with patch("aros_research.job_results.dialogue_can_receive", side_effect=saved_before_commit):
+            with self.assertRaises(DialoguePreparationChanged):
+                spirit(service, sid, command_id="start-preparation")
+        self.assertIsNone(service.store.one("SELECT id FROM research_runs WHERE session_id=:s", {"s": sid}))
+        run = spirit(service, sid, command_id="start-preparation")
+        self.assertEqual(spirit(second, sid, command_id="start-preparation")["id"], run["id"])
+        spec = json.loads(service.store.require("research_runs", run["id"])["spec"])
+        self.assertIn(correction, json.dumps(spec["messages"]))
+
     def test_a_correction_after_a_tool_does_not_consume_the_result(self):
         pair = [message("request", "assistant", "", tool_calls=[dict(tool_call_id="read")]),
                 message("output", "tool", "coefficient = 0.3", tool_call_id="read")]

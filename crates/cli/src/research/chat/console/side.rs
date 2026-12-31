@@ -144,7 +144,7 @@ pub(super) fn ask(
     channel: Channel,
     question: &str,
     command_id: String,
-) -> Result<String> {
+) -> Result<Option<String>> {
     if channel != Channel::Discuss {
         return Err("Progress is read-only. Ask Copilot instead.".into());
     }
@@ -162,7 +162,19 @@ pub(super) fn ask(
             "Question not confirmed. Check the Copilot conversation before resending.".into(),
         );
     }
-    Ok("Sent to Copilot.".into())
+    // Track a live reply immediately. A slow transcript refresh must not
+    // allow a second question to be sent while the first is running.
+    let answer = &result["answer"];
+    Ok(if answer["state"] == "running" {
+        Some(
+            answer["id"]
+                .as_str()
+                .ok_or("Missing answer ID.")?
+                .to_owned(),
+        )
+    } else {
+        None
+    })
 }
 
 #[cfg(test)]
@@ -234,7 +246,7 @@ mod tests {
                 .post(|Json(body): Json<Value>| async move {
                     assert_eq!(body["text"], "Why?");
                     assert_eq!(body["command_id"], "question-1");
-                    Json(json!({"answer":{"actor":"copilot","state":"running"}}))
+                    Json(json!({"answer":{"actor":"copilot","id":"answer","state":"running"}}))
                 }),
             )
             .route(
@@ -250,7 +262,10 @@ mod tests {
             .iter()
             .any(|(_, s)| s == "Saved only"));
         assert!(ask(&api, "S", Channel::Observe, "Why?", "question-1".into()).is_err());
-        ask(&api, "S", Channel::Discuss, "Why?", "question-1".into())?;
+        assert_eq!(
+            ask(&api, "S", Channel::Discuss, "Why?", "question-1".into())?.as_deref(),
+            Some("answer")
+        );
         assert_eq!(text(&load(&api, "S", Channel::Discuss)?), ["You", "Why?"]);
         let older = read_thread(&api, "S", Some(7))?;
         assert_eq!(text(&older.lines), ["You", "Earlier"]);

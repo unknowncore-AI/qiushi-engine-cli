@@ -13,19 +13,38 @@ pub(super) struct Browser {
     files: Option<SessionFiles>,
     parents: Vec<Page>,
     page: Page,
-    pending: Option<mpsc::Receiver<Content>>,
+    pending: Option<(Read, mpsc::Receiver<Content>)>,
     height: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Read {
+    Refresh,
+    Restart,
+    Next(u64),
+    Previous(u64),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Folder,
+    File,
+    Input,
 }
 
 struct Page {
     path: String,
-    file: bool,
+    source: Source,
+    publication: Option<reqwest::blocking::RequestBuilder>,
     position: usize,
     mode: Mode,
+    visible_entries: Option<(std::ops::Range<usize>, usize)>,
     plotting: bool,
     anchor: Option<Anchor>,
     notice_rows: usize,
     content: Content,
+    offsets: Vec<u64>,
+    read_error: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -50,11 +69,12 @@ enum Content {
         chars: Vec<char>,
         view: View,
         width: usize,
-        truncated: bool,
+        next: Option<u64>,
         plot: Option<Plot>,
         table: Option<Table>,
     },
     Notice(String),
+    ReadError(String),
 }
 
 fn name(entry: &DirectoryEntry) -> &str {
@@ -93,15 +113,29 @@ pub(super) fn shorten_path(path: &str, width: usize) -> String {
     fit_name(clean.rsplit('/').next().unwrap_or(&clean), width)
 }
 
-fn folder_order(entry: &DirectoryEntry) -> (bool, u64) {
-    if entry.kind != EntryKind::Directory {
-        return (true, 0);
-    }
-    let step = name(entry)
-        .strip_prefix("Step_")
-        .or_else(|| name(entry).strip_prefix("Step-"))
-        .and_then(|n| n.parse().ok());
-    (false, step.unwrap_or(u64::MAX))
+fn folder_order(entry: &DirectoryEntry) -> (bool, bool, &str, u64, &str) {
+    let filename = name(entry);
+    let stem = filename.split_once('.').map_or(filename, |(s, _)| s);
+    let numbered = stem
+        .rsplit_once(['_', '-'])
+        .and_then(|(label, n)| n.parse::<u64>().ok().map(|n| (label, n)));
+    let (label, index) = numbered.unwrap_or((filename, 0));
+    let label = match label {
+        "SessionSpirit" => "Spirit",
+        "Memory-Progress" => "Progress",
+        _ => label,
+    };
+    (
+        entry.kind != EntryKind::Directory,
+        !(numbered.is_some() && label == "Step"),
+        label,
+        index,
+        filename,
+    )
+}
+
+fn order_entries(entries: &mut [DirectoryEntry]) {
+    entries.sort_by(|a, b| folder_order(a).cmp(&folder_order(b)));
 }
 
 fn size(bytes: u64) -> String {
@@ -112,10 +146,21 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn load(files: &SessionFiles, path: &str, file: bool) -> Result<Content> {
-    if !file {
+fn load(files: &SessionFiles, path: &str, source: Source, offset: u64) -> Result<Content> {
+    if source == Source::Input {
+        let (text, next) = files.input_at(path, offset)?;
+        return Ok(Content::Text {
+            chars: display::plain(&text).chars().collect(),
+            view: View::default(),
+            width: 0,
+            next,
+            plot: None,
+            table: None,
+        });
+    }
+    if source == Source::Folder {
         let mut listing = files.list(path, 10_000)?;
-        listing.entries.sort_by_key(folder_order);
+        order_entries(&mut listing.entries);
         let file_width = listing
             .entries
             .iter()
@@ -128,21 +173,50 @@ fn load(files: &SessionFiles, path: &str, file: bool) -> Result<Content> {
             file_width,
         });
     }
-    preview(path, files.read(path)?)
+    let chunk = files.read_at(path, offset)?;
+    check_page(path, chunk, offset)
 }
 
-fn preview(path: &str, chunk: aros_protocol::FileChunk) -> Result<Content> {
-    if chunk.data.is_empty() {
-        return Ok(Content::Notice("Empty file".into()));
+fn check_page(path: &str, chunk: aros_protocol::FileChunk, offset: u64) -> Result<Content> {
+    if chunk.offset != offset {
+        return Err("File service did not return the requested page".into());
     }
-    let Some(raw_text) = super::super::views::chunk_text(&chunk) else {
+    text_page(path, &chunk)
+}
+
+fn text_page(path: &str, chunk: &aros_protocol::FileChunk) -> Result<Content> {
+    if chunk.data.is_empty() {
+        let notice = if chunk.total_bytes == 0 {
+            "Empty file"
+        } else {
+            "File changed · r reload"
+        };
+        return Ok(Content::Notice(notice.into()));
+    }
+    let Some(text) = super::super::views::chunk_text(chunk) else {
         return Ok(Content::Notice(format!(
             "Binary file · {}",
             size(chunk.total_bytes)
         )));
     };
-    let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
-    let plot = if chunk.truncated {
+    let text = if chunk.truncated {
+        if text.is_empty() {
+            return Err("No complete character in file page".into());
+        }
+        match text.rfind('\n') {
+            Some(at) if at >= text.len() * 3 / 4 => &text[..=at],
+            _ => text,
+        }
+    } else {
+        text
+    };
+    let next = chunk.truncated.then(|| chunk.offset + text.len() as u64);
+    let text = if chunk.offset == 0 {
+        text.strip_prefix('\u{feff}').unwrap_or(text)
+    } else {
+        text
+    };
+    let plot = if chunk.truncated || chunk.offset != 0 {
         None
     } else {
         Plot::parse(path, text.trim_end_matches(['\r', '\n']))
@@ -152,7 +226,7 @@ fn preview(path: &str, chunk: aros_protocol::FileChunk) -> Result<Content> {
         chars: display::plain(text).replace('\t', "    ").chars().collect(),
         view: View::default(),
         width: 0,
-        truncated: chunk.truncated,
+        next,
         plot,
         table,
     })
@@ -173,16 +247,20 @@ fn line_for_char_offset(chars: &[char], offset: usize) -> usize {
 }
 
 impl Page {
-    fn new(path: String, file: bool) -> Self {
+    fn new(path: String, source: Source) -> Self {
         Self {
             path,
-            file,
+            source,
+            publication: None,
             position: 0,
             mode: Mode::Auto,
+            visible_entries: None,
             plotting: false,
             anchor: None,
             notice_rows: 0,
             content: Content::Notice(String::new()),
+            offsets: vec![0],
+            read_error: None,
         }
     }
 
@@ -227,7 +305,7 @@ impl Page {
             Content::Folder { listing, .. } => listing.entries.len().saturating_sub(1),
             Content::Text { table: Some(t), .. } if self.tabling() => t.limit(height),
             Content::Text { view, .. } => view.rows.len().saturating_sub(height),
-            Content::Notice(_) => self.notice_rows.saturating_sub(height),
+            Content::Notice(_) | Content::ReadError(_) => self.notice_rows.saturating_sub(height),
         }
     }
 }
@@ -239,7 +317,7 @@ impl Browser {
         root: FileRoot,
         initial: Option<&str>,
     ) -> Self {
-        let mut page = Page::new(String::new(), false);
+        let mut page = Page::new(String::new(), Source::Folder);
         let files = match SessionFiles::new(api, session, root) {
             Ok(files) => Some(files),
             Err(error) => {
@@ -257,9 +335,11 @@ impl Browser {
         if let Some(path) = initial.filter(|_| browser.files.is_some()) {
             browser.parents.push(browser.page);
             for (i, _) in path.match_indices('/') {
-                browser.parents.push(Page::new(path[..i].into(), false));
+                browser
+                    .parents
+                    .push(Page::new(path[..i].into(), Source::Folder));
             }
-            browser.page = Page::new(path.into(), true);
+            browser.page = Page::new(path.into(), Source::File);
         }
         browser.refresh();
         browser
@@ -272,59 +352,166 @@ impl Browser {
         previous: Option<&Self>,
     ) -> Result<Self> {
         let (path, request) = files.publication_request(file, current)?;
-        let path = path.to_owned();
-        let (send, receive) = mpsc::channel();
-        let mut page = Page::new(path.clone(), true);
-        page.anchor = previous.and_then(|previous| previous.page.reading_position());
-        thread::spawn(move || {
-            let content = super::super::views::read_chunk(request)
-                .and_then(|chunk| preview(&path, chunk))
-                .unwrap_or_else(|e| Content::Notice(display::plain(&e.to_string())));
-            let _ = send.send(content);
-        });
-        Ok(Self {
+        let mut page = Page::new(path.into(), Source::File);
+        page.anchor = previous
+            .filter(|v| v.page.offsets.len() == 1)
+            .and_then(|v| v.page.reading_position());
+        page.publication = Some(request);
+        let mut browser = Self {
             files: None,
             parents: Vec::new(),
             page,
-            pending: Some(receive),
+            pending: None,
             height: 1,
-        })
+        };
+        browser.refresh();
+        Ok(browser)
     }
 
     pub(super) fn refresh(&mut self) {
+        self.request(Read::Refresh);
+    }
+
+    fn trace_file(&self) -> Option<(&str, &str)> {
+        let path = &self.page.path;
+        if self.page.source != Source::File
+            || !path.starts_with("trace/")
+            || path.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let (folder, file) = path.rsplit_once('/')?;
+        if folder.starts_with("trace/Inherited/")
+            || folder.split('/').any(|part| {
+                let actor = part
+                    .rsplit_once(['_', '-'])
+                    .filter(|(_, number)| number.parse::<u64>().is_ok())
+                    .map_or(part, |(label, _)| label);
+                matches!(actor, "Copilot" | "Progress" | "Memory-Progress")
+            })
+        {
+            return None;
+        }
+        Some((folder, file))
+    }
+
+    pub(super) fn input_path(&self) -> Option<&str> {
+        let (folder, file) = self.trace_file()?;
+        let first = matches!(file, "Turn_1.md" | "Turn-000001.md");
+        let input = folder.ends_with("/Inputs")
+            || file.starts_with("Input-")
+            || file.starts_with("Context-");
+        (first || input && file.ends_with(".md")).then_some(self.page.path.as_str())
+    }
+
+    pub(super) fn reading_input(&self) -> bool {
+        self.page.source == Source::Input
+    }
+
+    pub(super) fn open_input(&mut self) {
+        let Some(path) = self.input_path() else {
+            return;
+        };
+        let child = Page::new(path.into(), Source::Input);
+        self.pending = None;
+        self.parents.push(std::mem::replace(&mut self.page, child));
+        self.refresh();
+    }
+
+    pub(super) fn turn_path(&self) -> Option<&str> {
+        let (_, file) = self.trace_file()?;
+        let ordinal = file
+            .strip_prefix("Turn_")
+            .or_else(|| file.strip_prefix("Turn-"))?
+            .strip_suffix(".md")?;
+        ordinal.parse::<u64>().ok().map(|_| self.page.path.as_str())
+    }
+
+    fn request(&mut self, read: Read) {
         if self.pending.is_some() {
             return;
         }
-        let Some(files) = self.files.clone() else {
+        let files = self.files.clone();
+        let publication = self
+            .page
+            .publication
+            .as_ref()
+            .and_then(|request| request.try_clone());
+        if files.is_none() && publication.is_none() {
             return;
-        };
+        }
         let (send, receive) = mpsc::channel();
         let path = self.page.path.clone();
-        let file = self.page.file;
-        self.pending = Some(receive);
+        let source = self.page.source;
+        let offset = match read {
+            Read::Refresh => self.page.offsets.last().copied().unwrap_or(0),
+            Read::Restart => 0,
+            Read::Next(offset) | Read::Previous(offset) => offset,
+        };
+        self.page.read_error = None;
+        self.pending = Some((read, receive));
         thread::spawn(move || {
-            let content =
-                load(&files, &path, file).unwrap_or_else(|e| Content::Notice(e.to_string()));
+            let content = if let Some(request) = publication {
+                let request = if offset == 0 {
+                    request
+                } else {
+                    request.query(&[("offset", offset)])
+                };
+                super::super::views::read_chunk(request)
+                    .and_then(|chunk| check_page(&path, chunk, offset))
+            } else {
+                load(files.as_ref().unwrap(), &path, source, offset)
+            }
+            .unwrap_or_else(|e| Content::ReadError(display::plain(&e.to_string())));
             let _ = send.send(content);
         });
     }
 
     pub(super) fn poll(&mut self) -> bool {
-        let Some(receiver) = &self.pending else {
+        let Some((read, receiver)) = &self.pending else {
             return false;
         };
+        let read = *read;
         let content = match receiver.try_recv() {
             Ok(content) => content,
             Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => Content::Notice("Read interrupted".into()),
+            Err(mpsc::TryRecvError::Disconnected) => Content::ReadError("Read interrupted".into()),
         };
         self.pending = None;
+        self.page.visible_entries = None;
+        if let Content::ReadError(error) = &content {
+            if matches!(self.page.content, Content::Text { .. }) {
+                self.page.read_error = Some(error.clone());
+                return true;
+            }
+        }
+        if matches!(content, Content::Notice(_)) {
+            self.page.offsets.truncate(1);
+            self.page.position = 0;
+            self.page.content = content;
+            return true;
+        }
+        match read {
+            Read::Next(offset) => {
+                self.page.offsets.push(offset);
+                self.page.position = 0;
+            }
+            Read::Previous(_) => {
+                self.page.offsets.pop();
+                self.page.position = usize::MAX;
+            }
+            Read::Restart => {
+                self.page.offsets.truncate(1);
+                self.page.position = 0;
+            }
+            Read::Refresh => {}
+        }
         if let (Some(selected), Content::Folder { listing, .. }) = (self.page.entry(), &content) {
             if let Some(index) = listing.entries.iter().position(|e| e.path == selected.path) {
                 self.page.position = index;
             }
         }
-        if self.page.file {
+        if matches!(read, Read::Refresh) && self.page.source != Source::Folder {
             self.page.anchor = self.page.reading_position();
         }
         self.page.content = content;
@@ -359,6 +546,17 @@ impl Browser {
         self.page = parent;
         self.refresh();
         true
+    }
+
+    pub(super) fn click(&mut self, row: usize) {
+        let Some((rows, first)) = &self.page.visible_entries else {
+            return;
+        };
+        if self.pending.is_some() || !rows.contains(&row) {
+            return;
+        }
+        self.page.position = first + (row - rows.start);
+        self.key(KeyCode::Enter.into());
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> bool {
@@ -426,13 +624,28 @@ impl Browser {
         };
         let limit = self.page.limit(self.height);
         let at = self.page.position;
+        if let Content::Text { next, .. } = &self.page.content {
+            match (key.code, next) {
+                (KeyCode::PageDown | KeyCode::Down, Some(offset)) if at == limit => {
+                    self.request(Read::Next(*offset));
+                    return true;
+                }
+                (KeyCode::PageUp | KeyCode::Up, _) if at == 0 && self.page.offsets.len() > 1 => {
+                    self.request(Read::Previous(
+                        self.page.offsets[self.page.offsets.len() - 2],
+                    ));
+                    return true;
+                }
+                _ => {}
+            }
+        }
         self.page.position = match key.code {
             KeyCode::Home => 0,
             KeyCode::End => limit,
             KeyCode::Up => at.saturating_sub(1),
-            KeyCode::Down => (at + 1).min(limit),
+            KeyCode::Down => at.saturating_add(1).min(limit),
             KeyCode::PageUp => at.saturating_sub(page_size),
-            KeyCode::PageDown => (at + page_size).min(limit),
+            KeyCode::PageDown => at.saturating_add(page_size).min(limit),
             KeyCode::Backspace | KeyCode::Esc => {
                 return self.up() || key.code == KeyCode::Backspace
             }
@@ -443,14 +656,22 @@ impl Browser {
                     } else {
                         format!("{}/{}", self.page.path, name(entry))
                     };
-                    let child = Page::new(path, entry.kind == EntryKind::File);
+                    let source = match entry.kind {
+                        EntryKind::File => Source::File,
+                        _ => Source::Folder,
+                    };
+                    let child = Page::new(path, source);
                     self.parents.push(std::mem::replace(&mut self.page, child));
                     self.refresh();
                 }
                 return true;
             }
             KeyCode::Char('r') => {
-                self.refresh();
+                if self.page.offsets.len() > 1 {
+                    self.request(Read::Restart);
+                } else {
+                    self.refresh();
+                }
                 return true;
             }
             _ => return false,
@@ -459,6 +680,7 @@ impl Browser {
     }
 
     pub(super) fn rows(&mut self, width: usize, height: usize) -> Vec<String> {
+        self.page.visible_entries = None;
         let mut rows = Vec::new();
         if width == 0 || height == 0 {
             return rows;
@@ -523,12 +745,16 @@ impl Browser {
             view,
             width: old,
             plot,
+            next,
             ..
         } = &mut self.page.content
         {
             if !self.page.plotting && !tabling && *old != width {
                 let anchor = view.rows.get(self.page.position).map_or(0, |r| r.start);
                 view.layout(chars, anchor.min(chars.len()), width, self.height);
+                if next.is_some() && chars.last() == Some(&'\n') {
+                    view.rows.pop();
+                }
                 if *old != 0 {
                     self.page.position = view.row;
                 }
@@ -549,7 +775,9 @@ impl Browser {
             }
         }
         let notice = match &self.page.content {
-            Content::Notice(text) => View::notice(text, width, Tone::Muted),
+            Content::Notice(text) | Content::ReadError(text) => {
+                View::notice(text, width, Tone::Muted)
+            }
             _ => Vec::new(),
         };
         self.page.notice_rows = notice.len();
@@ -557,9 +785,11 @@ impl Browser {
             self.page.position = self.page.position.min(self.page.limit(self.height));
         }
         let at = self.page.position;
+        let paged = self.page.offsets.len() > 1
+            || matches!(self.page.content, Content::Text { next: Some(_), .. });
         let counter = match &self.page.content {
             Content::Text { .. } if self.page.plotting => String::new(),
-            Content::Notice(_) => {
+            Content::Notice(_) | Content::ReadError(_) => {
                 rows.extend(notice.into_iter().skip(at).take(self.height));
                 if self.page.notice_rows > self.height {
                     format!(
@@ -579,6 +809,7 @@ impl Browser {
                 let first = at
                     .saturating_sub(self.height / 2)
                     .min(count.saturating_sub(self.height));
+                let start = rows.len();
                 for (i, entry) in listing
                     .entries
                     .iter()
@@ -588,6 +819,7 @@ impl Browser {
                 {
                     rows.push(entry_row(entry, width, *file_width, i == at));
                 }
+                self.page.visible_entries = Some((start..rows.len(), first));
                 if count == 0 {
                     if let Some(files) = &self.files {
                         for line in files
@@ -606,10 +838,11 @@ impl Browser {
             }
             Content::Text {
                 table: Some(table),
-                truncated,
+                next,
                 ..
             } if tabling => {
-                let (table_rows, count, panned) = table.rows(width, self.height, at, *truncated);
+                let (table_rows, count, panned) =
+                    table.rows(width, self.height, at, next.is_some());
                 rows.extend(table_rows);
                 toggle = match (plot_fits, panned, width >= 44) {
                     (true, true, true) => "[] cols  t raw  p plot  ",
@@ -617,12 +850,16 @@ impl Browser {
                     (true, true, false) | (false, true, _) => "[] cols  t raw  ",
                     (false, false, _) => "t raw  ",
                 };
-                count
+                if paged {
+                    format!("Page {}  {count}", self.page.offsets.len())
+                } else {
+                    count
+                }
             }
             Content::Text {
                 chars,
                 view,
-                truncated,
+                next,
                 table,
                 ..
             } => {
@@ -636,8 +873,14 @@ impl Browser {
                     (false, true, _) => "t table  ",
                     (false, false, _) => "",
                 };
-                if *truncated {
-                    "First 64 KiB".into()
+                if paged {
+                    let back = if self.page.offsets.len() > 1 {
+                        "PgUp "
+                    } else {
+                        ""
+                    };
+                    let more = if next.is_some() { " PgDn" } else { "" };
+                    format!("{back}Page {}{more}", self.page.offsets.len())
                 } else {
                     format!(
                         "{}/{}",
@@ -648,7 +891,9 @@ impl Browser {
             }
         };
         if height > 1 {
-            let mut footer = if self.pending.is_some() {
+            let mut footer = if let Some(error) = &self.page.read_error {
+                error.clone()
+            } else if self.pending.is_some() {
                 String::from("Loading…")
             } else if self.openable().is_some() {
                 String::from("Enter open")
@@ -662,7 +907,12 @@ impl Browser {
             }
             if self.pending.is_none() {
                 let back = (!self.parents.is_empty()).then_some("⌫ back");
-                for hint in ["r refresh"].into_iter().chain(back) {
+                let reload = if self.page.offsets.len() > 1 {
+                    "r from start"
+                } else {
+                    "r refresh"
+                };
+                for hint in [reload].into_iter().chain(back) {
                     if footer.is_empty() {
                         footer.push_str(hint);
                     } else if footer.width() + hint.width() + 2 <= width {
@@ -715,6 +965,54 @@ fn entry_row(entry: &DirectoryEntry, width: usize, file_width: usize, selected: 
 mod tests {
     use super::*;
 
+    #[test]
+    fn tool_shortcut_only_uses_numbered_turn_files_in_the_session_trace() {
+        let mut browser = Browser {
+            files: None,
+            parents: Vec::new(),
+            pending: None,
+            height: 1,
+            page: Page::new("trace/Step_2/Knowledge_1/Turn_10.md".into(), Source::File),
+        };
+        assert_eq!(
+            browser.turn_path(),
+            Some("trace/Step_2/Knowledge_1/Turn_10.md")
+        );
+        assert_eq!(browser.input_path(), None);
+        for path in [
+            "trace/Step_2/Knowledge_1/Turn_1.md",
+            "trace/Step_2/Knowledge_1/Inputs/00000043-user.md",
+            "trace/Step-000002/SessionSpirit-01/Context-000000.md",
+        ] {
+            browser.page = Page::new(path.into(), Source::File);
+            assert_eq!(browser.input_path(), Some(path));
+        }
+        browser.page.source = Source::Folder;
+        assert_eq!(browser.input_path(), None);
+        assert_eq!(browser.turn_path(), None);
+        let legacy = "trace/Step-000002/SessionSpirit-01/Turn-000010.md";
+        browser.page = Page::new(legacy.into(), Source::File);
+        assert_eq!(browser.turn_path(), Some(legacy));
+        browser.page.source = Source::Folder;
+        assert_eq!(browser.turn_path(), None);
+        for path in [
+            "workspace/Turn_1.md",
+            "trace/Inherited/S1/Step_1/Agent1_1/Turn_1.md",
+            "trace/Activity/Copilot_3/Turn_1.md",
+            "trace/Activity/Progress_2/Turn_1.md",
+            "trace/Session/Memory-Progress-02/Turn-000001.md",
+            "trace/Session/Copilot-03/Turn-000001.md",
+            "trace/Session/Copilot/Run-000003/Turn-000001.md",
+            "trace/Inherited/S1/Step-000001/Agent1-01/Turn-000001.md",
+            "trace/Step_2/Summary.md",
+            "trace/Turn_notes.md",
+        ] {
+            browser.page = Page::new(path.into(), Source::File);
+            assert_eq!(browser.turn_path(), None);
+            assert_eq!(browser.input_path(), None);
+        }
+    }
+
     fn folder(names: &[&str]) -> Content {
         Content::Folder {
             file_width: 40,
@@ -732,6 +1030,117 @@ mod tests {
         }
     }
 
+    fn page_of(bytes: &[u8], start: usize, limit: usize) -> Content {
+        let end = bytes.len().min(start + limit);
+        text_page(
+            "data.csv",
+            &aros_protocol::FileChunk {
+                data: bytes[start..end].to_vec(),
+                offset: start as u64,
+                next_offset: end as u64,
+                total_bytes: bytes.len() as u64,
+                truncated: end < bytes.len(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn paging_uses_source_bytes_before_expanding_tabs_or_dropping_a_partial_character() {
+        let source = "测量\t🪐,17\r\n下一行a,123\n".repeat(11);
+        for limit in 4..35 {
+            let mut all = String::new();
+            let mut start = 0;
+            loop {
+                let Content::Text {
+                    chars, next, plot, ..
+                } = page_of(source.as_bytes(), start, limit)
+                else {
+                    panic!("UTF-8 page misread as binary");
+                };
+                assert!(plot.is_none());
+                all.extend(chars);
+                let Some(next) = next else { break };
+                assert!(next as usize > start);
+                start = next as usize;
+            }
+            assert_eq!(all, display::plain(&source).replace('\t', "    "));
+        }
+    }
+
+    #[test]
+    fn closing_the_original_input_restores_the_turn_even_with_a_read_in_flight() {
+        let path = "trace/Step_1/Agent1_1/Turn_1.md";
+        let mut browser = Browser {
+            files: None,
+            parents: Vec::new(),
+            pending: None,
+            height: 3,
+            page: Page {
+                position: 17,
+                offsets: vec![0, 300],
+                ..Page::new(path.into(), Source::File)
+            },
+        };
+        browser.open_input();
+        assert!(browser.reading_input());
+        assert!(browser.input_path().is_none() && browser.turn_path().is_none());
+        assert_eq!(browser.page.offsets, [0]);
+        browser.open_input();
+        assert_eq!(browser.parents.len(), 1);
+        let (send, receive) = mpsc::channel();
+        browser.pending = Some((Read::Next(8192), receive));
+        assert!(browser.up());
+        assert!(send.send(Content::Notice("late".into())).is_err());
+        assert_eq!(browser.turn_path(), Some(path));
+        assert_eq!(browser.page.position, 17);
+        assert_eq!(browser.page.offsets, [0, 300]);
+    }
+
+    #[test]
+    fn earlier_rows_stay_readable_after_a_failed_page_turn() {
+        let content = b"one\ntwo\nthree\nfour\nfive\nsix";
+        let mut browser = Browser {
+            files: None,
+            parents: Vec::new(),
+            pending: None,
+            height: 1,
+            page: Page {
+                content: page_of(content, 0, 14),
+                ..Page::new("data.csv".into(), Source::File)
+            },
+        };
+        let receive = |read, content| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(content).unwrap();
+            Some((read, rx))
+        };
+        browser.rows(40, 5);
+        browser.pending = receive(Read::Next(14), Content::ReadError("offline".into()));
+        assert!(browser.poll());
+        assert_eq!(browser.page.offsets, [0]);
+        assert!(browser.rows(40, 5).join("").contains("one"));
+        browser.pending = receive(Read::Next(14), page_of(content, 14, 14));
+        assert!(browser.poll());
+        assert_eq!(browser.rows(40, 5)[1], "four");
+        browser.pending = receive(Read::Refresh, page_of(content, 14, 14));
+        assert!(browser.poll());
+        assert_eq!(browser.page.offsets, [0, 14]);
+        browser.pending = receive(Read::Restart, Content::ReadError("offline".into()));
+        assert!(browser.poll());
+        assert_eq!(browser.page.offsets, [0, 14]);
+        assert_eq!(browser.rows(40, 5)[1], "four");
+        browser.pending = receive(Read::Previous(0), page_of(content, 0, 14));
+        assert!(browser.poll());
+        assert_eq!(browser.rows(40, 3)[1], "three");
+        assert_eq!(browser.page.offsets, [0]);
+        browser.pending = receive(Read::Refresh, page_of(b"", 0, 14));
+        assert!(browser.poll());
+        assert!(browser.rows(40, 5).join("").contains("Empty file"));
+        assert!(!browser.rows(40, 5).join("").contains("three"));
+    }
+
     #[test]
     fn pressing_p_shows_the_selected_sample_even_after_a_wrapped_header() {
         let text = format!(
@@ -742,10 +1151,10 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        let mut page = Page::new("scan.csv".into(), true);
-        page.content = preview(
+        let mut page = Page::new("scan.csv".into(), Source::File);
+        page.content = text_page(
             &page.path,
-            aros_protocol::FileChunk {
+            &aros_protocol::FileChunk {
                 path: page.path.clone(),
                 data: text.as_bytes().to_vec(),
                 offset: 0,
@@ -804,10 +1213,10 @@ mod tests {
             for i in 1..=18 {
                 csv.push_str(&format!("{i},SN{i:03}\n"));
             }
-            let mut page = Page::new("series.csv".into(), true);
-            page.content = preview(
+            let mut page = Page::new("series.csv".into(), Source::File);
+            page.content = text_page(
                 &page.path,
-                aros_protocol::FileChunk {
+                &aros_protocol::FileChunk {
                     path: page.path.clone(),
                     offset: 0,
                     next_offset: csv.len() as u64,
@@ -843,7 +1252,7 @@ mod tests {
         let mut browser = Browser {
             files: None,
             parents: vec![],
-            page: Page::new("scan.csv".into(), true),
+            page: Page::new("scan.csv".into(), Source::File),
             pending: None,
             height: 1,
         };
@@ -851,9 +1260,9 @@ mod tests {
             let data = (0..20)
                 .map(|i| format!("{i},{},{}\n", i * scale, 100 - i))
                 .collect::<String>();
-            preview(
+            text_page(
                 "scan.csv",
-                aros_protocol::FileChunk {
+                &aros_protocol::FileChunk {
                     data: data.into_bytes(),
                     ..Default::default()
                 },
@@ -866,7 +1275,7 @@ mod tests {
         browser.rows(40, 8);
         browser.key(KeyCode::PageDown.into());
         browser.key(KeyCode::Char(']').into());
-        let mut next = Page::new("Sessions/S1/scan.csv".into(), true);
+        let mut next = Page::new("Sessions/S1/scan.csv".into(), Source::File);
         next.anchor = browser.page.reading_position();
         browser.page = next;
         browser.rows(40, 8);
@@ -880,7 +1289,7 @@ mod tests {
         browser.key(KeyCode::Char('t').into());
         assert_eq!(browser.rows(40, 8)[1], "6,18,94");
         let (tx, rx) = mpsc::channel();
-        browser.pending = Some(rx);
+        browser.pending = Some((Read::Refresh, rx));
         tx.send(version(2)).unwrap();
         assert!(browser.poll());
         assert_eq!(browser.rows(40, 8)[1], "6,12,94");
@@ -897,10 +1306,10 @@ mod tests {
             total_bytes: csv.len() as u64,
             truncated: false,
         };
-        let mut root = Page::new(String::new(), false);
+        let mut root = Page::new(String::new(), Source::Folder);
         root.content = folder(&["超导对照.csv"]);
-        let mut page = Page::new("超导对照.csv".into(), true);
-        page.content = preview(&page.path, chunk).unwrap();
+        let mut page = Page::new("超导对照.csv".into(), Source::File);
+        page.content = text_page(&page.path, &chunk).unwrap();
         let mut browser = Browser {
             files: None,
             parents: vec![root],
@@ -935,8 +1344,8 @@ mod tests {
             total_bytes: csv.len() as u64,
             truncated: false,
         };
-        let mut page = Page::new("测量 B.csv".into(), true);
-        page.content = preview(&page.path, chunk).unwrap();
+        let mut page = Page::new("测量 B.csv".into(), Source::File);
+        page.content = text_page(&page.path, &chunk).unwrap();
         let mut browser = Browser {
             files: None,
             parents: vec![],
@@ -960,7 +1369,7 @@ mod tests {
             shorten_path("Sessions/S1029A01/deliverables/超导临界温度_Tc.csv", 37),
             "…/deliverables/超导临界温度_Tc.csv"
         );
-        let mut page = Page::new("missing.csv".into(), true);
+        let mut page = Page::new("missing.csv".into(), Source::File);
         page.content = Content::Notice("Read failed\nCheck /outputs 2 or press r to retry.".into());
         let mut browser = Browser {
             files: None,
@@ -988,7 +1397,7 @@ mod tests {
             parents: vec![],
             page: Page {
                 content: folder(&[]),
-                ..Page::new(String::new(), false)
+                ..Page::new(String::new(), Source::Folder)
             },
             pending: None,
             height: 1,
@@ -1001,6 +1410,30 @@ mod tests {
     }
 
     #[test]
+    fn clicks_use_rendered_entries_after_scrolling_and_ignore_the_title_and_footer() {
+        let mut browser = Browser {
+            files: None,
+            parents: Vec::new(),
+            page: Page {
+                content: folder(&["a", "b", "c", "d", "测量结果.csv", "f"]),
+                position: 3,
+                ..Page::new("deliverables".into(), Source::Folder)
+            },
+            pending: None,
+            height: 1,
+        };
+        let rows = browser.rows(52, 5);
+        assert!(rows[3].contains("测量结果.csv"));
+        browser.click(0);
+        browser.click(4);
+        assert!(browser.parents.is_empty());
+        browser.click(3);
+        assert_eq!(browser.page.path, "deliverables/测量结果.csv");
+        assert!(browser.up());
+        assert_eq!(browser.page.position, 4);
+    }
+
+    #[test]
     fn refreshing_a_directory_keeps_the_selection_but_cannot_open_a_stale_row() {
         let (send, receive) = mpsc::channel();
         let mut browser = Browser {
@@ -1008,19 +1441,27 @@ mod tests {
             parents: Vec::new(),
             page: Page {
                 content: folder(&["report.txt"]),
-                ..Page::new(String::new(), false)
+                ..Page::new(String::new(), Source::Folder)
             },
-            pending: Some(receive),
+            pending: Some((Read::Refresh, receive)),
             height: 10,
         };
         assert!(browser.key(KeyCode::Enter.into()));
         assert!(browser.parents.is_empty());
         assert!(browser.openable().is_none());
 
+        browser.rows(50, 6);
+        browser.click(0);
+        assert!(browser.parents.is_empty());
         send.send(folder(&["new.txt", "report.txt"])).unwrap();
         assert!(browser.poll());
         assert_eq!(browser.page.position, 1);
         assert_eq!(browser.openable().unwrap().path, "report.txt");
+        browser.click(0);
+        assert!(browser.parents.is_empty());
+        browser.rows(50, 6);
+        browser.click(0);
+        assert_eq!(browser.page.path, "new.txt");
     }
 }
 
@@ -1039,7 +1480,7 @@ fn steps_follow_their_numbers_and_other_folders_keep_their_order() {
         kind: EntryKind::Directory,
         size_bytes: 0,
     });
-    entries.sort_by_key(folder_order);
+    order_entries(&mut entries);
     assert_eq!(
         entries.each_ref().map(name),
         [
@@ -1049,6 +1490,39 @@ fn steps_follow_their_numbers_and_other_folders_keep_their_order() {
             "Step_100",
             "Activity",
             "goals"
+        ]
+    );
+}
+
+#[test]
+fn activity_and_turns_sort_by_number_across_layouts() {
+    let mut entries = [
+        "Spirit_10",
+        "SessionSpirit-03",
+        "Turn_10.md",
+        "Turn-000002.md",
+        "Spirit_1",
+        "Turn_9.md",
+    ]
+    .map(|path| DirectoryEntry {
+        path: format!("trace/Activity/{path}"),
+        kind: if path.ends_with(".md") {
+            EntryKind::File
+        } else {
+            EntryKind::Directory
+        },
+        size_bytes: 0,
+    });
+    order_entries(&mut entries);
+    assert_eq!(
+        entries.each_ref().map(name),
+        [
+            "Spirit_1",
+            "SessionSpirit-03",
+            "Spirit_10",
+            "Turn-000002.md",
+            "Turn_9.md",
+            "Turn_10.md"
         ]
     );
 }

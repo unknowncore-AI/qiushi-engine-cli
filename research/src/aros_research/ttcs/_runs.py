@@ -408,28 +408,39 @@ class RunBindings:
         receipts.sort(key=lambda event: event["seq"])
         return through, receipts
 
-    def refresh(self, owner: str, *, on_snapshot=None, observation_key=None) -> dict[str, dict]:
+    def unchanged(self, row, observer, *, active=False):
+        control = json.loads(row["control_data"])
+        observed = control.get("observed")
+        saved = control.get("snapshot") or {}
+        fields = ("revision", "last_event_seq", "stream_after_seq", "status", "waiting_reason")
+        # A long model call can span many polls. Only skip work already
+        # delivered to this observer, with no new events or tool requests.
+        if (observed and ((observed["status"] == "waiting" and observed["waiting_reason"] == "model_error")
+                          or (active and observed["status"] in {"ready", "running"}))
+                and observed.get("observer") == observer
+                and row["cursor"] >= observed["last_event_seq"]
+                and all(saved.get(key) == observed[key] for key in fields)):
+            state = self.gateway.state(row["run_id"])
+            if state["run_id"] != row["run_id"]:
+                raise ValueError("Harness returned state for a different Run")
+            if (all(state.get(key) == observed[key] for key in fields)
+                    and not self.gateway.pending_tools(row["run_id"])):
+                return state
+        return None
+
+    def refresh(self, owner: str, *, on_snapshot=None, observation_key=None, skip_unchanged_active=False) -> dict[str, dict]:
         self.flush(owner)
-        unchanged_waits = {}
+        unchanged = {}
         observer = (observation_key if observation_key is not None else "callback") if on_snapshot is not None else None
         with transaction(self.path) as db:
             rows = db.execute(f"""SELECT branch_id,run_id,cursor,control_data FROM auxiliary_runs
                 WHERE owner=:owner AND snapshot IS NOT NULL AND {pending_binding(db.dialect)} ORDER BY rowid""",
                 {"owner": owner}).fetchall()
         for row in rows:
-            control = json.loads(row["control_data"])
-            observed = control.get("observed")
-            if (observed and observed["status"] == "waiting" and observed["waiting_reason"] == "model_error"
-                    and observed.get("observer") == observer
-                    and row["cursor"] >= observed["last_event_seq"]):
-                state = self.gateway.state(row["run_id"])
-                if state["run_id"] != row["run_id"]:
-                    raise ValueError("Harness returned state for a different Run")
-                if (all(state.get(key) == observed[key] for key in
-                        ("revision", "last_event_seq", "stream_after_seq", "status", "waiting_reason"))
-                        and not self.gateway.pending_tools(row["run_id"])):
-                    unchanged_waits[row["run_id"]] = state
-                    continue
+            state = self.unchanged(row, observer, active=skip_unchanged_active)
+            if state is not None:
+                unchanged[row["run_id"]] = state
+                continue
             snapshot = self.gateway.get(row["run_id"])
             if on_snapshot is not None:
                 # A final cursor acknowledges the owner's delivery as well as
@@ -470,7 +481,7 @@ class RunBindings:
                 if cursor >= snapshot["last_event_seq"] or cursor <= after:
                     break
                 after = cursor
-        return unchanged_waits
+        return unchanged
 
     def command(self, owner: str, operation: str, payload: dict, command_id: str,
                 branch_id: str | None = None) -> None:

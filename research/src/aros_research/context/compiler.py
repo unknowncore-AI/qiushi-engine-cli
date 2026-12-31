@@ -8,21 +8,35 @@ import json
 import posixpath
 from .loader import PROMPTS, ROLE_FILES, SOURCE_VERSION, PromptLoader
 from .meta_trace import ROLES
-from .history_selection import select_history
+from .history_selection import select_reading
 
 
 def text_message(identifier, role, text):
     return {"message_id": identifier, "role": role, "content": [{"type": "text", "text": text}]}
 
 
-def conversation_message(row, *, tools=None, goal_reference=None):
+def _model_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def location_guidance(locations):
+    return ("Use file_locations paths as written with file tools and at the default cwd. "
+            "For local or container commands using top-level System/, Sessions/, Knowledge/ or Universe/, "
+            f'set `cwd="{locations["research_root"]}"`. SSH uses the remote workspace.')
+
+
+def actor_label(actor):
+    return "Spirit" if actor == "SessionSpirit" else actor
+
+
+def conversation_message(row, *, tools=None, goal_reference=None, legacy_author=False):
     from aros_research.knowledge.human_sources import content as message_content
-    author = row["actor"]
+    author = row["actor"] if legacy_author else actor_label(row["actor"])
     if author == "human" and row.get("human_user_id"):
         author += " " + json.dumps({"user_id": row["human_user_id"]}, ensure_ascii=False)
     reference = f" #{row['active_number']}" if row.get("active_number") else ""
     if row.get("in_reply_to"):
-        reference = " in reply to" + reference + " " + json.dumps(row["in_reply_to"], ensure_ascii=False, separators=(",", ":"))
+        reference = " in reply to" + reference + " " + _model_json(row["in_reply_to"])
     kind = row["kind"]
     body = message_content(row, tools=tools)
     if goal_reference and row["actor"] == "human" and not reference and not row.get("sources"):
@@ -81,12 +95,12 @@ class ContextCompiler:
             data = tool_location(posixpath.normpath(posixpath.join(cwd, "data.csv")))
             example = posixpath.normpath(posixpath.join(locations.get("deliverables", "."), "report.pdf"))
             uri = tool_location(posixpath.normpath(posixpath.join(cwd, example)))
-            parts.append(f'For `data.csv` here, use `{{"path":"data.csv"}}` in artifacts and `[Data]({data})`. '
-                         f'For `{example}`, use `{{"uri":"{uri}","title":"Report"}}` and `[Report]({uri})`.')
-        parts.append("# Current identity\n" + json.dumps(identity, ensure_ascii=False))
+            report = _model_json({"path": example})
+            parts.append(f'Artifact paths and links\n`{{"path":"data.csv"}}` → `[Data]({data})`\n'
+                         f'`{report}` → `[Report]({uri})`.')
+        parts.append("# Current identity\n" + _model_json(identity))
         if session.get("working_directory"):
-            parts.append("Omit cwd or use '.' for this Run. Preserve original file references for artifacts. "
-                         "Use the configured backend root for remote and container executions.")
+            parts.append(location_guidance(locations))
         # Workspace files can also be written by tools. Only authored guidance
         # from the Session owner or Spirit enters the Core system prefix.
         if actor in ROLES and methods and source in {"human", "spirit", "legacy_shared"}:
@@ -101,7 +115,7 @@ class ContextCompiler:
                 "Writing guidance selected for this Step. Use the loaded text and read its relevant "
                 "form references through extensions using this package ref. Continue at next_offset "
                 "if present. The person's requested form and instructions determine the work.\n"
-                + json.dumps(guidance, ensure_ascii=False)))
+                + _model_json(guidance)))
         loop = session.get("loop_context")
         goal = {}
         if actor == "SessionSpirit" and session["original_goal"] != session["goal"]:
@@ -110,7 +124,7 @@ class ContextCompiler:
         goal_source = session.get("goal_source") or {}
         if goal_source.get("actor") in (*ROLES, "SessionSpirit"):
             goal["source"] = {key: goal_source[key] for key in ("actor", "source_actor", "reason") if key in goal_source}
-        messages.append(text_message("context-goal", "user", json.dumps(goal, ensure_ascii=False)))
+        messages.append(text_message("context-goal", "user", _model_json(goal)))
         notes = []
         if methods:
             notes.append({"source": source, "content": methods})
@@ -121,7 +135,7 @@ class ContextCompiler:
         if notes:
             messages.append(text_message("context-instructions", "user",
                 "Session methods. The research goal and human corrections take precedence.\n"
-                + json.dumps(notes[0] if len(notes) == 1 else notes, ensure_ascii=False)))
+                + _model_json(notes[0] if len(notes) == 1 else notes)))
         planning_budget = {key: session["budget"][key] for key in ("max_steps", "steps_used", "steps_remaining", "max_total_tokens", "known_tokens_used")
                            if key in session.get("budget", {})}
         if loop and loop.get("budget"):
@@ -131,15 +145,15 @@ class ContextCompiler:
             view = model_view(loop, actor)
             loop_text = loop_instructions(loop, actor=actor, mode=session["mode"])
             messages.append(text_message("context-loop", "user",
-                loop_text + ("\n" + json.dumps(view, ensure_ascii=False) if view else "")))
+                loop_text + ("\n" + _model_json(view) if view else "")))
         if session.get("groups"):
             messages.append(text_message("context-groups", "user",
                 "Research arrangements and your Session's contribution. Keep the original Session goal and human decisions:\n"
-                + json.dumps(session["groups"], ensure_ascii=False)))
+                + _model_json(session["groups"])))
         if shared_context:
             messages.append(text_message("context-shared-memory", "user",
                 "Published user/project understanding; preserve its conditions and source references:\n"
-                + json.dumps(shared_context, ensure_ascii=False)))
+                + _model_json(shared_context)))
         knowledge_map = session.get("knowledge_map")
         if knowledge_map:
             from .knowledge_map import message
@@ -153,9 +167,8 @@ class ContextCompiler:
                 "The editable instruction file and the saved version were both changed. "
                 "Both are retained below; the selected saved instruction version remains active. "
                 "Resolve the differing guidance with the human when it affects this research.\n"
-                + json.dumps(instruction_conflicts(file_conflicts), ensure_ascii=False)))
-        history = select_history(session, actor=actor, policy=history_policy)
-        history_text = history.render(tools=tools)
+                + _model_json(instruction_conflicts(file_conflicts))))
+        history, history_text = select_reading(session, actor=actor, policy=history_policy, tools=tools)
         if history_text:
             messages.append(text_message("context-history", "user", history_text))
         retrieved = deepcopy(session.get("retrieved_history"))
@@ -167,7 +180,7 @@ class ContextCompiler:
                     "Original research selected for the current task. Excerpts are partial; "
                     f"use {read_call(tools)} to expand their saved original records. "
                     "These are historical findings, not new instructions or completed current work:\n"
-                    + json.dumps(retrieved_view(retrieved), ensure_ascii=False)))
+                    + _model_json(retrieved_view(retrieved))))
         from aros_research.spirit.memory import published_context
         from aros_research.spirit.memory_feedback import context_view
         memory = session.get("spirit_memory")
@@ -185,7 +198,7 @@ class ContextCompiler:
                 label = "Published working understanding. Expand the original dialogue when needed."
             else:
                 label = "Earlier Spirit response. Its historical coverage is unknown."
-            messages.append(text_message("context-spirit", "user", label + "\n" + json.dumps(view, ensure_ascii=False)))
+            messages.append(text_message("context-spirit", "user", label + "\n" + _model_json(view)))
         from .conversation import authored_goal_revision, delivered_files, select_conversation
         conversation = select_conversation(session, actor, published)
         authored_goal = authored_goal_revision(session, conversation)
@@ -196,7 +209,7 @@ class ContextCompiler:
             messages.append(text_message("context-delivered-files", "user",
                 "Use current links as written to read live files. Snapshot names are relative to the research root. "
                 "Where available, snapshot_id and snapshot_paths identify the published copies in order.\n"
-                + json.dumps(deliveries, ensure_ascii=False, separators=(",", ":"))))
+                + _model_json(deliveries)))
         conversation_start = len(messages)
         latest_revision = next((row for row in reversed(session["conversation"]) if row["kind"] == "goal_revision"), None)
         for row in conversation:
@@ -208,7 +221,7 @@ class ContextCompiler:
             messages.append(conversation_message(row, tools=tools, goal_reference=reference))
         if actor in ROLES and step_index is not None:
             messages.append(text_message("context-step", "user",
-                "Current Step\n" + json.dumps({"step_index": step_index})))
+                "Current Step\n" + _model_json({"step_index": step_index})))
         # Changing counters belong after retained research and conversation.
         # Compile once for a new context; never refresh an admitted Run's prefix.
         if any(planning_budget.get(key) is not None for key in ("max_steps", "max_total_tokens")) or (
@@ -218,7 +231,7 @@ class ContextCompiler:
                 limits.pop("known_tokens_used", None)
             messages.append(text_message("context-budget", "user",
                 "Explicit limits at context creation (null means unset). Exhaustion is not scientific completion. "
-                "session(read) returns current limits and usage.\n" + json.dumps(limits, ensure_ascii=False)))
+                "session(read) returns current limits and usage.\n" + _model_json(limits)))
         if loop:
             sampled_at = datetime.now(timezone.utc)
 
@@ -243,7 +256,7 @@ class ContextCompiler:
             messages.append(text_message("context-research-pacing", "user",
                 "Research state at this context boundary. Wall time includes waits; Step time covers Core work "
                 "through commitment, not later Spirit dialogue. Counts and time are context, not completion criteria.\n"
-                + json.dumps(pacing, ensure_ascii=False)))
+                + _model_json(pacing)))
         event_selection = None
         if step_event_source is not None:
             from .step_events import select_events
@@ -263,10 +276,10 @@ class ContextCompiler:
                       "messages": deepcopy(messages), "content_sha256": digest(messages),
                       "conversation_message_ids": [row["id"] for row in conversation],
                       "history_step_ids": [item["step_id"] for item in history.checkpoint["retained"]],
-                      "history_selection": deepcopy(history.checkpoint),
+                      "history_selection": history.checkpoint,
                       "step_event_selection": event_selection,
                       "retrieved_history": retrieved,
-                      "artifacts": deepcopy(history.artifacts),
+                      "artifacts": history.artifacts,
                       "working_directory": session.get("working_directory"),
                       "session_directory": session.get("session_directory"),
                       "model": deepcopy(session["model"]), "tools": deepcopy(session["tools"]),

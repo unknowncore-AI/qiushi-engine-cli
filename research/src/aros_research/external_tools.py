@@ -189,8 +189,8 @@ class ExternalTools:
                 raise ValueError("Research result belongs to another tool call")
             check()
             try:
-                self.gateway.tool_result(run_id, result,
-                                         f"research-result:{run_id}:{call['tool_call_id']}")
+                deliver = getattr(self.gateway, "deliver_tool_result", self.gateway.tool_result)
+                deliver(run_id, result, f"research-result:{run_id}:{call['tool_call_id']}")
             except (HarnessError, URLError, TimeoutError, ConnectionError, HTTPException) as error:
                 if not (isinstance(error, HarnessError) and error.status == 409) and category(error) != "network":
                     raise

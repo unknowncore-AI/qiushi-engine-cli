@@ -40,23 +40,31 @@ async fn record(
     Path(id): Path<String>,
     RequestJson(request): RequestJson<ToolResultRequest>,
 ) -> Result<Response, ApiError> {
-    record_result(host, id, request, true).await
+    record_result(host, id, request, Delivery::Reconcile).await
+}
+
+pub(crate) enum Delivery {
+    Complete,
+    Reconcile,
+    Acknowledge,
 }
 
 pub(crate) async fn record_result(
     host: Host,
     id: String,
     request: ToolResultRequest,
-    uncertain_only: bool,
+    mode: Delivery,
 ) -> Result<Response, ApiError> {
     blocking(move || {
-        let result = if uncertain_only {
-            host.harness.reconcile_tool_command(&id, request)
-        } else {
-            host.harness.complete_tool_command(&id, request)
+        let full = |snapshot: aros_protocol::RunSnapshot| (snapshot.status, Json(snapshot).into_response());
+        let result = match mode {
+            Delivery::Reconcile => host.harness.reconcile_tool_command(&id, request).map(full),
+            Delivery::Complete => host.harness.complete_tool_command(&id, request).map(full),
+            Delivery::Acknowledge => host.harness.acknowledge_tool_command(&id, request)
+                .map(|status| (status, Json(serde_json::json!({"status":status})).into_response())),
         };
         let ready = match &result {
-            Ok(snapshot) => snapshot.status == RunStatus::Ready,
+            Ok((status, _)) => *status == RunStatus::Ready,
             // A real receipt may reattach the original operation and reject
             // the submitted replacement. Its continuation still needs driving.
             Err(aros_harness::HarnessError::Conflict(_)) => {
@@ -67,6 +75,6 @@ pub(crate) async fn record_result(
         if ready {
             host.drive(id);
         }
-        result.map(|snapshot| Json(snapshot).into_response())
+        result.map(|(_, response)| response)
     }).await
 }

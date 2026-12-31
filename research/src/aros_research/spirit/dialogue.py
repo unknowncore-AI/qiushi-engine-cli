@@ -161,13 +161,19 @@ def _dialogue_source(service, session, actor, kind, parent):
     model = resolve(service, session["id"], actor, mode=None if kind == "dialogue" else session["mode"])
     source = service.admission_context_source(session, model=model)
     source.pop("pending_human_message_ids")
-    source["conversation"] = select_conversation(session, actor)
+    # Messages are appended with their original content. A reply's question and
+    # publication number are derived when read, so compare those as well.
+    source["conversation"] = [
+        {key: row.get(key) for key in ("seq", "id", "actor", "recipient", "kind", "active_number", "in_reply_to")}
+        for row in select_conversation(session, actor)
+    ]
     source["control_epoch"] = control_epoch(service, session["id"])
-    source["runs"] = service.store.all("""SELECT r.id,r.revision,r.status,r.consumed FROM research_runs r
-        LEFT JOIN research_steps s ON s.id=r.step_id
+    source["runs"] = service.store.history_rows(
+        {name: "r." + name for name in ("id", "revision", "status", "consumed")},
+        """research_runs r LEFT JOIN research_steps s ON s.id=r.step_id
         WHERE r.session_id=:session AND (r.id=:parent OR (r.kind IN ('core','spirit') AND s.status='committed')
-            OR (r.kind='spirit' AND r.step_id IS NULL AND r.status='completed' AND r.consumed=1))
-        ORDER BY r.id""", {"session": session["id"], "parent": parent})
+            OR (r.kind='spirit' AND r.step_id IS NULL AND r.status='completed' AND r.consumed=1))""",
+        "r.id", {"session": session["id"], "parent": parent})
     return source
 
 
@@ -315,7 +321,7 @@ def _dialogue_run(service, session_id, task, *, actor, kind, command_id, input_i
     with service.store.transaction(session_id, command_id=command_id):
         run_id = _existing_dialogue(service, request, command_id, input_id, actor=actor, kind=kind, operation=operation)
         if not run_id:
-            session = service.context_state(session_id)
+            session = service.context_state(session_id, recheck="dialogue")
             if (omitted.intersection(session["pending_human_message_ids"])
                     or _dialogue_source(service, session, actor, kind, source_run_id) != source):
                 raise DialoguePreparationChanged("Session changed during dialogue preparation; retry with the current context")
@@ -434,7 +440,7 @@ def branch(service, session_id, run_id, prompt, *, command_id=None, input_id=Non
         if saved:
             return service.store.require("research_branches", saved["id"])
         service.lifecycle.ensure_active("session", session_id)
-        session = service.context_state(session_id)
+        session = service.context_state(session_id, recheck="branch")
         if session["cancelled"]:
             raise ValueError("Session is cancelled")
         if session["paused"]:
@@ -489,7 +495,12 @@ def branch(service, session_id, run_id, prompt, *, command_id=None, input_id=Non
         session["model"] = deepcopy(captured["snapshot"]["spec"]["model"])
         session["tools"] = deepcopy(captured["snapshot"]["spec"].get("tools", []))
         # A dialogue's Step reference is provenance, not Core execution ownership.
-        step = service.store.require("research_steps", source["step_id"]) if source["step_id"] and source["kind"] != "dialogue" else None
+        step = None
+        if source["step_id"] and source["kind"] != "dialogue":
+            step = service.store.one("SELECT id,loop_id FROM research_steps WHERE id=:step AND session_id=:session",
+                                     {"step": source["step_id"], "session": session_id})
+            if step is None:
+                raise KeyError(source["step_id"])
         run = prepare_run(service, session, actor=source["actor"], kind="branch", messages=messages, step=step, parent=run_id,
                           parent_spec=captured["snapshot"]["spec"])
         service.db.execute("""INSERT INTO research_branches

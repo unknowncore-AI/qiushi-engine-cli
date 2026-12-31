@@ -840,7 +840,7 @@ pub const HAS_INPUTS: Sql<'static> = Sql::new(
 
 pub const TOOL_ASSETS: Sql<'static> = Sql::new(
     "tool_assets",
-    r#"SELECT COALESCE(json_extract(result,'$.assets'),'[]') FROM tool_calls WHERE run_id=?1 AND result IS NOT NULL ORDER BY rowid"#,
+    r#"SELECT COALESCE(json_extract(index_data,'$.assets_json'),json_extract(result,'$.assets'),'[]') FROM tool_calls WHERE run_id=?1 AND result IS NOT NULL ORDER BY rowid"#,
     r#"SELECT COALESCE(index_data::jsonb->>'assets_json','[]') FROM tool_calls WHERE run_id=$1 AND result IS NOT NULL ORDER BY row_order"#,
 );
 
@@ -973,9 +973,11 @@ CREATE TABLE IF NOT EXISTS run_messages(run_id TEXT NOT NULL REFERENCES runs(run
              CREATE TABLE IF NOT EXISTS command_receipts (
                command_id TEXT PRIMARY KEY, request TEXT NOT NULL, snapshot TEXT NOT NULL
              );
+             -- Keep short event metadata on the first SQLite page even when
+             -- the payload overflows. Older tables retain their column order.
              CREATE TABLE IF NOT EXISTS events (
                run_id TEXT NOT NULL REFERENCES runs(run_id), seq INTEGER NOT NULL,
-               event TEXT NOT NULL, PRIMARY KEY(run_id,seq)
+               index_data TEXT, event TEXT NOT NULL, PRIMARY KEY(run_id,seq)
              );
              CREATE TABLE IF NOT EXISTS turns (
                turn_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id),

@@ -38,7 +38,8 @@ class DemandDiscovery:
     def _mains(self, research):
         db = research.db
         table = "research_runs r JOIN research_sessions s ON s.id=r.session_id"
-        pending = ("r.consumed=0 AND r.status='waiting' AND r.kind IN ('core','dialogue','spirit') "
+        # A live reply branch inherits Main's tools and can wait on its own material.
+        pending = ("r.consumed=0 AND r.status='waiting' AND r.kind IN ('core','dialogue','spirit','branch') "
                    "AND s.paused=0 AND s.cancelled=0")
         _prune_positions(db, self.run_after, table, "r.session_id", pending, self.capacity)
         for positions in (self.call_after, self.task_after, self.paths, self.branch_after):

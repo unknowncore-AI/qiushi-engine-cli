@@ -70,12 +70,54 @@ pub(crate) fn event(value: &RunEvent) -> Result<String> {
     Ok(indexed.to_string())
 }
 
-pub(crate) fn tool(call: &ToolCall, result: Option<&ToolResult>) -> Result<String> {
-    tool_fields(&call.name, &call.arguments, result.map(|value| value.is_error),
-        result.map(|value| serde_json::to_string(&value.assets)).transpose()?)
+// The source tool counts characters, while the ledger addresses bytes.
+// Keep sparse positions inside the JSON string. For ASCII the two offsets
+// are identical, including every byte of an escaped control character.
+fn text_positions(text: &str) -> Vec<(usize, usize)> {
+    let mut stops = Vec::new();
+    if !text.is_ascii() {
+        let (mut chars, mut bytes, mut last) = (0, 0, 0);
+        for c in text.chars() {
+            let extra = match c {
+                '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 1,
+                '\0'..='\u{1f}' => 5,
+                _ => 0,
+            };
+            chars += 1 + extra;
+            bytes += c.len_utf8() + extra;
+            if bytes - last >= 32768 {
+                stops.push((chars, bytes));
+                last = bytes;
+            }
+        }
+        if bytes != last {
+            stops.push((chars, bytes));
+        }
+    }
+    stops
 }
 
-fn tool_fields(name: &str, arguments: &Value, is_error: Option<bool>, assets_json: Option<String>) -> Result<String> {
+pub(crate) fn tool(call: &ToolCall, result: Option<&ToolResult>) -> Result<String> {
+    let mut fields = tool_fields(&call.name, &call.arguments, result.map(|value| value.is_error),
+        result.map(|value| serde_json::to_string(&value.assets)).transpose()?)?;
+    // A single string has the same escaped bytes in compact and pretty JSON.
+    // Retain offsets and optional execution reference, no second body. Legacy
+    // records and compound results continue through the typed reader.
+    if let Some(value) = result {
+        if let [aros_protocol::ContentBlock::Text { text }] = value.content.as_slice() {
+            if text.len() > 32 * 1024 && value.assets.is_empty() && value.tool_call_id == call.tool_call_id {
+                fields["text_bytes"] = json!(text.len());
+                fields["text_positions"] = json!(text_positions(text));
+                if let Some(id) = &value.execution_id {
+                    fields["execution_json"] = json!(serde_json::to_string(id)?);
+                }
+            }
+        }
+    }
+    Ok(fields.to_string())
+}
+
+fn tool_fields(name: &str, arguments: &Value, is_error: Option<bool>, assets_json: Option<String>) -> Result<Value> {
     let title = ["/query", "/queries/0", "/question", "/request", "/title", "/path", "/url",
         "/sources/0", "/sources/0/url", "/sources/0/path"].into_iter()
         .find_map(|path| arguments.pointer(path).and_then(Value::as_str))
@@ -87,7 +129,7 @@ fn tool_fields(name: &str, arguments: &Value, is_error: Option<bool>, assets_jso
         "title_json":title.map(|value| serde_json::to_string(&value)).transpose()?,
         "is_error":is_error,
         "assets_json":assets_json
-    }).to_string())
+    }))
 }
 
 pub(crate) fn command(value: &Value) -> String {
@@ -203,7 +245,7 @@ fn project(table: &str, raw: &str, result: Option<&str>) -> Result<String> {
             let call: Value = serde_json::from_str(raw)?;
             let name = call["name"].as_str().ok_or_else(|| crate::HarnessError::Configuration("Saved tool call has no name".into()))?;
             tool_fields(name, &call["arguments"], result.as_ref().and_then(|value| value["is_error"].as_bool()),
-                result.as_ref().and_then(|value| value.get("assets")).map(Value::to_string))?
+                result.as_ref().and_then(|value| value.get("assets")).map(Value::to_string))?.to_string()
         }
         _ => return Err(crate::HarnessError::Configuration("unknown content index table".into())),
     })

@@ -198,6 +198,17 @@ impl Connection {
             Driver::Postgres(worker) => worker.query(sql, parameters, false),
         }
     }
+    /// Read a range of bytes from a SQLite TEXT or BLOB in the caller's
+    /// snapshot. SQL substr(CAST(value AS BLOB), ...) materializes the value.
+    pub fn sqlite_cell_bytes(&self, table: &str, column: &str, row: i64, start: usize, len: usize) -> Result<Vec<u8>> {
+        let Driver::Sqlite(db) = &self.driver else {
+            return Err(Error::Configuration("SQLite cell requested on PostgreSQL"));
+        };
+        let cell = db.blob_open(rusqlite::DatabaseName::Main, table, column, row, true)?;
+        let mut out = vec![0; len];
+        cell.read_at_exact(&mut out, start)?;
+        Ok(out)
+    }
     pub fn query_repeated(&self, sql: Sql<'static>, parameters: impl Params) -> Result<Vec<Row>> {
         match &self.driver {
             Driver::Sqlite(_) => self.query(sql, parameters),

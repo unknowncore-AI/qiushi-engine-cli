@@ -17,6 +17,7 @@ from .outputs import capture_matches, capture as capture_outputs
 from .storage.locks import OperationBusy
 from .storage.sql import json_int, json_text
 from .trace_files import file_lock
+from .workspace_layout import workspace_directory
 
 
 def initialize(db):
@@ -287,6 +288,8 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
     if ((max_steps is not None and (type(max_steps) is not int or max_steps < 1)) or
             (max_total_tokens is not None and (type(max_total_tokens) is not int or max_total_tokens < 1))):
         raise ValueError("Select positive or unspecified Step and token budgets")
+    if target_directory is not None:
+        target_directory = workspace_directory(target_directory, "target_directory")
     request = dict(source_session=source_session, step_id=step_id, max_steps=max_steps,
                    max_total_tokens=max_total_tokens, session_id=session_id, target_directory=target_directory, model=model)
     with service.store.transaction(owner=("fork", command_id), command_id=command_id):
@@ -296,6 +299,9 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
         resolved_cwd = saved_request.pop("_resolved_working_directory", None)
         declared_root_saved = "_resolved_session_directory" in saved_request
         resolved_root = saved_request.pop("_resolved_session_directory", None)
+        saved_target = saved_request.get("target_directory")
+        if saved_target:
+            saved_request["target_directory"] = PurePosixPath(saved_target).as_posix()
         if existing and encode(saved_request) != encode(request):
             raise ValueError("Fork command already identifies a different request")
         if existing and existing["state"] == "completed":
@@ -310,10 +316,8 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
             if service.store.one("SELECT id FROM research_sessions WHERE id=:session", {"session": destination}):
                 raise ValueError("Fork destination Session already exists")
             target = target_directory or (f"Sessions/{destination}" if whole_session else f"Sessions/{destination}/workspace")
-            _validate_target(target)
-            working_directory = str(PurePosixPath(target) / inside)
+            working_directory = workspace_directory(str(PurePosixPath(target) / inside), "working_directory")
             restored_session_directory = target if whole_session else None
-            _validate_target(working_directory)
             service.db.execute("""INSERT INTO research_forks(command_id,request,session_id,state)
                 VALUES(:command,:request,:session,'pending')""",
                 {"command": command_id, "request": encode({**request, "_resolved_target_directory": target,
@@ -322,7 +326,7 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
         else:
             # Old pending commands may already have restored this legacy path.
             # Continue that exact side effect instead of changing its destination.
-            target = resolved_target or target_directory or "Sessions/" + destination
+            target = resolved_target or saved_target or "Sessions/" + destination
             working_directory = resolved_cwd or target
             restored_session_directory = (resolved_root if declared_root_saved else
                 target if whole_session and resolved_cwd is not None else None)

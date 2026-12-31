@@ -56,6 +56,27 @@ class ResearchStore:
     def all(self, sql, parameters=None):
         return [dict(row) for row in self.db.execute(sql, parameters).fetchall()]
 
+    def history_rows(self, columns, source, order, parameters):
+        """Read an ordered projection of scalar fields from a Session history."""
+        fields = ",".join(f"{expr} AS {key}" for key, expr in columns.items())
+        if self.db.dialect != "sqlite":
+            return self.all(f"SELECT {fields} FROM {source} ORDER BY {order}", parameters)
+
+        # sqlite3 releases and reacquires the GIL on every step. With several
+        # readers, return small groups in one step instead of one Run at a time.
+        # Keep the SQL rank since aggregate input order is not guaranteed.
+        groups = self.db.execute(f"""WITH ordered AS (
+                SELECT ROW_NUMBER() OVER (ORDER BY {order}) - 1 AS pos, {fields}
+                FROM {source})
+            SELECT json_group_array(json_array(pos,{','.join(columns)})) FROM ordered
+            GROUP BY pos / 256 ORDER BY pos / 256""", parameters)
+        rows = []
+        for group in groups:
+            batch = json.loads(group[0])
+            batch.sort(key=lambda item: item[0])
+            rows.extend(dict(zip(columns, values[1:])) for values in batch)
+        return rows
+
     def require(self, table, identifier):
         row = self.one(f"SELECT * FROM {table} WHERE id=:id", {"id": identifier})
         if row is None:

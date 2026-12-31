@@ -9,6 +9,53 @@ from aros_research.database import connect
 
 
 class ReplyReplayTests(unittest.TestCase):
+    def test_human_reply_branch_waiting_on_knowledge_gets_its_own_turn(self):
+        import json
+        from types import SimpleNamespace
+        from aros_research.core.dispatch import admit_step, observe
+        from aros_research.knowledge import KnowledgeService
+        from aros_research.knowledge.demand import DemandDiscovery
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        db = connect(root / "research.sqlite")
+        self.addCleanup(db.close)
+        runs, calls = {}, {}
+        gateway = SimpleNamespace(get=runs.__getitem__, state=runs.__getitem__, pending_tools=calls.__getitem__)
+        service = ResearchService(db, gateway)
+        scope = {"user_id": "u", "workspace_id": "w"}
+        sid = service.create_session("Measure the spectrum.", scope=scope, workspace_root=str(root),
+            model={"model": "fixture"}, tools=[{"name": "knowledge", "input_schema": {"type": "object"}}],
+            sync_instruction_files=False)["id"]
+        service.start_loop(sid, include_snapshot=False)
+        main = admit_step(service, sid, execution_allowed=True)
+        knowledge = KnowledgeService(None, state_path=root / "knowledge.sqlite", search_providers=[])
+        self.addCleanup(knowledge.close)
+
+        def acquire(run, name):
+            spec = json.loads(service.store.require("research_runs", run)["spec"])
+            self.assertIn("knowledge", spec["external_tools"])
+            calls[run] = [{"name": "knowledge", "tool_call_id": name,
+                           "arguments": {"action": "acquire", "sources": [name]}}]
+            runs[run] = {"spec": spec, "revision": 1, "turn_count": 1, "last_event_seq": 1,
+                         "status": "waiting", "waiting_reason": "external_tools",
+                         "messages": [*spec["messages"], {"role": "assistant", "message_id": name,
+                                                         "tool_calls": calls[run]}]}
+            observe(service, runs[run])
+            operation = run + ":" + name
+            knowledge.prepare_acquisition([str(root / name)], scope=scope, operation_id=operation,
+                                          interpretation_required=False)
+            return operation
+
+        first = acquire(main, "spectrum.csv")
+        msg = service.message(sid, "What reference did you use?", request_reply=True)
+        reply = service.response_to_message(sid, msg["id"])
+        self.assertEqual(reply["kind"], "branch")
+        second = acquire(reply["id"], "reference.csv")
+        discovery = DemandDiscovery(1)
+        self.assertCountEqual([item for _ in range(2)
+                               for item in discovery.pending(service, knowledge, gateway).acquisitions],
+                              [(first, scope), (second, scope)])
+
     def test_delivered_command_can_be_replayed_while_another_writer_is_active(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)

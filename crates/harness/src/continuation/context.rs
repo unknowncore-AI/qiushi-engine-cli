@@ -14,6 +14,17 @@ use crate::{
 };
 
 impl Harness {
+    /// The initial message array is already a separate immutable JSON value.
+    /// Neither the active conversation nor its tool history is needed here.
+    pub fn initial_messages_json(&self, id: &str) -> Result<String> {
+        self.inner.store.reader()?.query_row(aros_storage::Sql::new(
+            "original run input",
+            "SELECT body FROM run_contexts WHERE run_id=?1 AND kind='initial'",
+            "SELECT body FROM run_contexts WHERE run_id=$1 AND kind='initial'",
+        ), [id], |row| row.get(0)).optional()?
+            .ok_or_else(|| HarnessError::NotFound(id.into()))
+    }
+
     /// Replace the next model context at a fully stopped, closed-tool boundary.
     /// The research owner supplies every selected block and an opaque checkpoint
     /// reference. No content is summarized, translated, or silently removed here.

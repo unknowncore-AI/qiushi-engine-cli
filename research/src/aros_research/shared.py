@@ -32,7 +32,7 @@ class ProjectAccess:
 
 SESSION_GET = {"metadata", "instructions", "mode", "models", "messages", "events", "usage",
                "origin", "memory", "memory-sources", "spirit-memory", "context", "context-policy", "lifecycle", "access",
-               "work", "support-results", "purge", "extensions", "trajectory", "progress", "copilot", "tool-history", "runs"}
+               "work", "support-results", "purge", "extensions", "trajectory", "progress", "copilot", "tool-history", "trace-input", "runs"}
 SESSION_POST = {"metadata", "instructions", "mode", "models", "messages", "control", "goals", "copilot", "progress",
                 "loops", "budget", "spirit", "context", "context-policy", "memory", "spirit-memory", "lifecycle", "forks", "purge"}
 SUPPORT_POST_READ = {("universe", name) for name in ("find", "read", "history", "related")} | {
@@ -118,7 +118,7 @@ def _allowed(method, tail):
             return method == "POST"
         if len(rest) == 3 and rest[0] == "tool-history":
             return method == "GET"
-        if rest == ["tool-history", "stats"]:
+        if rest in (["tool-history", "stats"], ["tool-history", "turn"]):
             return method == "GET"
         if rest == ["explanations", "config"]:
             return method in {"GET", "PUT"}

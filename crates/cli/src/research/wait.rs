@@ -5,11 +5,15 @@ use std::io::{self, IsTerminal, Write};
 
 pub(super) fn unresolved_tool(session: &Value) -> Option<&Value> {
     let main = &session["main_run"];
-    let pending = |run: &Value| run["status"] == "waiting" && run["waiting_reason"] == "uncertain_tool";
+    let pending =
+        |run: &Value| run["status"] == "waiting" && run["waiting_reason"] == "uncertain_tool";
     if !main.is_null() {
         return pending(main).then_some(main);
     }
-    session["pending_work"]["runs"].as_array()?.iter().find(|run| pending(run))
+    session["pending_work"]["runs"]
+        .as_array()?
+        .iter()
+        .find(|run| pending(run))
 }
 
 // A session outlives its work. A completed research loop can still have a
@@ -104,15 +108,21 @@ fn attached_publication(message: &Value, step: &Value) -> bool {
 }
 
 fn handoff_owner(step: &Value, owner: &str) -> bool {
-    !owner.is_empty() && step["trace"]["runs"].as_array().is_some_and(|runs| {
-        runs.iter().any(|r| r["kind"] == "spirit" && r["step_id"] == step["id"] && r["id"] == owner)
-    })
+    !owner.is_empty()
+        && step["trace"]["runs"].as_array().is_some_and(|runs| {
+            runs.iter()
+                .any(|r| r["kind"] == "spirit" && r["step_id"] == step["id"] && r["id"] == owner)
+        })
 }
 
 fn publication_page(api: &ResearchApi, sid: &str, run: &str, reference: &str) -> Result<Value> {
     api.messages(
         sid,
-        vec![("publication_run_id", run.into()), ("message_ids", reference.into())],
+        vec![
+            ("include_work", "false".into()),
+            ("publication_run_id", run.into()),
+            ("message_ids", reference.into()),
+        ],
     )
 }
 
@@ -208,7 +218,11 @@ fn core_source(item: &Value, record: &Value) -> bool {
     false
 }
 
-fn legacy_publication(messages: &Value, record: &Value, reference: &str) -> Option<(Value, String)> {
+fn legacy_publication(
+    messages: &Value,
+    record: &Value,
+    reference: &str,
+) -> Option<(Value, String)> {
     let item = messages
         .as_array()?
         .iter()
@@ -225,7 +239,9 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
     // A handoff can select a public update even when Core wrote a later response.
     let needs_owner = session["conversation_has_more"] == true
         || recent.as_array().is_some_and(|items| {
-            items.iter().any(|m| m["step_id"] == id && m["kind"] == "communication")
+            items
+                .iter()
+                .any(|m| m["step_id"] == id && m["kind"] == "communication")
         });
     if !needs_owner && closing_message(recent, step, result) {
         return Ok(());
@@ -244,13 +260,18 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
         let owner = field(reuse, "run_id");
         let message = field(reuse, "published_message_id");
         if message.is_empty() || !handoff_owner(record, owner) {
-            return Err("The closing publication does not identify a handoff for this step.".into());
+            return Err(
+                "The closing publication does not identify a handoff for this step.".into(),
+            );
         }
         let page = publication_page(api, sid, owner, message)?;
         let item = &page["items"][0];
-        if page["publication_run_id"] != owner || item["id"] != message
-            || item["session_id"] != sid || item["step_id"] != id
-            || item["kind"] != "communication" || !item["recipient"].is_null()
+        if page["publication_run_id"] != owner
+            || item["id"] != message
+            || item["session_id"] != sid
+            || item["step_id"] != id
+            || item["kind"] != "communication"
+            || !item["recipient"].is_null()
             || (item["actor"] != "SessionSpirit" && item["actor"] != record["role"])
         {
             result["unresolved_publication"] = json!(message);
@@ -279,6 +300,7 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
             sid,
             vec![
                 ("response_step_id", id.into()),
+                ("include_work", "false".into()),
                 ("before", seq.to_string()),
                 ("limit", "80".into()),
             ],
@@ -330,9 +352,15 @@ pub(super) fn adjustment_error(session: &Value) -> Option<&Value> {
         field(error, "code"),
     ) {
         ("needs_attention", "external_tools", "budget_closing_conflict")
-            if !error["details"]["closing_reservation_run_id"].is_null() => closing_conflict(session),
+            if !error["details"]["closing_reservation_run_id"].is_null() =>
+        {
+            closing_conflict(session)
+        }
         ("budget_exhausted", "external_tools", "budget_input_too_large")
-            if error["details"]["run_id"] == run["id"] => None,
+            if error["details"]["run_id"] == run["id"] =>
+        {
+            None
+        }
         ("needs_attention", "context_limit" | "context_refresh", "needs_capacity")
         | ("needs_attention", "external_tools", "budget_closing_conflict")
         | (
@@ -385,12 +413,17 @@ pub(super) fn handoff_error(session: &Value) -> Option<&Value> {
 
 fn retry_chat(api: &ResearchApi, session: &Value) -> Option<String> {
     let id = field(session, "id");
-    if id.is_empty() || !session["deleted_at"].is_null()
+    if id.is_empty()
+        || !session["deleted_at"].is_null()
         || super::reply::current(session)?["id"] != session["main_run"]["id"]
     {
         return None;
     }
-    Some(format!("{} chat --session {}", api.command_prefix(), super::routing::shell_arg(id)))
+    Some(format!(
+        "{} chat --session {}",
+        api.command_prefix(),
+        super::routing::shell_arg(id)
+    ))
 }
 
 fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
@@ -467,8 +500,10 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         if error["code"] == "needs_capacity" {
             data["error"]["job_id"] = details["job_id"].clone();
         } else {
-            if matches!(field(main, "waiting_reason"), "external_tools" | "context_limit" | "context_refresh")
-                && details["run_id"].is_string()
+            if matches!(
+                field(main, "waiting_reason"),
+                "external_tools" | "context_limit" | "context_refresh"
+            ) && details["run_id"].is_string()
             {
                 data["error"]["waiting_on_run_id"] = details["run_id"].clone();
             }
@@ -745,13 +780,23 @@ fn follow(
     let mut previous = String::new();
     let mut compact = initial.is_some_and(|s| s.get("handoff_status").is_some());
     loop {
-        let mut progress = if compact {
+        let mut progress = if compact && output.jsonl {
+            api.request(
+                &["sessions", id],
+                &[
+                    ("view", "progress".into()),
+                    ("events_after", cursor.events.to_string()),
+                ],
+                None,
+            )
+        } else if compact {
             api.progress(id)
         } else {
-            api.workspace(id)
+            api.chat_workspace(id)
         }?;
+        let mut events = progress.get_mut("event_page").map(Value::take);
         if compact && outcome(&progress).is_some() {
-            progress = api.workspace(id)?;
+            progress = api.chat_workspace(id)?;
         }
         compact = progress.get("handoff_status").is_some();
         let stopped = outcome(&progress);
@@ -761,10 +806,19 @@ fn follow(
             } else {
                 u64::MAX
             };
+            // The closing workspace can include events committed after the
+            // progress read. Drain through its own cursor, including when the
+            // bundled page was empty or an older service omitted it.
             while cursor.events < end {
-                api.event_page(id, cursor, end, |event| {
-                    line(&json!({"type":"event","event":event}))
-                })?;
+                let emit = |event: &Value| line(&json!({"type":"event","event":event}));
+                if let Some(page) = events.take() {
+                    if stopped.is_some() && page.as_array().is_some_and(Vec::is_empty) {
+                        continue;
+                    }
+                    ResearchApi::emit_events(&page, cursor, end, emit)?;
+                } else {
+                    api.event_page(id, cursor, end, emit)?;
+                }
                 if !cursor.more_events || stopped.is_none() {
                     break;
                 }
@@ -1049,21 +1103,34 @@ mod tests {
         }});
         let result = summary(&api, &session).unwrap();
         assert_eq!(result["run_id"], "current");
-        assert_eq!(result["error"], json!({
-            "code":"configuration_incomplete","message":"Select a model service"
-        }));
+        assert_eq!(
+            result["error"],
+            json!({
+                "code":"configuration_incomplete","message":"Select a model service"
+            })
+        );
         assert!(result.get("retry_command").is_none());
 
         session["id"] = json!("session1");
-        session["runs"] = json!([{"id":"current","kind":"core","actor":"Agent1","status":"waiting"}]);
+        session["runs"] =
+            json!([{"id":"current","kind":"core","actor":"Agent1","status":"waiting"}]);
         session["main_run"]["error"]["details"]["missing_connection_id"] = json!("lab");
         let result = summary(&api, &session).unwrap();
-        assert_eq!(result["error"]["details"], json!({"missing_connection_id":"lab"}));
+        assert_eq!(
+            result["error"]["details"],
+            json!({"missing_connection_id":"lab"})
+        );
         assert_eq!(result["retry_command"], "/retry");
-        assert_eq!(result["chat_command"], format!("{} chat --session session1", api.command_prefix()));
+        assert_eq!(
+            result["chat_command"],
+            format!("{} chat --session session1", api.command_prefix())
+        );
 
         session["runs"][0]["id"] = json!("newer");
-        assert!(summary(&api, &session).unwrap().get("retry_command").is_none());
+        assert!(summary(&api, &session)
+            .unwrap()
+            .get("retry_command")
+            .is_none());
         session["execution_control"] = json!({"state":"paused"});
         assert!(summary(&api, &session).unwrap().get("error").is_none());
         session["execution_control"] = Value::Null;
@@ -1224,7 +1291,10 @@ mod tests {
         assert!(display::message(&messages[0]).contains("Missing from snapshot: study/fit.csv"));
         for session in [json!({"conversation":messages}), json!({})] {
             let text = display::session_text(&session, "Complete", false, "cli", Some(&result));
-            assert_eq!(text.matches("Missing from snapshot: study/fit.csv").count(), 1);
+            assert_eq!(
+                text.matches("Missing from snapshot: study/fit.csv").count(),
+                1
+            );
         }
     }
 
@@ -1335,7 +1405,10 @@ mod tests {
                 area: None,
             }),
         );
-        let prefix = format!("{} --project-owner=alice --shared-project=lab --host https://example.test:8800/team", crate::command_name());
+        let prefix = format!(
+            "{} --project-owner=alice --shared-project=lab --host https://example.test:8800/team",
+            crate::command_name()
+        );
         let q = if cfg!(windows) { '"' } else { '\'' };
         assert_eq!(api.command_prefix(), prefix);
         assert_eq!(
@@ -1390,7 +1463,10 @@ mod tests {
             "status":"waiting","waiting_reason":"budget_group",
             "error":{"code":"budget_input_too_large","message":"Request needs 201 tokens, 200 available."}
         }});
-        assert_eq!(summary(&api, &session).unwrap()["error"], session["main_run"]["error"]);
+        assert_eq!(
+            summary(&api, &session).unwrap()["error"],
+            session["main_run"]["error"]
+        );
         session["status"] = json!("waiting_for_condition");
         assert!(summary(&api, &session).unwrap().get("error").is_none());
     }
@@ -1409,10 +1485,13 @@ mod tests {
         let result = summary(&api, &session).unwrap();
         assert_eq!(result["outcome"], "budget_exhausted");
         assert_eq!(result["run_id"], "parent");
-        assert_eq!(result["error"], json!({
-            "code":"budget_input_too_large","message":"Request needs 201 tokens.",
-            "waiting_on_run_id":"child","budget_scope":"run"
-        }));
+        assert_eq!(
+            result["error"],
+            json!({
+                "code":"budget_input_too_large","message":"Request needs 201 tokens.",
+                "waiting_on_run_id":"child","budget_scope":"run"
+            })
+        );
         session["main_run"]["error"]["details"] = json!({"run_id":"child"});
         let group = summary(&api, &session).unwrap();
         assert_eq!(group["error"]["waiting_on_run_id"], "child");

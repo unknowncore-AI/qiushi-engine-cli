@@ -28,6 +28,7 @@ OWNERS = sa.Table("aros_storage_owners", sa.MetaData(),
 _POSTGRES_ENGINES = OrderedDict()
 _ENGINE_LOCK = Lock()
 POSTGRES_POOL_SIZE = 4
+SQLITE_POOL_SIZE = 4
 
 
 def _dispose_postgres_engines():
@@ -62,14 +63,17 @@ def _postgres_engine(config):
 
 class Row(Mapping):
     """Mapping access for domain rows, with positional access for scalar queries."""
+    __slots__ = ("_row", "_mapping")
+
     def __init__(self, row):
         self._row = row
+        self._mapping = row._mapping
 
     def __getitem__(self, key):
-        return self._row[key] if isinstance(key, (int, slice)) else self._row._mapping[key]
+        return self._row[key] if isinstance(key, (int, slice)) else self._mapping[key]
 
     def __iter__(self):
-        return iter(self._row._mapping)
+        return iter(self._mapping)
 
     def __len__(self):
         return len(self._row)
@@ -114,7 +118,8 @@ def _sqlite_engine(target, *, pooled=False):
                                                      check_same_thread=str(target.local_path) == ":memory:")))
     engine = sa.create_engine(sa.URL.create("sqlite+pysqlite", database=str(target.local_path)),
         isolation_level="AUTOCOMMIT", hide_parameters=True, creator=create,
-        **({"poolclass": RetainedSQLitePool, "pool_size": 4, "max_overflow": -1} if pooled else {"poolclass": NullPool}))
+        **({"poolclass": RetainedSQLitePool, "pool_size": SQLITE_POOL_SIZE, "max_overflow": -1}
+           if pooled else {"poolclass": NullPool}))
 
     @sa.event.listens_for(engine, "connect")
     def configure(dbapi, _):
@@ -200,6 +205,16 @@ class Connection:
         driver = self.connection.connection.driver_connection
         return driver.in_transaction if self.dialect == "sqlite" else int(driver.info.transaction_status) in {2, 3}
 
+    def sqlite_cell_bytes(self, table, column, rowid, offset, limit):
+        """Use the current read transaction so the selected row and slice agree."""
+        driver = self.connection.connection.driver_connection
+        with driver.blobopen(table, column, rowid, readonly=True) as cell:
+            size = len(cell)
+            if offset >= size:
+                return size, b""
+            cell.seek(offset)
+            return size, cell.read(limit)
+
     @contextmanager
     def session(self):
         """Keep one driver session for a transaction, lock or raw SQL consumer."""
@@ -255,14 +270,17 @@ class Connection:
     def execute(self, statement, parameters=None):
         try:
             with self.session():
-                if isinstance(statement, str):
-                    if parameters is not None and not isinstance(parameters, Mapping):
-                        if self.dialect != "sqlite":
-                            raise ValueError("PostgreSQL operations require named parameters or SQLAlchemy expressions")
-                        cursor = self.connection.exec_driver_sql(statement, tuple(parameters))
-                    else:
-                        cursor = self.connection.execute(sa.text(statement), parameters or {})
+                if isinstance(statement, str) and self.dialect == "sqlite":
+                    # SQLite accepts :name directly. Keep the driver statement
+                    # stable across repeated calls inside the single writer.
+                    if parameters is not None and not isinstance(parameters, dict):
+                        parameters = dict(parameters) if isinstance(parameters, Mapping) else tuple(parameters)
+                    cursor = self.connection.exec_driver_sql(statement, parameters)
                 else:
+                    if isinstance(statement, str):
+                        if parameters is not None and not isinstance(parameters, Mapping):
+                            raise ValueError("PostgreSQL operations require named parameters or SQLAlchemy expressions")
+                        statement = sa.text(statement)
                     cursor = self.connection.execute(statement, parameters or {})
                 return Result(cursor)
         except sa.exc.DBAPIError as error:

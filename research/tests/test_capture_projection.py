@@ -88,6 +88,136 @@ class CaptureProjectionTests(unittest.TestCase):
         current = service.store.require("research_runs", run)
         self.assertEqual([snap["revision"] for _, snap in snapshots(service, current, sid)], [1, 2])
 
+    def test_reads_one_capture_at_a_time_and_prefers_the_original_organized_cut(self):
+        from aros_research.context.native_source import iter_snapshots
+
+        service, sid, run, _, _ = self.prepare_step()
+        for rev in (1, 2, 3):
+            service.db.execute("""INSERT INTO research_native_snapshots
+                (id,session_id,run_id,revision,snapshot,created_at) VALUES(:id,:sid,:run,:rev,:data,'now')""",
+                dict(id=f"capture_{rev}", sid=sid, run=run, rev=rev, data=json.dumps({"revision": rev})))
+        latest = dict(id=run, revision=4, snapshot=json.dumps({"revision": 4}))
+        organized = ({"continuation_job_id": "second"}, {"revision": 2, "original": True})
+        with patch("aros_research.context.native_source._continuation_snapshots", return_value=[organized]), \
+                patch.object(json, "loads", wraps=json.loads) as decode:
+            sources = iter_snapshots(service, latest, sid)
+            self.assertEqual(next(sources), ({"snapshot_id": "capture_1"}, {"revision": 1}))
+            self.assertEqual(decode.call_count, 1)
+            self.assertEqual(next(sources), organized)
+            self.assertEqual(decode.call_count, 1)
+            self.assertEqual(list(sources), [({"snapshot_id": "capture_3"}, {"revision": 3}), ({}, {"revision": 4})])
+            self.assertEqual(decode.call_count, 3)
+        self.assertEqual(list(iter_snapshots(service, latest, sid, through="before")), [])
+
+    def test_organized_branch_opens_sources_in_order_and_returns_each_observation_once(self):
+        from aros_research.context import native_source
+        from aros_research.continuation import ContinuationService
+        from aros_research.database import transaction
+        from aros_research.spirit import branch_context
+
+        service, sid, run, _, _ = self.prepare_step()
+        spec = json.loads(service.store.require("research_runs", run)["spec"])
+        target = service.db.target
+        path = target.storage.target(target.local_path.with_name("continuation.sqlite"), "continuation")
+        ContinuationService(path, None, None)
+        prefix = [dict(role="user", message_id="question", content=[])]
+        call = dict(role="assistant", message_id="open", content=[],
+                    tool_calls=[dict(tool_call_id="probe", name="read", arguments={"path": "λ.csv"})])
+        value = dict(role="tool", message_id="measured", tool_call_id="probe",
+                     content=[dict(type="text", text="12.4 V\0"), dict(type="image", source={"uri": "data:x"})])
+        with transaction(path, write=True, owner=("continuation", run)) as db, service.store.transaction(sid):
+            def save(key, revision, messages, *, before=True, legacy=False):
+                snapshot = dict(spec=spec, revision=revision, messages=prefix + messages, status="waiting")
+                db.execute("""INSERT INTO continuation_jobs(job_id,run_id,request,status,record)
+                    VALUES(:job,:run,'{}','applied',:record)""",
+                    dict(run=run, job=key, record=json.dumps({"snapshot": snapshot})))
+                service.db.execute("""INSERT INTO research_context_requests
+                    (id,session_id,run_id,submission,control_epoch,state,job,created_at,updated_at)
+                    VALUES(:job,:session,:run,'{}',0,'complete',:cursor,:date,:date)""",
+                    dict(run=run, job=key, session=sid, date="a" if before else "z",
+                         cursor=None if legacy else json.dumps({"source_cursor": {"revision": revision}})))
+
+            save("original", 2, [call, value])
+            save("retry", 2, [call, dict(value, content=[])])
+            save("earlier", 1, [call])
+            save("later", 3, [call, value, dict(role="user", message_id="correction", content=[])], before=False)
+        current = dict(id=run, session_id=sid, spec=spec, status="completed", revision=4,
+                       snapshot=dict(revision=4, context_version=3, messages=[
+                           dict(role="assistant", message_id="answer", content=[dict(type="text", text="Done")])]))
+        with patch.object(native_source, "_saved_snapshot", wraps=native_source._saved_snapshot) as opened:
+            sources = native_source.iter_snapshots(service, current, sid, through="m")
+            self.assertEqual(next(sources)[0], {"continuation_job_id": "earlier"})
+            self.assertEqual([c.args[-1] for c in opened.call_args_list], ["earlier"])
+            self.assertEqual([ref for ref, _ in sources], [{"continuation_job_id": "original"}])
+            self.assertEqual([c.args[-1] for c in opened.call_args_list], ["earlier", "original"])
+        retry = dict(kind="native_observation", run_id=run, revision=2,
+                     continuation_job_id="retry", message_id="measured")
+        self.assertEqual(json.loads(native_source.read_source(service, retry, caller=spec)["text"])["content"], [])
+        # A retained request without its summary still has its original source.
+        with transaction(path, write=True, owner=("continuation", run)) as db, service.store.transaction(sid):
+            save("legacy", 0, [dict(role="user", message_id="original-input", content=[])], legacy=True)
+        branch = dict(id="branch", snapshot_id="base", owns_pause=True)
+        with patch.object(branch_context, "project", wraps=branch_context.project) as project:
+            result, refs = branch_context.observations(service, current, branch, prefix)
+        expected = ["original-input", "open", "measured", "correction", "answer"]
+        self.assertEqual([m["message_id"] for m in result["messages"]], expected)
+        self.assertEqual([m["message_id"] for c in project.call_args_list for m in c.args[0]["messages"]], expected)
+        self.assertEqual(refs["open"]["continuation_job_id"], "earlier")
+        self.assertEqual(refs["measured"]["continuation_job_id"], "original")
+        text, media = result["messages"][2]["content"]
+        self.assertEqual(text, value["content"][0])
+        self.assertEqual(native_source.read_source(service, media["native_ref"], caller=spec, original=True)["content"],
+                         value["content"][1:])
+        frozen = native_source.iter_snapshots(service, current, sid, through="m")
+        self.assertEqual([snap["revision"] for _, snap in frozen], [0, 1, 2])
+
+    def test_memory_opens_only_needed_jobs_and_stops_at_a_changed_intermediate_cut(self):
+        from aros_research.context.step_events import _run_events
+        from aros_research.spirit.native_coverage import NativeCoverage
+
+        service, sid, run, _, _ = self.prepare_step()
+        spec = json.loads(service.store.require("research_runs", run)["spec"])
+        sample = dict(role="tool", tool_call_id="read", message_id="sample",
+                      content=[dict(type="text", text="12.4 V")])
+        with service.store.transaction(sid):
+            for i in (1, 2, 3):
+                job = f"memory_{i}"
+                native = dict(run_id=f"source_{i}", snapshot_id=f"capture_{i}", revision=1)
+                ref = dict(session_id=sid, job_id=job, **native)
+                cut = dict(previous_revision=i - 1, native_refs=[ref])
+                request = dict(source_cut={} if i == 2 else cut, records=[dict(kind="run_consumed",
+                    record=dict(native_source=native, new_native_messages=[sample]))])
+                params = dict(session=sid, job=job, revision=i, previous=i - 1,
+                              request=json.dumps(request), cut=json.dumps(cut))
+                service.db.execute("""INSERT INTO research_spirit_memory_jobs
+                    (id,session_id,base_revision,after_event,through_event,request,state,published_revision,created_at)
+                    VALUES(:job,:session,:previous,:previous,:revision,:request,'published',:revision,'now')""", params)
+                service.db.execute("""INSERT INTO research_spirit_memory
+                    (session_id,revision,content,artifacts,created_at,through_event,source_cut,job_id)
+                    VALUES(:session,:revision,'{}','[]','now',:revision,:cut,:job)""", params)
+        memory = dict(session_id=sid, revision=3, run_id=None, through_event=3, source_cut=cut, content={})
+        newest = dict(id="source_3", spec=spec, kind="core")
+        different_owner = dict(spec, scope={**spec["scope"], "workspace_id": "another"})
+        captures = iter([({"snapshot_id": "capture_3"}, dict(revision=1, spec=different_owner, messages=[sample]))])
+        full, = _run_events(newest, captures, {}, set(), coverage=NativeCoverage(service, sid, memory))
+        self.assertEqual(full["content"], sample["content"])
+        self.assertNotIn("represented_by", full)
+        with patch.object(service.store, "one", wraps=service.store.one) as query:
+            coverage = NativeCoverage(service, sid, memory)
+            self.assertIsNone(coverage.match(dict(id="unpublished", spec=spec), sample))
+            query.assert_not_called()
+            captures = iter([({"snapshot_id": "earlier"}, dict(revision=0, spec=spec, messages=[sample])),
+                             ({"snapshot_id": "capture_3"}, dict(revision=1, spec=spec, messages=[sample]))])
+            event, = _run_events(newest, captures, {}, set(), coverage=coverage)
+            self.assertEqual(event["source"]["read_ref"]["snapshot_id"], "earlier")
+            self.assertEqual(event["represented_by"]["job_id"], "memory_3")
+            self.assertEqual(event["selection"], "reference_only")
+            self.assertIsNone(coverage.match(newest, dict(sample, is_error=True)))
+            self.assertEqual(query.call_count, 1)
+            self.assertIsNone(coverage.match(dict(id="source_1", spec=spec), sample))
+            self.assertEqual(set(coverage.refs), {"source_3"})
+            self.assertEqual([call.args[1]["job"] for call in query.call_args_list], ["memory_3", "memory_2"])
+
     def test_merged_observation_survives_parent_completion_but_is_not_added_twice(self):
         from aros_research.context.step_events import read_steps
         from aros_research.context.native_source import read_source
@@ -167,6 +297,25 @@ class CaptureProjectionTests(unittest.TestCase):
         selected = json.loads(page["text"])["content"][1]["native_ref"]
         self.assertEqual(selected, {**ref, "content_index": 1})
         self.assertEqual(read(ref=selected, original=True)[1], [audio])
+
+    def test_retry_after_a_lost_restore_receipt_keeps_one_portable_destination(self):
+        service, sid, run, step, checkpoint = self.prepare_step()
+        service.gateway = Mock()
+        service.gateway.restore_workspace.side_effect = ConnectionError
+        checkpoint["workspace_snapshot"] = {"relative_path": "study", "snapshot_id": "files"}
+        checkpoint["workspace_capture"] = {"command_id": "step-files:" + run,
+                                           "relative_path": "study", "working_directory": "workspace"}
+        with service.store.transaction(sid):
+            service.db.execute("UPDATE research_steps SET status='committed',checkpoint=:checkpoint WHERE id=:id",
+                               {"id": step, "checkpoint": json.dumps(checkpoint)})
+        for path in (r"Projects\Grid #2", "./Projects/Grid #2/", "workspace:///Projects/Grid%20%232"):
+            with self.assertRaises(ConnectionError):
+                fork(service, sid, step, target_directory=path, command_id="new-grid")
+        self.assertEqual([call.args for call in service.gateway.restore_workspace.call_args_list],
+                         [("files", "Projects/Grid #2", "fork-files:new-grid")] * 3)
+        with self.assertRaises(ValueError):
+            fork(service, sid, step, target_directory="D:/Other", command_id="wrong-drive")
+        self.assertEqual(service.gateway.restore_workspace.call_count, 3)
 
     def test_stale_snapshot_cannot_be_restored_by_replaying_a_pending_fork(self):
         service, sid, run, step, checkpoint = self.prepare_step()

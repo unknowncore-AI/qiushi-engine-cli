@@ -1,12 +1,23 @@
 use super::super::{display, field, Value};
 use super::{clip, paint, status::token_usage, Tone, View};
 use std::cell::{Ref, RefCell};
+use std::collections::HashMap;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Default)]
+struct Layout {
+    width: usize,
+    rows: Vec<String>,
+    preparation: Option<usize>,
+}
 
 #[derive(Default)]
 pub(super) struct Study {
     pub(super) answer_id: Option<String>,
     lines: Vec<(Tone, String, usize)>,
-    rendered: RefCell<(usize, Vec<String>)>,
+    usage: Vec<String>,
+    preparation_line: Option<usize>,
+    rendered: RefCell<Layout>,
 }
 
 impl Study {
@@ -24,20 +35,19 @@ impl Study {
     }
 
     fn excerpt(&mut self, text: &str, lines: usize) {
-        let first = text
-            .lines()
-            .map(str::trim)
-            .find(|s| !s.is_empty() && !s.starts_with('#'))
-            .unwrap_or_else(|| text.trim().trim_start_matches('#').trim());
-        let first = first.trim_start_matches("- ").trim_matches('*');
+        self.show_excerpt(excerpt(text), lines);
+    }
+
+    fn show_excerpt(&mut self, first: String, lines: usize) {
         if !first.is_empty() {
-            self.lines.push((Tone::Normal, clip(first, 512), lines));
+            self.lines.push((Tone::Normal, first, lines));
         }
     }
 
     pub(super) fn update(&mut self, snapshot: &Value) {
         self.lines.clear();
-        self.rendered.get_mut().1.clear();
+        self.preparation_line = None;
+        self.rendered.get_mut().rows.clear();
 
         let pending: Vec<_> = display::pending_decisions(snapshot).collect();
         self.answer_id = match pending.as_slice() {
@@ -73,6 +83,8 @@ impl Study {
         }
 
         self.activity(snapshot);
+        self.steps(snapshot);
+        self.recent_files(snapshot);
         let goal = field(snapshot, "goal").trim();
         if !goal.is_empty() {
             let original = field(snapshot, "original_goal").trim();
@@ -93,33 +105,21 @@ impl Study {
                 }
                 self.lines
                     .push((Tone::Muted, "/goal · full text".into(), 1));
-            } else {
+            } else if self.lines.is_empty() {
                 self.section("Objective");
                 self.excerpt(goal, 3);
             }
         }
 
-        self.steps(snapshot);
-        self.recent_files(snapshot);
         let model = field(&snapshot["model"], "model");
         let (tokens, details) = token_usage(snapshot, false);
-        if !model.is_empty() || !tokens.is_empty() || !details.is_empty() {
-            self.section(if model.is_empty() {
-                "Usage"
-            } else {
-                "Model & usage"
-            });
-            if !model.is_empty() {
-                self.lines
-                    .push((Tone::Normal, model.to_owned(), usize::MAX));
-            }
-            if !tokens.is_empty() {
-                self.lines.push((Tone::Normal, tokens, usize::MAX));
-            }
-            if !details.is_empty() {
-                self.lines
-                    .push((Tone::Muted, details.join("   "), usize::MAX));
-            }
+        self.usage = [model.to_owned(), tokens]
+            .into_iter()
+            .chain(details)
+            .filter(|text| !text.is_empty())
+            .collect();
+        if !self.usage.is_empty() && !self.lines.is_empty() {
+            self.lines.push((Tone::Muted, String::new(), 1));
         }
     }
 
@@ -195,6 +195,35 @@ impl Study {
             None => "Research steps".to_owned(),
         });
         let messages = items(&snapshot["conversation"]);
+        // The workspace carries a page of messages and potentially thousands of
+        // steps. Resolve publications once per snapshot, including on reconnect.
+        let mut by_run = HashMap::new();
+        let mut by_step = HashMap::new();
+        let mut preparation_text = None;
+        for (index, message) in messages.iter().enumerate() {
+            if message["kind"] == "decision_request" {
+                continue;
+            }
+            if message_text(message).is_none() {
+                continue;
+            }
+            let author = field(message, "actor");
+            if let Some(run) = message["source_run_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+            {
+                by_run.insert((run, author), index);
+            }
+            if let Some(step) = message["step_id"]
+                .as_str()
+                .filter(|id| !id.is_empty() && !author.is_empty())
+            {
+                by_step.insert((step, author), index);
+            }
+            if author == "SessionSpirit" && message["step_ordinal"] == 0 {
+                preparation_text = message_excerpt(message);
+            }
+        }
         for step in steps.iter().rev() {
             let (tone, mark) = match field(step, "status") {
                 "committed" => (Tone::Success, "✓"),
@@ -221,30 +250,74 @@ impl Study {
             if !activity.is_empty() {
                 self.lines.push((Tone::Muted, activity.join(" · "), 2));
             }
-            if let Some(text) = step_text(step, messages) {
+            // A Spirit review may reference the same Step as its Core author.
+            let title = step["title"].as_str().filter(|s| !s.is_empty());
+            let author = field(step, "role");
+            let run = field(step, "run_id");
+            let publication = [
+                by_run.get(&(run, author)),
+                by_run.get(&(run, "")),
+                by_step.get(&(field(step, "id"), author)),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            if let Some(text) = title {
                 self.excerpt(text, 2);
+            } else if let Some(text) = publication.and_then(|&i| message_excerpt(&messages[i])) {
+                self.show_excerpt(text, 2);
             }
         }
         if preparation {
-            self.lines
-                .push((Tone::Normal, "○ Step 0  Spirit · Preparation".into(), 1));
-            if let Some(text) = messages
-                .iter()
-                .rev()
-                .filter(|m| m["actor"] == "SessionSpirit" && m["step_ordinal"] == 0)
-                .find_map(message_text)
+            self.preparation_line = Some(self.lines.len());
+            let initial = &snapshot["run_history"]["sections"]["initial"];
+            let (tone, mark) = if initial["total"].as_u64().is_some_and(|n| n > 0)
+                && initial["statuses"]["completed"] == initial["total"]
             {
-                self.excerpt(text, 2);
+                (Tone::Success, "✓")
+            } else {
+                (Tone::Normal, "○")
+            };
+            self.lines
+                .push((tone, format!("{mark} Step 0  Spirit · Preparation"), 1));
+            if let Some(text) = preparation_text {
+                self.show_excerpt(text, 2);
             }
         }
     }
 
-    fn layout(&self, width: usize) -> Ref<'_, Vec<String>> {
+    pub(super) fn has_preparation(&self) -> bool {
+        self.preparation_line.is_some()
+    }
+
+    pub(super) fn preparation_row(&self, width: usize) -> Option<usize> {
+        self.layout(width).preparation
+    }
+
+    fn layout(&self, width: usize) -> Ref<'_, Layout> {
         let mut cache = self.rendered.borrow_mut();
-        if cache.0 != width || cache.1.is_empty() {
-            let rows = &mut cache.1;
+        if cache.width != width || cache.rows.is_empty() {
+            let Layout {
+                rows, preparation, ..
+            } = &mut *cache;
             rows.clear();
-            for (tone, text, count) in &self.lines {
+            *preparation = None;
+            // Break between counters first. Only wrap a field if it cannot fit by itself.
+            let mut usage: Vec<(Tone, String, usize)> = Vec::new();
+            for field in &self.usage {
+                if let Some((_, line, _)) = usage.last_mut() {
+                    if line.width() + 3 + field.width() <= width {
+                        line.push_str("   ");
+                        line.push_str(field);
+                        continue;
+                    }
+                }
+                usage.push((Tone::Muted, field.clone(), usize::MAX));
+            }
+            for (index, (tone, text, count)) in self.lines.iter().chain(&usage).enumerate() {
+                if self.preparation_line == Some(index) {
+                    *preparation = Some(rows.len());
+                }
                 if *count == 1 || width < 2 {
                     rows.push(paint(*tone, clip(text, width)));
                     continue;
@@ -264,18 +337,19 @@ impl Study {
                     rows.push(paint(*tone, format!("{indent}{}", clip(line.trim(), cols))));
                 }
             }
-            cache.0 = width;
+            cache.width = width;
         }
         drop(cache);
-        Ref::map(self.rendered.borrow(), |cache| &cache.1)
+        self.rendered.borrow()
     }
 
     pub(super) fn height(&self, width: usize) -> usize {
-        self.layout(width).len()
+        self.layout(width).rows.len()
     }
 
     pub(super) fn rows(&self, width: usize, height: usize, offset: usize) -> Vec<String> {
         self.layout(width)
+            .rows
             .iter()
             .skip(offset)
             .take(height)
@@ -306,30 +380,72 @@ fn items(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
-fn step_text<'a>(step: &'a Value, messages: &'a [Value]) -> Option<&'a str> {
-    if let Some(title) = step["title"].as_str().filter(|s| !s.is_empty()) {
-        return Some(title);
+fn excerpt(text: &str) -> String {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !s.starts_with('#'))
+        .unwrap_or_else(|| text.trim().trim_start_matches('#').trim());
+    let first = first.trim_start_matches("- ").trim_matches('*');
+    clip(first, 512)
+}
+
+// Keep only the visible lines from the last page. File bindings, Step
+// ownership and activity always come from the new workspace snapshot.
+#[derive(Default)]
+pub(in crate::research) struct Panel {
+    excerpts: HashMap<String, Option<String>>,
+}
+
+impl Panel {
+    pub(in crate::research) fn new(snapshot: &Value) -> Self {
+        Self {
+            excerpts: items(&snapshot["conversation"])
+                .iter()
+                .filter_map(|message| {
+                    Some((message["id"].as_str()?.to_owned(), message_excerpt(message)))
+                })
+                .collect(),
+        }
     }
-    messages
-        .iter()
-        .rev()
-        .filter(|m| m["kind"] != "decision_request")
-        .filter(|m| {
-            if let Some(actor) = m["actor"].as_str().filter(|s| !s.is_empty()) {
-                if actor != field(step, "role") {
-                    return false;
-                }
-            }
-            (step["run_id"].is_string() && m["source_run_id"] == step["run_id"])
-                || (step["id"].is_string()
-                    && m["step_id"] == step["id"]
-                    && step["role"].is_string()
-                    && m["actor"] == step["role"])
-        })
-        .find_map(message_text)
+
+    pub(in crate::research) fn fill(&self, snapshot: &mut Value, arrivals: &[Value]) -> bool {
+        let Some(messages) = snapshot["conversation"].as_array_mut() else {
+            return false;
+        };
+        let fresh: HashMap<_, _> = arrivals
+            .iter()
+            .filter_map(|m| Some((m["id"].as_str()?, m)))
+            .collect();
+        for message in messages {
+            let Some(id) = message["id"].as_str() else {
+                return false;
+            };
+            let text = if let Some(new) = fresh.get(id) {
+                message_excerpt(new)
+            } else if let Some(saved) = self.excerpts.get(id) {
+                saved.clone()
+            } else {
+                // The workspace can advance beyond the preceding message GET.
+                return false;
+            };
+            message["panel_excerpt"] = Value::from(text);
+        }
+        true
+    }
+}
+
+fn message_excerpt(message: &Value) -> Option<String> {
+    match message.get("panel_excerpt") {
+        Some(saved) => saved.as_str().map(str::to_owned),
+        None => message_text(message).map(excerpt),
+    }
 }
 
 fn message_text(message: &Value) -> Option<&str> {
+    if let Some(saved) = message.get("panel_excerpt") {
+        return saved.as_str();
+    }
     items(&message["content"]).iter().find_map(|block| {
         block["text"]
             .as_str()
@@ -507,4 +623,49 @@ fn study_distinguishes_revised_goals_and_keeps_the_core_authors_own_summary() {
     }
     assert!(!lines.contains("Test a second band."));
     assert!(!lines.contains("Step 0"));
+}
+
+#[test]
+fn usage_keeps_labels_with_counts_when_resizing() {
+    let study = Study::new(&serde_json::json!({"usage":{
+        "known_total_tokens":18320, "known_input_tokens":16400, "known_output_tokens":1920,
+        "known_cache_read_tokens":12288, "known_cache_write_tokens":0
+    }}));
+    for width in [120, 40, 78, 24, 120] {
+        let rows = study.rows(width, 20, 0);
+        for field in [
+            "Tokens 18,320",
+            "Input 16,400",
+            "Output 1,920",
+            "Cache read 12,288",
+            "Cache write 0",
+        ] {
+            assert!(
+                rows.iter().any(|row| row.contains(field)),
+                "{width}: {rows:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn panel_joins_excerpts_by_publication_and_refreshes_file_ownership() {
+    use serde_json::json;
+    let first = json!({"id":"one","actor":"SessionSpirit","step_ordinal":0,
+        "content":[{"type":"text","text":"# Preparation\n- **测量光谱**"}]});
+    let arrived = json!({"id":"two","actor":"Agent1","step_id":"s",
+        "content":[{"type":"text","text":"Second pass"}]});
+    let prior = Panel::new(&json!({"conversation":[first]}));
+    let mut snapshot = json!({"steps":[{"id":"s","ordinal":1,"role":"Agent1"}],
+        "run_history":{"sections":{"initial":{"total":1}}},
+        "conversation":[{"id":"one","actor":"SessionSpirit","step_ordinal":0,
+            "outputs":{"files":[{"mode":"current","path":"latest.csv"}]}},
+            {"id":"two","actor":"Agent1","step_id":"s"}]});
+    assert!(!prior.fill(&mut snapshot.clone(), &[]));
+    assert!(prior.fill(&mut snapshot, &[arrived]));
+    let study = Study::new(&snapshot);
+    for text in ["测量光谱", "Second pass", "latest.csv · current"] {
+        assert!(study.lines.iter().any(|line| line.1.contains(text)));
+    }
+    assert!(!Panel::new(&snapshot).fill(&mut json!({"conversation":[{"id":"other"}]}), &[]));
 }

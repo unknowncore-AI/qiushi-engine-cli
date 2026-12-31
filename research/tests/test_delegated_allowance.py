@@ -34,6 +34,80 @@ class DelegatedAllowanceTests(unittest.TestCase):
 
         return service, runs, parent, child, wait
 
+    def test_loop_reserves_one_allowance_and_waits_for_concurrent_budget_edit(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from aros_research.core.allowance import sync
+        from aros_research.core.budget import update_budget
+        from aros_research.knowledge_access import interpretation_spec
+        from aros_research.ttcs import NotReady
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        path = Path(root) / "research.sqlite"
+        db, other = connect(path), connect(path)
+        self.addCleanup(db.close)
+        self.addCleanup(other.close)
+        gateway = Mock(spec=["update_budget_group"])
+        service, editor = ResearchService(db, gateway), ResearchService(other, gateway)
+        app = SimpleNamespace(service=lambda: nullcontext(service))
+        scope = {"user_id": "u", "workspace_id": "w"}
+        sid = service.create_session("Compare spectra", scope=scope, workspace_root=root, max_total_tokens=8000,
+            model={"model": "fixture"}, sync_instruction_files=False)["id"]
+        service.start_loop(sid, command_id="start", include_snapshot=False)
+        editor.start_loop(sid, command_id="start", include_snapshot=False)
+        reserved = editor.store.one("SELECT group_id FROM research_budget_groups WHERE session_id=:sid", {"sid": sid})
+        self.assertIsNotNone(reserved)
+        gateway.update_budget_group.assert_not_called()
+        attempts = []
+
+        def accept(group, owner, limit, command, *, expected_revision, session_id):
+            attempts.append((group, limit, expected_revision))
+            if len(attempts) == 1:
+                update_budget(editor, sid, max_total_tokens=5000, include_snapshot=False)
+            return {"revision": expected_revision + 1}
+
+        gateway.update_budget_group.side_effect = accept
+        with self.assertRaises(NotReady):
+            interpretation_spec(app, scope, sid, "scan")
+        self.assertIn(sid, service.pending_sessions())
+        spec = interpretation_spec(app, scope, sid, "scan")
+        group = spec["budget_group_id"]
+        self.assertTrue(sync(service, sid))
+        self.assertEqual(group, reserved["group_id"])
+        self.assertEqual(attempts, [(group, 8000, 0), (group, 5000, 1)])
+
+    def test_sync_recognizes_native_membership_but_still_binds_unconfirmed_runs(self):
+        from unittest.mock import Mock
+        from aros_research.core.allowance import sync
+
+        service, _, parent, child, _ = self.session()
+        session = child["domain"]["session_id"]
+        group = child["budget_group_id"]
+        gateway = service.gateway = Mock()
+        gateway.update_budget_group.return_value = {"revision": 1}
+        usage = {"known_input_tokens": 50, "known_output_tokens": 3, "known_total_tokens": 53}
+        gateway.usage.side_effect = [TimeoutError("usage unavailable"), usage]
+        with self.assertRaises(TimeoutError):
+            sync(service, session)
+        membership = "SELECT run_id,group_id,migrated FROM research_budget_members WHERE run_id=:run"
+        self.assertIsNone(service.store.one(membership, {"run": parent}))
+        self.assertTrue(sync(service, session))
+        gateway.bind_budget_group.assert_not_called()
+        self.assertEqual(service._usage(session)["known_total_tokens"], 53)
+        self.assertEqual(service.store.one(membership, {"run": parent}),
+                         {"run_id": parent, "group_id": group, "migrated": 1})
+
+        # An intended group on the request alone does not prove Host acceptance.
+        native = child.copy()
+        del native["budget_group_id"]
+        observe(service, {"spec": native, "revision": 3, "status": "waiting"})
+        gateway.usage.side_effect = [usage]
+        self.assertTrue(sync(service, session))
+        self.assertTrue(sync(service, session))
+        gateway.bind_budget_group.assert_called_once_with(group, ["aux"], group + ":members:aux")
+        self.assertEqual(service._usage(session)["known_total_tokens"], 106)
+
     def test_only_an_actual_wait_on_the_holder_needs_attention(self):
         service, runs, parent, child, wait = self.session()
 

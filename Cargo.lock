@@ -2648,6 +2648,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "unicode-segmentation",
  "unicode-width",
  "uuid",
  "windows-sys 0.61.2",

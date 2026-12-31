@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
@@ -9,10 +10,58 @@ from aros_research import trace_files
 from aros_research.api import ResearchApplication
 from aros_research.core.service import ResearchService
 from aros_research.database import connect
-from aros_research.workspace_layout import initial_directories
+from aros_research.workspace_layout import initial_directories, model_location
 
 
 class SessionLayoutTests(unittest.TestCase):
+    def test_portable_directory_aliases_reopen_the_same_session_and_deliverables(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        gateway = Mock(spec=["ensure_directory"])
+        with ResearchApplication(root, gateway).service() as service:
+            def create(**options):
+                return service.create_session("Measure", scope={"user_id": "u", "workspace_id": "w"},
+                    model={"model": "test"}, workspace_root=root, sync_instruction_files=False, **options)
+
+            options = dict(command_id="open", session_id="optics")
+            session = create(working_directory="./Sessions/optics//workspace/", **options)
+            self.assertEqual(session["working_directory"], "Sessions/optics/workspace")
+            self.assertEqual(session["session_directory"], "Sessions/optics")
+            self.assertEqual(session["file_locations"]["deliverables"], "workspace:///Sessions/optics/deliverables")
+            self.assertEqual(model_location("workspace:///", session["working_directory"]), "../../..")
+            self.assertEqual(model_location(session["file_locations"]["deliverables"], "workspace:///"),
+                             "Sessions/optics/deliverables")
+            for alias in (r"Sessions\optics\workspace", "workspace:///Sessions/optics/workspace"):
+                self.assertEqual(create(working_directory=alias, **options)["id"], "optics")
+            custom = create(session_directory=r"Projects\测量 #1", working_directory="Projects/测量 #1/runs")
+            self.assertEqual(custom["session_directory"], "Projects/测量 #1")
+            self.assertEqual(custom["working_directory"], "Projects/测量 #1/runs")
+            for path in ("D:/data", r"D:data", r"\\lab\share", r"X\..\data", "workspace:///A/%2E%2E/data"):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    create(working_directory=path)
+
+    def test_explicit_root_is_not_a_retry_of_default_session_storage(self):
+        from aros_research.core.store import CommandConflict
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        with ResearchApplication(root, None).service() as service:
+            request = dict(goal="Compare", scope={"user_id": "u", "workspace_id": "w"}, workspace_root=root,
+                           model={"model": "fixture"}, command_id="create", sync_instruction_files=False)
+            service.create_session(**request)
+            with self.assertRaises(CommandConflict):
+                service.create_session(working_directory=".", **request)
+            request["command_id"] = "explicit"
+            session = service.create_session(working_directory=".", **request)
+            with self.assertRaises(CommandConflict):
+                service.create_session(**request)
+            # Earlier receipts omitted a literal ".". Keep their exact directory on replay.
+            with service.store.transaction(session["id"]):
+                row = service.store.one("SELECT request FROM research_commands WHERE id='explicit'")
+                saved = json.loads(row["request"])
+                del saved["working_directory"]
+                service.db.execute("UPDATE research_commands SET request=:body WHERE id='explicit'",
+                                   {"body": json.dumps(saved)})
+            self.assertEqual(service.create_session(working_directory=".", **request)["id"], session["id"])
+
     def test_work_folders_only_in_a_standard_workspace(self):
         root = "Sessions/S0101A01"
         paths = initial_directories(root + "/workspace", root)
@@ -67,8 +116,15 @@ class SessionLayoutTests(unittest.TestCase):
 
                 first = admit(2)
                 directory = trace_files._native_directory(service, first, 1)
-                self.assertEqual(directory, session["session_directory"] + "/trace/Activity/Memory-Progress-01")
+                self.assertEqual(directory, session["session_directory"] + "/trace/Activity/Progress_1")
                 self.assertEqual(directory, trace_files._native_directory(service, admit(4), 1))
+                for actor, label in (("SessionSpirit", "Spirit"), ("Copilot", "Copilot"), ("Agent1", "Agent1")):
+                    run = {**first, "actor": actor, "run_ordinal": 15}
+                    self.assertEqual(trace_files._native_directory(service, run, 9),
+                                     session["session_directory"] + f"/trace/Activity/{label}_15")
+                first.pop("layout")  # Previously admitted, still awaiting the first acknowledgement.
+                directory = session["session_directory"] + "/trace/Activity/Memory-Progress-01"
+                self.assertEqual(trace_files._native_directory(service, first, 1), directory)
                 without_ordinal = {k: v for k, v in first.items() if k != "run_ordinal"}
                 self.assertEqual(
                     trace_files._native_directory(service, without_ordinal, 7),
@@ -112,3 +168,68 @@ class SessionLayoutTests(unittest.TestCase):
                 self.assertIn("/Inherited/S0000SRC/Session/", resume(source_session_id="S0000SRC"))
             finally:
                 db.close()
+
+    def test_compact_export_replay_reads_only_the_event_tail(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        db = connect(Path(root) / "research.sqlite")
+        self.addCleanup(db.close)
+        written, reads, events = {}, [], []
+        large = "Long input" * 20000
+
+        def event(kind, **data):
+            events.append({"run_id": "spirit", "seq": len(events) + 1, "kind": kind, "data": data})
+
+        def tail(run, after):
+            reads.append((run, after))
+            return events[after:]
+
+        gateway = SimpleNamespace(events=tail, write_text=written.__setitem__, read_text=written.__getitem__)
+        service = ResearchService(db, gateway)
+        session = service.create_session("Study", scope={"user_id": "u", "workspace_id": "w"},
+            workspace_root=root, model={"model": "test"}, sync_instruction_files=False)
+        path = session["session_directory"] + "/trace/Activity/Spirit_1/"
+
+        def export(**options):
+            command = trace_files.enqueue_native(service, run_id="spirit", actor="SessionSpirit",
+                through_event=len(events), target_session_id=session["id"], **options)
+            self.assertEqual(trace_files.advance(service, command)["state"], "done")
+            payload = service.store.one("SELECT payload FROM research_outbox WHERE command_id=:id", {"id": command})
+            self.assertNotIn(large, payload["payload"])
+            return json.loads(payload["payload"])["projection"]
+
+        event("created", spec={"messages": [{"role": "user", "content": [{"type": "text", "text": large}]}]})
+        event("turn_started", turn_count=0, turn_id="a", attempt_id="first")
+        event("model_delta", text_delta="Partial")
+        export()
+        self.assertIn("Partial", written[path + "Turn_0.md"])
+        event("model_attempt_failed")
+        event("turn_started", turn_count=0, turn_id="a", attempt_id="again")
+        event("message_added", message={"role": "assistant", "content": [],
+              "tool_calls": [{"name": "read", "tool_call_id": "source", "arguments": {"text": large}}]})
+        event("tool_completed", result={"tool_call_id": "source", "content": [{"type": "text", "text": large}]})
+        event("context_changed", context_version=1, message_count=42)
+        event("message_added", message={"role": "user", "content": [{"type": "text", "text": "Compare"}]})
+        event("turn_started", turn_count=10, turn_id="b", attempt_id="last")
+        event("message_added", message={"role": "assistant", "content": [{"type": "text", "text": "Done"}]})
+        event("completed")
+        projection = export()
+        self.assertEqual(reads, [("spirit", 0), ("spirit", 3)])
+        self.assertEqual(set(written), {path + x for x in (
+            "Turn_0.md", "Turn_10.md", "README.md", "Inputs/Context-000000.md", "Inputs/00000009-user.md")})
+        self.assertEqual(projection["inputs"], [{"path": "Inputs/00000009-user.md", "role": "user", "event": 9}])
+        self.assertNotIn(large, "".join(written.values()))
+        self.assertIn("Open Run", written[path + "Inputs/Context-000000.md"])
+        self.assertIn("Compare", written[path + "Inputs/00000009-user.md"])
+        self.assertIn("Partial", written[path + "Turn_0.md"])
+        self.assertIn("read · completed", written[path + "Turn_0.md"])
+        self.assertIn("Done", written[path + "Turn_10.md"])
+        self.assertEqual(projection["pages"], {})
+        self.assertEqual(projection["tools"]["source"]["output_event"], 7)
+        self.assertEqual(projection["context_event"], 8)
+        self.assertEqual(projection["actor"], "SessionSpirit")
+        self.assertEqual(export(), projection)
+        self.assertEqual(len(reads), 2)
+        previous = written.copy()
+        export(rebuild_id="rebuild")
+        self.assertEqual(reads[-1], ("spirit", 0))
+        self.assertEqual(written, previous)

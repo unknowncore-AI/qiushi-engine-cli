@@ -3,7 +3,7 @@ use super::{
     chat::{console::projects, Drafts, Home},
     display, picker,
     scope::ScopeArgs,
-    Goal, ResearchApi, Result,
+    Entry, Goal, ResearchApi, Result,
 };
 use std::{fs, path::PathBuf};
 
@@ -98,6 +98,7 @@ pub(super) fn read(
     data_dir: Option<&std::path::Path>,
     project_label: Option<String>,
     drafts: &mut Drafts,
+    entry: Entry,
 ) -> Result<Choice> {
     let mut scope = ScopeArgs {
         user: task.user.clone(),
@@ -117,7 +118,7 @@ pub(super) fn read(
         .collect();
     let mut next = 1;
     let mut creation = projects::Creation::default();
-    let mut home = Home::open(api, &scope, project_label.as_deref())?;
+    let mut home = Home::open(api, &scope, project_label.as_deref(), entry)?;
     loop {
         home.materials(materials.iter().map(|(id, item)| (*id, item.label())));
         let Some(line) = home.read()? else {
@@ -165,7 +166,7 @@ pub(super) fn read(
                     scope.project.clone_from(&task.project);
                     project_label = task.project.as_ref().map(|_| item.label.clone());
                 }
-                home = Home::open(api, &scope, project_label.as_deref())?;
+                home = Home::open(api, &scope, project_label.as_deref(), entry)?;
                 home.draft(draft, cursor);
                 if let Err(err) = picked {
                     home.note(&err.to_string());
@@ -197,7 +198,7 @@ pub(super) fn read(
                     Ok(None) => Ok(()),
                     Err(err) => Err(err),
                 };
-                home = Home::open(api, &scope, project_label.as_deref())?;
+                home = Home::open(api, &scope, project_label.as_deref(), entry)?;
                 home.draft(draft, cursor);
                 if let Err(err) = result {
                     home.note(&err.to_string());

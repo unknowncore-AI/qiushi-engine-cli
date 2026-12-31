@@ -2,7 +2,7 @@
 import json
 
 from aros_research.context.compiler import native_observations
-from aros_research.context.native_source import bind_content_refs, reference, snapshots
+from aros_research.context.native_source import bind_content_refs, iter_snapshots, reference
 from aros_research.core.store import encode
 from aros_research.source_tools import available, name as reader_name
 from .observations import project
@@ -16,31 +16,40 @@ def inherited_prefix(service, branch):
 
 def observations(service, run, branch, prefix):
     snapshot = run["snapshot"] or {}
-    result = project({"branch_id": branch["id"], "source_snapshot": branch["snapshot_id"],
-        "run_id": run["id"], "revision": snapshot.get("revision"), "status": run["status"],
-        "messages": native_observations(snapshot, prefix=prefix),
-        "result": snapshot.get("result"), "error": snapshot.get("error")})
     saved = service.store.one("SELECT checkpoint FROM research_run_contexts WHERE run_id=:run", {"run": run["id"]})
     corrections = json.loads(saved["checkpoint"]).get("response_recovery", []) if saved else []
-    if not snapshot.get("context_version") and not corrections:
+    organized = snapshot.get("context_version") or corrections
+    result = project({"branch_id": branch["id"], "source_snapshot": branch["snapshot_id"],
+        "run_id": run["id"], "revision": snapshot.get("revision"), "status": run["status"],
+        "messages": [] if organized else native_observations(snapshot, prefix=prefix),
+        "result": snapshot.get("result"), "error": snapshot.get("error")})
+    if not organized:
         return _delivery(service, result, run, branch, {}), {}
 
     # Reuse saved native cuts, not the organizer's interpretation of tool results.
-    owners = [service.store.require("research_runs", attempt["run_id"]) for attempt in corrections]
-    owners.append(run)
-    sources = ((owner, origin, source) for owner in owners
-               for origin, source in snapshots(service, owner, run["session_id"]))
-    messages, refs = [], {}
+    def owners():
+        for attempt in corrections:
+            yield service.store.require("research_runs", attempt["run_id"])
+        yield run
+
+    messages, refs = result["messages"], {}
+    inherited = {item["message_id"] for item in prefix}
+    sources = ((owner, origin, source) for owner in owners()
+               for origin, source in iter_snapshots(service, owner, run["session_id"]))
     for owner, origin, source in sources:
-        projected = project({"run_id": owner["id"], "revision": source["revision"],
-                             "messages": native_observations(source, prefix=prefix)})
+        # Captures are cumulative. Only project additions, keeping the first
+        # actual observation (including its media references) for each ID.
+        additions = [item for item in source.get("messages", [])
+                     if item["message_id"] not in inherited and item["message_id"] not in refs]
+        if not additions:
+            continue
+        projected = project({"run_id": owner["id"], "revision": source["revision"], "messages": additions})
         for message in projected["messages"]:
             mid = message["message_id"]
             if mid in refs:
                 continue
             refs[mid] = reference({**origin, "run_id": owner["id"], "revision": source["revision"], "message_id": mid})
             messages.append(message)
-    result["messages"] = messages
     return _delivery(service, result, run, branch, refs), refs
 
 

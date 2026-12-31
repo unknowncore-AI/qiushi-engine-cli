@@ -21,15 +21,22 @@ TITLE = "本地演示 · 样品对照"
 FILE = ROOT + "/deliverables/测量 B.csv"
 SAVED = ["wavelength_nm,A,B"]
 TABLE = ["wavelength_nm,A,B"]
-for nm in range(1480, 1581):
+
+
+def measurements(nm, peak=1527.1):
     a = math.exp(-0.5 * ((nm - 1524.3) / 6.0) ** 2)
-    b = math.exp(-0.5 * ((nm - 1527.1) / 6.0) ** 2)
-    saved_b = math.exp(-0.5 * ((nm - 1526.0) / 6.0) ** 2)
-    SAVED.append(f"{nm},{a:.5f},{saved_b:.5f}")
-    TABLE.append(f"{nm},{a:.5f},{b:.5f}")
+    b = math.exp(-0.5 * ((nm - peak) / 6.0) ** 2)
+    return f"{nm},{a:.5f},{b:.5f}"
+
+
+SAVED.extend(measurements(nm, 1526.0) for nm in range(1480, 1581))
+TABLE.extend(measurements(nm) for nm in range(1480, 1581))
 FILES = {
     "Knowledge/校准说明.md": "参考峰位取同一校准片的重复测量值。",
     FILE: "\n".join(TABLE) + "\n",
+    ROOT + "/deliverables/连续扫描.csv": "波长 (nm),样品 A,样品 B\n" + "".join(
+        measurements(1480 + i / 100) + "\n" for i in range(10_001)
+    ),
     ROOT + "/notes/说明.md": "这是一组生成的演示数据。\nF4 打开结果目录，回车查看曲线，p 切换数值。\n",
 }
 HISTORY = """从这里开始上翻。示例用两条高斯曲线演示长文本、中文文件名和结果预览。
@@ -117,8 +124,12 @@ def lookup(path, query, body):
             data = FILES[file].encode()
         else:
             return None
-        return dict(path=file, offset=0, data=list(data), total_bytes=len(data),
-                    next_offset=len(data), truncated=False)
+        offset = int(query.get("offset", ["0"])[0])
+        limit = int(query.get("max_bytes", ["65536"])[0])
+        page = data[offset:offset + limit]
+        end = offset + len(page)
+        return dict(path=file, offset=offset, data=list(page), total_bytes=len(data),
+                    next_offset=end, truncated=end < len(data))
     if path.startswith(projects.SESSIONS + "/" + SESSION + "/"):
         if path.endswith("/progress"):
             report = dict(summary="已比较峰位。仍缺少一次重复测量。", next=["读取校准片，估计仪器漂移。"])

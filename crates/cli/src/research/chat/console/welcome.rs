@@ -1,6 +1,6 @@
 use super::super::{display, field, ResearchApi, Result};
 use super::{clip, paint, projects, Console, Input, Tone};
-use crate::research::scope::ScopeArgs;
+use crate::research::{scope::ScopeArgs, Entry};
 use crossterm::{execute, terminal::EnterAlternateScreen};
 use std::{env, io, sync::mpsc, thread};
 use unicode_width::UnicodeWidthStr;
@@ -8,6 +8,8 @@ use unicode_width::UnicodeWidthStr;
 pub(in crate::research) struct Home(Console);
 
 type RecentStudies = std::result::Result<Vec<Recent>, String>;
+
+type RecentResponse = mpsc::Receiver<(Option<String>, RecentStudies)>;
 
 struct Recent {
     id: String,
@@ -27,15 +29,22 @@ pub(super) struct Welcome {
     host: String,
     shared: bool,
     directory: String,
+    workspace: Option<String>,
+    entry: Entry,
     project: Option<String>,
     pub materials: Vec<Attachment>,
     pub note: String,
-    recent: mpsc::Receiver<RecentStudies>,
+    recent: RecentResponse,
     studies: Option<RecentStudies>,
 }
 
 impl Home {
-    pub fn open(api: &ResearchApi, scope: &ScopeArgs, project: Option<&str>) -> Result<Self> {
+    pub fn open(
+        api: &ResearchApi,
+        scope: &ScopeArgs,
+        project: Option<&str>,
+        entry: Entry,
+    ) -> Result<Self> {
         let mut console = Console::open()?;
         let directory = env::current_dir()?;
         let directory = env::var_os("HOME")
@@ -53,7 +62,9 @@ impl Home {
         console.home = Some(Welcome {
             host,
             shared: api.shared.is_some(),
-            directory: directory.display().to_string(),
+            directory: display::plain(&directory.display().to_string()),
+            entry,
+            workspace: None,
             materials: Vec::new(),
             note: String::new(),
             project: project.map(display::plain),
@@ -67,12 +78,13 @@ impl Home {
     pub fn project(&mut self, api: &ResearchApi, scope: &ScopeArgs, project: Option<&str>) {
         let welcome = self.0.home.as_mut().unwrap();
         welcome.project = project.map(display::plain);
+        welcome.workspace = None;
         welcome.studies = None;
         welcome.recent = Self::recent(api, scope);
         self.0.dirty = true;
     }
 
-    fn recent(api: &ResearchApi, scope: &ScopeArgs) -> mpsc::Receiver<RecentStudies> {
+    fn recent(api: &ResearchApi, scope: &ScopeArgs) -> RecentResponse {
         let (send, recent) = mpsc::channel();
         let client = api.clone();
         let scope = scope.clone();
@@ -83,9 +95,11 @@ impl Home {
                 ("page", "1".into()),
                 ("limit", "3".into()),
             ];
+            let mut workspace = None;
             let rows = scope
-                .query(&client)
-                .and_then(|mut params| {
+                .query_with_workspace(&client)
+                .and_then(|(mut params, root)| {
+                    workspace = root.as_deref().map(display::plain);
                     params.extend(query);
                     client.request(&["sessions"], &params, None)
                 })
@@ -105,7 +119,7 @@ impl Home {
                         })
                         .collect())
                 });
-            let _ = send.send(rows);
+            let _ = send.send((workspace, rows));
         });
         recent
     }
@@ -139,7 +153,8 @@ impl Home {
     pub fn read(&mut self) -> Result<Option<String>> {
         loop {
             let home = self.0.home.as_mut().unwrap();
-            if let Ok(rows) = home.recent.try_recv() {
+            if let Ok((workspace, rows)) = home.recent.try_recv() {
+                home.workspace = workspace;
                 home.studies = Some(rows);
                 self.0.dirty = true;
             }
@@ -153,12 +168,12 @@ impl Home {
 }
 
 fn location(text: &str, width: usize) -> String {
-    if text.width() > width {
-        if let Some((prefix, last)) = text.trim_end_matches('/').rsplit_once('/') {
-            if !last.is_empty() && width > 2 {
-                let tail = clip(last, width - 2);
-                return format!("{}/{}", clip(prefix, width - tail.width() - 1), tail);
-            }
+    if text.width() > width && width > 2 {
+        let path = text.trim_end_matches(['/', '\\']);
+        if let Some(separator) = path.rfind(['/', '\\']) {
+            let (prefix, tail) = path.split_at(separator);
+            let tail = clip(tail, width - 1);
+            return format!("{}{tail}", clip(prefix, width - tail.width()));
         }
     }
     clip(text, width)
@@ -208,10 +223,19 @@ impl Welcome {
         }
         let w = width - 2;
         let muted = |s: &str| paint(Tone::Muted, s);
+        let start = if self.entry == Entry::Prepare {
+            "Step 0 · Spirit"
+        } else {
+            "Step 1 · Direct"
+        };
         let product = clip(crate::PRODUCT, w);
         let mut rows = vec![format!("  {}", paint(Tone::Brand, &product))];
+        let mut remaining = w - product.width();
+        if remaining >= start.width() + 3 {
+            rows[0].push_str(&format!("   {}", paint(Tone::Accent, start)));
+            remaining -= start.width() + 3;
+        }
         if let Some(label) = &self.project {
-            let remaining = w - product.width();
             if label.width() + 5 <= remaining {
                 rows[0].push_str(&format!(
                     "  {}  {}",
@@ -222,24 +246,29 @@ impl Welcome {
                 rows.push(format!("  {}  {}", muted("Project"), clip(label, w - 9)));
             }
         }
-        if width >= 24 && rows.len() < height {
-            let host = format!("Host  {}", self.host);
-            if self.directory.width() + 11 + host.width() <= w {
-                rows.push(format!(
-                    "  {}  {}    {}",
-                    muted("Local"),
-                    clip(&self.directory, w - 11 - host.width()),
-                    muted(&clip(&host, w))
-                ));
-            } else {
+        if width >= 24 {
+            let column = if self.workspace.is_some() { 9 } else { 6 };
+            let room = width - column - 4;
+            for (label, path) in [
+                ("Workspace", self.workspace.as_deref()),
+                ("Launch", Some(self.directory.as_str())),
+            ] {
+                if let Some(path) = path {
+                    if rows.len() < height {
+                        rows.push(format!(
+                            "  {}  {}",
+                            muted(&format!("{label:<column$}")),
+                            location(path, room)
+                        ));
+                    }
+                }
+            }
+            if rows.len() < height {
                 rows.push(format!(
                     "  {}  {}",
-                    muted("Local"),
-                    location(&self.directory, w - 7)
+                    muted(&format!("{:<column$}", "Host")),
+                    muted(&clip(&self.host, room))
                 ));
-                if rows.len() < height {
-                    rows.push(format!("  {}", muted(&clip(&host, w))));
-                }
             }
         }
         let room = height - rows.len();
@@ -279,7 +308,7 @@ impl Welcome {
                     }
                 }
                 Some(Ok(studies)) => {
-                    if height > rows.len() + 1 {
+                    if room > studies.len() {
                         rows.push(format!("  {}", paint(Tone::Title, "Recent studies")));
                     }
                     for study in studies.iter().take(height - rows.len()) {
@@ -356,6 +385,8 @@ fn recent_studies_require_a_reply_before_showing_an_empty_state() {
         host: "localhost".into(),
         shared: false,
         directory: "~".into(),
+        workspace: Some("/work".into()),
+        entry: Entry::Prepare,
         project: None,
         materials: vec![],
         note: String::new(),
@@ -363,11 +394,35 @@ fn recent_studies_require_a_reply_before_showing_an_empty_state() {
         studies: None,
     };
     let page = |home: &Welcome| home.header(41, 7, &[], false).join("\n");
-    assert!(page(&welcome).contains("Loading"));
+    let loading = page(&welcome);
+    for label in [
+        "Step 0 · Spirit",
+        "Workspace",
+        "/work",
+        "Launch",
+        "Host",
+        "Loading",
+    ] {
+        assert!(loading.contains(label), "{loading}");
+    }
+    welcome.entry = Entry::Direct;
+    assert!(page(&welcome).contains("Step 1 · Direct"));
     welcome.studies = Some(Err("HTTP 503".into()));
     assert!(page(&welcome).contains("HTTP 503"));
     assert!(welcome.hint(39, &[], false).contains("Ctrl+R retry"));
     welcome.studies = Some(Ok(vec![]));
     assert!(page(&welcome).contains("No studies yet"));
     assert!(!welcome.hint(39, &[], false).contains("resume"));
+}
+
+#[test]
+fn narrow_paths_keep_the_source_file_name_with_its_native_separator() {
+    for path in [
+        r"D:\measurements\2026\光谱.csv",
+        "/srv/measurements/2026/光谱.csv",
+    ] {
+        let tail = location(path, 16);
+        assert!(tail.width() <= 16);
+        assert!(tail.ends_with(&path[path.len() - "光谱.csv".len() - 1..]));
+    }
 }

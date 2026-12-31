@@ -1,7 +1,7 @@
 """Advance durable research domains; model turns continue in the Rust host."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import json
@@ -12,7 +12,7 @@ import time
 from .client import HarnessError, LocalHostRefused
 from .external_tools import ExternalTools
 from .maintenance import Maintenance
-from .storage.connection import POSTGRES_POOL_SIZE
+from .storage.connection import POSTGRES_POOL_SIZE, SQLITE_POOL_SIZE
 from .loop_work import LoopWorkBusy, nonblocking
 from .work_discovery import DiscoveryPage, KnowledgeWork, PendingResearch, ScopedWork
 from .support_tool_errors import tool_failures
@@ -59,14 +59,14 @@ class ResearchWorker:
         self.active: set[tuple[str, str]] = set()
         self.retired_active: set[tuple[str, str]] = set()
         self.requested: set[tuple[str, str]] = set()
+        self.first_collection = {}
         self.refresh_discovery = False
         self.retry_at: dict[tuple[str, str], float] = {}
         self.failure_attempts: dict[tuple[str, str], int] = {}
         self.poll_at: dict[tuple[str, str], float] = {}
         self.work_at: dict[tuple[str, str], float] = {}
-        self.fairness = WorkFairness()
+        self.fairness = {lane: WorkFairness() for lane in self.capacity}
         self.knowledge_demand: set[tuple[str, str]] = set()
-        self.prefer_demand = True
         self.knowledge_file_scan = {}
         self.discovery = PendingResearch(application, background_capacity=background_workers,
                                          work_snapshot=self._knowledge_work, requested_work=self._unscoped_work)
@@ -120,12 +120,12 @@ class ResearchWorker:
 
     def _run(self):
         sources = self._discovery_sources()
-        # Periodic scans can otherwise create and discard a fresh TLS connection
-        # per source on every poll. Explicit wakeups need a free worker even then.
+        # Leave half the SQLite connections for Session and background work.
+        # Explicit wakeups retain an independent slot when all scans are busy.
         storage = getattr(self.application, "storage", None)
         scans = len(sources)
-        if storage is not None and storage.kind == "postgres":
-            scans = min(scans, POSTGRES_POOL_SIZE)
+        if storage is not None:
+            scans = min(scans, POSTGRES_POOL_SIZE if storage.kind == "postgres" else max(1, SQLITE_POOL_SIZE // 2))
         self.capacity.update(discovery=scans, requests=1)
         self.discovery_pool = ThreadPoolExecutor(max_workers=min(len(sources), scans + 1),
                                                  thread_name_prefix="research-discovery")
@@ -148,40 +148,7 @@ class ResearchWorker:
                         pending.update(items)
                     pending.update(self.requested)
                     now = time.monotonic()
-                    self.work_at = {key: self.work_at.get(key, now) for key in pending | self.active}
-                    ready = pending - self.active
-                    ready = [key for key in ready if self.retry_at.get(key, 0) <= now
-                             and (key in self.requested or self.poll_at.get(key, 0) <= now)]
-                    if "requests" in sources:
-                        ready = [key for key in ready if key[0] not in RESEARCH_WORK
-                                 or key in self.discovery.work_scopes]
-                    scopes = {key: self._work_scope(key) for key in pending | self.active}
-                    self.fairness.retain(scopes.values())
-                    occupied = Counter(scopes[key] for key in self.active if key[0] != "discover")
-                    available = self.capacity.copy()
-                    for key in self.active:
-                        available[self._lane(key)] -= 1
-                    selected = []
-                    queue = WorkQueue(ready, scopes, lane=self._lane, demanded=self.knowledge_demand,
-                                      requested=self.requested, work_at=self.work_at, active=self.active,
-                                      owners=self.discovery.work_scopes)
-                    while True:
-                        candidates = queue.heads(available)
-                        if not candidates:
-                            break
-                        key = self._choose(candidates, scopes, occupied)
-                        lane = self._lane(key)
-                        selected.append(key)
-                        self.work_at[key] = time.monotonic()
-                        queue.remove(key)
-                        available[lane] -= 1
-                        if key[0] != "discover":
-                            occupied[scopes[key]] += 1
-                        urgent = key in self.knowledge_demand
-                        if key[0] != "discover":
-                            self.fairness.admitted(scopes[key])
-                        if lane == "background" and key[0] != "discover":
-                            self.prefer_demand = not urgent
+                    selected = self._select(pending, now, resolve="requests" in sources)
                     self.poll_at = {key: value for key, value in self.poll_at.items() if key in pending or key in self.active}
                     self.active.update(selected)
                     self.requested.difference_update(selected)
@@ -242,19 +209,75 @@ class ResearchWorker:
             return "control"
         return "interactive" if key[0] in INTERACTIVE else "background"
 
-    def _choose(self, ready, scopes, occupied):
-        background = {key for key in ready if key[0] != "discover" and self._lane(key) == "background"}
-        alternate = (any(key in self.knowledge_demand for key in background)
-                     and any(key not in self.knowledge_demand for key in background))
-        self.fairness.prepare((scopes[key] for key in ready), occupied)
+    def _select(self, pending, now, *, resolve):
+        # Each pool has independent slots. Charging a user's interactive work to
+        # the background pool can starve that user's imports indefinitely.
+        ready = defaultdict(list)
+        occupied = defaultdict(Counter)
+        scopes = defaultdict(dict)
+        available = self.capacity.copy()
+        for key in self.active:
+            available[self._lane(key)] -= 1
+        self.work_at = {key: self.work_at.get(key, now) for key in pending | self.active}
+        needs_lookup = False
+        for key in self.work_at:
+            lane = self._lane(key)
+            if key[0] != "discover":
+                scope = self._work_scope(key)
+                scopes[lane][key] = scope
+                if key in self.active:
+                    occupied[lane][scope] += 1
+            if key in self.active or self.retry_at.get(key, 0) > now:
+                continue
+            if key not in self.requested and self.poll_at.get(key, 0) > now:
+                continue
+            if resolve and key[0] in RESEARCH_WORK and key not in self.discovery.work_scopes:
+                # A new Run or context request may have arrived just after a scan.
+                if key in self.requested:
+                    needs_lookup = True
+                continue
+            ready[lane].append(key)
 
-        def order(key):
-            urgent = key in self.knowledge_demand
-            rank = int(alternate and key in background and urgent != self.prefer_demand)
-            return (key[0] != "discover", self.fairness.order(scopes[key]), rank,
-                    self.work_at[key], key not in self.requested, key)
+        # A new Run and its automatic Session poll compete for the same
+        # pool. Collect the Run first, once, without delaying explicit wakes
+        # or waiting for the Run to finish (it may need Session input).
+        if self.first_collection:
+            self.first_collection = {key: session for key, session in self.first_collection.items()
+                                     if key in self.requested and key not in self.retry_at}
+            waiting = {self.first_collection[key] for key in ready["interactive"]
+                       if key in self.first_collection} - self.requested
+            ready["interactive"] = [key for key in ready["interactive"] if key not in waiting]
 
-        return min(ready, key=order)
+        selected = []
+        lookup = ("discover", "requests")
+        if ready["requests"] or (needs_lookup and lookup not in self.active and self.retry_at.get(lookup, 0) <= now):
+            selected.append(lookup)
+        if ready["discovery"]:
+            ready["discovery"].sort(key=lambda k: (self.work_at[k], k not in self.requested, k))
+            selected.extend(ready["discovery"][:available["discovery"]])
+        for lane, fairness in self.fairness.items():
+            owners = scopes[lane]
+            fairness.retain(owners.values())
+            if not ready[lane] or available[lane] <= 0:
+                continue
+            queue = WorkQueue(ready[lane], owners, lane=self._lane, demanded=self.knowledge_demand,
+                              requested=self.requested, work_at=self.work_at, active=self.active,
+                              owners=self.discovery.work_scopes)
+            heads = queue.heads(available)
+            batch = fairness.prepare((owners[k] for k in heads), occupied[lane])
+            while heads and available[lane] > 0:
+                key = min(heads, key=lambda k: (batch.order[owners[k]],
+                                                (k in self.knowledge_demand) == (owners[k] in fairness.last_demanded),
+                                                self.work_at[k], k not in self.requested, k))
+                selected.append(key)
+                available[lane] -= 1
+                batch.admitted(owners[key], drained=queue.remove(key), more=available[lane] > 0,
+                               demanded=key in self.knowledge_demand)
+                if available[lane]:
+                    heads = queue.heads(available)
+        for key in selected:
+            self.work_at[key] = time.monotonic()
+        return selected
 
     def _work_scope(self, key):
         scope = self.discovery.work_scopes.get(key)
@@ -374,7 +397,9 @@ class ResearchWorker:
                                    and self.retry_at.get(item, 0) <= time.monotonic()}
                     else:
                         self.paged_sources.discard(ident)
-                    self.discovered[ident] = pending
+                    # The requests scan resolves owners. The request itself stays
+                    # queued until admitted and must not be replayed by a late scan.
+                    self.discovered[ident] = set() if ident == "requests" else pending
                     if isinstance(discovered, ScopedWork):
                         self.discovery.work_scopes.update(discovered.scopes)
                     current = self.active | self.requested
@@ -482,10 +507,14 @@ class ResearchWorker:
                     request = service.store.require("research_context_requests", ident)
                     if not interrupted(service, request["session_id"]):
                         ContextRecovery(self.application, service).advance(ident)
-            elif kind in {"history_capture", "history_admit", "history_job", "history_files"}:
-                from .long_memory_access import capture, admit, advance, sync_files
-                operation = {"history_capture": capture, "history_admit": admit,
-                             "history_job": advance, "history_files": sync_files}[kind]
+            elif kind == "history_files":
+                from .long_memory_access import sync_files
+                if self.application.has_domain("long_memory"):
+                    with self.application.service() as service:
+                        sync_files(self.application, service, ident)
+            elif kind in {"history_capture", "history_admit", "history_job"}:
+                from .long_memory_access import capture, admit, advance
+                operation = {"history_capture": capture, "history_admit": admit, "history_job": advance}[kind]
                 with self.application.service() as service:
                     if kind == "history_job":
                         operation(self.application, service, ident, on_run_observed=lambda snapshot:
@@ -610,13 +639,23 @@ class ResearchWorker:
                     return
                 with self.lock:
                     self.requested.add(("spirit_memory_files", session_id))
-                    if self.application.universe_executable and self.application.has_domain("long_memory"):
+                    if self.application.universe_executable:
                         self.requested.add(("history_files", session_id))
                 service.advance(session_id, include_snapshot=False, observe_runs=False)
                 from .core.dispatch import pending_runs
                 runs = pending_runs(service, session_id)
                 with self.lock:
-                    self.requested.update(("main_tools", run["id"]) for run in runs)
+                    for run in runs:
+                        key = ("main_tools", run["id"])
+                        # Discovery owns subsequent polls, including slow model
+                        # turns. Re-requesting an active key bypasses poll_at.
+                        if key in self.active or key in self.poll_at or key in self.requested:
+                            continue
+                        session = ("session", session_id)
+                        self.first_collection[key] = session
+                        if session in self.work_at:
+                            self.work_at.setdefault(key, self.work_at[session])
+                        self.requested.add(key)
             except Exception:
                 if not session_selected(service, session_id):
                     raise
@@ -630,9 +669,10 @@ class ResearchWorker:
             row = service.store.one("SELECT session_id,actor,kind,consumed,revision FROM research_runs WHERE id=:run", {"run": run_id})
             if row is None:
                 return True
+            if row["consumed"] and row["kind"] in {"core", "spirit", "dialogue"}:
+                return True
             session_id = row["session_id"]
             try:
-                session = service.store.require("research_sessions", session_id)
                 if session_selected(service, session_id):
                     return True
                 if interrupted(service, session_id):
@@ -642,11 +682,13 @@ class ResearchWorker:
                     observed = service.store.one("SELECT consumed,revision FROM research_runs WHERE id=:id", {"id": run_id})
                     if observed is None:
                         raise KeyError(run_id)
-                    if (observed["consumed"], observed["revision"]) != (row["consumed"], row["revision"]):
+                    if observed["consumed"] or observed["revision"] != row["revision"]:
                         self.wake(session_id)
                     if observed["consumed"]:
-                        self.wake(session_id)
-                        return
+                        return True
+                session = service.store.one("SELECT paused,cancelled FROM research_sessions WHERE id=:id", {"id": session_id})
+                if session is None:
+                    return True
                 if row["consumed"] or session["paused"] or session["cancelled"]:
                     return
                 if row["kind"] != "auxiliary" and self.application.universe_executable:
@@ -779,25 +821,36 @@ class ResearchWorker:
                 service.close()
             return
         service = api.ttcs() if kind == "ttcs" else api.dreaming()
-        if kind == "ttcs":
-            from .support_controls import sync_ttcs
-            with self.application.service() as research:
-                work = sync_ttcs(research, service, ident)
-        else:
+        if kind != "ttcs":
             work = service.sync(ident)
-        runs = work["runs"] if kind == "ttcs" else [work["run"]]
         with self.application.service() as research:
-            delivery = ExternalTools(self.application.gateway, self.application.tool_handlers(research), state_path=research.db.target)
+            if kind == "ttcs":
+                from .support_controls import sync_ttcs
+                work = sync_ttcs(research, service, ident)
+                if work is None:
+                    return
+            runs = work["runs"] if kind == "ttcs" else [work["run"]]
+            delivery = None
             for run in runs:
                 if run is None or not run.get("run_id") or run["status"] == "pending":
                     continue
-                if kind == "ttcs" and run["status"] in {"completed", "failed", "cancelled"}:
-                    continue
+                admitted = None
+                if kind == "ttcs":
+                    if run["status"] in {"completed", "failed", "cancelled"}:
+                        continue
+                    # sync_ttcs already reports new snapshots to Research. Reopen
+                    # a transcript only when a tool needs the live call context.
+                    admitted = self.application.gateway.pending_tools(run["run_id"])
+                    if not admitted:
+                        continue
+                if delivery is None:
+                    delivery = ExternalTools(self.application.gateway, self.application.tool_handlers(research),
+                                             state_path=research.db.target)
                 current = self.application.gateway.get(run["run_id"])
                 actor = "TTCS/" + run["role"] if kind == "ttcs" else "Dreaming"
                 if current["spec"]["domain"].get("session_id"):
                     research.observe_related_run(current, actor=actor)
-                delivery.advance(current, observations=tool_failures(
+                delivery.advance(current, admitted_calls=admitted, observations=tool_failures(
                     self.application.data_dir, self.application.storage, current, actor))
             if kind == "ttcs" and work["terminal"] and all(item.get("events_complete") for item in work["runs"]):
                 from .support_results import publish_ttcs

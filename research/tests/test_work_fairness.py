@@ -1,7 +1,9 @@
 from collections import Counter
 from contextlib import contextmanager
+import sqlite3
 import threading
 import unittest
+from unittest.mock import patch
 
 from aros_research.work_discovery import ScopedWork
 from aros_research.worker import ResearchWorker
@@ -9,11 +11,35 @@ from aros_research.worker import ResearchWorker
 
 class Application:
     @contextmanager
-    def service(self):
+    def service(self, *, sql_only=False):
         yield self
 
 
 class WorkFairnessTests(unittest.TestCase):
+    def test_knowledge_discovery_preserves_scope_rotation_across_large_batches(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from aros_research.knowledge import KnowledgeService
+        from aros_research.knowledge.work import KnowledgeDiscovery
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        service = KnowledgeService(None, state_path=root / "knowledge.sqlite", search_providers=[])
+        self.addCleanup(service.close)
+        owners = [f"reader-{i:03}" for i in range(512)]
+        records = [{"id": owner + suffix, "scope": json.dumps({"user_id": owner, "workspace_id": "lab"})}
+                   for owner in owners for suffix in ("-a", "-b")]
+        service.db.executemany("""INSERT INTO knowledge_searches(key,operation_id,scope_json,request_json)
+            VALUES(:id,:id,:scope,'{}')""", records[::-1])
+
+        for capacity in (256, 512):
+            with self.subTest(capacity=capacity):
+                discovery = KnowledgeDiscovery(capacity)
+                for suffix in ("-a", "-b", "-a"):
+                    observed = [json.loads(data)["operation_id"] for _ in range(len(owners) // capacity)
+                                for kind, data in discovery.pending(service) if kind == "knowledge_search"]
+                    self.assertEqual(observed, [owner + suffix for owner in owners])
+
     def run_work(self, scopes, count, *, arrive=None):
         worker = ResearchWorker(Application(), workers=1, interval=0)
         pending = dict(scopes)
@@ -73,6 +99,148 @@ class WorkFairnessTests(unittest.TestCase):
 
         observed = self.run_work(scopes, 20, arrive=arrive)
         self.assertGreaterEqual(sum(scope["user_id"] == "retained" for scope in observed), 5)
+
+    def test_interactive_work_does_not_spend_the_same_users_background_turn(self):
+        worker = ResearchWorker(Application(), workers=1)
+        self.addCleanup(worker.close)
+        chat = ("session", "a")
+        imports = {("background", "a"), ("background", "b")}
+        worker.discovery.work_scopes = {k: {"user_id": k[1], "workspace_id": "lab"} for k in imports | {chat}}
+        observed = []
+        for tick in range(20):
+            worker.poll_at = dict.fromkeys(imports, tick + 0.5)
+            self.assertEqual(worker._select(imports | {chat}, tick, resolve=False), [chat])
+            worker.active.add(chat)
+            observed.extend(worker._select(imports, tick + 0.5, resolve=False))
+            worker.active.clear()
+        self.assertEqual(Counter(observed), {key: 10 for key in imports})
+
+    def test_other_projects_cannot_choose_between_a_projects_waits_and_background_work(self):
+        for slots in (1, 4):
+            for sibling_kind in ("knowledge", "ttcs"):
+                with self.subTest(slots=slots, sibling=sibling_kind):
+                    worker = ResearchWorker(Application(), workers=slots)
+                    self.addCleanup(worker.close)
+                    pending = set()
+                    for project, kinds in (("a", ("knowledge", "ttcs")), ("b", (sibling_kind,))):
+                        for kind in kinds:
+                            for i in range(slots):
+                                key = (kind, project + str(i))
+                                pending.add(key)
+                                worker.discovery.work_scopes[key] = {
+                                    "user_id": "u", "workspace_id": "lab", "project_id": project}
+                                if kind == "knowledge":
+                                    worker.knowledge_demand.add(key)
+                    counts = Counter((ident[0], kind) for tick in range(64 // slots)
+                                     for kind, ident in worker._select(pending, tick, resolve=False))
+                    self.assertEqual(counts, {("a", "knowledge"): 16, ("a", "ttcs"): 16,
+                                              ("b", sibling_kind): 32})
+
+    def test_collect_new_runs_before_repolling_their_sessions(self):
+        app = Application()
+        app.universe_executable = None
+        app.advance = lambda *args, **kwargs: None
+        worker = ResearchWorker(app, workers=16)
+        self.addCleanup(worker.close)
+        sessions = {("session", str(i)) for i in range(30)}
+        runs = {("main_tools", sid) for _, sid in sessions}
+        worker.work_at = dict.fromkeys(sessions, 1)
+        with patch("aros_research.purge.session_selected", return_value=False), \
+                patch("aros_research.core.execution_control.dispatch_controls"), \
+                patch("aros_research.core.execution_control.interrupted", return_value=False), \
+                patch("aros_research.core.dispatch.pending_runs", side_effect=lambda _, sid: [{"id": sid}]):
+            for _, sid in sessions:
+                worker._advance_session(sid)
+            pending = sessions | runs
+            worker.requested.intersection_update(pending)
+            first = set(worker._select(pending, 2, resolve=False))
+            self.assertEqual(len(first), 16)
+            self.assertTrue(first <= runs)
+            worker.requested.difference_update(first)
+            worker.active.update(first)
+            # A busy model must not block an explicit message or cause a
+            # second Run poll while the original one is still in progress.
+            slow = next(iter(first))
+            worker._advance_session(slow[1])
+            self.assertNotIn(slow, worker.requested)
+            worker.active.clear()
+            for key in first:
+                worker.poll_at[key] = 60
+                worker._advance_session(key[1])
+                self.assertNotIn(key, worker.requested)
+            user = ("session", next(iter(runs - first))[1])
+            worker.requested.add(user)
+            second = set(worker._select(pending, 3, resolve=False))
+            self.assertIn(user, second)
+            self.assertEqual(second & runs, runs - first)
+
+    def test_new_run_and_pause_do_not_wait_for_memory_storage_or_next_poll(self):
+        app = Application()
+        app.universe_executable = "configured"
+        worker = ResearchWorker(app, workers=1, interval=60)
+        waiting, release, tool, paused = (threading.Event() for _ in range(4))
+
+        def check_storage(domain):
+            waiting.set()
+            if not release.wait(5):
+                raise TimeoutError("Storage was never released")
+            return False
+
+        def requests():
+            keys = worker._unscoped_work()
+            return ScopedWork(keys, {k: {"user_id": "owner", "workspace_id": "lab"} for k in keys})
+
+        app.has_domain = check_storage
+        app.advance = lambda *args, **kwargs: None
+        worker._discovery_sources = lambda: {"requests": requests}
+        worker._advance_control = lambda sid: paused.set() if sid == "other" else None
+        worker._advance_tools = lambda run_id: tool.set()
+        with patch("aros_research.purge.session_selected", return_value=False), \
+                patch("aros_research.core.execution_control.dispatch_controls"), \
+                patch("aros_research.core.execution_control.interrupted", return_value=False), \
+                patch("aros_research.core.dispatch.pending_runs", return_value=[{"id": "new-run"}]), \
+                patch("aros_research.spirit.memory_access.sync_files"):
+            try:
+                worker.wake("first")
+                worker.start()
+                self.assertTrue(waiting.wait(2))
+                self.assertTrue(tool.wait(2))
+                worker.wake("other")
+                self.assertTrue(paused.wait(2))
+                self.assertFalse(release.is_set())
+            finally:
+                release.set()
+                worker.close()
+
+    def test_missing_memory_session_does_not_block_the_remaining_batches(self):
+        app = Application()
+        app.universe_executable = "configured"
+        app.has_domain = lambda domain: True
+        worker = ResearchWorker(app)
+        self.addCleanup(worker.close)
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE research_sessions(id TEXT PRIMARY KEY, scope TEXT, paused INTEGER, cancelled INTEGER);
+            CREATE TABLE research_deleted_objects(kind TEXT, id TEXT, deleted_at TEXT);
+            CREATE TABLE research_purge_sessions(session_id TEXT);
+            INSERT INTO research_deleted_objects VALUES('session','7','deleted');
+            INSERT INTO research_purge_sessions VALUES('8');
+        """)
+        db.executemany("INSERT INTO research_sessions VALUES (?, ?, ?, ?)",
+                       ((str(i), '{"user_id":"u"}', i == 5, i == 6) for i in range(515)))
+        app.db = db
+        scans = []
+        db.set_trace_callback(scans.append)
+        due = ["missing", *(str(i) for i in reversed(range(515)))]
+        with patch("aros_research.long_memory_access.owner") as owner:
+            owner.return_value.pending_ids.return_value = []
+            owner.return_value.due_sessions.return_value = due
+            jobs = worker.discovery.long_memory()
+        self.assertEqual(len(scans), 3)
+        self.assertEqual(jobs.items, [("history_admit", i) for i in due if i not in {"missing", "5", "6", "7", "8"}])
+        self.assertEqual(jobs.scopes, dict.fromkeys(jobs.items, {"user_id": "u"}))
 
     def test_scope_queue_holds_one_candidate_per_lane_and_demand_class(self):
         from aros_research.work_queue import WorkQueue

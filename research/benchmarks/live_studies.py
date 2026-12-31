@@ -1,0 +1,217 @@
+"""Run concurrent science studies through the configured Qiushi CLI.
+
+    python3 research/benchmarks/live_studies.py --sessions 1
+    python3 research/benchmarks/live_studies.py --sessions 12 --clients 4 --max-steps 16 > studies.jsonl
+
+Each invocation starts new research loops, using the saved model and real quota.
+For an isolated run without quota, use scripted_studies.py instead.
+Ctrl+C detaches the readers and skips queued cases. Follow a study with qiushi status ID.
+Per-study times start at launch. Batch time includes all waves of clients.
+Times measure when CLI events arrive. A gap between messages or committed steps
+can include useful work. Only last_step_queue_ms measures reported model queuing.
+Output counts refer to declared publications. Assess their contents in the study.
+"""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import json
+from math import ceil
+import signal
+from statistics import median
+from subprocess import PIPE, Popen
+from threading import Lock
+from time import monotonic
+
+
+def objective(index):
+    sweep, case = divmod(index, 3)
+    topic, question = [
+        ("superconductivity",
+         "For an unscreened thin superconducting ring, derive the Little–Parks transition "
+         f"line from linearized Ginzburg–Landau theory at R/ξ₀ = {4 + sweep}. Compare a "
+         "1D winding model with a finite-width annulus having insulating boundaries. "
+         "When does finite width change the oscillation amplitude by 5%?"),
+        ("optics",
+         f"A symmetric air–slab–air Fabry–Pérot cavity has real index {1.7 + sweep * .05:.3f}. "
+         "Near the tenth resonance, determine when finite illumination angle biases the "
+         "linewidth inferred at normal incidence. Compare TE and TM angular averages "
+         "for a uniformly filled circular pupil and quantify the small-aperture limit."),
+        ("topology",
+         "For the two-band Hamiltonian d·σ with d=(sin kx, sin ky, m+cos kx+cos ky), "
+         f"set m = -2 ± {0.1 / (sweep + 1):.6g}. Determine the occupied-band Chern number "
+         "on each side. Compare shifted meshes near the closing gap and explain how a "
+         "discretized invariant can converge to an incorrect integer."),
+    ][case]
+    return topic, question + (
+        " Derive a prediction, test it numerically and quantify convergence. "
+        "Publish a concise conclusion with the computed data and reproducible code."
+    )
+
+
+output = Lock()
+
+
+def emit(kind, **fields):
+    with output:
+        print(json.dumps({"type": kind, **fields}), flush=True)
+
+
+def publication(row):
+    if not isinstance(row["outcome"], str):
+        raise ValueError("missing study outcome")
+    outputs = row.get("outputs") or {}
+    return dict(
+        outcome=row["outcome"], last_step_queue_ms=row.get("step_model_queue_ms"),
+        waiting_reason=row.get("waiting_reason"), error_code=(row.get("error") or {}).get("code"),
+        known_tokens=(row.get("budget") or {}).get("known_tokens_used"),
+        answer=bool(row.get("answer")), files=len(outputs.get("files") or []),
+        artifacts=len(outputs.get("artifacts") or []), results_directory=row.get("results_directory"),
+    )
+
+
+def study(index, args, stream, scripts):
+    if scripts:
+        topic, goal, replies = scripts[index % len(scripts)]
+        connection = topic
+    else:
+        topic, goal = objective(index)
+        connection = args.connection
+    command = [args.cli, "run", goal, "--jsonl", "--max-steps", str(args.max_steps)]
+    if connection:
+        command.extend(["--connection", connection])
+    if args.max_total_tokens:
+        command.extend(["--max-total-tokens", str(args.max_total_tokens)])
+
+    start = last = monotonic()
+    gap = 0
+    first = None
+    steps = 0
+    session = {"case": index + 1, "topic": topic}
+    reader = {"exit_code": None}
+    result = None
+    for line in stream(command, reader):
+        try:
+            row = json.loads(line)
+            now = monotonic()
+            if row["type"] == "session":
+                session["id"] = row["id"]
+                emit("session", **session, created_s=round(now - start, 3))
+            elif row["type"] == "event":
+                event = row["event"]
+                data = event["data"]
+                if event["kind"] == "message":
+                    if data["actor"] == "human" or data["kind"] not in ("response", "communication"):
+                        continue
+                    if first is None:
+                        first = round(now - start, 3)
+                        emit("first_message", **session, actor=data["actor"], elapsed_s=first)
+                elif event["kind"] == "step_committed":
+                    steps += 1
+                    emit("step", **session, committed=steps, elapsed_s=round(now - start, 3))
+                else:
+                    continue
+                gap = max(gap, now - last)
+                last = now
+            elif row["type"] == "result":
+                if "id" in row:
+                    session.setdefault("id", row["id"])
+                result = publication(row)
+                if scripts:
+                    result["answer_matches"] = row.get("answer") == replies[-1]
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            # Keep the session ID and progress, and still read a later closing result.
+            reader["reader_error"] = f"Invalid CLI record: {error}"
+
+    end = monotonic()
+    fallback = reader.pop("fallback", "stream_lost" if "id" in session else "start_failed")
+    if result is None:
+        result = publication({"outcome": fallback})
+    report = dict(
+        **session, **reader, **result, first_message_s=first, committed=steps,
+        elapsed_s=round(end - start, 3), max_gap_s=round(max(gap, end - last), 3),
+    )
+    emit("result", **report)
+    return report
+
+
+def arguments(description, scripted=False):
+    parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--cli", default="qiushi")
+    parser.add_argument("--sessions", type=int, default=1)
+    parser.add_argument("--clients", type=int, help="Maximum concurrent CLI readers (default: one per session)")
+    if scripted:
+        parser.set_defaults(max_steps=4, max_total_tokens=None)
+    else:
+        parser.add_argument("--connection", help="Saved model connection")
+        parser.add_argument("--max-steps", type=int, default=8, help="Per study")
+        parser.add_argument("--max-total-tokens", type=int, help="Per-study token budget")
+    args = parser.parse_args()
+    args.clients = args.sessions if args.clients is None else min(args.sessions, args.clients)
+    if min(args.clients, args.max_steps) < 1 or (args.max_total_tokens is not None and args.max_total_tokens < 1):
+        parser.error("Sessions, clients, steps and token budgets must be positive")
+    return args
+
+
+def run(args, *, env=None, scripts=()):
+    active = set()
+    interrupted = False
+
+    def detach(*_):
+        nonlocal interrupted
+        interrupted = True
+        for cli in active.copy():
+            cli.terminate()
+
+    def stream(command, reader):
+        if interrupted:
+            reader["fallback"] = "not_started"
+            return
+        cli = None
+        try:
+            with Popen(command, stdout=PIPE, env=env) as cli:
+                active.add(cli)
+                if interrupted:  # SIGINT during process creation
+                    cli.terminate()
+                yield from cli.stdout
+            reader["exit_code"] = cli.returncode
+            if interrupted or cli.returncode == -signal.SIGINT:
+                reader["fallback"] = "detached"
+        except OSError as error:
+            reader["reader_error"] = str(error)
+        finally:
+            active.discard(cli)
+
+    start = monotonic()
+    previous = signal.signal(signal.SIGINT, detach)
+    try:
+        with ThreadPoolExecutor(max_workers=args.clients) as pool:
+            rows = list(pool.map(lambda i: study(i, args, stream, scripts), range(args.sessions)))
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    elapsed = monotonic() - start
+    messages = sorted(r["first_message_s"] for r in rows if r["first_message_s"] is not None)
+    completed = [r for r in rows if r["outcome"] == "completed" and r["exit_code"] == 0]
+    delivered = sum(bool(r["answer"] or r["files"] or r["artifacts"]) for r in completed)
+    durations = sorted(r["elapsed_s"] for r in completed)
+    errors = sum("reader_error" in r for r in rows)
+    mismatches = sum(not r["answer_matches"] or r["committed"] != args.max_steps
+                     for r in completed if scripts)
+    emit("summary", sessions=len(rows), clients=args.clients, outcomes=Counter(r["outcome"] for r in rows),
+         elapsed_s=round(elapsed, 3), completed_with_output=delivered, first_messages=len(messages),
+         reader_errors=errors, completed_with_output_per_min=round(60 * delivered / elapsed, 3),
+         completion_median_s=median(durations) if durations else None,
+         completion_p95_s=durations[ceil(.95 * len(durations)) - 1] if durations else None,
+         committed_steps_per_min=round(60 * sum(r["committed"] for r in rows) / elapsed, 3),
+         first_message_median_s=median(messages) if messages else None,
+         first_message_p95_s=messages[ceil(.95 * len(messages)) - 1] if messages else None,
+         max_gap_s=max(r["max_gap_s"] for r in rows),
+         **({"script_mismatches": mismatches} if scripts else {}))
+    return 130 if interrupted else int(delivered != args.sessions or errors > 0 or mismatches > 0)
+
+
+def main():
+    return run(arguments(__doc__))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

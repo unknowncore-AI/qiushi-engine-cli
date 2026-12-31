@@ -20,6 +20,7 @@ SCHEMA = "research-native-trace-files.v1"
 PROJECTION_VERSION = 3
 EVENT_BATCH_SIZE = 128
 EVENT_BATCH_BYTES = 1024 * 1024
+COMPACT_INLINE_BYTES = 64 * 1024
 
 
 def _event_batches(gateway, run_id, after, through):
@@ -72,8 +73,11 @@ def _state(run_id, actor, layout="turns"):
 def _turn(state, turn_id=None, number=None):
     turn_id = turn_id or state.get("current_turn") or "unassociated"
     if turn_id not in state["turns"]:
+        if not state["turns"]:
+            state["initial_turn"] = turn_id
         ordinal = number if type(number) is int and number >= 0 else len(state["turns"]) + 1
-        state["turns"][turn_id] = {"ordinal": ordinal, "directory": f"Turn-{ordinal:06d}", "attempts": {}, "tool_ids": []}
+        directory = f"Turn_{ordinal}" if state.get("layout") == "compact" else f"Turn-{ordinal:06d}"
+        state["turns"][turn_id] = {"ordinal": ordinal, "directory": directory, "attempts": {}, "tool_ids": []}
     state["current_turn"] = turn_id
     return state["turns"][turn_id]
 
@@ -98,13 +102,17 @@ def _tool(state, call, seq, files):
     if call_id not in state["tools"]:
         turn = _turn(state)
         ordinal = len(turn.setdefault("tool_ids", [])) + 1
-        state["tools"][call_id] = {"turn": state["current_turn"], "name": call.get("name", "tool"),
-            "directory": turn["directory"] + f"/Tools/{ordinal:02d}-" + name(call.get("name", "tool")),
+        tool = state["tools"][call_id] = {"turn": state["current_turn"], "name": call.get("name", "tool"),
             "input_event": seq, "status": "requested"}
         turn.setdefault("tool_ids", []).append(call_id)
+        if state.get("layout") == "compact":
+            # A call-only reply can be the first visible event of this turn.
+            state["pages"].setdefault(state["current_turn"], {})
+            return tool
+        tool["directory"] = turn["directory"] + f"/Tools/{ordinal:02d}-" + name(tool["name"])
         if "arguments" in call:
-            files[state["tools"][call_id]["directory"] + "/Input.json"] = _json(call["arguments"])
-            state["tools"][call_id]["input_available"] = True
+            files[tool["directory"] + "/Input.json"] = _json(call["arguments"])
+            tool["input_available"] = True
     return state["tools"][call_id]
 
 
@@ -122,12 +130,19 @@ def _delta(data):
 
 
 def _readme(state):
-    if state.get("layout") == "turns":
+    if state.get("layout") in {"turns", "compact"}:
         lines = [f"# {state['actor']}", "", f"Status: {state['status']}", ""]
         inputs = [f"- [Context {version}]({item['path']})"
                   for version, item in sorted(state.get("contexts", {}).items(), key=lambda item: int(item[0]))
                   if item.get("path")]
-        inputs.extend(f"- [{item['role'].title()} input]({item['path']})" for item in state.get("inputs", []))
+        for item in state.get("inputs", []):
+            if item.get("path"):
+                status = " · queued" if item.get("pending") else ""
+                inputs.append(f"- [{item['role'].title()} input]({item['path']}){status}")
+        # Compact tools live in the Run ledger, without per-tool folders.
+        # Only input links belong in this index. Status lives on the Turn.
+        if state.get("layout") == "compact":
+            return "\n".join([f"# {state['actor']} · Inputs", "", *inputs, ""])
         if inputs:
             lines.extend(["## Inputs", "", *inputs, ""])
         turns = sorted(state["turns"].values(), key=lambda item: item["ordinal"])
@@ -170,12 +185,39 @@ def _readme(state):
     return "\n".join(lines)
 
 
+def _input_link(state, path, event=None):
+    directory = state.get("directory", "")
+    if state.get("source_session"):
+        if state["source_session"] != state.get("target_session"):
+            return "Original input belongs to the source Session."
+        if state.get("actor") in {"Copilot", "Memory/Progress", "Progress"}:
+            return "Original input belongs to the observer conversation."
+        if "/trace/" in directory:
+            return f"Original input · `/input {directory.rsplit('/trace/', 1)[1]}/{path}`"
+    if event is None:
+        return f"[Initial messages]({state['run_ref']}/initial-messages)"
+    return f"[Original input]({state['run_ref']}/input-page?event={event})"
+
+
 def _context(state, files, version, messages):
     entry = state["contexts"].setdefault(str(version), {})
     entry["available"] = True
+    entry["message_count"] = len(messages)
     if messages:
         entry["path"] = ("" if state.get("layout") == "turns" else "Inputs/") + f"Context-{version:06d}.md"
-        files[entry["path"]] = input_text(messages, version)
+        limit = COMPACT_INLINE_BYTES if state.get("layout") == "compact" else None
+        body = input_text(messages, version, byte_limit=limit)
+        if body is None:
+            files[entry["path"]] = (f"# Context {version}\n\n"
+                                    "The full context remains in the owning Run and is opened on demand.\n\n"
+                                    f"- [Open Run]({state['run_ref']})\n"
+                                    f"- [Open event stream]({state['events_ref']})\n")
+            if version == 0:
+                files[entry["path"]] += f"- {_input_link(state, entry['path'])}\n"
+            entry["inline"] = False
+        else:
+            files[entry["path"]] = body
+            entry["inline"] = True
 
 
 def _context_inputs(gateway, state, files):
@@ -183,9 +225,15 @@ def _context_inputs(gateway, state, files):
                if not entry.get("available")]
     if not pending:
         return
+    get_run = getattr(gateway, "get", None)
+    if not callable(get_run):
+        # Event-only gateways can still publish the compact turn projection.
+        # Leave the boundary marked unavailable instead of forcing a full Run
+        # reload or failing the rest of the export.
+        return
     # A snapshot is read only at a context boundary, never for ordinary output.
     # Original messages remain immutable in spec even after context replacement.
-    snapshot = gateway.get(state["run_id"])
+    snapshot = get_run(state["run_id"])
     for version, entry in pending:
         if version == 0:
             messages = snapshot["spec"]["messages"]
@@ -202,8 +250,17 @@ def _context_inputs(gateway, state, files):
 
 def _turn_page(state, turn_id, fragments):
     turn = state["turns"][turn_id]
-    lines = [f"# Turn {turn['ordinal']}", ""]
-    for attempt in turn["attempts"].values():
+    title = f"# Turn {turn['ordinal']}"
+    if (state.get("layout") == "compact" and turn_id == state.get("current_turn")
+            and state["status"] in {"cancelled", "failed"}):
+        title += " · " + state["status"]
+    lines = [title, ""]
+    # Native creation events contain a command ID, not a copy of the
+    # research input. Link once to the immutable initial messages.
+    if (state.get("layout") == "compact" and state.get("created_event")
+            and turn_id == state.get("initial_turn") and "0" not in state["contexts"]):
+        lines.extend([_input_link(state, turn["directory"] + ".md"), ""])
+    for attempt in sorted(turn["attempts"].values(), key=lambda item: item["ordinal"]):
         prefix = attempt["directory"]
         output = fragments.get(prefix + "/Output.md")
         reasoning = fragments.get(prefix + "/Reasoning.md")
@@ -213,8 +270,11 @@ def _turn_page(state, turn_id, fragments):
             lines.extend(["### Reasoning", "", reasoning, ""])
         if output:
             lines.extend(["### Response", "", output, ""])
-    for call_id in turn.get("tool_ids", []):
+    for position, call_id in enumerate(turn.get("tool_ids", []), 1):
         tool = state["tools"][call_id]
+        if state.get("layout") == "compact":
+            lines.append(f"{position}. {tool['name']} · {tool['status']}")
+            continue
         lines.extend([f"### {tool['name']} · {tool['status']}", ""])
         links = []
         if tool.get("input_file"):
@@ -226,22 +286,40 @@ def _turn_page(state, turn_id, fragments):
     return "\n".join(lines)
 
 
-def _compact_turn_files(state, fragments, files, kind):
+def _publish_page(state, turn_id, files):
+    turn = state["turns"][turn_id]
+    files[turn["directory"] + ".md"] = _turn_page(state, turn_id, state["pages"][turn_id])
+    turn["page_available"] = True
+
+
+def _compact_turn_files(state, fragments, files, kind, dirty, previous_turn, tool_turn):
     """Publish one page per turn, keeping only active or still-running turn bodies.
 
-    The event fold's small source index stays the same. Fragment paths are
-    internal keys. Retries share a page; complete tool payloads are linked files
-    so a large tool batch never enters the outbox or rewrites the whole turn.
+    Fragment paths are internal keys. Retries share a page. New Session
+    exports leave tool payloads in the Run behind its existing tool reader.
+    Older pages continue to link their original files.
     """
     pages = state.setdefault("pages", {})
-    active = set(pages)
-    if state.get("current_turn"):
-        active.add(state["current_turn"])
+    compact = state.get("layout") == "compact"
+    current = state.get("current_turn")
+    # A late tool response belongs to its original page, even while another
+    # turn is streaming. Only a terminal transition can interrupt all attempts.
+    target = tool_turn or current
+    finished = compact and state["status"] in {"completed", "cancelled", "failed"}
+    closing = finished and kind in {"status_changed", "completed", "failed"}
+    if compact and not closing:
+        active = {target} if target else set()
+        if previous_turn and previous_turn != current:
+            active.add(previous_turn)  # Evict a finished page on a turn switch.
+    else:
+        active = set(pages)
+        if current:
+            active.add(current)
     for turn_id in active:
         turn = state["turns"][turn_id]
         prefix = turn["directory"] + "/"
         changed = {path: text for path, text in fragments.items() if path.startswith(prefix)}
-        for call_id in turn.get("tool_ids", []):
+        for call_id in (() if compact else turn.get("tool_ids", [])):
             tool = state["tools"][call_id]
             stem = "Tools/" + turn["directory"] + "-" + tool["directory"].rsplit("/", 1)[1]
             for original, suffix, key in (("Input.json", "input.json", "input_file"),
@@ -253,19 +331,24 @@ def _compact_turn_files(state, fragments, files, kind):
                     pages.setdefault(turn_id, {})
         if changed:
             pages.setdefault(turn_id, {}).update(changed)
-        if kind in {"tool_requested", "tool_started"} and turn.get("tool_ids"):
+        if not compact and kind in {"tool_requested", "tool_started"} and turn.get("tool_ids"):
             pages.setdefault(turn_id, {})
         status_changed = kind in {"message_added", "tool_requested", "tool_started", "tool_completed",
                                   "model_attempt_failed", "status_changed", "completed", "failed"}
-        if turn_id in pages and (changed or status_changed):
-            body = _turn_page(state, turn_id, pages[turn_id])
-            files[turn["directory"] + ".md"] = body
-            turn["page_available"] = True
+        if turn_id in pages and (changed or status_changed and (not compact or closing or turn_id == target)):
+            dirty.add(turn_id)
+        # Only the final file for a batch can reach the workspace. Defer
+        # formatting until a page is evicted or the batch is ready to write.
+        if turn_id == current and not finished:
+            continue
         pending = any(state["tools"][call_id]["status"] in {"requested", "running"}
                       for call_id in turn.get("tool_ids", []))
-        if turn_id != state.get("current_turn") and not pending:
+        if not pending:
+            if turn_id in dirty:
+                _publish_page(state, turn_id, files)
+                dirty.remove(turn_id)
             pages.pop(turn_id, None)
-    files.update({path: text for path, text in fragments.items() if not path.startswith("Turn-")})
+    files.update({path: text for path, text in fragments.items() if not path.startswith(("Turn-", "Turn_"))})
 
 
 def _updates(events, run_id, after):
@@ -298,36 +381,52 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
         state = deepcopy(previous)
     if state.get("schema") != SCHEMA or state.get("run_id") != run_id:
         raise ValueError("Native trace source belongs to another Run or format")
+    compact = state.get("layout") == "compact"
     changed_files = {}
+    dirty = set()
     for kind, parts, seq in _updates(events, run_id, state["event_cursor"]):
         files = {}
+        previous_turn = state.get("current_turn")
+        tool = None
         data = parts[0]
         if kind == "created":
             state["created_event"] = seq
             state["status"] = "ready"
-            state["contexts"]["0"] = {}
-            if "messages" in (data.get("spec") or {}):
-                _context(state, files, 0, data["spec"]["messages"])
+            spec = data.get("spec") or {}
+            if state.get("layout") != "compact" or "messages" in spec:
+                state["contexts"]["0"] = {}
+            if "messages" in spec:
+                _context(state, files, 0, spec["messages"])
         elif kind == "turn_started":
-            for old_turn in state["turns"].values():
-                for old_attempt in old_turn["attempts"].values():
-                    old_attempt.pop("stream_text", None)
-                    old_attempt.pop("stream_reasoning", None)
+            if not compact:
+                for old_turn in state["turns"].values():
+                    for old_attempt in old_turn["attempts"].values():
+                        old_attempt.pop("stream_text", None)
+                        old_attempt.pop("stream_reasoning", None)
             _, attempt = _attempt(state, data)
-            attempt.update(status="running", started_event=seq, stream_text="")
+            attempt.update(status="running", started_event=seq)
         elif kind == "model_delta":
-            text = "".join(map(_delta, parts))
-            if text:
+            for key, field, extract in (("text", "Output", _delta), ("reasoning", "Reasoning", reasoning_delta)):
+                text = "".join(map(extract, parts))
+                if not text:
+                    continue
                 _, attempt = _attempt(state, data)
-                attempt["stream_text"] = attempt.get("stream_text", "") + text
-                attempt["output_available"] = True
-                files[attempt["directory"] + "/Output.md"] = attempt["stream_text"]
-            reasoning = "".join(map(reasoning_delta, parts))
-            if reasoning:
-                _, attempt = _attempt(state, data)
-                attempt["stream_reasoning"] = attempt.get("stream_reasoning", "") + reasoning
-                attempt["reasoning_available"] = True
-                files[attempt["directory"] + "/Reasoning.md"] = attempt["stream_reasoning"]
+                path = attempt["directory"] + "/" + field + ".md"
+                if compact:
+                    # The pending page is also the stream buffer across batches.
+                    page = state["pages"].get(state["current_turn"], {})
+                    files[path] = page.get(path, "") + text
+                else:
+                    stream = "stream_" + key
+                    files[path] = attempt[stream] = attempt.get(stream, "") + text
+                attempt[field.lower() + "_available"] = True
+        elif kind == "input_received" and compact:
+            message = data.get("message") or {}
+            if message.get("role") == "user" and message.get("message_id"):
+                path = f"Inputs/{seq:08d}-user.md"
+                state.setdefault("queued_inputs", {})[message["message_id"]] = len(state["inputs"])
+                state["inputs"].append({"path": path, "role": "user", "event": seq, "pending": True})
+                files[path] = f"# User input\n\n{_input_link(state, path, seq)}\n"
         elif kind == "message_added":
             message = data.get("message") or {}
             if message.get("role") == "assistant":
@@ -346,10 +445,25 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                 for call in message.get("tool_calls") or []:
                     _tool(state, call, seq, files)
             elif message.get("role") in {"user", "system", "developer"}:
-                # Actual later inputs are distinct from inherited model context.
-                path = ("Input-" if state.get("layout") == "turns" else "Inputs/") + f"{seq:08d}-{message['role']}.md"
-                files[path] = _blocks(message.get("content"))
-                state["inputs"].append({"path": path, "role": message["role"]})
+                # A user-role message can itself contain an assembled context.
+                # Compact traces still need a durable, discoverable copy of
+                # later inputs. Keep it separate from the one-page Turn file.
+                pending = state.get("queued_inputs", {}).pop(message.get("message_id"), None)
+                if pending is not None:
+                    item = state["inputs"][pending]
+                    item.pop("pending")
+                    item["applied_event"] = seq
+                    path, original = item["path"], item["event"]
+                else:
+                    path = ("Input-" if state.get("layout") == "turns" else "Inputs/") + f"{seq:08d}-{name(message['role'])}.md"
+                    state["inputs"].append({"path": path, "role": message["role"], "event": seq})
+                    original = seq
+                body = _blocks(message.get("content"))
+                if compact and (not body or len(body) > COMPACT_INLINE_BYTES or len(body.encode()) > COMPACT_INLINE_BYTES):
+                    body = f"# {message['role'].title()} input\n\n{_input_link(state, path, original)}\n"
+                    if not state.get("source_session"):
+                        body += f"- [Input event {original}]({state['events_ref']}?after={original-1}&follow=false)\n"
+                files[path] = body
         elif kind in {"tool_requested", "tool_started"}:
             call = data.get("tool_call") or data.get("call") or data
             tool = _tool(state, call, seq, files)
@@ -363,7 +477,8 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                 tool = _tool(state, {"tool_call_id": result.get("tool_call_id"),
                                     "name": "tool"}, seq, files)
             if tool:
-                files[tool["directory"] + "/Output.md"] = _blocks(result.get("content"))
+                if not compact:
+                    files[tool["directory"] + "/Output.md"] = _blocks(result.get("content"))
                 tool.update(output_event=seq, status="error" if result.get("is_error") else "completed")
         elif kind == "model_attempt_failed":
             _, attempt = _attempt(state, data)
@@ -377,13 +492,22 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                             attempt["status"] = "interrupted"
         elif kind == "context_changed":
             state["context_event"] = seq
-            state["contexts"][str(data["context_version"])] = {"message_count": data["message_count"]}
+            version = data["context_version"]
+            entry = state["contexts"][str(version)] = {"message_count": data["message_count"]}
+            if data.get("command_id"):
+                entry["event"] = seq
+                if compact:
+                    path = f"Inputs/Context-{version:06d}.md"
+                    entry.update(path=path, available=True, inline=False)
+                    files[path] = f"# Context {version}\n\n{_input_link(state, path, seq)}\n"
         state["event_cursor"] = seq
-        if state.get("layout") == "turns":
-            _compact_turn_files(state, files, changed_files, kind)
+        if compact or state.get("layout") == "turns":
+            _compact_turn_files(state, files, changed_files, kind, dirty, previous_turn, tool and tool["turn"])
         else:
             changed_files.update(files)
-    if events:
+    for turn_id in dirty:
+        _publish_page(state, turn_id, changed_files)
+    if events and (not compact or any(path.startswith("Inputs/") for path in changed_files)):
         changed_files["README.md"] = _readme(state)
     return changed_files, state
 
@@ -424,7 +548,7 @@ def remove_legacy(gateway, source, command_id):
 
 
 def project(gateway, directory, run_id, through_event=None, *, actor="Agent", check=lambda: None,
-            source=None, rebuild_id=None, previous=None, refresh_readme=False):
+            source=None, rebuild_id=None, previous=None, refresh_readme=False, layout="turns"):
     """Incrementally PUT one Run. The existing owner must serialize this directory.
 
     The caller passes and commits its existing outbox index after file PUTs. A
@@ -432,7 +556,7 @@ def project(gateway, directory, run_id, through_event=None, *, actor="Agent", ch
     appending duplicated text. No program-accounting file is written to trace.
     """
     directory = directory.rstrip("/")
-    layout = previous.get("layout", "nested") if previous else "turns"
+    layout = previous.get("layout", "nested") if previous else layout
     if previous and (previous.get("schema") != SCHEMA or previous.get("run_id") != run_id):
         raise ValueError("Native trace source belongs to another Run or format")
     if previous and previous.get("directory", directory) != directory:
@@ -444,7 +568,7 @@ def project(gateway, directory, run_id, through_event=None, *, actor="Agent", ch
         previous = None  # Rebuild the same readable view from its original ledger.
     after = previous.get("event_cursor", 0) if previous else 0
     if through_event is not None and after >= through_event and previous:
-        if refresh_readme:
+        if refresh_readme and layout != "compact":
             gateway.write_text(directory + "/README.md", _readme(previous))
             check()
         return {"directory": directory, "through_event": after, "changed": refresh_readme, "index": previous}
@@ -453,6 +577,8 @@ def project(gateway, directory, run_id, through_event=None, *, actor="Agent", ch
     batches = _event_batches(gateway, run_id, after, through_event)
     try:
         for events in batches:
+            if previous is None:
+                previous = {**_state(run_id, actor, layout), **(source or {}), "directory": directory}
             files, state = render(previous, events, run_id=run_id, actor=actor, layout=layout, in_place=changed)
             _context_inputs(gateway, state, files)
             state.update(source or {})

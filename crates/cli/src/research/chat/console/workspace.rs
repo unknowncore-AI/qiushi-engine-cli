@@ -18,6 +18,7 @@ use crossterm::{
     terminal::{Clear, ClearType},
 };
 use std::io::{self, Write};
+use unicode_width::UnicodeWidthStr;
 
 use super::super::views::FileRoot;
 use Place::*;
@@ -30,10 +31,17 @@ pub(super) struct Workspace {
     status: Status,
     pub transcript: Transcript,
     study: Study,
+    show_preparation: bool,
     trace: Option<Trace>,
+    trace_back: Place,
     offset: usize,
     page: usize,
     place: Place,
+    reading: bool,
+    body_rows: std::ops::Range<usize>,
+    tabs: Vec<(usize, std::ops::Range<usize>, Place)>,
+    input_rows: std::ops::Range<usize>,
+    input_indent: usize,
     pub(super) desk: Desk,
     files: Option<Browser>,
     personal: Option<Browser>,
@@ -56,10 +64,17 @@ impl Workspace {
             status: Status::new(session),
             transcript: Transcript::open(session),
             study: Study::new(session),
+            show_preparation: false,
             trace: None,
+            trace_back: Chat,
             offset: 0,
             page: 1,
             place: Chat,
+            reading: false,
+            body_rows: 0..0,
+            tabs: Vec::new(),
+            input_rows: 0..0,
+            input_indent: 0,
             desk: Desk::new(api, session),
             files: None,
             personal: None,
@@ -73,6 +88,18 @@ impl Workspace {
     }
     pub(super) fn focused(&self) -> bool {
         self.place != Chat
+    }
+    pub(super) fn turn_path(&self) -> Option<&str> {
+        if self.place != Files || self.show_personal {
+            return None;
+        }
+        self.files.as_ref()?.turn_path()
+    }
+    fn input_path(&self) -> Option<&str> {
+        if self.place != Files || self.show_personal {
+            return None;
+        }
+        self.files.as_ref()?.input_path()
     }
     pub(super) fn update(&mut self, session: &Value) {
         if session["steps"].is_array() {
@@ -119,10 +146,16 @@ impl Workspace {
         }
     }
     pub(super) fn select(&mut self, place: Place) {
+        self.tabs.clear();
+        self.body_rows = 0..0;
+        self.input_rows = 0..0;
+        self.reading = false;
         let old = std::mem::replace(&mut self.place, place);
         match place {
             Calls => {
-                if self.trace.is_none() || old != Chooser {
+                if self.trace.is_none() || old != Chooser || self.desk.back != Calls {
+                    let source = if old == Chooser { self.desk.back } else { old };
+                    self.trace_back = if source == Study { Study } else { Chat };
                     self.trace = Some(Trace::open(&self.api, field(&self.roots, "id")));
                 }
             }
@@ -167,9 +200,66 @@ impl Workspace {
         true
     }
     pub(super) fn resize(&mut self) {
+        self.tabs.clear();
+        self.body_rows = 0..0;
+        self.input_rows = 0..0;
         self.previous.clear();
     }
+    pub(super) fn reading(&self) -> bool {
+        self.reading
+    }
+
+    // Hit-test the rendered rows. The command list, footer and blank separator
+    // do not belong to either the transcript or the editor.
+    pub(super) fn click(&mut self, row: usize, column: usize) -> Option<(usize, usize)> {
+        if let Some((_, _, place)) = self
+            .tabs
+            .iter()
+            .find(|(y, span, _)| row == *y && span.contains(&column))
+        {
+            if self.place != *place {
+                self.select(*place);
+            }
+            return None;
+        }
+        if self.body_rows.contains(&row) {
+            let browser = match self.place {
+                Files if self.show_personal => self.personal.as_mut(),
+                Files => self.files.as_mut(),
+                Results => self.results.as_mut(),
+                _ => None,
+            };
+            if let Some(browser) = browser {
+                browser.click(row - self.body_rows.start);
+                return None;
+            }
+        }
+        if matches!(self.place, Chat | Observer) {
+            if self.body_rows.contains(&row) {
+                self.reading = true;
+            } else if self.input_rows.contains(&row) {
+                self.reading = false;
+                let line = row - self.input_rows.start;
+                if self.place == Observer {
+                    self.desk.click_observer(line, column);
+                } else {
+                    return Some((line, column.saturating_sub(self.input_indent)));
+                }
+            }
+        } else if self.place == Calls && self.body_rows.contains(&row) {
+            if let Some(trace) = &mut self.trace {
+                trace.click(
+                    row - self.body_rows.start,
+                    &self.api,
+                    field(&self.roots, "id"),
+                );
+            }
+        }
+        None
+    }
+
     pub(super) fn paste(&mut self, text: &str) -> bool {
+        self.reading = false;
         if self.place.auxiliary() {
             self.desk.paste(self.place, text);
         }
@@ -192,15 +282,21 @@ impl Workspace {
     }
     fn move_study(&mut self, key: KeyCode, n: usize) {
         use KeyCode::*;
-        self.offset = match key {
+        let offset = match key {
             Up => self.offset.saturating_sub(n),
             Down => self.offset.saturating_add(n),
             PageUp => self.offset.saturating_sub(self.page),
             PageDown => self.offset.saturating_add(self.page),
             Home => 0,
             End => usize::MAX,
-            _ => self.offset,
+            Char('0') if self.study.has_preparation() => {
+                self.show_preparation = true;
+                return;
+            }
+            _ => return,
         };
+        self.show_preparation = false;
+        self.offset = offset;
     }
     fn navigate(&mut self, action: Action) {
         match action {
@@ -225,6 +321,31 @@ impl Workspace {
     pub(super) fn key(&mut self, key: KeyEvent, editing: bool) -> bool {
         use KeyCode::*;
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.reading {
+            match key.code {
+                Up | Down => {
+                    if self.place == Chat {
+                        self.scroll_chat(key.code == Up, Some(1));
+                    } else {
+                        self.desk.scroll(self.place, key.code);
+                    }
+                    return true;
+                }
+                End | Esc => {
+                    self.reading = false;
+                    if key.code == End {
+                        if self.place == Chat {
+                            self.transcript.latest();
+                        } else {
+                            self.desk.scroll(self.place, End);
+                        }
+                    }
+                    return true;
+                }
+                PageUp | PageDown => {}
+                _ => self.reading = false,
+            }
+        }
         let arrows = key.modifiers.is_empty()
             && !self.desk.has_text(self.place)
             && (self.focused() || !editing);
@@ -245,7 +366,11 @@ impl Workspace {
                 self.select(Chat);
                 self.transcript.toggle_tools();
             }
-            F(6) => self.select(if self.place == Calls { Chat } else { Calls }),
+            F(6) => self.select(if self.place == Calls {
+                self.trace_back
+            } else {
+                Calls
+            }),
             F(7) => self.select(Observer),
             F(8) => self.select(Progress),
             Left | Right if arrows && MAIN.contains(&self.place) => {
@@ -256,7 +381,7 @@ impl Workspace {
             _ if self.place == Calls => {
                 if let Some(trace) = &mut self.trace {
                     if !trace.key(key.code, &self.api, field(&self.roots, "id")) {
-                        self.select(Chat);
+                        self.select(self.trace_back);
                     }
                 }
             }
@@ -282,6 +407,16 @@ impl Workspace {
                     .key(key, &self.api, &self.roots)
                 {
                     self.publications = None;
+                }
+            }
+            Char('i' | 'I')
+                if self.input_path().is_some()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(view) = &mut self.files {
+                    view.open_input();
                 }
             }
             Char('w' | 'W')
@@ -330,11 +465,14 @@ impl Workspace {
         if let Some(hint) = self.transcript.reading_hint() {
             return hint;
         }
+        if self.reading {
+            return "↑↓ scroll   Esc edit   End latest".to_owned();
+        }
         if self.transcript.scrolled() {
             return if room >= 36 {
-                " End latest   ↑↓ scroll   PgUp PgDn"
+                " End latest   ↑↓ history   PgUp PgDn"
             } else {
-                " End latest   ↑↓ scroll"
+                " End latest   ↑↓ history"
             }
             .to_owned();
         }
@@ -346,8 +484,8 @@ impl Workspace {
             " Message"
         };
         for keys in [
-            "↑↓ scroll   ← → views   F1 all   F6 tools   F7 Copilot",
-            "↑↓ scroll   ← → views   F1 all",
+            "↑↓ history   ← → views   F1 all   F6 tools   F7 Copilot",
+            "↑↓ history   ← → views   F1 all",
             "← → views   F1 all",
             "F1 views",
             "F1",
@@ -359,23 +497,47 @@ impl Workspace {
         }
         message.to_owned()
     }
-    fn tabs(&self, width: usize) -> String {
+    fn tabs(&mut self, width: usize, row: usize, pad: usize) -> String {
+        const COMPACT: &[Place] = &[Chat, Study, Progress];
+        const ALL: &str = "F1 All";
+        let names = |places: &[Place]| places.iter().map(|p| p.label().width() + 2).sum::<usize>();
+        let one = [self.place];
+        let choices = [MAIN, COMPACT]
+            .into_iter()
+            .find(|places| places.contains(&self.place) && names(places) + ALL.len() + 2 <= width)
+            .unwrap_or(&one);
+        if names(choices) > width || !MAIN.contains(&self.place) {
+            return paint(Tone::Brand, clip(self.place.label(), width));
+        }
+        let keys = choices
+            .iter()
+            .map(|p| match p.shortcut() {
+                "" => 0,
+                key => key.len() + 1,
+            })
+            .sum::<usize>();
+        let show_keys = names(choices) + keys + ALL.len() + 2 <= width;
         let mut text = String::new();
         let mut used = 0;
-        for place in MAIN {
-            let label = place.label();
-            if used + label.len() + 2 > width || !MAIN.contains(&self.place) {
-                return paint(Tone::Brand, clip(self.place.label(), width));
-            }
-            used += label.len() + 2;
+        for place in choices {
+            let label = if show_keys && !place.shortcut().is_empty() {
+                format!("{} {}", place.shortcut(), place.label())
+            } else {
+                place.label().to_owned()
+            };
+            let start = pad + used;
+            used += label.width() + 2;
+            self.tabs.push((row, start..pad + used, *place));
             if *place == self.place {
                 text.push_str(&paint(Tone::Brand, format!("›{label} ")));
             } else {
                 text.push_str(&paint(Tone::Muted, format!(" {label} ")));
             }
         }
-        if used + 10 <= width {
-            text.push_str(&paint(Tone::Muted, "   F1 All"));
+        if used + 2 + ALL.len() <= width {
+            let start = pad + used + 2;
+            self.tabs.push((row, start..start + ALL.len(), Chooser));
+            text.push_str(&paint(Tone::Muted, format!("  {ALL}")));
         }
         text
     }
@@ -385,6 +547,9 @@ impl Workspace {
             Study => {
                 let total = self.study.height(width);
                 self.page = height.saturating_sub(1).max(1);
+                if self.show_preparation {
+                    self.offset = self.study.preparation_row(width).unwrap_or(0);
+                }
                 self.offset = self.offset.min(total.saturating_sub(height));
                 self.study.rows(width, height, self.offset)
             }
@@ -408,16 +573,41 @@ impl Workspace {
         status: &str,
         bottom: Vec<String>,
         cursor: (usize, usize),
+        input: (std::ops::Range<usize>, usize),
     ) -> io::Result<()> {
         let w = width.saturating_sub(1).max(1);
         let (bottom, cursor) = match self.place {
             Chat => (bottom, Some(cursor)),
-            p if p.auxiliary() => self.desk.bottom(p, w, height),
+            p if p.auxiliary() => self.desk.bottom(p, w, height, self.reading),
             _ => {
                 let hint = match self.place {
                     Calls => self.trace.as_ref().unwrap().hint(w.saturating_sub(2)),
-                    Study if w < 52 => "↑↓ read   Enter tools   Esc chat",
+                    Study if self.study.has_preparation() && w < 44 => {
+                        "0 Spirit   Enter tools   Esc chat"
+                    }
+                    Study if self.study.has_preparation() && w < 71 => {
+                        "0 Spirit   Home latest   Enter all tools   Esc chat"
+                    }
+                    Study if self.study.has_preparation() => {
+                        "0 Preparation   Home latest   Enter all tools   ↑↓ scroll   Esc chat"
+                    }
+                    Study if w < 49 => "Enter tools   ↑↓ scroll   Esc chat",
                     Study => "Enter tools   ↑↓ scroll   ← → views   Esc chat",
+                    Files
+                        if !self.show_personal
+                            && self.files.as_ref().is_some_and(Browser::reading_input) =>
+                    {
+                        if w < 44 {
+                            "Original input   Esc back"
+                        } else {
+                            "Original input   PgUp PgDn scroll   Esc back"
+                        }
+                    }
+                    Files if self.input_path().is_some() && self.turn_path().is_some() => {
+                        "I original input   T tool call   Esc back"
+                    }
+                    Files if self.input_path().is_some() => "I original input   Esc back",
+                    Files if self.turn_path().is_some() => "T /tool   type call number   Esc back",
                     Results if self.publications.is_some() => {
                         self.publications.as_ref().unwrap().hint()
                     }
@@ -454,14 +644,22 @@ impl Workspace {
             format!("{margin}{}", paint(Tone::Muted, clip(&label, inner)))
         });
         let body_end = h - usize::from(scope.is_some());
-        if self.focused() && h >= 4 {
-            frame.push(format!("{margin}{}", self.tabs(inner)));
+        self.tabs.clear();
+        if h >= 13 || self.focused() && h >= 4 {
+            frame.push(format!("{margin}{}", self.tabs(inner, frame.len(), pad)));
         }
         let space = h >= 13 || self.place == Chat && h >= 11;
         if space {
             frame.push(String::new());
         }
-        let body = body_end.saturating_sub(frame.len());
+        self.body_rows = frame.len()..body_end;
+        self.input_indent = input.1;
+        self.input_rows = match self.place {
+            Chat => h + input.0.start..h + input.0.end,
+            Observer if cursor.is_some() => h..h + bottom.len().saturating_sub(1),
+            _ => 0..0,
+        };
+        let body = self.body_rows.len();
         if body > 0 {
             frame.extend(
                 self.body(inner, body)
@@ -493,7 +691,7 @@ impl Workspace {
             queue!(out, MoveTo(0, i as u16), Clear(ClearType::CurrentLine))?;
             out.extend_from_slice(row.as_bytes());
         }
-        if let Some((x, y)) = cursor.filter(|(_, y)| h + y < height) {
+        if let Some((x, y)) = cursor.filter(|(_, y)| !self.reading && h + y < height) {
             queue!(out, MoveTo(x as u16, (h + y) as u16), Show)?;
         }
         let mut stdout = io::stdout().lock();
@@ -511,6 +709,99 @@ fn committed(session: &Value) -> Value {
         .filter(|s| s["status"] == "committed")
         .map(|s| serde_json::json!({"id":s["id"],"run_id":s["run_id"],"ordinal":s["ordinal"]}))
         .collect()
+}
+
+#[test]
+fn clicks_select_the_transcript_or_the_visible_editor_rows() {
+    let api = ResearchApi::new(
+        &reqwest::blocking::Client::new(),
+        &"http://localhost/".parse().unwrap(),
+    );
+    let mut w = Workspace::new(&api, &Value::Null, String::new());
+    w.body_rows = 1..6;
+    w.input_rows = 7..9;
+    w.input_indent = 5;
+    w.transcript.push(&"long message\n".repeat(20));
+    w.transcript.rows(30, 5);
+    assert!(!w.key(KeyCode::Up.into(), false));
+    assert_eq!(w.click(4, 12), None);
+    assert!(w.key(KeyCode::Up.into(), true));
+    assert!(w.transcript.scrolled());
+    assert_eq!(w.click(8, 10), Some((1, 5)));
+    assert!(!w.key(KeyCode::Up.into(), false));
+    assert!(w.transcript.scrolled());
+    w.click(4, 12);
+    assert!(!w.key(KeyCode::Char('z').into(), true));
+    assert!(!w.reading());
+}
+
+#[test]
+fn preparation_follows_the_wrapped_trajectory_without_inventing_a_step_for_direct_runs() {
+    use serde_json::json;
+    let api = ResearchApi::new(
+        &reqwest::blocking::Client::new(),
+        &"http://localhost/".parse().unwrap(),
+    );
+    let mut session = json!({
+        "run_history":{"sections":{"initial":{"total":1,"statuses":{"completed":1}}}},
+        "steps":[{"ordinal":1,"id":"s","run_id":"r","role":"Agent1","status":"committed"}],
+        "conversation":[
+            {"source_run_id":"r","content":[{"type":"text","text":"First calculation."}]},
+            {"step_id":"s","actor":"Agent1","content":[{"type":"text","text":"Revised calculation."}]},
+            {"step_id":"s","actor":"SessionSpirit","content":[{"type":"text","text":"Review."}]}
+        ]
+    });
+    let mut w = Workspace::new(&api, &session, String::new());
+    w.select(Study);
+    assert!(w.body(50, 4).join("\n").contains("Revised calculation."));
+    w.key(KeyCode::Char('0').into(), false);
+    for width in [50, 18, 79] {
+        assert!(w.body(width, 1)[0].contains("✓ Step 0"));
+    }
+    session["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"ordinal":2,"role":"Agent3","status":"running"}));
+    w.update(&session);
+    assert!(w.body(50, 1)[0].contains("✓ Step 0"));
+    w.key(KeyCode::Home.into(), false);
+    assert!(w.body(50, 2)[1].contains("Step 2"));
+    session["run_history"] = Value::Null;
+    w.update(&session);
+    w.key(KeyCode::Char('0').into(), false);
+    assert!(!w.body(50, 12).join("\n").contains("Step 0"));
+}
+
+#[test]
+fn only_visible_tabs_accept_clicks() {
+    let api = ResearchApi::new(
+        &reqwest::blocking::Client::new(),
+        &"http://localhost/".parse().unwrap(),
+    );
+    let mut w = Workspace::new(&api, &Value::Null, String::new());
+    let tabs = w.tabs(77, 1, 1);
+    assert!(tabs.contains("F2 Trajectory") && tabs.contains("F8 Progress"));
+    w.click(1, 11);
+    assert_eq!(w.place, Study);
+    w.select(Chat);
+    let tabs = w.tabs(37, 1, 1);
+    assert!(tabs.contains("Trajectory") && tabs.contains("Progress") && tabs.contains("F1 All"));
+    w.click(1, 34);
+    assert_eq!(w.place, Chooser);
+    w.select(Study);
+    w.tabs(80, 1, 1);
+    w.click(0, 3);
+    assert_eq!(w.place, Study);
+    w.click(1, 3);
+    assert_eq!(w.place, Chat);
+    w.select(Study);
+    w.tabs(26, 1, 1);
+    w.click(1, 3);
+    assert_eq!(w.place, Study);
+    w.tabs(80, 1, 1);
+    w.resize();
+    w.click(1, 3);
+    assert_eq!(w.place, Study);
 }
 
 #[test]

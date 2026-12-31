@@ -194,21 +194,27 @@ class PendingResearch:
 
     def long_memory(self):
         from .long_memory_access import owner
-        from .work_scopes import domain_scopes
+        from .work_scopes import domain_scopes, read_scopes
         items, scopes = [], {}
         if self.app.universe_executable and self.app.has_domain("long_memory"):
             history = owner(self.app)
             items = [("history_job", ident) for ident in history.pending_ids()]
-            scopes = domain_scopes(history, items, "long_memory_jobs", "job_id")
-            with self.app.service() as service:
-                pending = []
-                for ident in history.due_sessions():
-                    session = service.store.require("research_sessions", ident)
-                    if not session["paused"] and not session["cancelled"]:
-                        pending.append(("history_admit", ident))
-                sessions = self._research(service, pending)
-                items.extend(sessions.items)
-                scopes.update(sessions.scopes)
+            if items:
+                scopes = domain_scopes(history, items, "long_memory_jobs", "job_id")
+            due = history.due_sessions()
+            if due:
+                # A session can disappear between the Navigator and Research
+                # reads. Select the surviving owners in batches, in due order.
+                with self.app.service(sql_only=True) as service:
+                    pending = [(("history_admit", ident), ident) for ident in due]
+                    owners = read_scopes(service.db, pending, identity="s.id", scope="s.scope", source="""
+                        (SELECT id,scope FROM research_sessions r
+                         WHERE paused=0 AND cancelled=0
+                         AND NOT EXISTS(SELECT 1 FROM research_deleted_objects d
+                             WHERE d.kind='session' AND d.id=r.id AND d.deleted_at IS NOT NULL)
+                         AND NOT EXISTS(SELECT 1 FROM research_purge_sessions p WHERE p.session_id=r.id)) s""")
+                items.extend(key for key, _ in pending if key in owners)
+                scopes.update(owners)
         return ScopedWork(items, scopes)
 
     def knowledge(self):

@@ -111,11 +111,7 @@ pub(super) fn message(message: &Value) -> String {
 }
 
 pub(super) fn history_message(message: &Value, decisions: &Value) -> String {
-    render_message(message, false, decisions, published_files(message))
-}
-
-pub(super) fn chat_message(message: &Value, decisions: &Value) -> String {
-    render_message(message, false, decisions, chat_files(message))
+    render_message(message, false, decisions, false)
 }
 
 pub(super) fn previous_files_step(record: &Value) -> Option<u64> {
@@ -143,12 +139,18 @@ impl std::fmt::Display for PublishedFile<'_> {
 }
 
 fn errors(message: &Value) -> &[Value] {
-    message["outputs"]["file_errors"].as_array().map_or(&[], Vec::as_slice)
+    message["outputs"]["file_errors"]
+        .as_array()
+        .map_or(&[], Vec::as_slice)
 }
 
 pub(super) fn file_errors(message: &Value) -> impl Iterator<Item = String> + '_ {
     errors(message).iter().map(|error| {
-        format!("artifacts[{}] · {}", error["artifact_index"], file_error(error))
+        format!(
+            "artifacts[{}] · {}",
+            error["artifact_index"],
+            file_error(error)
+        )
     })
 }
 
@@ -194,23 +196,31 @@ pub(super) fn file_references(message: &Value) -> impl Iterator<Item = Published
         })
 }
 
-pub(super) fn published_files(message: &Value) -> impl Iterator<Item = String> + '_ {
+pub(super) fn published_files(message: &Value, inline: bool) -> impl Iterator<Item = String> + '_ {
+    let step = message["step_ordinal"].as_u64().filter(|&n| n > 0);
     file_references(message)
-        .map(|file| {
-            let version = file.snapshot.map_or_else(|| "current".to_owned(), |id| format!("snapshot {id}"));
+        .map(move |file| {
+            let PublishedFile { path, snapshot, .. } = file;
+            // History keeps exact snapshot handles. The panel also needs them
+            // to group files from the same capture before drawing the transcript.
+            if let (true, Some(_), Some(n)) = (inline, snapshot, step) {
+                return plain(&format!("Snapshot · {path}  /outputs {n}"));
+            }
+            let version =
+                snapshot.map_or_else(|| "current".to_owned(), |id| format!("snapshot {id}"));
             plain(&format!("File ({version}): {file}"))
         })
-        .chain(file_errors(message))
-}
-
-// The complete snapshot ID and declaration index remain available in /history.
-pub(super) fn chat_files(message: &Value) -> impl Iterator<Item = String> + '_ {
-    file_references(message)
-        .map(|file| {
-            let version = if file.snapshot.is_some() { "snapshot" } else { "current" };
-            plain(&format!("File ({version}): {}", file.path))
-        })
-        .chain(chat_file_errors(message))
+        .chain(errors(message).iter().map(move |error| {
+            if inline {
+                file_error(error)
+            } else {
+                format!(
+                    "artifacts[{}] · {}",
+                    error["artifact_index"],
+                    file_error(error)
+                )
+            }
+        }))
 }
 
 fn reply_answers<'a>(message: &'a Value, decisions: &'a Value) -> Option<&'a [Value]> {
@@ -229,11 +239,11 @@ fn reply_answers<'a>(message: &'a Value, decisions: &'a Value) -> Option<&'a [Va
     decision["answers"].as_array().map(Vec::as_slice)
 }
 
-fn render_message(
+pub(super) fn render_message(
     message: &Value,
     skip_goal: bool,
     decisions: &Value,
-    files: impl Iterator<Item = String>,
+    inline: bool,
 ) -> String {
     let mut actor = actor(field(message, "actor")).to_owned();
     if field(message, "actor") == "human" {
@@ -278,8 +288,15 @@ fn render_message(
         .collect();
     if let Some(answers) = reply_answers(message, decisions) {
         for (index, answer) in answers.iter().enumerate() {
-            if let Some(values) = answer["selected_options"].as_array().filter(|v| !v.is_empty()) {
-                let choices = values.iter().map(Value::to_string).collect::<Vec<_>>().join(", ");
+            if let Some(values) = answer["selected_options"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+            {
+                let choices = values
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 content.push(format!("Selected for question {}: {choices}", index + 1));
             }
         }
@@ -293,7 +310,7 @@ fn render_message(
             plain(field(&source["ref"], "version_id"))
         ));
     }
-    content.extend(files);
+    content.extend(published_files(message, inline));
     if skip_goal && content.is_empty() {
         return String::new();
     }
@@ -303,7 +320,10 @@ fn render_message(
 pub(super) fn status(session: &Value) -> String {
     let mut text = format!("{} · {}", plain(field(session, "id")), progress(session));
     if let Some(error) = super::wait::handoff_error(session) {
-        text.push_str(&format!("\nSpirit could not finish the handoff. {}", plain(field(error, "message"))));
+        text.push_str(&format!(
+            "\nSpirit could not finish the handoff. {}",
+            plain(field(error, "message"))
+        ));
         if session["deleted_at"].is_null() {
             text.push_str("\nThe step is saved. Use /retry-step in chat to retry the handoff.");
         }
@@ -374,7 +394,11 @@ pub(super) fn has_preparation(session: &Value) -> bool {
         .as_u64()
         .is_some_and(|n| n > 0)
         || initial(&session["main_run"])
-        || session["runs"].as_array().into_iter().flatten().any(initial)
+        || session["runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(initial)
 }
 
 pub(super) fn active_runs(session: &Value) -> impl Iterator<Item = &Value> {
@@ -460,15 +484,22 @@ pub(super) fn step_limit(session: &Value) -> Option<(&'static str, &'static str)
     let budget = &session["budget"];
     let steps = session["steps"].as_array()?;
     if budget["steps_used"].as_u64()? != steps.len() as u64
-        || steps.iter().any(|step| !matches!(field(step, "status"), "committed" | "cancelled"))
+        || steps
+            .iter()
+            .any(|step| !matches!(field(step, "status"), "committed" | "cancelled"))
         || budget["max_total_tokens"].as_u64().is_some_and(|limit| {
-            budget["known_tokens_used"].as_u64().is_some_and(|used| used >= limit)
+            budget["known_tokens_used"]
+                .as_u64()
+                .is_some_and(|used| used >= limit)
         })
     {
         return None;
     }
     let id = session["current_loop"].as_str()?;
-    let current = session["loops"].as_array()?.iter().find(|item| item["id"] == id)?;
+    let current = session["loops"]
+        .as_array()?
+        .iter()
+        .find(|item| item["id"] == id)?;
     if current["status"] != "budget_exhausted" {
         return None;
     }
@@ -477,7 +508,10 @@ pub(super) fn step_limit(session: &Value) -> Option<(&'static str, &'static str)
         steps.iter().filter(|step| step["loop_id"] == id).count() as u64 >= limit
     });
     match (session_full, loop_full) {
-        (true, true) => Some(("Session and current loop step limits reached", "--max-steps N --loop-max-steps M")),
+        (true, true) => Some((
+            "Session and current loop step limits reached",
+            "--max-steps N --loop-max-steps M",
+        )),
         (true, false) => Some(("Session step limit reached", "--max-steps N")),
         (false, true) => Some(("Current loop step limit reached", "--loop-max-steps N")),
         _ => None,
@@ -566,9 +600,16 @@ fn status_label(session: &Value) -> &str {
                     return "Waiting for reserved tokens to be released"
                 }
                 ("budget_group", "budget_input_too_large" | "invalid_request")
-                    if lifecycle == "waiting_for_condition" => return "Waiting for the shared budget update",
-                ("budget_group", "budget_input_too_large") => return "Estimated request exceeds the shared token allowance",
-                ("budget", "budget_input_too_large") => return "Estimated request exceeds the Run token allowance",
+                    if lifecycle == "waiting_for_condition" =>
+                {
+                    return "Waiting for the shared budget update"
+                }
+                ("budget_group", "budget_input_too_large") => {
+                    return "Estimated request exceeds the shared token allowance"
+                }
+                ("budget", "budget_input_too_large") => {
+                    return "Estimated request exceeds the Run token allowance"
+                }
                 ("external_tools", "budget_input_too_large") if lifecycle == "budget_exhausted" => {
                     return "Delegated request exceeds its token allowance"
                 }
@@ -617,7 +658,8 @@ fn status_label(session: &Value) -> &str {
                 _ => "Waiting to continue",
             };
         }
-        if matches!(status, "pending_create" | "ready" | "running") && initial(main_trace(session)) {
+        if matches!(status, "pending_create" | "ready" | "running") && initial(main_trace(session))
+        {
             return "Preparing research";
         }
         if matches!(status, "pending_create" | "ready") {
@@ -665,7 +707,9 @@ fn status_label(session: &Value) -> &str {
         "waiting_for_model" => "Waiting for the model",
         "waiting_for_human" | "waiting_human" | "awaiting_decision" => "Waiting for your answer",
         "waiting_for_condition" => "Waiting to continue",
-        "budget_exhausted" => step_limit(session).map_or("Research budget reached", |(label, _)| label),
+        "budget_exhausted" => {
+            step_limit(session).map_or("Research budget reached", |(label, _)| label)
+        }
         "completed" => "Research complete",
         "cancelled" => "Research stopped",
         "cancelling" => "Stopping research",
@@ -680,7 +724,9 @@ fn choice_text(option: &Value) -> (&str, &str) {
 }
 
 pub(super) fn choice_value(option: &Value) -> &str {
-    option["value"].as_str().unwrap_or_else(|| choice_text(option).0)
+    option["value"]
+        .as_str()
+        .unwrap_or_else(|| choice_text(option).0)
 }
 
 pub(super) fn option_title(option: &Value, show_value: bool) -> String {
@@ -693,7 +739,12 @@ pub(super) fn option_title(option: &Value, show_value: bool) -> String {
     }
 }
 
-pub(super) fn append_choice(text: &mut String, option: &Value, show_value: bool, selected: &[Value]) {
+pub(super) fn append_choice(
+    text: &mut String,
+    option: &Value,
+    show_value: bool,
+    selected: &[Value],
+) {
     let (_, description) = choice_text(option);
     text.push_str(&option_title(option, show_value));
     if selected.iter().any(|v| v == choice_value(option)) {
@@ -769,7 +820,9 @@ pub(super) fn pending_message(session: &Value, message: &Value) -> bool {
         return false;
     };
     text["type"] == "text"
-        && !message["sources"].as_array().is_some_and(|sources| !sources.is_empty())
+        && !message["sources"]
+            .as_array()
+            .is_some_and(|sources| !sources.is_empty())
         && published_question(&session["decisions"], message).is_some_and(|item| {
             matches!(field(item, "status"), "pending" | "open") && item["question"] == text["text"]
         })
@@ -779,19 +832,29 @@ pub(super) type DecisionStates = std::collections::HashMap<String, String>;
 
 pub(super) fn decision_states(session: &Value) -> DecisionStates {
     pending_decisions(session)
-        .map(|item| (field(item, "id").to_owned(), field(item, "status").to_owned()))
+        .map(|item| {
+            (
+                field(item, "id").to_owned(),
+                field(item, "status").to_owned(),
+            )
+        })
         .collect()
 }
 
 pub(super) fn question_ref(item: &Value) -> String {
-    item["active_number"].as_u64()
+    item["active_number"]
+        .as_u64()
         .map(|number| number.to_string())
         .unwrap_or_else(|| field(item, "id").to_owned())
 }
 
 fn prompt(item: &Value, session: &Value, command: &str) -> String {
     use super::routing::shell_arg;
-    let suffix = if item["status"] == "open" { " (optional)" } else { "" };
+    let suffix = if item["status"] == "open" {
+        " (optional)"
+    } else {
+        ""
+    };
     let reference = question_ref(item);
     let scope = if item["active_number"].is_u64() {
         session["id"]
@@ -817,7 +880,10 @@ pub(super) fn decisions(session: &Value, command: &str) -> String {
 }
 
 fn choice_hint(item: &Value) -> String {
-    if item["questions"].as_array().is_some_and(|qs| !qs.is_empty()) {
+    if item["questions"]
+        .as_array()
+        .is_some_and(|qs| !qs.is_empty())
+    {
         format!("/choose {} · ", question_ref(item))
     } else {
         String::new()
@@ -826,19 +892,34 @@ fn choice_hint(item: &Value) -> String {
 
 fn panel_prompt(item: &Value, single: bool) -> String {
     let title = actor(field(item, "actor"));
-    let number = item["active_number"].as_u64().map(|n| format!(" · #{n}")).unwrap_or_default();
-    let optional = if item["status"] == "open" { " (optional)" } else { "" };
+    let number = item["active_number"]
+        .as_u64()
+        .map(|n| format!(" · #{n}"))
+        .unwrap_or_default();
+    let optional = if item["status"] == "open" {
+        " (optional)"
+    } else {
+        ""
+    };
     let action = if single {
         "/answer + Tab".into()
     } else {
         format!("/answer {} <text>", question_ref(item))
     };
-    format!("{title}{number}{optional}\n{}\n{}{action}", decision_prompt(item), choice_hint(item))
+    format!(
+        "{title}{number}{optional}\n{}\n{}{action}",
+        decision_prompt(item),
+        choice_hint(item)
+    )
 }
 
 pub(super) fn panel_questions(session: &Value) -> String {
     let pending: Vec<_> = pending_decisions(session).collect();
-    pending.iter().map(|item| panel_prompt(item, pending.len() == 1)).collect::<Vec<_>>().join("\n\n")
+    pending
+        .iter()
+        .map(|item| panel_prompt(item, pending.len() == 1))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 pub(super) fn decision_updates(
@@ -854,7 +935,8 @@ pub(super) fn decision_updates(
         match previous.get(id) {
             Some(status) if status == field(item, "status") => {}
             Some(_) if item["status"] == "pending" => updates.push(format!(
-                "Answer now required. Use /answer {} <text> or /decisions to review.", question_ref(item)
+                "Answer now required. Use /answer {} <text> or /decisions to review.",
+                question_ref(item)
             )),
             _ if panel => updates.push(panel_prompt(item, single)),
             _ => updates.push(prompt(item, session, command)),
@@ -919,7 +1001,9 @@ pub(super) fn usage(session: &Value) -> String {
         .filter(|_| !session["main_run"]["step_number"].is_number())
     {
         let limit = budget["max_steps"].as_u64();
-        if session["loop_status"] == "completed" || super::wait::outcome(session) == Some("completed") {
+        if session["loop_status"] == "completed"
+            || super::wait::outcome(session) == Some("completed")
+        {
             let cap = limit.map(|n| format!(" (limit {n})")).unwrap_or_default();
             parts.push(format!("Steps used {count}{cap}"));
         } else {
@@ -997,7 +1081,7 @@ pub(super) fn session_text(
             && item["actor"] == "human"
             && first["type"] == "text"
             && field(first, "text").trim() == goal;
-        let rendered = render_message(item, repeated_goal, &session["decisions"], published_files(item));
+        let rendered = render_message(item, repeated_goal, &session["decisions"], recent);
         if !rendered.is_empty() {
             text.push_str("\n\n");
             if publication.is_some_and(|id| item["id"] == id) {
@@ -1011,7 +1095,7 @@ pub(super) fn session_text(
         if let Some(answer) = data["answer"].as_str() {
             text.push_str(&format!("\n\nClosing answer\n{}", plain(answer)));
         }
-        for file in published_files(data) {
+        for file in published_files(data, false) {
             text.push_str(&format!("\n{file}"));
         }
     }
@@ -1142,7 +1226,10 @@ mod status_tests {
             "loops":[{"id":"a","status":"completed"},{"id":"b","status":"budget_exhausted","max_steps":1}],
             "steps":[{"loop_id":"a","status":"committed"},{"loop_id":"b","status":"committed"}]
         });
-        assert_eq!(step_limit(&session).unwrap().1, "--max-steps N --loop-max-steps M");
+        assert_eq!(
+            step_limit(&session).unwrap().1,
+            "--max-steps N --loop-max-steps M"
+        );
         session["budget"]["steps_remaining"] = json!(2);
         assert_eq!(step_limit(&session).unwrap().1, "--loop-max-steps N");
         session["loops"][1]["max_steps"] = json!(2);
@@ -1219,6 +1306,17 @@ mod status_tests {
             message(&publication),
             "Spirit\nFile (snapshot original): figures/plot.pdf\nFile (current): draft/figure #2.pdf"
         );
+        assert_eq!(
+            render_message(&publication, false, &Value::Null, true),
+            message(&publication)
+        );
+        let mut numbered = publication.clone();
+        numbered["step_ordinal"] = json!(3);
+        assert_eq!(
+            render_message(&numbered, false, &Value::Null, true),
+            "Spirit\nSnapshot · figures/plot.pdf  /outputs 3\nFile (current): draft/figure #2.pdf"
+        );
+        assert_eq!(message(&numbered), message(&publication));
     }
 
     #[test]
@@ -1245,23 +1343,38 @@ mod status_tests {
             "status":"waiting", "waiting_reason":"budget_group",
             "error":{"code":"budget_headroom_reserved"}
         }});
-        assert_eq!(status_label(&session), "Waiting for reserved tokens to be released");
+        assert_eq!(
+            status_label(&session),
+            "Waiting for reserved tokens to be released"
+        );
         assert_eq!(super::super::wait::outcome(&session), None);
         session["status"] = json!("budget_exhausted");
         session["main_run"]["waiting_reason"] = json!("budget");
         assert_eq!(status_label(&session), "Run budget limit reached");
-        assert_eq!(super::super::wait::outcome(&session), Some("budget_exhausted"));
+        assert_eq!(
+            super::super::wait::outcome(&session),
+            Some("budget_exhausted")
+        );
         session["main_run"]["waiting_reason"] = json!("budget_group");
         session["main_run"]["error"]["code"] = json!("invalid_request");
         assert_eq!(status_label(&session), "Shared token limit reached");
         session["main_run"]["error"]["code"] = json!("budget_input_too_large");
-        assert_eq!(status_label(&session), "Estimated request exceeds the shared token allowance");
+        assert_eq!(
+            status_label(&session),
+            "Estimated request exceeds the shared token allowance"
+        );
         session["status"] = json!("waiting_for_condition");
-        assert_eq!(status_label(&session), "Waiting for the shared budget update");
+        assert_eq!(
+            status_label(&session),
+            "Waiting for the shared budget update"
+        );
         assert_eq!(super::super::wait::outcome(&session), None);
         session["status"] = json!("budget_exhausted");
         session["main_run"]["waiting_reason"] = json!("external_tools");
-        assert_eq!(status_label(&session), "Delegated request exceeds its token allowance");
+        assert_eq!(
+            status_label(&session),
+            "Delegated request exceeds its token allowance"
+        );
         session["main_run"]["waiting_reason"] = json!("budget_group");
         session["main_run"]["error"]["code"] = json!("authentication");
         assert_eq!(status_label(&session), "Research needs attention");
@@ -1298,7 +1411,10 @@ mod status_tests {
         let publication = json!({"kind":"decision_request","id":"m","actor":"SessionSpirit",
             "active_number":7, "content":[{"type":"text","text":"Which route?"}]});
         assert!(pending_message(&session, &publication));
-        assert!(!pending_message(&session, &json!({"kind":"decision_request","id":"old"})));
+        assert!(!pending_message(
+            &session,
+            &json!({"kind":"decision_request","id":"old"})
+        ));
         session["decisions"][0]["status"] = json!("pending");
         let updates = decision_updates(&session, &mut states, false, "qiushi");
         assert_eq!(updates.len(), 1);

@@ -10,7 +10,7 @@ from aros_research.core.run_identity import registered, same_scope
 TOOL_DESCRIPTION = (
     " wait_for checkpoints this conversation until all supplied conditions hold: a finished Step "
     "(step_id or ordinal), terminal run_ids/task_ids, loop_status, or not_before (Unix seconds). "
-    "A model blocker, branch finding or repeated-call notice for selected work can return control before completion. "
+    "A model blocker, branch finding, repeated-call notice or sibling wait result can return control before completion. "
     "Independent Core work continues during ordinary Spirit observation. A Step handoff waits "
     "for its decision before the next Core starts; no model calls are made to poll. "
     "New human input returns control to this Main. Do independent work first, then wait_for alone."
@@ -304,6 +304,7 @@ def _pending_notice(service, run_id, condition):
 
 
 def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None):
+    from ..support_results import partial_wait_group
     from .communication import MAIN_ACTORS, tool_result
     condition = _condition(arguments.get("condition"))
     # A worker may have read this revision before it acquired the tool call.
@@ -362,6 +363,9 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, 
         humans = _human_inputs(service, run, tool_call_id, saved["human_seq"], native)
         status = ("human_input" if humans else "ready" if satisfied else
                   "dependency_blocked" if observed.get("blocked") else None)
+        sibling = status is None and partial_wait_group(native, tool_call_id=tool_call_id)
+        if sibling:
+            status = "support_update"
         if status is None and _pending_notice(service, run_id, condition):
             status = "support_update"
         if (status is None and observed["loop_status"] in {"completed", "cancelled", "budget_exhausted"}
@@ -379,6 +383,8 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, 
                 record_budget_wait(service, session_id, run_id, run["revision"], budget_waits)
             return {"status": "waiting_for_condition", "wait_id": identifier}
         result = {"status": status, "condition": condition, "observed": observed}
+        if sibling:
+            result["reason"] = "another_wait_returned"
         if status == "human_input":
             from ..core.decisions import annotate
             annotate(service, session_id, humans, for_model=True)

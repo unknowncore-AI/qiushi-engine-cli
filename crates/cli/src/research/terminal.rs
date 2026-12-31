@@ -1,6 +1,6 @@
 use crossterm::style::{style, Color::AnsiValue, Stylize};
 use std::sync::LazyLock;
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy)]
@@ -111,10 +111,8 @@ pub(super) fn surface(text: &str) -> String {
 }
 
 pub(super) fn composer(label: &str, input: &str, width: usize, placeholder: bool) -> String {
-    let label = clip(label, width);
-    let room = width - label.width();
-    let input = clip(input, room);
-    let pad = room - input.width();
+    let (label, room) = clip_with_room(label, width);
+    let (input, pad) = clip_with_room(input, room);
     let (bg, marker, fg) = match *PALETTE {
         Palette::Dark => (237, 159, if placeholder { 251 } else { 255 }),
         Palette::Light => (254, 24, if placeholder { 240 } else { 232 }),
@@ -143,20 +141,31 @@ pub(super) fn composer(label: &str, input: &str, width: usize, placeholder: bool
 }
 
 pub(super) fn clip(value: &str, width: usize) -> String {
+    clip_with_room(value, width).0
+}
+
+fn clip_with_room(value: &str, width: usize) -> (String, usize) {
     let mut room = width;
     let mut text = String::new();
-    for ch in value.chars().filter(|ch| !ch.is_control()) {
-        let Some(left) = room.checked_sub(ch.width().unwrap_or(0)) else {
-            while room == 0 && !text.is_empty() {
-                room += text.pop().unwrap().width().unwrap_or(0);
-            }
-            if room > 0 {
+    // Keep the last complete prefix that still has space for an ellipsis.
+    let mut prefix = (0, room);
+    for g in value
+        .graphemes(true)
+        .filter(|g| !g.starts_with(char::is_control))
+    {
+        let Some(left) = room.checked_sub(g.width()) else {
+            if width > 0 {
+                text.truncate(prefix.0);
                 text.push('…');
+                room = prefix.1 - 1;
             }
             break;
         };
         room = left;
-        text.push(ch);
+        text.push_str(g);
+        if room > 0 {
+            prefix = (text.len(), room);
+        }
     }
-    text
+    (text, room)
 }

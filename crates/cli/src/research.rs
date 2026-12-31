@@ -127,7 +127,10 @@ enum Entry {
 
 impl Start {
     fn entry(&self, default_entry: bool, terminal: bool) -> Entry {
-        if !terminal || self.goal.json || self.output.jsonl || self.output.print
+        if !terminal
+            || self.goal.json
+            || self.output.jsonl
+            || self.output.print
             || self.goal.input.goal.as_deref() == Some("-")
         {
             Entry::Noninteractive
@@ -263,7 +266,10 @@ pub enum SessionCommand {
         session_id: String,
         #[arg(value_parser = ["pause", "resume", "cancel", "retry"])]
         action: String,
-        #[arg(long, help = "For an interrupted study with --command-id, supply execution_control.revision from session show --json and keep it on retry.")]
+        #[arg(
+            long,
+            help = "For an interrupted study with --command-id, supply execution_control.revision from session show --json and keep it on retry."
+        )]
         revision: Option<u64>,
         #[arg(long)]
         command_id: Option<String>,
@@ -291,7 +297,12 @@ pub enum SessionCommand {
         /// Plain text, or - to read plain text from stdin.
         text: Option<String>,
         /// JSON array of answers with question_id, selected_options and/or text. Use - for stdin.
-        #[arg(long, value_name = "FILE", required_unless_present = "text", conflicts_with = "text")]
+        #[arg(
+            long,
+            value_name = "FILE",
+            required_unless_present = "text",
+            conflicts_with = "text"
+        )]
         answers_file: Option<PathBuf>,
         #[arg(long)]
         session: Option<String>,
@@ -438,7 +449,8 @@ pub struct ChatArgs {
 }
 
 fn result_path(path: &str) -> std::result::Result<String, String> {
-    if path.contains('\\') || path.chars().any(char::is_control)
+    if path.contains('\\')
+        || path.chars().any(char::is_control)
         || path.split('/').any(|p| matches!(p, "" | "." | ".."))
     {
         return Err("Use a file path relative to the results directory.".into());
@@ -513,7 +525,10 @@ impl ResearchApi {
         let command_id = id(command_id);
         let result = self.control_request(session, action, revision, &command_id);
         if let ("resume", Err(error)) = (action, &result) {
-            if error.downcast_ref::<crate::ApiFailure>().is_some_and(resume_conflict) {
+            if error
+                .downcast_ref::<crate::ApiFailure>()
+                .is_some_and(resume_conflict)
+            {
                 return Err(format!(
                     "{error}\nResume rejected. Check session show {} --json. To resume the current interruption, use --revision with execution_control.revision and a new command ID.",
                     display::plain(session)
@@ -613,11 +628,30 @@ impl ResearchApi {
     }
 
     fn workspace(&self, session: &str) -> Result<Value> {
-        let mut snapshot = self.request(
-            &["sessions", session],
-            &[("view", "workspace".into())],
-            None,
-        )?;
+        self.workspace_snapshot(session, &[("view", "workspace".into())])
+    }
+
+    fn chat_workspace(&self, session: &str) -> Result<Value> {
+        // Chat displays session usage but never the per-reply counters.
+        self.workspace_snapshot(
+            session,
+            &[
+                ("view", "workspace".into()),
+                ("include_work", "false".into()),
+            ],
+        )
+    }
+
+    fn watch_snapshot(&self, session: &str) -> Result<Value> {
+        // Older services ignore the projection and return the full workspace.
+        self.workspace_snapshot(
+            session,
+            &[("view", "workspace".into()), ("projection", "watch".into())],
+        )
+    }
+
+    fn workspace_snapshot(&self, session: &str, query: &[(&str, String)]) -> Result<Value> {
+        let mut snapshot = self.request(&["sessions", session], query, None)?;
         if snapshot.get("loop_status").is_none() {
             if let Some(active) = snapshot["loops"].as_array().and_then(|loops| {
                 loops
@@ -704,7 +738,7 @@ impl ResearchApi {
         session: &str,
         cursor: &mut Cursor,
         through: u64,
-        mut emit: impl FnMut(&Value) -> Result<()>,
+        emit: impl FnMut(&Value) -> Result<()>,
     ) -> Result<()> {
         let page = self.request(
             &["sessions", session, "events"],
@@ -714,6 +748,15 @@ impl ResearchApi {
             ],
             None,
         )?;
+        Self::emit_events(&page, cursor, through, emit)
+    }
+
+    fn emit_events(
+        page: &Value,
+        cursor: &mut Cursor,
+        through: u64,
+        mut emit: impl FnMut(&Value) -> Result<()>,
+    ) -> Result<()> {
         let events = page
             .as_array()
             .ok_or("research events must be a JSON array")?;
@@ -751,15 +794,16 @@ impl ResearchApi {
     }
 
     fn message_page(&self, session: &str, cursor: &mut Cursor, through: u64) -> Result<Vec<Value>> {
-        let page = self.messages(
+        let mut page = self.messages(
             session,
             vec![
                 ("after", cursor.messages.to_string()),
                 ("limit", "200".into()),
+                ("include_work", "false".into()),
             ],
         )?;
         let messages = page["items"]
-            .as_array()
+            .as_array_mut()
             .ok_or("research message page must contain items")?;
         let mut result = Vec::new();
         for message in messages {
@@ -771,7 +815,7 @@ impl ResearchApi {
             if seq <= cursor.messages {
                 return Err("research message cursor did not advance".into());
             }
-            result.push(message.clone());
+            result.push(message.take());
             cursor.messages = seq;
         }
         cursor.more_messages = page["has_more"] == true && cursor.messages < through;
@@ -784,11 +828,58 @@ impl ResearchApi {
     fn poll_update(&self, session: &str, cursor: &mut Cursor, first: bool) -> Result<PollUpdate> {
         let mut update = PollUpdate::default();
         let before = cursor.events;
-        self.event_page(session, cursor, u64::MAX, |_| Ok(()))?;
-        if first || cursor.more_messages || before != cursor.events {
-            update.messages = self.message_page(session, cursor, u64::MAX)?;
-            let snapshot = self.workspace(session)?;
-            update.messages.retain(|item| !display::pending_message(&snapshot, item));
+        // Chat renders publications, not the event bodies. Keep the two
+        // positions separate so a burst cannot skip a pending message page.
+        let position = self.request(
+            &["sessions", session, "events"],
+            &[
+                ("view", "cursor".into()),
+                ("after", before.to_string()),
+                ("limit", "200".into()),
+            ],
+            None,
+        )?;
+        if let Some(events) = position.as_array() {
+            // Older services ignore the cursor view and send an event page.
+            if let Some(last) = events.last() {
+                cursor.events = number(last, "seq")?;
+                if cursor.events <= before {
+                    return Err("research event cursor did not advance".into());
+                }
+            }
+            cursor.more_events = events.len() == 200;
+        } else {
+            cursor.events = before.max(number(&position, "last_event_seq")?);
+            cursor.more_events = false;
+        }
+        let through = position["last_message_seq"].as_u64();
+        let unread = through.is_some_and(|end| cursor.messages < end);
+        if first || cursor.more_messages || unread || before != cursor.events {
+            if unread || through.is_none() || cursor.more_messages {
+                update.messages =
+                    self.message_page(session, cursor, through.unwrap_or(u64::MAX))?;
+            }
+            let snapshot = if let Some(panel) = &cursor.panel {
+                let mut snapshot = self.workspace_snapshot(
+                    session,
+                    &[
+                        ("view", "workspace".into()),
+                        ("include_work", "false".into()),
+                        ("projection", "panel".into()),
+                    ],
+                )?;
+                if snapshot["projection"] == "panel" && !panel.fill(&mut snapshot, &update.messages)
+                {
+                    snapshot = self.chat_workspace(session)?;
+                }
+                cursor.panel = Some(std::sync::Arc::new(chat::console::Panel::new(&snapshot)));
+                snapshot
+            } else {
+                self.watch_snapshot(session)?
+            };
+            update
+                .messages
+                .retain(|item| !display::pending_message(&snapshot, item));
             update.lines = self.status_changes(&snapshot, cursor);
             update.snapshot = Some(snapshot);
         }
@@ -803,7 +894,10 @@ impl ResearchApi {
             cursor.status = status;
         }
         output.extend(display::decision_updates(
-            snapshot, &mut cursor.decisions, cursor.panel, &self.command_prefix(),
+            snapshot,
+            &mut cursor.decisions,
+            cursor.panel.is_some(),
+            &self.command_prefix(),
         ));
         output
     }
@@ -866,7 +960,7 @@ struct Cursor {
     messages: u64,
     status: String,
     decisions: display::DecisionStates,
-    panel: bool,
+    panel: Option<std::sync::Arc<chat::console::Panel>>,
     more_events: bool,
     more_messages: bool,
 }
@@ -877,7 +971,9 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
 
 fn interruption_revision(execution: Option<&Value>) -> Result<Option<u64>> {
     match execution {
-        Some(Value::Null) => Err("Execution status unavailable. Check the study before resuming.".into()),
+        Some(Value::Null) => {
+            Err("Execution status unavailable. Check the study before resuming.".into())
+        }
         Some(state) if !state["interruption"].is_null() => number(state, "revision").map(Some),
         _ => Ok(None),
     }
@@ -893,7 +989,10 @@ fn resume_body(revision: Option<u64>) -> Value {
 
 fn resume_conflict(failure: &crate::ApiFailure) -> bool {
     failure.status == reqwest::StatusCode::CONFLICT
-        && matches!(failure.code.as_deref(), Some("execution_control_conflict" | "conflict"))
+        && matches!(
+            failure.code.as_deref(),
+            Some("execution_control_conflict" | "conflict")
+        )
 }
 
 fn decision_by_id<'a>(decisions: &'a Value, id: &str) -> Option<&'a Value> {
@@ -902,16 +1001,24 @@ fn decision_by_id<'a>(decisions: &'a Value, id: &str) -> Option<&'a Value> {
 
 fn decision_id<'a>(decisions: &'a Value, reference: &str) -> Result<&'a str> {
     let question = match reference.parse::<u64>() {
-        Ok(number) => decisions.as_array().into_iter().flatten()
+        Ok(number) => decisions
+            .as_array()
+            .into_iter()
+            .flatten()
             .find(|item| item["active_number"] == number)
             .ok_or_else(|| format!("No question #{number} in this session."))?,
         Err(_) => decision_by_id(decisions, reference)
             .ok_or("No question with that ID in this session.")?,
     };
-    question["id"].as_str().ok_or_else(|| "Missing question ID.".into())
+    question["id"]
+        .as_str()
+        .ok_or_else(|| "Missing question ID.".into())
 }
 
 fn last_message_seq(snapshot: &Value) -> u64 {
+    if let Some(seq) = snapshot["last_message_seq"].as_u64() {
+        return seq;
+    }
     snapshot["conversation"]
         .as_array()
         .into_iter()
@@ -931,7 +1038,8 @@ fn input_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     if path == Path::new("-") {
         return Ok(serde_json::from_reader(io::stdin().lock())?);
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     Ok(serde_json::from_reader(file)?)
 }
 
@@ -969,10 +1077,7 @@ fn print(value: &Value, json: bool, human: impl FnOnce(&Value) -> String) -> Res
     Ok(())
 }
 
-fn select_model(
-    api: &ResearchApi,
-    selected: Option<&str>,
-) -> Result<ModelConnection> {
+fn select_model(api: &ResearchApi, selected: Option<&str>) -> Result<ModelConnection> {
     choose_connection(api, selected, io::stdin().is_terminal())
 }
 
@@ -981,16 +1086,22 @@ fn choose_connection(
     selected: Option<&str>,
     interactive: bool,
 ) -> Result<ModelConnection> {
-    let connections: Vec<ModelConnection> =
-        checked(api.client.get(endpoint(&api.base, &["v1", "models"])?).send()?)?.json()?;
+    let connections: Vec<ModelConnection> = checked(
+        api.client
+            .get(endpoint(&api.base, &["v1", "models"])?)
+            .send()?,
+    )?
+    .json()?;
     if let Some(id) = selected {
         let connection = connections
             .into_iter()
             .find(|connection| connection.connection_id == id)
-            .ok_or_else(|| format!(
-                "Unknown model connection {id:?}. Run `{} models list`.",
-                api.command_prefix()
-            ))?;
+            .ok_or_else(|| {
+                format!(
+                    "Unknown model connection {id:?}. Run `{} models list`.",
+                    api.command_prefix()
+                )
+            })?;
         if !connection.configured {
             return Err(
                 format!("Model connection {id:?} needs credentials in the host settings.").into(),
@@ -1006,7 +1117,8 @@ fn choose_connection(
         0 => Err(format!(
             "Connect a model with `{} models connect PROVIDER`.",
             api.command_prefix()
-        ).into()),
+        )
+        .into()),
         1 => Ok(available.remove(0)),
         _ if interactive => {
             eprintln!("Choose a model connection:");
@@ -1170,7 +1282,10 @@ pub fn launch(
     data_dir: Option<&std::path::Path>,
     default_entry: bool,
 ) -> Result<()> {
-    let entry = start.entry(default_entry, io::stdin().is_terminal() && io::stdout().is_terminal());
+    let entry = start.entry(
+        default_entry,
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+    );
     let Start {
         goal: mut task,
         wait,
@@ -1187,7 +1302,7 @@ pub fn launch(
     let mut drafts = chat::Drafts::default();
     if !task.input.has_goal() {
         if interactive {
-            match home::read(&api, &mut task, data_dir, None, &mut drafts)? {
+            match home::read(&api, &mut task, data_dir, None, &mut drafts, entry)? {
                 home::Choice::Start(goal) => task.input.goal = Some(goal),
                 home::Choice::Resume(id) => return join(api, &id, data_dir, &mut drafts),
                 home::Choice::Exit => return Ok(()),
@@ -1209,7 +1324,9 @@ pub fn launch(
         return wait::finish(&api, session_id, json, output, 0, Some(&session));
     }
     if !interactive {
-        return print(&session, json, |s| display::session(s, &api.command_prefix()));
+        return print(&session, json, |s| {
+            display::session(s, &api.command_prefix())
+        });
     }
     join(api, field(&session, "id"), data_dir, &mut drafts)
 }
@@ -1230,7 +1347,9 @@ pub fn resume(
         .select_session(session)?
         .ok_or_else(|| format!("No sessions to resume. {}", api.start_hint()))?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return print(&api.session(&id)?, false, |s| display::session(s, &api.command_prefix()));
+        return print(&api.session(&id)?, false, |s| {
+            display::session(s, &api.command_prefix())
+        });
     }
     join(api, &id, data_dir, &mut chat::Drafts::default())
 }
@@ -1255,11 +1374,7 @@ fn join(
     )
 }
 
-pub fn status(
-    api: ResearchApi,
-    session: Option<String>,
-    json: bool,
-) -> Result<()> {
+pub fn status(api: ResearchApi, session: Option<String>, json: bool) -> Result<()> {
     let Some(id) = api.select_session(session)? else {
         return print(&Value::Null, json, |_| {
             format!("No active sessions. {}", api.start_hint())
@@ -1320,8 +1435,7 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
         SessionCommand::Models { session_id, file } => {
             let path = &["sessions", &session_id, "models"];
             let value = if let Some(path_to_input) = file {
-                let input: aros_protocol::ConfigureSessionModelsInput =
-                    input_json(&path_to_input)?;
+                let input: aros_protocol::ConfigureSessionModelsInput = input_json(&path_to_input)?;
                 api.command(path, serde_json::to_value(&input)?, input.command_id)?
             } else {
                 api.request(path, &[], None)?
@@ -1369,7 +1483,9 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
             if start {
                 session = wait::start(&api, field(&session, "id"), &command_id, false)?;
             }
-            print(&session, json, |s| display::session(s, &api.command_prefix()))
+            print(&session, json, |s| {
+                display::session(s, &api.command_prefix())
+            })
         }
         SessionCommand::List(ListArgs {
             life,
@@ -1448,7 +1564,11 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
         SessionCommand::Show { session_id, json } => {
             let session = api.session(&session_id)?;
             print(&session, json, |session| {
-                display::session_with_status(session, &api.conversation_status(session), &api.command_prefix())
+                display::session_with_status(
+                    session,
+                    &api.conversation_status(session),
+                    &api.command_prefix(),
+                )
             })
         }
         SessionCommand::Work { session_id, json } => print(
@@ -1506,7 +1626,11 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
                 body["sources"] = serde_json::to_value(selected)?;
             }
             if let Some(to) = to {
-                body["recipient"] = if to == "Spirit" { "SessionSpirit".into() } else { to.into() };
+                body["recipient"] = if to == "Spirit" {
+                    "SessionSpirit".into()
+                } else {
+                    to.into()
+                };
             }
             print(
                 &api.command(&["sessions", &session_id, "messages"], body, command_id)?,
@@ -1551,9 +1675,13 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
         } => {
             let reply = match answers_file {
                 Some(path) => json!({"answers": input_json::<Vec<QuestionAnswer>>(&path)?}),
-                None => json!({"answer": input_text(text.ok_or("Provide text or --answers-file.")?)?}),
+                None => {
+                    json!({"answer": input_text(text.ok_or("Provide text or --answers-file.")?)?})
+                }
             };
-            let scope = session.as_deref().or_else(|| api.shared.as_ref()?.session.as_deref());
+            let scope = session
+                .as_deref()
+                .or_else(|| api.shared.as_ref()?.session.as_deref());
             let snapshot;
             let id = match scope {
                 Some(sid) => {
@@ -1566,13 +1694,15 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
                 None => &reference,
             };
             print(
-                &api.command(
-                    &["decisions", id, "resolve"],
-                    reply,
-                    command_id,
-                )?,
+                &api.command(&["decisions", id, "resolve"], reply, command_id)?,
                 json,
-                |decision| format!("{} · {}", display::question_ref(decision), field(decision, "status")),
+                |decision| {
+                    format!(
+                        "{} · {}",
+                        display::question_ref(decision),
+                        field(decision, "status")
+                    )
+                },
             )
         }
         SessionCommand::Wait {
@@ -1638,7 +1768,7 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
                 ..Default::default()
             };
             let snapshot = (once && !json)
-                .then(|| api.workspace(&session_id))
+                .then(|| api.watch_snapshot(&session_id))
                 .transpose()?;
             let event_end = if once && json {
                 api.event_end(&session_id)?
@@ -1661,7 +1791,11 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
                     if cursor.messages < through {
                         for message in api.message_page(&session_id, &mut cursor, through)? {
                             if !display::pending_message(snapshot, &message) {
-                                writeln!(out, "{}", display::history_message(&message, &snapshot["decisions"]))?;
+                                writeln!(
+                                    out,
+                                    "{}",
+                                    display::history_message(&message, &snapshot["decisions"])
+                                )?;
                             }
                         }
                     }
@@ -1673,7 +1807,11 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
                 } else {
                     let update = api.poll_update(&session_id, &mut cursor, first)?;
                     for message in &update.messages {
-                        writeln!(out, "{}", display::history_message(message, update.decisions()))?;
+                        writeln!(
+                            out,
+                            "{}",
+                            display::history_message(message, update.decisions())
+                        )?;
                     }
                     for line in update.lines {
                         writeln!(out, "{line}")?;
@@ -1727,6 +1865,73 @@ mod startup_tests {
     use clap::Parser;
 
     #[test]
+    fn a_chat_burst_drains_publications_without_replaying_events() -> Result<()> {
+        use axum::{extract::Query, routing::get, Json, Router};
+        use std::collections::HashMap;
+
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let listener = server.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let base = format!("http://{}/", listener.local_addr()?).parse()?;
+        let app = Router::new()
+            .route(
+                "/v1/research/sessions/S/events",
+                get(|Query(query): Query<HashMap<String, String>>| async move {
+                    assert_eq!(query["view"], "cursor");
+                    let end = if query["after"] == "700" { 701 } else { 700 };
+                    Json(json!({"last_event_seq":end, "last_message_seq":201}))
+                }),
+            )
+            .route(
+                "/v1/research/sessions/S/messages",
+                get(|Query(query): Query<HashMap<String, String>>| async move {
+                    let after = query["after"].parse::<u64>().unwrap();
+                    assert!(after == 0 || after == 200);
+                    let items: Vec<_> = (after + 1..=201.min(after + 200))
+                        .map(|seq| json!({"seq":seq}))
+                        .collect();
+                    Json(json!({"items":items, "has_more":after == 0}))
+                }),
+            )
+            .route(
+                "/v1/research/sessions/S",
+                get(|Query(query): Query<HashMap<String, String>>| async move {
+                    assert_eq!(query["view"], "workspace");
+                    if query.get("projection").is_some_and(|v| v == "watch") {
+                        Json(json!({"id":"S","status":"running","last_message_seq":201}))
+                    } else {
+                        Json(json!({"id":"S","status":"running","conversation":[{"seq":201}]}))
+                    }
+                }),
+            );
+        server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = ResearchApi::new(&Client::new(), &base);
+        let mut cursor = Cursor::default();
+        let page = api.poll_update("S", &mut cursor, false)?;
+        let first = page.snapshot.as_ref().unwrap();
+        assert_eq!(last_message_seq(first), 201);
+        assert!(first.get("conversation").is_none());
+        assert_eq!(
+            (page.messages.len(), cursor.events, cursor.messages),
+            (200, 700, 200)
+        );
+        assert!(cursor.more_messages && !cursor.more_events);
+        let tail = api.poll_update("S", &mut cursor, false)?;
+        assert_eq!(tail.messages, [json!({"seq":201})]);
+        assert!(!cursor.more_messages);
+        cursor.events = 700;
+        cursor.panel = Some(Default::default());
+        let status = api.poll_update("S", &mut cursor, false)?;
+        assert!(status.snapshot.is_some() && status.messages.is_empty());
+        let full = status.snapshot.unwrap();
+        assert!(full["conversation"].is_array());
+        assert_eq!(last_message_seq(&full), 201);
+        Ok(())
+    }
+
+    #[test]
     fn budget_removes_only_explicit_limits() {
         let parse = |args: &[&str]| {
             crate::Args::try_parse_from(
@@ -1769,7 +1974,9 @@ mod startup_tests {
     #[test]
     fn interactive_goals_use_spirit_and_direct_runs_stay_direct() {
         let entry = |argv: &[&str], tty| {
-            let args = crate::Args::try_parse_from(["qiushi"].into_iter().chain(argv.iter().copied())).unwrap();
+            let args =
+                crate::Args::try_parse_from(["qiushi"].into_iter().chain(argv.iter().copied()))
+                    .unwrap();
             match args.command {
                 None => args.start.entry(true, tty),
                 Some(crate::Command::Run(start)) => start.entry(false, tty),
@@ -1777,7 +1984,10 @@ mod startup_tests {
             }
         };
         assert_eq!(entry(&[], true), Entry::Prepare);
-        assert_eq!(entry(&["Study", "--briefing", "measurements"], true), Entry::Prepare);
+        assert_eq!(
+            entry(&["Study", "--briefing", "measurements"], true),
+            Entry::Prepare
+        );
         assert_eq!(entry(&["--goal-file", "brief.md"], true), Entry::Prepare);
         assert_eq!(entry(&["run", "Study"], true), Entry::Direct);
         assert_eq!(entry(&["Study", "--wait"], true), Entry::Direct);

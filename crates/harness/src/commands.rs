@@ -55,7 +55,7 @@ impl Harness {
             [&request.spec.run_id],
             |row| row.get(0),
         )?;
-        let snapshot = if existing {
+        let mut snapshot = if existing {
             let snapshot = store::get_snapshot(&transaction, &request.spec.run_id)?;
             if !request.initial_job_deliveries.is_empty() || request.initial_context_refresh.unwrap_or(false) {
                 return Err(HarnessError::Conflict(
@@ -116,7 +116,21 @@ impl Harness {
             save_snapshot(&transaction, &snapshot)?;
             snapshot
         };
-        record_command(&transaction, &request.command_id, &request_value, &snapshot)?;
+        // The receipt and request share one row. For an unchanged admission
+        // the request already owns the spec and both copies of its messages.
+        // A replay must still return the original state even after the Run moves on.
+        if snapshot.spec == request.spec && snapshot.messages == request.spec.messages {
+            let spec = std::mem::take(&mut snapshot.spec);
+            let messages = std::mem::take(&mut snapshot.messages);
+            let mut receipt = serde_json::to_value(&snapshot)?;
+            snapshot.spec = spec;
+            snapshot.messages = messages;
+            receipt["spec"] = json!({"run_id":snapshot.spec.run_id,"from_create_request":true});
+            receipt["messages"] = Value::Null;
+            record_command(&transaction, &request.command_id, &request_value, &receipt)?;
+        } else {
+            record_command(&transaction, &request.command_id, &request_value, &snapshot)?;
+        }
         transaction.commit()?;
         self.inner.store.notify_state_change()?;
         Ok(snapshot)
@@ -578,6 +592,11 @@ pub(super) fn existing_command(
                 }
             }
         }
+        // An older Host may already have committed the full reply for a
+        // worker retry. A status-only receipt cannot serve the reverse case.
+        if previous["op"] == "tool_result" && request["ack"] == true {
+            previous["ack"] = json!(true);
+        }
         if previous != *request {
             return Err(HarnessError::Conflict(
                 "command_id was already used with a different request".into(),
@@ -592,7 +611,7 @@ pub(super) fn record_command(
     transaction: &Transaction<'_>,
     id: &str,
     request: &Value,
-    snapshot: &RunSnapshot,
+    snapshot: &impl serde::Serialize,
 ) -> Result<()> {
     transaction.execute(
         crate::store::queries::INSERT_COMMAND_RECEIPT,
@@ -637,6 +656,10 @@ mod receipt_tests {
         let path = root.path().join("harness.sqlite");
         let harness = Harness::open(&path, executor.clone()).unwrap();
         let first = harness.submit_run(spec.clone()).unwrap();
+        let saved: String = harness.inner.store.reader().unwrap()
+            .query_row(crate::store::queries::COMMAND_RECEIPT, ["create:trial"], |r| r.get(1)).unwrap();
+        assert!(!saved.contains("Measure the spectral minimum"));
+        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["spec"]["from_create_request"], true);
         harness.inner.store.mutate_state("trial", |_, state| {
             state.status = RunStatus::Paused;
             Ok(())

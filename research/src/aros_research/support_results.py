@@ -240,7 +240,8 @@ def record_budget_wait(service, session, run_id, revision, waits):
         service.store.event(session, "support_budget_wait", {"run_id": run_id})
 
 
-def _partial_wait_group(messages):
+def partial_wait_group(messages, *, tool_call_id=None):
+    """A completed sibling wait cannot reach the model until the whole Turn returns."""
     returned = set()
     for message in reversed(messages):
         if message["role"] == "tool":
@@ -251,12 +252,16 @@ def _partial_wait_group(messages):
             waits = set()
             for call in message.get("tool_calls", ()):
                 args = call.get("arguments")
-                if not isinstance(args, dict) or call["name"] not in ("ttcs", "knowledge"):
+                if not isinstance(args, dict):
                     continue
-                if args.get("action") == "wait" or (call["name"] == "knowledge"
-                        and args.get("action", "investigate") == "investigate" and not args.get("background")):
+                tool, action = call["name"], args.get("action")
+                if ((tool == "session" and action == "wait_for")
+                        or (tool in ("ttcs", "knowledge") and action == "wait")
+                        or (tool == "knowledge" and args.get("action", "investigate") == "investigate"
+                            and not args.get("background"))):
                     waits.add(call["tool_call_id"])
-            return bool(waits & returned and waits - returned)
+            pending = waits - returned
+            return bool(waits & returned and pending and (tool_call_id is None or tool_call_id in pending))
     return False
 
 
@@ -295,7 +300,7 @@ def wait_notice(service, spec, kind, task, *, snapshot=None, scaling=None, revis
             # the wait, not the child task. Harness delivers the original input.
             if queued - visible:
                 return {"task_id": task, "terminal": False, "status": "input_pending"}
-        if _partial_wait_group(messages):
+        if partial_wait_group(messages):
             return {"task_id": task, "terminal": False, "status": "support_update",
                     "reason": "another_wait_returned"}
     if budget_waits and revision is not None:
@@ -622,6 +627,9 @@ def _knowledge_contribution(value):
 def _tool_result_matches(kind, value, expected, directory, *, original=None, spec=None, service=None):
     if not isinstance(value, dict):
         return False
+    # Comparing a Scaling result can require looking up every branch directory.
+    if kind == "ttcs" and "task_id" in expected and value.get("task_id") != expected["task_id"]:
+        return False
     if expected.get("terminal") is False and (expected.get("unchanged_calls") or expected.get("notice")):
         if expected.get("unchanged_calls") and value.get("reason") != expected.get("reason"):
             return False
@@ -806,36 +814,33 @@ def observe_run(service, run_id):
         observe(service, json.loads(run["snapshot"]))
 
 
-def observe(service, snapshot, *, origin_run_ids=(), received=None):
-    """Record accepted inputs separately from inputs preceding a model response."""
-    run_id = snapshot["spec"]["run_id"]
-    run = service.store.one("SELECT id,kind,step_id FROM research_runs WHERE id=:run", {"run": run_id})
-    auxiliary = bool(run and run["kind"] == "auxiliary")
-    predecessors = {run_id, *origin_run_ids} if auxiliary else set()
-    domain = snapshot["spec"].get("domain", {})
-    session_id = domain.get("session_id")
-    if not session_id:
-        return set()
-    observed = set()
-    messages = snapshot.get("messages", [])
+def _tool_receipts(messages, kind):
+    """Only decode tools that can return this contribution, including legacy unpaired results."""
     calls = {call["tool_call_id"]: call for message in messages
              for call in message.get("tool_calls", [])}
-    end = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "assistant"), -1)
-    seen = {message["message_id"] for message in messages[:max(0, end)]}
-    tool_values = []
     for index, message in enumerate(messages):
         if message["role"] != "tool":
+            continue
+        call = calls.get(message.get("tool_call_id"))
+        if call is not None and call["name"] != kind and not (kind == "knowledge" and is_source_call(call)):
             continue
         for content in message.get("content", []):
             if content.get("type") == "text":
                 try:
                     value = json.loads(content["text"])
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, RecursionError):
                     continue
                 if isinstance(value, dict):
-                    call = calls.get(message.get("tool_call_id"))
-                    tool_values.append((index, message["message_id"], value, call))
-    visible = {message["message_id"] for message in messages}
+                    yield index, message["message_id"], value
+
+
+def observe(service, snapshot, *, origin_run_ids=(), received=None):
+    """Record accepted inputs separately from inputs preceding a model response."""
+    run_id = snapshot["spec"]["run_id"]
+    domain = snapshot["spec"].get("domain", {})
+    session_id = domain.get("session_id")
+    if not session_id:
+        return set()
     rows = service.store.all("""SELECT r.*,w.kind,w.task_id,w.loop_id,w.session_id,w.origin_run_id,
         origin.kind AS origin_kind,origin.actor AS origin_actor FROM research_support_results r
         JOIN research_support_work w ON w.id=r.work_id
@@ -843,7 +848,17 @@ def observe(service, snapshot, *, origin_run_ids=(), received=None):
         WHERE w.session_id=:session AND r.observed_at IS NULL""",
         {"session": session_id})
     if not rows:
-        return observed
+        return set()
+    run = service.store.one("SELECT id,kind,step_id FROM research_runs WHERE id=:run", {"run": run_id})
+    auxiliary = bool(run and run["kind"] == "auxiliary")
+    predecessors = {run_id, *origin_run_ids} if auxiliary else set()
+    observed = set()
+    messages = snapshot.get("messages", [])
+    end = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "assistant"), -1)
+    seen = {message["message_id"] for message in messages[:max(0, end)]}
+    visible = {message["message_id"] for message in messages}
+    receipts = {}
+    directory = snapshot["spec"].get("working_directory", ".")
     loop_id, can_review = _result_scope(service, session_id, run, domain.get("loop_id"))
     for row in rows:
         if auxiliary:
@@ -861,16 +876,18 @@ def observe(service, snapshot, *, origin_run_ids=(), received=None):
         native_message_id = message_id if message_id in visible else (
             row["message_id"] if auxiliary and row["message_id"] in visible else None)
         by_message = native_message_id in seen
-        directory = snapshot["spec"].get("working_directory", ".")
-        original = json.loads(row["result"])
-        expected = model_result(row["kind"], original, working_directory=directory, spec=snapshot["spec"], service=service)
-        candidates = ((index, ident, value) for index, ident, value, call in tool_values
-                      if call is None or call["name"] == row["kind"]
-                      or row["kind"] == "knowledge" and is_source_call(call))
-        tool = next(((index, ident) for index, ident, value in candidates
-                     if _tool_result_matches(row["kind"], value, expected, directory, original=original, spec=snapshot["spec"], service=service)
-                     or isinstance(value.get("result"), dict)
-                     and _tool_result_matches(row["kind"], value["result"], expected, directory, original=original, spec=snapshot["spec"], service=service)), None)
+        tool = None
+        if not by_message:
+            kind = row["kind"]
+            if kind not in receipts:
+                receipts[kind] = list(_tool_receipts(messages, kind))
+            if receipts[kind]:
+                original = json.loads(row["result"])
+                expected = model_result(kind, original, working_directory=directory, spec=snapshot["spec"], service=service)
+                tool = next(((index, ident) for index, ident, value in receipts[kind]
+                             for item in (value, value.get("result"))
+                             if _tool_result_matches(kind, item, expected, directory, original=original,
+                                                     spec=snapshot["spec"], service=service)), None)
         if native_message_id is not None or tool is not None:
             _received(service, row, run_id, native_message_id or tool[1])
             if received is not None:

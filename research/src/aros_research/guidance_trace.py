@@ -1,7 +1,7 @@
-"""Disposable goal/instruction files projected from exact owner revisions.
+"""Keep the current research goal readable without copying the change log.
 
-Admission carries only references in the shared trace outbox. Existing Sessions
-can request their baseline/current versions lazily, without enumerating history.
+The instruction owner already synchronizes AGENTS.md and Spirit.md. Legacy
+exports admitted before the switch still finish at their original paths.
 """
 from __future__ import annotations
 
@@ -14,41 +14,36 @@ from .trace_files import _queue, trace_directory
 def enqueue_goal(service, session_id, revision):
     """Queue inside the goal owner's transaction, including Session creation."""
     return _queue(service, session_id, f"trace-goal:{session_id}:{revision}",
-                  {"guidance": "goal", "target_session_id": session_id, "revision": revision})
-
-
-def enqueue_instruction(service, session_id, target, revision):
-    """Queue inside the instruction owner's transaction, including forks."""
-    return _queue(service, session_id, f"trace-instructions:{session_id}:{target}:{revision}",
-                  {"guidance": "instructions", "target_session_id": session_id,
-                   "target": target, "revision": revision})
+                  {"guidance": "goal", "target_session_id": session_id, "revision": revision}, compact=True)
 
 
 def enqueue_current(service, session_id):
-    """Ensure baseline/current references exist; never reactivate done commands.
-
-    Safe both inside an owner transaction and as a standalone call. Returns the
-    deterministic command IDs (including already queued/done ones), with no I/O.
-    Only indexed heads are read, not historical contents or sorted histories.
-    """
+    """Reconcile the current goal when opening an existing session."""
     with service.store.transaction(None if service.db.in_transaction else session_id):
         session = service.store.one("SELECT goal_revision FROM research_sessions WHERE id=:id",
                                     {"id": session_id})
         if session is None:
             raise KeyError(session_id)
-        commands = [enqueue_goal(service, session_id, revision)
-                    for revision in dict.fromkeys((1, session["goal_revision"]))]
-        for target in instructions.TARGETS:
-            current = service.store.one("""SELECT MAX(revision) AS revision
-                FROM research_instruction_versions WHERE session_id=:session AND target=:target""",
-                {"session": session_id, "target": target})["revision"] or 0
-            commands.extend(enqueue_instruction(service, session_id, target, revision)
-                            for revision in dict.fromkeys((0, current)))
-    return [command for command in commands if command is not None]
+        command = enqueue_goal(service, session_id, session["goal_revision"])
+    return [command] if command is not None else []
 
 
-def files(service, *, guidance, target_session_id, revision, target=None):
+def files(service, *, guidance, target_session_id, revision, target=None, compact=True):
     root = trace_directory(service, target_session_id)
+    if compact and guidance == "goal":
+        # Only the current head may write. Earlier jobs drained after a newer
+        # edit can finish without copying its body or overwriting its files.
+        current = service.store.one("""SELECT s.original_goal, g.goal, g.revision
+            FROM research_sessions s JOIN research_goals g
+            ON g.session_id=s.id AND g.revision=s.goal_revision WHERE s.id=:id""",
+            {"id": target_session_id})
+        if not current or revision > current["revision"]:
+            raise KeyError((target_session_id, revision))
+        if revision == current["revision"]:
+            if revision > 1 or current["original_goal"] != current["goal"]:
+                yield root + "/goals/original.md", current["original_goal"]
+            yield root + "/goals/current.md", current["goal"]
+        return
     if guidance == "goal":
         record = service.store.one("""SELECT * FROM research_goals
             WHERE session_id=:session AND revision=:revision""",

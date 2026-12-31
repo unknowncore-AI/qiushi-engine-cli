@@ -94,12 +94,10 @@ def handoff_spirit_sql(dialect):
 
 
 def _has_budget_sql(dialect):
-    from aros_research.storage.sql import json_int
-    known = json_int(dialect, "usage_run.usage", "known_total_tokens")
-    total = json_int(dialect, "usage_run.usage", "total_tokens")
+    from .allowance import known_tokens_sql
+    used = known_tokens_sql(dialect, "owner.id")
     return f"""(owner.max_steps IS NULL OR (SELECT COUNT(*) FROM research_steps used WHERE used.session_id=owner.id)<owner.max_steps)
-        AND (owner.max_total_tokens IS NULL OR (SELECT COALESCE(SUM(COALESCE({known},{total},0)),0)
-            FROM research_runs usage_run WHERE usage_run.session_id=owner.id)<owner.max_total_tokens)"""
+        AND (owner.max_total_tokens IS NULL OR ({used})<owner.max_total_tokens)"""
 
 
 def _handoff_ready_sql(dialect):
@@ -170,6 +168,10 @@ def start_options(agent, phase, delivery, *, stage=None, mode=None, max_steps=No
 def create(service, session, *, mode, max_steps, stage, agent=None, phase=None, delivery=False,
            handoff=None, initiator_run_id=None, expected_domain_revision=None):
     """Called under the owner's Session transaction and Loop coordination."""
+    # The first worker can synchronize immediately, without queuing another
+    # write to allocate the Session allowance after publishing loop_started.
+    from .allowance import register
+    register(service, session["id"])
     ident = identity("loop")
     ordinal = service.db.execute("SELECT COUNT(*)+1 FROM research_loops WHERE session_id=:session",
                                  {"session": session["id"]}).fetchone()[0]

@@ -250,6 +250,7 @@ impl Host {
             .route("/v1/account/usage", get(budgets::account_usage))
             .route("/v1/runs/{id}/costs", get(budgets::costs))
             .route("/v1/runs/{id}/context", post(context::update))
+            .route("/v1/runs/{id}/input-page", get(context::input))
             .route("/v1/runs/{id}/context-policy", post(context::policy))
             .route("/v1/runs/{id}/context/{version}", get(context::archive))
             .route(

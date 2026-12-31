@@ -167,13 +167,33 @@ fn observe(data_dir: &Path) -> Result<ServiceReceipt> {
 
 fn up(data_dir: &Path, mut binding: Binding, args: &UpArgs) -> Result<ServiceReceipt> {
     let store = binding.open_for_start(data_dir)?;
-    let operation = store.operation_lock()?;
-    if aros_state_layout::resolve_state_directory(data_dir)? != data_dir {
-        return Err("Control state moved while this command was waiting; repeat service up".into());
-    }
-    let old = store.bound_config(data_dir, &binding)?;
-    let existing = observe(data_dir)?;
-    if matches!(existing.state.as_str(), "ready" | "starting") {
+    let started = Instant::now();
+    let (operation, old, existing, owner) = loop {
+        let operation = store.operation_lock()?;
+        if aros_state_layout::resolve_state_directory(data_dir)? != data_dir {
+            return Err("Control state moved while this command was waiting; repeat service up".into());
+        }
+        let old = store.bound_config(data_dir, &binding)?;
+        let existing = observe(data_dir)?;
+        if matches!(existing.state.as_str(), "ready" | "starting") {
+            break (operation, old, existing, None);
+        }
+        if let Some(owner) = store.owner_lock()? {
+            break (operation, old, existing, Some(owner));
+        }
+        // A worker failure is reported before the remaining processes finish
+        // saving their work. Leave shutdown available and recheck ownership
+        // and configuration in case another client starts the replacement.
+        if existing.instance_id.is_none()
+            || !matches!(existing.state.as_str(), "failed" | "stopping" | "stopped")
+            || started.elapsed() >= Duration::from_secs(args.startup_timeout)
+        {
+            return Err("A supervisor still owns this data directory; read service status before starting another instance.".into());
+        }
+        drop(operation);
+        std::thread::sleep(Duration::from_millis(80));
+    };
+    let Some(owner) = owner else {
         let config = old.ok_or("The running instance has no saved startup configuration")?;
         if !config::same_requested(args, &config)? {
             return Err("This data directory already has a running instance with different configuration; stop it explicitly before changing startup paths or ports.".into());
@@ -184,9 +204,6 @@ fn up(data_dir: &Path, mut binding: Binding, args: &UpArgs) -> Result<ServiceRec
         }
         drop(operation);
         return wait_for_startup(&store, &config, None, None);
-    }
-    let Some(owner) = store.owner_lock()? else {
-        return Err("A supervisor still owns this data directory; read service status before starting another instance.".into());
     };
     if supervisor::owned_endpoint_alive(&existing) {
         return Err("A matching managed service remains reachable without its supervisor. Refusing to start a second owner; inspect service status and logs.".into());

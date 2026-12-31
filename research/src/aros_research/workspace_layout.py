@@ -1,11 +1,29 @@
 """Default Session directories, preserving explicitly assigned project layouts."""
-from pathlib import PurePosixPath
+from pathlib import PurePosixPath, PureWindowsPath
 import posixpath
 from urllib.parse import quote, unquote
 
 
 WORKSPACE_DIRECTORIES = ("briefing", "resources", "notes", "scripts", "data", "figures", "plans", "drafts")
 SESSION_AREAS = ("workspace", "deliverables", "trace", "memory", "scaling")
+
+
+def workspace_directory(value, field, *, allow_root=False):
+    """Canonical destination within a user workspace, independent of the client's OS."""
+    error = f"{field} must be a directory relative to the user workspace"
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(error)
+    if value.startswith("workspace:///"):
+        value = unquote(value.removeprefix("workspace:///"), errors="strict")
+    else:
+        value = value.replace("\\", "/")
+    path = PurePosixPath(value)
+    if (path.is_absolute() or ".." in path.parts or "\\" in value or "\0" in value or "://" in value
+            or any(PureWindowsPath(part).drive for part in path.parts)):
+        raise ValueError(error)
+    if not path.parts and not allow_root:
+        raise ValueError(f"{field} must be below the user workspace root")
+    return path.as_posix()
 
 
 def tool_location(path):
@@ -36,7 +54,9 @@ def context_locations(working_directory, session_root, *, session_id=None):
 def model_location(path, working_directory="."):
     """A normal file path from this Run's cwd, not a tool-specific URI."""
     def root_relative(value):
-        return unquote(value[len("workspace:///"):]) if value.startswith("workspace:///") else value
+        if value.startswith("workspace:///"):
+            return unquote(value.removeprefix("workspace:///")) or "."
+        return value
     return posixpath.relpath(root_relative(path), root_relative(working_directory))
 
 

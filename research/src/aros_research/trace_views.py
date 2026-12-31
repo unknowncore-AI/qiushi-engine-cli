@@ -66,6 +66,84 @@ def _initial_dialogues(service, session_id, rows):
             candidates[event["run_id"]]["purpose"] = "initial_dialogue"
 
 
+def _related(dialect, values, lineage, step_id):
+    # UNION stops at a cycle in imported history. Never follow a link out
+    # of this Session. A direct selection needs only its ancestor chain.
+    family = ""
+    if lineage is not None:
+        keys = {f"leaf_{i}": run for i, run in enumerate(lineage)}
+        values.update(keys)
+        seeds = ",".join(":" + key for key in keys)
+    else:
+        # Reviews can anchor work after a Step. Include descendants without
+        # a direct Step, then let locations resolve the nearest owner.
+        values["step"] = step_id
+        after = json_text(dialect, "COALESCE(c.trace_checkpoint,c.checkpoint)", "after_step_id")
+        family = f"""family(id) AS (
+            SELECT id FROM research_runs WHERE session_id=:session AND step_id=:step
+            UNION
+            SELECT r.id FROM research_runs r JOIN research_run_contexts c ON c.run_id=r.id
+            WHERE r.session_id=:session AND r.step_id IS NULL AND {after}=:step
+            UNION
+            SELECT r.id FROM research_runs r JOIN family f ON r.parent_run_id=f.id
+            WHERE r.session_id=:session AND r.step_id IS NULL),"""
+        seeds = "SELECT id FROM family"
+    return f""" WHERE r.id IN (
+        WITH RECURSIVE {family} owners(id,parent_run_id) AS (
+            SELECT id,parent_run_id FROM research_runs
+            WHERE id IN ({seeds}) AND session_id=:session
+            UNION
+            SELECT p.id,p.parent_run_id FROM research_runs p JOIN owners o ON p.id=o.parent_run_id
+            WHERE p.session_id=:session)
+        SELECT id FROM owners)"""
+
+
+def directory(service, session_id, *, workspace=False, lineage=None, step_id=None):
+    """Resolve membership before reading any titles, tool state or delegations.
+
+    Only startup dialogues and memory owners require domain metadata to
+    locate a Run. Workspace totals also need usage and Core counters.
+    """
+    dialect = service.db.dialect
+    checkpoint = "COALESCE(c.trace_checkpoint,c.checkpoint)"
+    spec = f"COALESCE(r.trace_spec,{json_text(dialect, 'r.control_data', 'spec')})"
+    fields = {key: f"r.{key}" for key in ("id", "step_id", "actor", "kind", "parent_run_id", "status")}
+    fields.update(
+        after_step_id=json_text(dialect, checkpoint, 'after_step_id'),
+        purpose=json_text(dialect, checkpoint, 'purpose'),
+        terminal_review=f"CASE WHEN {json_text(dialect, checkpoint, 'terminal_review')} IS NULL THEN 0 ELSE 1 END",
+        domain=f"""CASE WHEN r.actor='Memory/Navigator' OR
+            (r.kind='spirit' AND r.actor='SessionSpirit' AND r.step_id IS NULL)
+            THEN {json_text(dialect, spec, 'domain')} END""")
+    source = """research_runs r LEFT JOIN research_run_contexts c ON c.run_id=r.id AND r.step_id IS NULL"""
+    if workspace:
+        snapshot = f"COALESCE(r.trace_snapshot,{json_text(dialect, 'r.control_data', 'snapshot')})"
+        fields.update(consumed="r.consumed", usage="r.usage", tool_count="stats.tool_count",
+            turn_count=f"CASE WHEN r.kind='core' THEN {json_int(dialect, snapshot, 'turn_count')} END",
+            model_queue=f"CASE WHEN r.kind='core' THEN {json_text(dialect, 'r.control_data', 'model_queue')} END")
+        source += " LEFT JOIN research_run_cursors stats ON stats.run_id=r.id AND r.kind='core'"
+    values = {"session": session_id}
+    if lineage is None and step_id is None:
+        source += " WHERE r.session_id=:session"
+    elif lineage == []:
+        return []
+    else:
+        source += _related(dialect, values, lineage, step_id)
+    rows = service.store.history_rows(fields, source, "r.created_at,r.id", values)
+    for row in rows:
+        if row["domain"]:
+            row["domain"] = json.loads(row["domain"])
+            if row["actor"] == "Memory/Navigator":
+                row["owner_ref"] = _owner_ref({**row, "session_id": session_id})
+        if workspace:
+            if row["usage"]:
+                row["usage"] = json.loads(row["usage"])
+            if row["model_queue"]:
+                row["model_queue"] = json.loads(row["model_queue"])
+    _initial_dialogues(service, session_id, rows)
+    return rows
+
+
 def _runs(service, session_id, *, step_id=None, run_id=None, run_ids=None,
           include_usage=True, include_delegations=True):
     dialect = service.db.dialect

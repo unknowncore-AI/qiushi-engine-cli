@@ -1,6 +1,7 @@
 //! Research-owned tools and human questions retain their original tool identity
 //! while the Rust Harness waits. Consumers deliver results through one command.
 mod context;
+mod input_page;
 use crate::store::{emit, terminal};
 use crate::{
     check_revision, existing_command, record_command, validate_id, Harness, HarnessError, Result,
