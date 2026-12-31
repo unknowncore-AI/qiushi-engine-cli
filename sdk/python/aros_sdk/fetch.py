@@ -37,7 +37,7 @@ def download_files(results, publication, destination, *, tree=False, latest_step
                 message += f". Pass step={previous} to download the earlier files."
         raise ValueError(message)
     for error in errors:
-        print(f"artifacts[{error['artifact_index']}] {error['path']}: {error['code']} in snapshot {error['snapshot_id']}")
+        print(f"artifacts[{error['artifact_index']}] {error['path']}: {error['code']} in snapshot")
     failures = len(errors)
     if not files:
         return failures

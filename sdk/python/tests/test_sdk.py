@@ -172,7 +172,8 @@ class ArosSdkTests(unittest.TestCase):
             self.assertEqual([args.args[0] for args in read.call_args_list], [saved, live])
             self.assertEqual(list(dest.iterdir()), [dest / "1-table.csv"])
             self.assertEqual((dest / "1-table.csv").read_bytes(), b"original")
-            self.assertIn("artifacts[0] study/workspace/table.csv: missing", log.getvalue())
+            self.assertIn("artifacts[0] study/workspace/table.csv: missing in snapshot", log.getvalue().splitlines())
+            self.assertEqual(error["snapshot_id"], "saved")
             self.assertIn("offline", log.getvalue())
             failed = Path(root) / "failed"
             publication["outputs"]["files"] = []
