@@ -27,10 +27,9 @@ class ProgressReaders:
         if index == 0:
             try:
                 with self.slots.turn():
-                    # Seal before opening the snapshot. A later caller might
-                    # already have observed a commit that this read cannot see.
-                    self._seal(requests)
                     with app.service(sql_only=True) as service:
+                        # Stop admitting polls immediately before the read snapshot.
+                        self._seal(requests)
                         pages = progress_pages(service, requests)
                 if len(pages) > 1:
                     unique = {page["id"]: page for page in pages}

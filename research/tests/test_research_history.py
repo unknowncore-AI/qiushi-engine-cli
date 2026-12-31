@@ -210,7 +210,6 @@ class SessionRunPageTests(TestCase):
     def _queued_polls(self, *queries):
         from concurrent.futures import ThreadPoolExecutor
         from contextlib import ExitStack
-        from time import monotonic, sleep
         from aros_research.storage.connection import SQLITE_POOL_SIZE
 
         readers = self.app._progress_readers
@@ -219,13 +218,53 @@ class SessionRunPageTests(TestCase):
             for _ in range(SQLITE_POOL_SIZE):
                 occupied.enter_context(readers.slots.turn())
             calls = [clients.submit(readers.read, self.app, sid, after) for sid, after in queries]
-            deadline = monotonic() + 5
-            while monotonic() < deadline:
-                with readers.lock:
-                    if readers.waiting and len(readers.waiting[0]) == len(queries):
-                        return calls
-                sleep(0.001)
-            self.fail("Readers did not queue before the snapshot")
+            self._await_queued_polls(len(queries))
+            return calls
+
+    def _await_queued_polls(self, count):
+        from time import monotonic, sleep
+
+        readers = self.app._progress_readers
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            with readers.lock:
+                if readers.waiting and len(readers.waiting[0]) == count:
+                    return
+            sleep(0.001)
+        self.fail("Readers did not queue before the snapshot")
+
+    def test_overlapping_polls_share_connection_setup_until_the_read_snapshot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager
+        from threading import Event
+        from unittest.mock import patch
+
+        opened, release = Event(), Event()
+        original = self.app.service
+        readers = self.app._progress_readers
+        cursor = self.service.store.event_cursor(self.sid)
+
+        @contextmanager
+        def opening(**options):
+            with original(**options) as service:
+                self.assertFalse(service.db.in_transaction)
+                opened.set()
+                self.assertTrue(release.wait(10))
+                yield service
+
+        with patch.object(self.app, "service", opening), ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(readers.read, self.app, self.sid, cursor)
+            try:
+                self.assertTrue(opened.wait(5))
+                with self.service.store.transaction(self.sid):
+                    self.service.store.event(self.sid, "progress_updated", {"value": 11})
+                latest = self.service.store.event_cursor(self.sid)
+                second = pool.submit(readers.read, self.app, self.sid, latest)
+                self._await_queued_polls(2)
+            finally:
+                release.set()
+            self.assertEqual([row["seq"] for row in first.result()["event_page"]], [latest])
+            self.assertEqual(second.result()["event_page"], [])
 
     def test_overlapping_polls_keep_cursors_and_route_control_by_session(self):
         from unittest.mock import Mock
