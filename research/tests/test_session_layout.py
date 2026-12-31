@@ -263,6 +263,68 @@ class SessionLayoutTests(unittest.TestCase):
                 self.assertEqual(revision["content"], files["Sessions/lab/trace/" + filename])
                 self.assertEqual(revision["source"]["kind"], "file")
 
+    def test_first_instruction_survives_a_second_read_failure_and_later_edit(self):
+        from aros_research.core import instructions
+
+        for initial in ("", "Keep axes."):
+            with self.subTest(initial=initial), tempfile.TemporaryDirectory() as root:
+                core = "Sessions/lab/trace/AGENTS.md"
+                files = {}
+                request = dict(goal="Measure", scope={"user_id": "u", "workspace_id": "w"}, session_id="lab",
+                               workspace_root=root, model={"model": "test"}, instructions=initial,
+                               command_id="create", include_snapshot=False)
+
+                def write(path, content, **kwargs):
+                    self.assertNotIn(path, files)
+                    files[path] = content
+
+                def read(path):
+                    self.assertFalse(service.db.in_transaction)
+                    if path == core:
+                        return files.get(path)
+                    if initial:
+                        self.assertEqual(files[core], initial)
+                        self.assertEqual(acknowledged(), {"core": 0})
+                    raise ConnectionError("Spirit file unavailable")
+
+                def acknowledged():
+                    return {row["target"]: row["revision"] for row in service.store.all(
+                        "SELECT target,revision FROM research_instruction_files")}
+
+                gateway = SimpleNamespace(read_text=read, write_text=write)
+                with ResearchApplication(root, gateway).service() as service:
+                    with self.assertRaisesRegex(ConnectionError, "Spirit file unavailable"):
+                        service.create_session(**request)
+                    self.assertEqual(acknowledged(), {"core": 0})
+                files[core] = "Keep both axes and units."
+                gateway.read_text = files.get
+                with ResearchApplication(root, gateway).service() as service:
+                    self.assertEqual(service.create_session(**request), {"id": "lab", "command_id": "create"})
+                    self.assertEqual(acknowledged(), {"core": 1, "spirit": 0})
+                    self.assertEqual(instructions.read(service, "lab", target="core")["content"], files[core])
+
+    def test_core_import_can_finish_while_the_spirit_file_is_being_read(self):
+        from aros_research import instruction_files
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        core = "Sessions/lab/trace/AGENTS.md"
+        files = {}
+
+        def read(path):
+            if path.endswith("/Spirit.md"):
+                files[core] = "Report the uncertainty."
+                with app.service() as editor:
+                    result = instruction_files.sync(editor, "lab", target="core")
+                    self.assertEqual(result[0]["status"], "imported")
+            return files.get(path)
+
+        app = ResearchApplication(root, SimpleNamespace(read_text=read))
+        with app.service() as service:
+            service.create_session("Measure", scope={"user_id": "u", "workspace_id": "w"}, session_id="lab",
+                workspace_root=root, model={"model": "test"}, command_id="create", include_snapshot=False)
+            self.assertEqual({row["target"]: row["revision"] for row in service.store.all(
+                "SELECT target,revision FROM research_instruction_files")}, {"core": 1, "spirit": 0})
+
     def test_replaying_a_legacy_receipt_still_queues_the_missing_goal(self):
         root = self.enterContext(tempfile.TemporaryDirectory())
         app = ResearchApplication(root, SimpleNamespace(read_text=lambda path: None))
