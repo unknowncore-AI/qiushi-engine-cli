@@ -151,12 +151,26 @@ impl Harness {
         request: ToolResultRequest,
         uncertain_only: bool,
     ) -> Result<RunSnapshot> {
+        self.commit_delivery(id, request, uncertain_only, false)
+    }
+
+    /// Research workers need confirmation, not another copy of all previous turns.
+    pub fn acknowledge_tool_command(
+        &self, id: &str, request: ToolResultRequest,
+    ) -> Result<RunStatus> {
+        Ok(self.commit_delivery(id, request, false, true)?.status)
+    }
+
+    fn commit_delivery(
+        &self, id: &str, request: ToolResultRequest, uncertain_only: bool, ack: bool,
+    ) -> Result<RunSnapshot> {
         validate_id(&request.command_id, "command_id")?;
         validate_id(&request.result.tool_call_id, "tool_call_id")?;
         self.refresh_reconciliation_receipt(id, &request.result.tool_call_id)?;
         // Both HTTP entrypoints represent the same operation and replay key.
-        let value = json!({"op":"tool_result","run_id":id,"request":request});
-        let snapshot = self.inner.store.mutate(id, |transaction, snapshot| {
+        let mut value = json!({"op":"tool_result","run_id":id,"request":request});
+        if ack { value["ack"] = json!(true); }
+        let commit = |transaction: &Transaction<'_>, snapshot: &mut RunSnapshot| {
             if let Some(receipt) = existing_command(transaction, &request.command_id, &value)? {
                 return Ok(receipt);
             }
@@ -220,9 +234,19 @@ impl Harness {
                     &call.tool_call_id,
                 )?;
             }
-            record_command(transaction, &request.command_id, &value, snapshot)?;
-            Ok(snapshot.clone())
-        })?;
+            let receipt = if ack {
+                crate::store::context::state(snapshot)
+            } else {
+                snapshot.clone()
+            };
+            record_command(transaction, &request.command_id, &value, &receipt)?;
+            Ok(receipt)
+        };
+        let snapshot = if ack {
+            self.inner.store.append_messages(id, |tx, state| commit(tx, state))?
+        } else {
+            self.inner.store.mutate(id, commit)?
+        };
         self.inner.scheduler.clear_dependencies(&snapshot.spec.scope.user_id, id, Some(&request.result.tool_call_id))?;
         Ok(snapshot)
     }

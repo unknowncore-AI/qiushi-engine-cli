@@ -592,6 +592,11 @@ pub(super) fn existing_command(
                 }
             }
         }
+        // An older Host may already have committed the full reply for a
+        // worker retry. A status-only receipt cannot serve the reverse case.
+        if previous["op"] == "tool_result" && request["ack"] == true {
+            previous["ack"] = json!(true);
+        }
         if previous != *request {
             return Err(HarnessError::Conflict(
                 "command_id was already used with a different request".into(),

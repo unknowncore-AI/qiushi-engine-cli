@@ -516,6 +516,11 @@ class HttpHarnessClient:
             "command_id": command_id, "result": result,
         })
 
+    def deliver_tool_result(self, run_id: str, result: ToolResult, command_id: str) -> None:
+        self._json(self._run_path(run_id) + "/tool-results?ack=true", {
+            "command_id": command_id, "result": result,
+        })
+
     def events(self, run_id: str, after: int = 0) -> list[RunEvent]:
         return list(self.iter_events(run_id, after))
 
