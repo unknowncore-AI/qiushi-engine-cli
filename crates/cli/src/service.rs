@@ -560,12 +560,16 @@ pub fn run(data_dir: Option<PathBuf>, command: ServiceCommand) -> Result<()> {
     };
     let command_failed = result.is_err();
     let receipt = result.unwrap_or_else(|failure| {
-        let mut receipt = local_data(&selected)
-            .and_then(|(root, _)| observe(&root))
-            .unwrap_or_else(|_| ServiceReceipt {
-                state: "unknown".into(),
-                ..empty(&selected)
-            });
+        let mut receipt = match &command {
+            ServiceCommand::Status { .. } => None,
+            _ => local_data(&selected)
+                .and_then(|(root, _)| observe(&root))
+                .ok(),
+        }
+        .unwrap_or_else(|| ServiceReceipt {
+            state: "unknown".into(),
+            ..empty(&selected)
+        });
         receipt.error = Some(error("service_command", failure.to_string()));
         receipt
     });
@@ -616,15 +620,19 @@ fn only_the_live_owner_can_replace_a_missing_receipt() -> Result<()> {
     store.write("control.json", &control)?;
     let mut live = supervisor::initial(&store.config()?.unwrap());
     live.state = "ready".into();
-    let server = std::thread::spawn(move || loop {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut line = String::new();
-        if BufReader::new(&stream).read_line(&mut line).unwrap() == 0 {
-            break;
+    let server = std::thread::spawn(move || {
+        let mut reads = 0;
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            if BufReader::new(&stream).read_line(&mut line).unwrap() == 0 {
+                return reads;
+            }
+            let request: store::Command = serde_json::from_str(&line).unwrap();
+            assert_eq!(request.operation, "status");
+            reads += 1;
+            store::write_frame(&mut stream, &live).unwrap();
         }
-        let request: store::Command = serde_json::from_str(&line).unwrap();
-        assert_eq!(request.operation, "status");
-        store::write_frame(&mut stream, &live).unwrap();
     });
     let (active, channel) = observe_control(root)?;
     assert_eq!(active.state, "ready");
@@ -638,8 +646,8 @@ fn only_the_live_owner_can_replace_a_missing_receipt() -> Result<()> {
     let _other = backup.owner_lock()?.unwrap();
     assert!(observe(&copy).is_err());
     drop(owner);
-    assert!(observe(root).is_err());
+    assert!(run(Some(root.to_owned()), ServiceCommand::Status { json: true }).is_err());
     std::net::TcpStream::connect(control.address)?;
-    server.join().unwrap();
+    assert_eq!(server.join().unwrap(), 3);
     Ok(())
 }
