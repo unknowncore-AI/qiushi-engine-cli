@@ -383,6 +383,9 @@ class ResearchApplication:
                     if query.get("view") == ["workspace"] and query.get("projection") == ["watch"]:
                         from .views import watch
                         return detail(service, watch(service, session_id))
+                    if query.get("view") == ["workspace"] and query.get("projection") == ["outputs"]:
+                        from .views import published_files
+                        return published_files(service, session_id, int(query["step"][0]) if "step" in query else None)
                     if not read_only:
                         self.prepare_session_areas(service, session_id)
                     return detail(service, session_view(service, session_id, view=query.get("view", ["full"])[0]))

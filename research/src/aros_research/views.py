@@ -279,11 +279,19 @@ def session_view(service, session_id, *, view="full"):
     return session
 
 
-def _step_record(service, session_id, *, step_id=None, before=None):
+def _step_record(service, session_id, *, step_id=None, before=None, files_only=False, ordinal=None):
     dialect = service.db.dialect
     source = "COALESCE(trace_record, checkpoint)"
 
     def select(fields, file_count_source):
+        if files_only:
+            where = "status='committed'" if ordinal is None else "ordinal=:ordinal"
+            params = {"session": session_id}
+            if ordinal is not None:
+                params["ordinal"] = ordinal
+            return service.store.one(f"""SELECT id,session_id,ordinal,status,run_id,{fields}
+                FROM research_steps WHERE session_id=:session AND {where}
+                ORDER BY ordinal DESC LIMIT 1""", params)
         if before is None:
             return service.store.one(f"""SELECT id,session_id,loop_id,ordinal,role,phase,status,run_id,
                     meta_trace,artifacts,error,created_at,committed_at,{fields}
@@ -294,7 +302,7 @@ def _step_record(service, session_id, *, step_id=None, before=None):
             WHERE session_id=:session AND status='committed' AND ordinal>0 AND ordinal<:before AND {length}>0
             ORDER BY ordinal DESC LIMIT 1""", {"session": session_id, "before": before})
 
-    path = ("outputs",) if before is None else ("outputs", "files")
+    path = ("outputs", "files") if files_only or before is not None else ("outputs",)
     try:
         row = select(f"""{json_text(dialect, 'checkpoint', 'workspace_capture', 'command_id')} AS capture_command,
             {json_text(dialect, source, *path)} AS outputs""", source)
@@ -309,16 +317,36 @@ def _step_record(service, session_id, *, step_id=None, before=None):
         checkpoint = json.loads(row.pop("checkpoint"))
         record = row.pop("trace_record")
         saved = (json.loads(record) if record is not None else checkpoint).get("outputs")
+        if files_only:
+            saved = {"files": (saved or {}).get("files", [])}
         command = (checkpoint.get("workspace_capture") or {}).get("command_id")
     else:
         if not row:
             return None
         saved = json.loads(row["outputs"]) if row["outputs"] is not None else None
-        if before is not None:
-            saved = {"files": saved}
+        if before is not None or files_only:
+            saved = {"files": saved or []}
         command = row.pop("capture_command")
     row["outputs"] = outputs.visible_files(saved, command, row["run_id"])
     return row
+
+
+def published_files(service, session_id, ordinal):
+    """Resolve one publication without reading the conversation or the Run directory."""
+    session = service.store.one("""SELECT id,session_directory,working_directory
+        FROM research_sessions WHERE id=:session""", {"session": session_id})
+    if session is None:
+        raise KeyError(session_id)
+    if ordinal is not None and not 0 < ordinal < 2**63:
+        raise ValueError("Select a positive Step number")
+    step = _step_record(service, session_id, files_only=True, ordinal=ordinal)
+    if step and step["status"] != "committed":
+        step.pop("outputs")
+    elif step:
+        step["trace"] = {}
+        if not step["outputs"]["files"] and (previous := _previous_files_step(service, session_id, step["ordinal"])):
+            step["trace"]["previous_files_step"] = previous
+    return {**session, "steps": [step] if step else []}
 
 
 def _previous_files_step(service, session_id, before):
