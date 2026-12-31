@@ -340,6 +340,10 @@ pub(super) fn run(
 
 struct Study {
     event: u64,
+    messages: u64,
+    execution_revision: Option<u64>,
+    main_revision: Option<u64>,
+    goal_revision: Option<u64>,
     goal: (Option<u64>, Value),
     continuation: Option<u64>,
     execution: Option<Value>,
@@ -349,13 +353,41 @@ struct Study {
 impl Study {
     // A poll and a write can finish in either order. Their snapshots use
     // the same session event sequence, independent of the message cursor.
+    // When the event watermark is equal, keep the snapshot that carries at
+    // least as much of each independently advancing projection. This prevents
+    // a slow client read from undoing a newer control revision.
+    fn at_least(incoming: Option<u64>, known: Option<u64>) -> bool {
+        match (incoming, known) {
+            (Some(incoming), Some(known)) => incoming >= known,
+            (None, Some(_)) => false,
+            _ => true,
+        }
+    }
+
     fn accepts(&self, snapshot: &Value) -> Result<bool> {
-        Ok(number(snapshot, "last_event_seq")? >= self.event)
+        let event = number(snapshot, "last_event_seq")?;
+        if event != self.event {
+            return Ok(event > self.event);
+        }
+        Ok(last_message_seq(snapshot) >= self.messages
+            && Self::at_least(
+                snapshot["execution_control"]["revision"].as_u64(),
+                self.execution_revision,
+            )
+            && Self::at_least(
+                snapshot["main_run"]["revision"].as_u64(),
+                self.main_revision,
+            )
+            && Self::at_least(snapshot["goal_revision"].as_u64(), self.goal_revision))
     }
 
     fn take(snapshot: &mut Value) -> Result<Self> {
         Ok(Self {
             event: number(snapshot, "last_event_seq")?,
+            messages: last_message_seq(snapshot),
+            execution_revision: snapshot["execution_control"]["revision"].as_u64(),
+            main_revision: snapshot["main_run"]["revision"].as_u64(),
+            goal_revision: snapshot["goal_revision"].as_u64(),
             continuation: resume_revision(snapshot),
             execution: snapshot.get_mut("execution_control").map(Value::take),
             goal: (snapshot["goal_revision"].as_u64(), snapshot["goal"].take()),
@@ -877,15 +909,33 @@ mod answer_tests {
     #[test]
     fn late_polls_and_late_receipts_cannot_undo_newer_edits_or_controls() {
         let mut paused = serde_json::json!({"last_event_seq":9, "goal_revision":3,
-            "goal":"revised", "execution_control":{"state":"paused","revision":7}});
+            "goal":"revised", "execution_control":{"state":"paused","revision":7},
+            "main_run":{"revision":4}, "conversation":[{"seq":12}]});
         let study = super::Study::take(&mut paused).unwrap();
         assert_eq!(study.goal.0, Some(3));
         assert_eq!(study.continuation, Some(7));
         assert!(!study
             .accepts(&serde_json::json!({"last_event_seq":8}))
             .unwrap());
+        assert!(!study
+            .accepts(&serde_json::json!({"last_event_seq":9, "goal_revision":3,
+                "execution_control":{"revision":6}, "main_run":{"revision":4},
+                "conversation":[{"seq":12}]}))
+            .unwrap());
+        assert!(!study
+            .accepts(&serde_json::json!({"last_event_seq":9, "goal_revision":3,
+                "execution_control":{"revision":7}, "main_run":{"revision":4},
+                "conversation":[{"seq":11}]}))
+            .unwrap());
+        assert!(!study
+            .accepts(&serde_json::json!({"last_event_seq":9, "goal_revision":3,
+                "execution_control":{"revision":7}, "main_run":{"revision":3},
+                "conversation":[{"seq":12}]}))
+            .unwrap());
         assert!(study
-            .accepts(&serde_json::json!({"last_event_seq":9}))
+            .accepts(&serde_json::json!({"last_event_seq":9, "goal_revision":3,
+                "execution_control":{"revision":7}, "main_run":{"revision":4},
+                "conversation":[{"seq":12}]}))
             .unwrap());
         assert!(study
             .accepts(&serde_json::json!({"last_event_seq":10}))
