@@ -8,10 +8,24 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+def step_summaries(messages, pages):
+    # The task and evidence both list the targets. Answer the task once.
+    for message in messages:
+        text = message["content"]
+        if message["role"] != "user" or not isinstance(text, str) or not text.startswith("{"):
+            continue
+        task = json.loads(text)
+        if "goal" in task:
+            return [dict(source_id=target["source_id"], language=language, text=pages[target["ordinal"]])
+                    for target in task.get("step_explanations", []) for language in target["languages"]]
+    return []
+
+
 def reply(messages, goal, steps):
     system = next(m["content"] for m in messages if m["role"] == "system")
     if system.startswith("You are Tracer,"):
-        return dict(summary=steps[0], focus=goal, phases=[], next=[])
+        return dict(summary=steps[0], focus=goal, phases=[], next=[],
+                    step_explanations=step_summaries(messages, [goal, *steps]))
     identity = system.partition("# Current identity\n")[2]
     if not identity:
         return dict(summary=steps[-1], working_memory=goal)

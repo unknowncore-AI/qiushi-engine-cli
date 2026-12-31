@@ -5,6 +5,26 @@ import unittest
 from unittest.mock import patch
 
 import live_studies
+import scripted_studies
+from scripted import reply
+
+
+class ScriptedReplies(unittest.TestCase):
+    def test_tracer_keeps_step_numbers_languages_and_references(self):
+        _, goal, steps = scripted_studies.workloads()[0]
+        targets = [dict(ordinal=3, source_id="r1", languages=["auto", "en"]),
+                   dict(ordinal=0, source_id="r5", languages=["auto"])]
+        messages = [
+            dict(role="system", content="You are Tracer, the progress agent."),
+            dict(role="user", content=json.dumps({"original_goal": {"text": goal}})),
+            dict(role="user", content=json.dumps({"goal": {}, "step_explanations": targets})),
+            dict(role="user", content=json.dumps({"fresh": [], "step_explanations": targets})),
+        ]
+        self.assertEqual(reply(messages, goal, steps)["step_explanations"], [
+            dict(source_id="r1", language="auto", text=steps[2]),
+            dict(source_id="r1", language="en", text=steps[2]),
+            dict(source_id="r5", language="auto", text=goal),
+        ])
 
 
 class StudyAccounting(unittest.TestCase):
