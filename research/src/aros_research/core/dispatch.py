@@ -368,22 +368,26 @@ def collect_usage(service, run_id):
     """Project actual Harness usage events, including running auxiliary work."""
     from aros_research.run_statistics import observe as observe_statistics, read_events
     from .allowance import refresh_usage
-    refresh_usage(service, run_id)
     cursor = service.store.one("SELECT event_seq,tool_event_seq FROM research_run_cursors WHERE run_id=:id", {"id": run_id})
     after = min(cursor["event_seq"], cursor["tool_event_seq"] or 0) if cursor else 0
-    batch = read_events(service.gateway, run_id, after)
+    try:
+        batch = read_events(service.gateway, run_id, after)
+    except Exception:
+        # Accounting remains available even when a history page fails.
+        refresh_usage(service, run_id)
+        raise
     last = batch.through
     if last is None and cursor and cursor["tool_event_seq"] is not None:
+        refresh_usage(service, run_id)
         return True
-    session_id = service.store.one("SELECT session_id FROM research_runs WHERE id=:id", {"id": run_id})["session_id"]
-    if last is None:
-        with service.store.transaction(session_id):
+
+    def publish_events():
+        if last is None:
             service.db.execute("""INSERT INTO research_run_cursors(run_id,event_seq,tool_event_seq)
                 VALUES(:run,:after,:after) ON CONFLICT(run_id) DO UPDATE
                 SET tool_event_seq=COALESCE(research_run_cursors.tool_event_seq,excluded.tool_event_seq)""",
                 {"run": run_id, "after": after})
-        return True
-    with service.store.transaction(session_id):
+            return
         for seq, recorded in batch.usage:
             usage = normalized_usage({"result": {"usage": recorded}})
             service.db.execute("""INSERT INTO research_usage_events(run_id,seq,usage)
@@ -396,6 +400,10 @@ def collect_usage(service, run_id):
         observe_statistics(service, run_id, batch)
         from aros_research.trace_files import enqueue_native
         enqueue_native(service, run_id=run_id, through_event=last)
+
+    refresh_usage(service, run_id, publish_events=publish_events)
+    if last is None:
+        return True
     # Read the latest observed boundary after publishing this event batch. A
     # concurrent observation can advance it, but must not make partial usage final.
     from aros_research.storage.sql import json_int

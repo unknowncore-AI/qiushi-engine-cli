@@ -61,6 +61,11 @@ def require_synced(service, session_id):
         raise NotReady("The Session allowance update is still being applied")
 
 
+def _member_groups(dialect):
+    return (json_text(dialect, "r.control_data", "spec", "budget_group_id"),
+            json_text(dialect, "r.control_data", "snapshot", "spec", "budget_group_id"))
+
+
 def sync(service, session_id):
     configuration = """SELECT g.*,s.max_total_tokens FROM research_budget_groups g
         JOIN research_sessions s ON s.id=g.session_id WHERE g.session_id=:session"""
@@ -102,8 +107,7 @@ def sync(service, session_id):
             # Another client may have edited the limit while Host applied our request.
             if receipt["synced_revision"] < receipt["revision"]:
                 return False
-    source_group = json_text(service.db.dialect, "r.control_data", "spec", "budget_group_id")
-    observed_group = json_text(service.db.dialect, "r.control_data", "snapshot", "spec", "budget_group_id")
+    source_group, observed_group = _member_groups(service.db.dialect)
     # Check membership against indexed Run identities before touching snapshots.
     rows = service.store.all(f"""SELECT r.id,{source_group} AS requested,{observed_group} AS observed
         FROM research_runs r WHERE r.id IN (
@@ -209,7 +213,7 @@ def usage_at(summary, as_of):
     return {**summary, "work": projected}
 
 
-def refresh_usage(service, run_id, *, confirmed_group=None):
+def refresh_usage(service, run_id, *, confirmed_group=None, publish_events=None):
     target = service.db.target
     path = target.local_path.with_suffix(".run-usage") / sha256(run_id.encode()).hexdigest()
     with operation_lock(target, path, "research-run-usage", run_id, database=service.db) as check:
@@ -223,7 +227,7 @@ def refresh_usage(service, run_id, *, confirmed_group=None):
         as_of = (usage.get("work") or {}).get("as_of")
         previous = json.loads(run["usage"]) if run["usage"] else None
         changed = usage_at(previous, as_of) != usage
-        if changed or confirmed_group:
+        if changed or confirmed_group or publish_events is not None:
             with service.store.transaction(run["session_id"]):
                 check()
                 if changed:
@@ -232,4 +236,16 @@ def refresh_usage(service, run_id, *, confirmed_group=None):
                     service.db.execute("""INSERT INTO research_budget_members(run_id,group_id,migrated)
                         VALUES(:run,:group,1) ON CONFLICT(run_id) DO NOTHING""",
                         {"run": run_id, "group": confirmed_group})
+                elif publish_events is not None and previous is None:
+                    # Final accounting can confirm a bound Run in the same commit.
+                    # Leave live and legacy budget migration to sync().
+                    requested, observed = _member_groups(service.db.dialect)
+                    service.db.execute(f"""INSERT INTO research_budget_members(run_id,group_id,migrated)
+                        SELECT r.id,g.group_id,1 FROM research_runs r
+                        JOIN research_budget_groups g ON g.session_id=r.session_id
+                        WHERE r.id=:run AND r.snapshot IS NOT NULL AND r.status IN ('completed','failed','cancelled')
+                          AND {requested}=g.group_id AND {observed}=g.group_id
+                        ON CONFLICT(run_id) DO NOTHING""", {"run": run_id})
+                if publish_events is not None:
+                    publish_events()
     return summary

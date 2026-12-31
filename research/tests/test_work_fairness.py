@@ -136,6 +136,22 @@ class WorkFairnessTests(unittest.TestCase):
                     self.assertEqual(counts, {("a", "knowledge"): 16, ("a", "ttcs"): 16,
                                               ("b", sibling_kind): 32})
 
+    def test_first_collection_uses_one_poll_interval_without_blocking_explicit_input(self):
+        worker = ResearchWorker(Application(), workers=2, interval=1)
+        self.addCleanup(worker.close)
+        session, run = ("session", "s"), ("main_tools", "r")
+        worker.first_collection[run] = session
+        worker.requested.add(run)
+        pending = {session, run}
+        self.assertEqual(worker._select(pending, 1, resolve=False), [run])
+        worker.requested.clear()
+        worker.active.add(run)
+        self.assertEqual(worker._select(pending, 1.1, resolve=False), [])
+        worker.requested.add(session)
+        self.assertEqual(worker._select(pending, 1.2, resolve=False), [session])
+        worker.requested.clear()
+        self.assertEqual(worker._select(pending, 2, resolve=False), [session])
+
     def test_collect_new_runs_before_repolling_their_sessions(self):
         app = Application()
         app.universe_executable = None

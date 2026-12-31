@@ -277,6 +277,10 @@ class ResearchWorker:
                     heads = queue.heads(available)
         for key in selected:
             self.work_at[key] = time.monotonic()
+            if session := self.first_collection.get(key):
+                # A second scheduling pass can follow immediately. Leave the first
+                # observation one poll interval. Explicit input and delivery bypass it.
+                self.poll_at[session] = max(self.poll_at.get(session, 0), now + self.interval)
         return selected
 
     def _work_scope(self, key):

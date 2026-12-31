@@ -77,6 +77,52 @@ class DelegatedAllowanceTests(unittest.TestCase):
         self.assertEqual(group, reserved["group_id"])
         self.assertEqual(attempts, [(group, 8000, 0), (group, 5000, 1)])
 
+    def test_final_accounting_and_events_confirm_only_matching_membership(self):
+        from unittest.mock import Mock, patch
+        from aros_research.core.allowance import sync
+        from aros_research.core.dispatch import collect_usage
+
+        service, runs, parent, child, _ = self.session()
+        sid, group = child["domain"]["session_id"], child["budget_group_id"]
+        observe(service, dict(runs[parent], status="completed", revision=3))
+        gateway = service.gateway = Mock(spec=["update_budget_group", "usage", "events", "bind_budget_group"])
+        gateway.update_budget_group.return_value = {"revision": 1}
+        gateway.usage.return_value = {"known_input_tokens": 33, "known_output_tokens": 7, "known_total_tokens": 40}
+        gateway.events.return_value = [{"run_id": parent, "kind": "usage_recorded", "seq": 1,
+                                        "data": {"usage": {"total_tokens": 40}}}]
+        with patch.object(service.db, "execute", wraps=service.db.execute) as statements:
+            self.assertTrue(collect_usage(service, parent))
+        self.assertEqual(sum(call.args[0] == "BEGIN IMMEDIATE" for call in statements.call_args_list), 1)
+        record = service.store.one("SELECT seq,usage FROM research_usage_events WHERE run_id=:run", {"run": parent})
+        self.assertEqual((record["seq"], json.loads(record["usage"])), (1, {"total_tokens": 40}))
+        self.assertTrue(sync(service, sid))
+        gateway.usage.assert_called_once_with(parent)
+        gateway.bind_budget_group.assert_not_called()
+        self.assertEqual(service._known_tokens(sid), 40)
+        gateway.events.return_value = []
+        native = dict(child, budget_group_id="other")
+        observe(service, {"spec": native, "revision": 2, "status": "completed"})
+        self.assertTrue(collect_usage(service, "aux"))
+        members = service.store.all("SELECT run_id,group_id,migrated FROM research_budget_members")
+        self.assertEqual(members, [{"run_id": parent, "group_id": group, "migrated": 1}])
+        self.assertTrue(sync(service, sid))
+        gateway.bind_budget_group.assert_called_once_with(group, ["aux"], group + ":members:aux")
+        self.assertEqual(service._known_tokens(sid), 80)
+
+    def test_history_failure_keeps_accounting_without_advancing_the_event_cursor(self):
+        from unittest.mock import Mock
+        from aros_research.core.dispatch import collect_usage
+
+        service, _, parent, child, _ = self.session()
+        gateway = service.gateway = Mock(spec=["usage", "events"])
+        gateway.usage.return_value = {"known_input_tokens": 33, "known_output_tokens": 7, "known_total_tokens": 40}
+        gateway.events.side_effect = TimeoutError("event page unavailable")
+        with self.assertRaisesRegex(TimeoutError, "event page unavailable"):
+            collect_usage(service, parent)
+        self.assertEqual(service._known_tokens(child["domain"]["session_id"]), 40)
+        self.assertIsNone(service.store.one("SELECT event_seq FROM research_run_cursors WHERE run_id=:run", {"run": parent}))
+        self.assertIsNone(service.store.one("SELECT group_id FROM research_budget_members WHERE run_id=:run", {"run": parent}))
+
     def test_sync_recognizes_native_membership_but_still_binds_unconfirmed_runs(self):
         from unittest.mock import Mock
         from aros_research.core.allowance import sync
