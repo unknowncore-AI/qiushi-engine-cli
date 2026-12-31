@@ -719,11 +719,11 @@ fn conversation(
                     poller.thread.thread().unpark();
                 }
                 Completion::Rejected(error) => {
-                    console.write(&error)?;
+                    console.send_error(&error)?;
                     poller.thread.thread().unpark();
                 }
                 Completion::Failed(request, error) => {
-                    console.write(&format!(
+                    console.send_error(&format!(
                         "{error}\nUse /retry-send {} to retry with the original command ID.",
                         field(&request.body, "command_id")
                     ))?;
@@ -974,14 +974,13 @@ fn conversation(
         };
         actions.submit(Action::Send(request))?;
     };
-    if full {
-        drafts
-            .sessions
-            .insert(args.session.clone(), console.session_draft(args.to.clone()));
-    }
     let retained = outbox.pending()?;
-    if next_session.is_none() || !retained.is_empty() {
-        console.detach()?;
+    if full {
+        let draft = console.session_draft(args.to.clone());
+        if next_session.is_none() || !retained.is_empty() {
+            console.detach(&draft)?;
+        }
+        drafts.sessions.insert(args.session.clone(), draft);
     }
     if !retained.is_empty() {
         console.write(&format!("{} unconfirmed commands saved locally. Reopen this conversation and use /pending or /retry-send.", retained.len()))?;

@@ -477,6 +477,7 @@ struct SavedDraft {
 }
 
 pub(super) struct SessionDraft {
+    unread_errors: String,
     observer: Option<desk::ObserverDraft>,
     project: Option<desk::ProjectDraft>,
     draft: SavedDraft,
@@ -504,6 +505,7 @@ pub(super) struct Console {
     saved: Option<SavedDraft>,
     editing: Option<(u64, String)>,
     pub(super) form: Option<super::form::Form>,
+    unread_errors: String,
 }
 
 impl Console {
@@ -587,7 +589,7 @@ impl Console {
         self.dirty = true;
         Ok(())
     }
-    pub(super) fn detach(&mut self) -> Result<()> {
+    pub(super) fn detach(&mut self, draft: &SessionDraft) -> Result<()> {
         if self.workspace.is_some() {
             execute!(
                 io::stdout(),
@@ -598,6 +600,9 @@ impl Console {
         }
         if let Some(workspace) = self.workspace.take() {
             self.write(&format!("Detached. Return with {}", workspace.resume))?;
+            if !draft.unread_errors.is_empty() {
+                self.write(&draft.unread_errors)?;
+            }
         }
         Ok(())
     }
@@ -621,6 +626,7 @@ impl Console {
     }
     pub(super) fn restore_session(&mut self, draft: SessionDraft, to: &mut Option<String>) {
         self.history = draft.history;
+        self.unread_errors = draft.unread_errors;
         self.saved = Some(draft.draft);
         self.restore_draft();
         *to = draft.to;
@@ -676,6 +682,7 @@ impl Console {
             self.restore_draft();
         }
         SessionDraft {
+            unread_errors: std::mem::take(&mut self.unread_errors),
             observer: self.workspace.as_mut().and_then(|w| w.desk.take_observer()),
             project: self.workspace.as_mut().and_then(|w| w.desk.take_project()),
             draft: SavedDraft {
@@ -693,6 +700,22 @@ impl Console {
         self.dirty |= handled;
         handled
     }
+    // A rejected edit is not retryable. Keep its text with the original session
+    // until Chat can actually show it, even if another view currently has focus.
+    pub(super) fn send_error(&mut self, text: &str) -> Result<()> {
+        let Some(work) = &mut self.workspace else {
+            return self.write(text);
+        };
+        let text = display::plain(text);
+        work.send_error(&text);
+        if !self.unread_errors.is_empty() {
+            self.unread_errors.push_str("\n\n");
+        }
+        self.unread_errors.push_str(&text);
+        self.dirty = true;
+        Ok(())
+    }
+
     pub(super) fn inspect_progress(&mut self, text: &str) -> Result<()> {
         // Full-screen inspection opens at the top. Inline terminals leave the tail in view.
         let width = usize::from(display::terminal_size().0.saturating_sub(1));
@@ -890,6 +913,11 @@ impl Console {
         };
         if let Some(w) = &mut self.workspace {
             self.dirty |= w.poll();
+            if !w.focused() && !self.unread_errors.is_empty() {
+                w.transcript.inspect(&self.unread_errors);
+                self.unread_errors = String::new();
+                self.dirty = true;
+            }
         }
         if !self.interactive || !self.dirty {
             return Ok(());
@@ -1649,6 +1677,29 @@ mod tests {
         assert!(!c.workspace.as_ref().unwrap().transcript.scrolled());
         key(&mut c, KeyCode::Up);
         assert_eq!(c.text.iter().collect::<String>(), "//trial2");
+    }
+
+    #[test]
+    fn a_rejected_edit_follows_its_draft_until_chat_can_show_it() {
+        let mut first = chat();
+        first.handle(Event::Paste("unsent".into())).unwrap();
+        key(&mut first, KeyCode::F(1));
+        first
+            .send_error("Goal changed\nUnapplied edit\n甲\n乙")
+            .unwrap();
+        first.redraw().unwrap();
+        let draft = first.session_draft(Some("Agent2".to_owned()));
+        let mut restored = chat();
+        let mut to = None;
+        restored.restore_session(draft, &mut to);
+        restored.redraw().unwrap();
+        assert_eq!(to.as_deref(), Some("Agent2"));
+        assert_eq!(restored.text.iter().collect::<String>(), "unsent");
+        let log = &mut restored.workspace.as_mut().unwrap().transcript;
+        assert_eq!(log.rows(40, 2), ["Goal changed", "Unapplied edit"]);
+        log.scroll(false, 2);
+        assert_eq!(log.rows(40, 2), ["甲", "乙"]);
+        assert!(restored.session_draft(to).unread_errors.is_empty());
     }
 
     #[test]

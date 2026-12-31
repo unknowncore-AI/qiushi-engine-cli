@@ -320,6 +320,14 @@ impl Workspace {
             self.desk.sessions_notice(String::new());
         }
     }
+    pub(super) fn send_error(&mut self, text: &str) {
+        if self.place == Sessions {
+            self.cancel_opening();
+            let reason = text.lines().next().unwrap_or_default();
+            self.desk
+                .sessions_notice(format!("Return to Chat for details.\n{reason}"));
+        }
+    }
     pub(super) fn take_navigation(
         &mut self,
         can_leave: bool,
@@ -947,6 +955,14 @@ fn changing_the_selected_study_abandons_only_its_read() {
     assert!(w.switching());
     w.key(KeyCode::Down.into(), false);
     assert!(old.send(Err("Late reply from B".into())).is_err());
+
+    let (late, receive) = mpsc::channel();
+    w.opening = Some(receive);
+    w.send_error("Goal changed\nUnapplied edit");
+    assert!(late.send(Err("Late reply".into())).is_err());
+    assert!(!w.switching());
+    let notice = w.desk.body(Sessions, 40, 5).join(" ");
+    assert!(notice.contains("Goal changed") && !notice.contains("Unapplied edit"));
 
     let (next, receive) = mpsc::channel();
     w.opening = Some(receive);
