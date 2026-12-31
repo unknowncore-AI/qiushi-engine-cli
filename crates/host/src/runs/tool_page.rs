@@ -203,6 +203,76 @@ pub(super) fn read_text<'a>(
     finish(record, offset, out, encoded)
 }
 
+// Agent source cursors count Unicode characters in compact, key-sorted
+// JSON. Keep these distinct from terminal offsets in pretty-printed JSON.
+pub(super) fn source_page(
+    record: &RunToolRecord,
+    offset: usize,
+    limit: usize,
+    encoded: usize,
+    stops: &[(usize, usize)],
+    fetch: &dyn Fn(usize, usize) -> Result<Vec<u8>>,
+) -> Result<Option<Value>> {
+    if has_float(&record.call.arguments) {
+        return Ok(None);
+    }
+    let mut body = serde_json::json!({
+        "name": record.call.name, "arguments": record.call.arguments, "result": record.result,
+    });
+    body.sort_all_objects();
+    let body = body.to_string();
+    // Arguments come before the result. Only the latter contains our placeholder.
+    let marker = r#""text":"""#;
+    let Some(index) = body.rfind(marker) else {
+        return Ok(None);
+    };
+    let (prefix, suffix) = body.split_at(index + marker.len() - 1);
+    let header = prefix.chars().count();
+    let (chars, bytes) = stops.last().copied().unwrap_or((encoded, encoded));
+    if bytes != encoded {
+        return Ok(None);
+    }
+    let total = header + chars + suffix.chars().count();
+    let end = offset.saturating_add(limit).min(total);
+    let mut text = String::new();
+    if offset < header {
+        text.extend(prefix.chars().skip(offset).take(limit));
+    }
+    let from = offset.saturating_sub(header);
+    let to = end.saturating_sub(header).min(chars);
+    if from < to {
+        let (start, byte_start, byte_end) = if stops.is_empty() {
+            (from, from, to)
+        } else {
+            let n = stops.partition_point(|&(pos, _)| pos <= from);
+            let (start, first) = if n == 0 { (0, 0) } else { stops[n - 1] };
+            (
+                start,
+                first,
+                stops[stops.partition_point(|&(pos, _)| pos < to)].1,
+            )
+        };
+        let part = fetch(byte_start, byte_end - byte_start)?;
+        let Ok(chunk) = std::str::from_utf8(&part) else {
+            return Ok(None);
+        };
+        text.extend(chunk.chars().skip(from - start).take(to - from));
+    }
+    if end > header + chars {
+        text.extend(
+            suffix
+                .chars()
+                .skip(from.saturating_sub(chars))
+                .take(end.saturating_sub(offset.max(header + chars))),
+        );
+    }
+    Ok(Some(serde_json::json!({
+        "name": record.call.name, "working_directory": record.working_directory,
+        "source_page": {"text": text, "total_characters": total, "offset": offset,
+                        "next_offset": (end < total).then_some(end)}
+    })))
+}
+
 fn finish(
     record: &RunToolRecord,
     offset: usize,
@@ -364,6 +434,46 @@ mod tests {
             let Some(next) = page.next_offset else { break };
             offset = next;
         }
+    }
+
+    #[test]
+    fn agent_windows_preserve_sorted_json_and_character_offsets() {
+        let mut record = RunToolRecord::default();
+        record.call.name = "read".into();
+        record.call.arguments = json!({"text":"","path":"λ.csv"});
+        record.result = Some(ToolResult {
+            content: vec![ContentBlock::Text {
+                text: String::new(),
+            }],
+            ..ToolResult::default()
+        });
+        let encoded = r#"测🔬\n\""#.repeat(15000);
+        let stops: Vec<_> = (1..=5)
+            .map(|i| (18000 * i, encoded.len() / 5 * i))
+            .collect();
+        let mut original =
+            json!({"name": "read", "arguments": record.call.arguments, "result": record.result});
+        original.sort_all_objects();
+        original["result"]["content"][0]["text"] = json!("测🔬\n\"".repeat(15000));
+        let expected = original.to_string();
+        let mut offset = 0;
+        let mut joined = String::new();
+        loop {
+            let page = source_page(&record, offset, 8192, encoded.len(), &stops, &|i, n| {
+                assert!(n <= encoded.len() * 2 / 5);
+                Ok(encoded.as_bytes()[i..i + n].to_vec())
+            })
+            .unwrap()
+            .unwrap();
+            let source = &page["source_page"];
+            assert_eq!(source["total_characters"], expected.chars().count());
+            joined.push_str(source["text"].as_str().unwrap());
+            let Some(next) = source["next_offset"].as_u64() else {
+                break;
+            };
+            offset = next as usize;
+        }
+        assert_eq!(joined, expected);
     }
 
     #[test]

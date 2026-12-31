@@ -65,6 +65,8 @@ mod tool_page;
 #[derive(Deserialize)]
 struct ToolRead {
     display_offset: Option<usize>,
+    source_offset: Option<usize>,
+    source_limit: Option<usize>,
     #[serde(default)]
     summary: bool,
 }
@@ -74,10 +76,14 @@ async fn read_tool_call(
     Query(query): Query<ToolRead>,
 ) -> Result<Response, ApiError> {
     blocking(move || {
-        if query.display_offset.is_some() || query.summary {
-            let page = host.harness.project_tool_text(&run_id, &tool_call_id, |record, size, len, read| {
+        if query.display_offset.is_some() || query.source_offset.is_some() || query.summary {
+            let page = host.harness.project_tool_text(&run_id, &tool_call_id, |record, size, len, positions, read| {
                 if let Some(offset) = query.display_offset {
                     Ok(tool_page::read_text(&record, offset, len, read)?.map(|p| Json(p).into_response()))
+                } else if let Some(offset) = query.source_offset {
+                    let Some(stops) = positions else { return Ok(None) };
+                    let limit = query.source_limit.unwrap_or(8192).clamp(1, 32768);
+                    Ok(tool_page::source_page(&record, offset, limit, len, stops, read)?.map(|p| Json(p).into_response()))
                 } else {
                     Ok(tool_page::text_summary(record, size, len, read)?.map(|p| Json(p).into_response()))
                 }
