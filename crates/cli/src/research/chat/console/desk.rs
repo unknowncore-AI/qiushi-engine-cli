@@ -598,15 +598,7 @@ impl Page {
                 let (_, name, desc) = DESTINATIONS[i];
                 (name, desc)
             }
-            Sessions | Projects => {
-                let label = self.items[i].label.as_str();
-                if place == Sessions {
-                    let (name, status) = label.rsplit_once("  ·  ").unwrap_or((label, ""));
-                    (name, status.strip_prefix("Research ").unwrap_or(status))
-                } else {
-                    (label, "")
-                }
-            }
+            Projects => (&self.items[i].label, ""),
             _ => {
                 let entry = &self.entries()[i];
                 (&entry.label, &entry.meta)
@@ -618,6 +610,24 @@ impl Page {
             .position
             .saturating_sub(self.span / 2)
             .min(choices.len().saturating_sub(self.span));
+        let visible = choices.iter().enumerate().skip(top).take(self.span);
+        if place == Sessions {
+            let room = w.saturating_sub(2).min(100);
+            for (index, &i) in visible {
+                let item = &self.items[i];
+                let active = index == self.position;
+                let marker = if active {
+                    paint(Tone::Brand, "› ")
+                } else {
+                    "  ".into()
+                };
+                rows.push(
+                    marker
+                        + &projects::study_row(&item.id, &item.label, &item.status, room, active),
+                );
+            }
+            return;
+        }
         // Headings never displace a destination or count as a selectable row.
         let grouped = place == Chooser && self.span >= choices.len() + 3;
         let gaps = place == Chooser && self.span >= choices.len() + if grouped { 5 } else { 2 };
@@ -646,7 +656,7 @@ impl Page {
             }
             _ => w,
         };
-        for (index, &i) in choices.iter().enumerate().skip(top).take(self.span) {
+        for (index, &i) in visible {
             if grouped || gaps {
                 let next = DESTINATIONS[i].0.group();
                 if next != group {
@@ -1543,6 +1553,32 @@ mod tests {
     }
 
     #[test]
+    fn sessions_keep_the_id_and_distinct_title_endings_on_screen() {
+        let mut page = Page {
+            span: 2,
+            position: 1,
+            ..Default::default()
+        };
+        for suffix in ["A01", "A02"] {
+            page.items.push(Item {
+                id: format!("S1231{suffix}"),
+                label: format!("{} · {suffix}", "Calibration at low temperature ".repeat(4)),
+                status: "Research in progress · Step 5".into(),
+            });
+        }
+        page.editor.insert("running");
+        let choices = page.list(Sessions);
+        assert_eq!(choices, [0, 1]);
+        let mut rows = Vec::new();
+        page.render_list(Sessions, &choices, 37, &mut rows);
+        for (row, suffix) in rows.iter().zip(["A01", "A02"]) {
+            assert!(row.contains(&format!("S1231{suffix}")) && row.contains("Running"));
+            assert_eq!(row.matches(suffix).count(), 2, "{row}");
+        }
+        assert!(rows[1].contains('›'));
+    }
+
+    #[test]
     fn refreshing_a_filtered_list_keeps_the_selected_id_or_requires_a_new_choice() {
         let api = ResearchApi::new(
             &reqwest::blocking::Client::new(),
@@ -1555,6 +1591,7 @@ mod tests {
                 .map(|id| Item {
                     id: id.to_string(),
                     label: id.to_string(),
+                    status: "Research in progress".into(),
                 })
                 .collect()
         };
@@ -1589,6 +1626,7 @@ mod tests {
         let item = Item {
             id: "project-1".into(),
             label: "My study".into(),
+            status: String::new(),
         };
         page.items.push(item.clone());
         let draft = desk.take_project().unwrap();

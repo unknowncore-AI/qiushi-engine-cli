@@ -114,7 +114,7 @@ impl Home {
                         .take(3)
                         .map(|s| Recent {
                             id: field(s, "id").into(),
-                            title: display::subject(s),
+                            title: display::study_title(s),
                             state: display::progress(s),
                         })
                         .collect())

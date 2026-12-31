@@ -179,7 +179,7 @@ impl Study {
         }
         Self {
             id: id.into(),
-            subject: display::subject(row),
+            subject: display::study_title(row),
             goal: projects::abbreviated(&goal, 256),
             status,
             search: search.to_lowercase(),
@@ -431,6 +431,7 @@ pub(super) fn select_project(
         Item {
             id: String::new(),
             label: "No project".into(),
+            status: String::new(),
         },
     );
     let rows = items
@@ -586,7 +587,7 @@ fn pasted_filters_match_wrapped_goals_and_show_the_edited_end() {
 fn matching_studies_keep_their_ids_status_and_distinct_goals_on_narrow_screens() {
     let goal = "Analyse the change in temperature across winter SH-1701";
     let study = Study::session(&serde_json::json!({
-        "id": "S1201A01", "title": "冰盖温度测量数据复核-南极组",
+        "id": "S1201A01", "title": format!("{}-南极组", "冰盖温度测量数据复核".repeat(9)),
         "status": "running", "goal": goal,
     }));
     for query in ["running", "s1201a01", "冰盖温度", "change in temperature"] {

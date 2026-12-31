@@ -1222,7 +1222,7 @@ pub(super) fn session_text(
     text
 }
 
-pub(super) fn subject(session: &Value) -> String {
+fn subject_chars(session: &Value) -> impl Iterator<Item = char> + '_ {
     let goal = field(session, "goal").trim();
     let first = title(session).unwrap_or_else(|| {
         goal.lines()
@@ -1232,7 +1232,16 @@ pub(super) fn subject(session: &Value) -> String {
             .unwrap_or_default()
     });
     let first = first.trim_start_matches("- ").trim_matches('*');
-    let mut chars = first.chars().filter(|c| !c.is_control());
+    first.chars().filter(|c| !c.is_control())
+}
+
+// Session lists shorten the title to the available columns, keeping its end.
+pub(super) fn study_title(session: &Value) -> String {
+    subject_chars(session).collect()
+}
+
+pub(super) fn subject(session: &Value) -> String {
+    let mut chars = subject_chars(session);
     let mut label = chars.by_ref().take(80).collect::<String>();
     if chars.next().is_some() {
         label.push('…');

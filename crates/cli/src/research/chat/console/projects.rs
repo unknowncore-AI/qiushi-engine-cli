@@ -9,6 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub(in crate::research) struct Item {
     pub(in crate::research) id: String,
     pub(in crate::research) label: String,
+    pub(in crate::research) status: String,
 }
 
 impl Item {
@@ -16,20 +17,27 @@ impl Item {
         needle.is_empty()
             || self.label.to_lowercase().contains(needle)
             || self.id.to_lowercase().contains(needle)
+            || self.status.to_lowercase().contains(needle)
+            || summary(&self.status).to_lowercase().contains(needle)
     }
 
-    fn from_row(row: &Value) -> Result<Self> {
+    fn from_row(row: &Value, study: bool) -> Result<Self> {
         let id = row["id"]
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or("Missing record ID")?;
-        let mut label = display::subject(row);
-        if label.is_empty() {
+        let (mut label, status) = if study {
+            (display::study_title(row), display::progress(row))
+        } else {
+            (display::subject(row), String::new())
+        };
+        if !study && label.is_empty() {
             label = display::plain(id);
         }
         Ok(Self {
             id: id.to_owned(),
             label,
+            status,
         })
     }
 }
@@ -76,7 +84,7 @@ pub(in crate::research) fn abbreviated(text: &str, width: usize) -> String {
     clip(text, width - tail) + &clip(&text[start..], tail)
 }
 
-// Keep IDs and outcomes in the same columns on the start screen and in the picker.
+// Keep IDs and outcomes in the same columns across session lists.
 pub(in crate::research) fn study_row(
     id: &str,
     title: &str,
@@ -141,6 +149,7 @@ fn collect(
 ) -> Result<Vec<Item>> {
     query.extend([("life", "active".into()), ("limit", "100".into())]);
     let mut items = Vec::new();
+    let studies = path == "sessions";
     let mut counts = HashMap::new();
     let mut seen = HashSet::new();
     loop {
@@ -150,10 +159,11 @@ fn collect(
             .or_else(|| page["items"].as_array())
             .ok_or("Missing list")?;
         for row in rows {
-            let item = Item::from_row(row)?;
-            *counts.entry(item.label.clone()).or_insert(0) += 1;
-            let status = (path == "sessions").then(|| display::progress(row));
-            items.push((item, status));
+            let item = Item::from_row(row, studies)?;
+            if !studies {
+                *counts.entry(item.label.clone()).or_insert(0) += 1;
+            }
+            items.push(item);
         }
         let Some(token) = page[next].as_str().filter(|s| !s.is_empty()) else {
             break;
@@ -164,26 +174,21 @@ fn collect(
         query.retain(|(key, _)| *key != cursor);
         query.push((cursor, token.to_owned()));
     }
-    // Duplicates can straddle pages. Put IDs first so clipping retains them.
-    Ok(items
-        .into_iter()
-        .map(|(mut item, status)| {
+    // Session rows have an ID column. Only duplicate project names need a prefix.
+    if !studies {
+        for item in &mut items {
             if counts[&item.label] > 1 {
                 item.label = format!("{}  {}", display::plain(&item.id), item.label);
             }
-            if let Some(status) = status {
-                item.label.push_str("  ·  ");
-                item.label.push_str(&status);
-            }
-            item
-        })
-        .collect())
+        }
+    }
+    Ok(items)
 }
 
 pub(in crate::research) fn projects(api: &ResearchApi, scope: &ScopeArgs) -> Result<Vec<Item>> {
     if let Some(route) = &api.shared {
         let row = api.request(&["projects", &route.project], &[], None)?;
-        return Ok(vec![Item::from_row(&row)?]);
+        return Ok(vec![Item::from_row(&row, false)?]);
     }
     let mut query = scope.query(api)?;
     query.retain(|(key, _)| *key != "project_id");
@@ -219,7 +224,10 @@ impl Creation {
         owner.project_id = None;
         let body =
             json!({"scope": owner, "title": self.title, "purpose": "", "expected_revision": 0});
-        Item::from_row(&api.command(&["projects"], body, Some(self.command_id))?)
+        Item::from_row(
+            &api.command(&["projects"], body, Some(self.command_id))?,
+            false,
+        )
     }
 }
 
@@ -232,7 +240,7 @@ pub(in crate::research) fn sessions(
         route.check_project(project)?;
         if let Some(session) = &route.session {
             let row = api.workspace(session)?;
-            return Ok(vec![Item::from_row(&row)?]);
+            return Ok(vec![Item::from_row(&row, true)?]);
         }
     }
     let mut query = scope.query(api)?;
