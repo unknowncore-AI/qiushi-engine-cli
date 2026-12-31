@@ -164,10 +164,13 @@ class ArosSdkTests(unittest.TestCase):
         content.status, content.headers = 200, {}
         with tempfile.TemporaryDirectory() as root, patch("sys.stdout", new_callable=StringIO) as log, \
                 patch.object(client.results, "open_file", side_effect=[content, OSError("offline")]) as read:
-            dest = Path(root) / "mixed"
+            dest = Path(root) / "downloads" / "mixed"
             with patch.object(client.results, "step", return_value=publication):
                 self.assertEqual(client.download_step("S1", dest), 2)
+                with self.assertRaises(FileExistsError):
+                    client.download_step("S1", dest)
             self.assertEqual([args.args[0] for args in read.call_args_list], [saved, live])
+            self.assertEqual(list(dest.iterdir()), [dest / "1-table.csv"])
             self.assertEqual((dest / "1-table.csv").read_bytes(), b"original")
             self.assertIn("artifacts[0] study/workspace/table.csv: missing", log.getvalue())
             self.assertIn("offline", log.getvalue())
@@ -211,7 +214,7 @@ class ArosSdkTests(unittest.TestCase):
             events = list(client.stream_run_events("run-1", follow=False))
             self.assertEqual([e["seq"] for e in events], [1, 2])
             with tempfile.TemporaryDirectory() as tmp:
-                dest = Path(tmp) / "project"
+                dest = Path(tmp) / "new exports" / "project"
                 failures = client.download_publication("S1", "m1", dest, tree=True)
                 self.assertEqual(failures, 0)
                 self.assertTrue((dest / "Sessions/S1/workspace/paper/main.tex").is_file())
@@ -221,7 +224,7 @@ class ArosSdkTests(unittest.TestCase):
                 self.assertEqual((step_dir / "2-main.tex").read_bytes(), b"% manuscript content\n")
                 self.assertEqual(_MockHostHandler.recorded[-1][1],
                                  "/v1/files/content?path=workspace%2Fmain.tex&snapshot_id=saved")
-                cli_dir = Path(tmp) / "step3"
+                cli_dir = Path(tmp) / "steps" / "step3"
                 with patch("sys.argv", ["aros-fetch", url, "S1", "--step", "3", str(cli_dir), "--tree"]):
                     fetch_main()
                 self.assertEqual((cli_dir / "Sessions/S1/workspace/main.tex").read_bytes(), b"% manuscript content\n")

@@ -41,7 +41,7 @@ def download_files(results, publication, destination, *, tree=False, latest_step
     failures = len(errors)
     if not files:
         return failures
-    destination.mkdir()
+    destination.mkdir(parents=True)
     for file in files:
         try:
             path = Path(file["path"])
