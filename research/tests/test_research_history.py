@@ -143,6 +143,36 @@ class SessionRunPageTests(TestCase):
         self.assertEqual([m.get("active_number") for m in compiled],
                          [m.get("active_number") for m in conversation(svc, sid)["items"]])
 
+    def test_progress_watchers_release_sqlite_before_waiting_on_host(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from aros_research.storage.connection import SQLITE_POOL_SIZE
+        from aros_research.storage.sqlite_pool import SQLiteConnections
+
+        readers = SQLITE_POOL_SIZE + 1
+        waiting = Barrier(readers, timeout=10)
+        connections = self.enterContext(closing(SQLiteConnections(self.app.data_dir)))
+        with connections.use(), self.app.service() as service:
+            pool = service.db.engine.pool
+
+        class Host:
+            def domain_state(self, scope, session_id):
+                waiting.wait()
+                return dict(scope=scope, session_id=session_id, state="active",
+                            revision=1, interruption=None, readers=pool.checkedout())
+
+        self.app.gateway = Host()
+
+        def poll(_):
+            with connections.use():
+                return self.app.dispatch("GET", f"/v1/research/sessions/{self.sid}?view=progress")
+
+        with ThreadPoolExecutor(max_workers=readers) as clients:
+            results = list(clients.map(poll, range(readers)))
+        for result in results:
+            self.assertEqual(result["execution_control"]["session_id"], self.sid)
+            self.assertEqual(result["execution_control"]["readers"], 0)
+
     def test_progress_can_follow_the_same_event_sequence_across_a_page_boundary(self):
         url = f"/v1/research/sessions/{self.sid}"
         with self.service.store.transaction(self.sid):
