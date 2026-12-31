@@ -130,6 +130,39 @@ class CopilotReferenceTests(TestCase):
         with human_request("operator"):
             self.assertEqual(copilot.conversation(service, self.sid)["items"][-1]["content"], "Private note")
 
+    def test_copilot_page_counts_all_my_answers_without_loading_progress_usage(self):
+        service = self.service
+        for i, user in enumerate(("alice", "bob", "alice", None)):
+            with human_request(user):
+                answer = copilot.ask(service, self.sid, "Check units", command_id=f"ask-{i}")["answer"]["id"]
+            with service.store.transaction(self.sid):
+                run = runs.create(service, self.sid, role="copilot", owner_id=answer, messages=[])
+                service.db.execute("""UPDATE research_observer_copilot_messages SET state='complete',run_id=:run
+                    WHERE id=:answer""", {"run": run, "answer": answer})
+                service.db.execute("UPDATE research_observer_runs SET usage=:usage WHERE run_id=:run",
+                    {"usage": json.dumps({"known_input_tokens": i + 1, "known_output_tokens": 7,
+                                          "unknown_attempt_ids": [run] if i == 2 else []}), "run": run})
+        with service.store.transaction(self.sid):
+            progress = runs.create(service, self.sid, role="progress", owner_id="report", messages=[])
+            service.db.execute("UPDATE research_observer_runs SET usage=:usage WHERE run_id=:run",
+                               {"usage": '{"known_input_tokens":99}', "run": progress})
+        self.assertEqual(runs.usage(service, self.sid)["progress"]["known_input_tokens"], 99)
+        self.assertEqual(copilot.conversation(service, self.sid)["usage"]["known_input_tokens"], 4)
+        loaded = []
+        query = service.store.all
+
+        def record(*args, **kwargs):
+            rows = query(*args, **kwargs)
+            loaded.extend(row["role"] for row in rows if "usage" in row)
+            return rows
+
+        with human_request("alice"), patch.object(service.store, "all", side_effect=record):
+            page = copilot.conversation(service, self.sid, limit=1)
+        self.assertEqual(len(page["items"]), 1)
+        self.assertEqual(page["usage"], {"runs": 2, "known_input_tokens": 4, "known_output_tokens": 14,
+                                         "unknown_attempts": 1})
+        self.assertEqual(loaded, ["copilot", "copilot"])
+
     def test_selected_answer_uses_stored_question_owner_after_reopen(self):
         def reply(spec, command):
             return {"spec": spec, "status": "completed", "revision": 1, "messages": spec["messages"],

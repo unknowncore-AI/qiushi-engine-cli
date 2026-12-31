@@ -191,14 +191,19 @@ def observe(service, row, snapshot, *, checkpoint_changes=None):
             service.store.event(row["session_id"], "copilot_updated", {"message_id": row["owner_id"], "run_id": run_id})
 
 
-def usage(service, session_id, *, human_user_id=None):
+def usage(service, session_id, *, human_user_id=None, role=None):
     """Observer tokens remain separate from Main; each human sees their side chat."""
     totals = {}
-    human = "" if human_user_id is None else human_user_id
-    for row in service.store.all("""SELECT r.role,r.usage FROM research_observer_runs r
-        WHERE r.session_id=:session AND r.usage IS NOT NULL AND (r.role<>'copilot' OR EXISTS(
-            SELECT 1 FROM research_observer_copilot_messages m WHERE m.run_id=r.run_id
-            AND COALESCE(m.human_user_id,'')=:human))""", {"session": session_id, "human": human}):
+    params = {"session": session_id, "human": human_user_id or ""}
+    selected = ""
+    if role is not None:
+        selected = "AND r.role=:role"
+        params["role"] = role
+    for row in service.store.all(f"""SELECT r.role,r.usage FROM research_observer_runs r
+        WHERE r.session_id=:session {selected} AND r.usage IS NOT NULL
+          AND (r.role<>'copilot' OR r.run_id IN (
+            SELECT m.run_id FROM research_observer_copilot_messages m
+            WHERE m.session_id=:session AND COALESCE(m.human_user_id,'')=:human))""", params):
         value = json.loads(row["usage"])
         total = totals.setdefault(row["role"], {"runs": 0, "known_input_tokens": 0,
                                                 "known_output_tokens": 0, "unknown_attempts": 0})

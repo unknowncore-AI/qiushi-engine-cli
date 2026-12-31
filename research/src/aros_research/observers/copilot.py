@@ -68,7 +68,7 @@ def _view(row):
 
 
 def conversation(service, session_id, *, after=None, before=None, limit=200, confirm=None):
-    service.store.require("research_sessions", session_id)
+    service.store.require("research_sessions", session_id, columns="id")
     limit = max(1, min(200, int(limit)))
     clauses = ["m.session_id=:session", "COALESCE(m.human_user_id,'')=:user"]
     params = {"session": session_id, "user": current_user_id() or "", "limit": limit}
@@ -84,7 +84,7 @@ def conversation(service, session_id, *, after=None, before=None, limit=200, con
         {**params, "first": rows[0]["seq"]})
     page = {"session_id": session_id, "items": [_view(row) for row in rows],
             "next_cursor": rows[0]["seq"] if earlier else None,
-            "usage": runs.usage(service, session_id, human_user_id=current_user_id()).get("copilot")}
+            "usage": runs.usage(service, session_id, role="copilot", human_user_id=params["user"]).get("copilot")}
     if confirm and any(row["actor"] == "human" and row["command_id"] == confirm for row in rows):
         page["confirmed_command_id"] = confirm
     return page
