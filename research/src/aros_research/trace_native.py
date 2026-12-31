@@ -344,10 +344,9 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
         if kind == "created":
             state["created_event"] = seq
             state["status"] = "ready"
-            if not compact:
-                state["contexts"]["0"] = {}
-                if "messages" in (data.get("spec") or {}):
-                    _context(state, files, 0, data["spec"]["messages"])
+            state["contexts"]["0"] = {}
+            if "messages" in (data.get("spec") or {}):
+                _context(state, files, 0, data["spec"]["messages"])
         elif kind == "turn_started":
             if not compact:
                 for old_turn in state["turns"].values():
@@ -390,12 +389,11 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                     _tool(state, call, seq, files)
             elif message.get("role") in {"user", "system", "developer"}:
                 # A user-role message can itself contain an assembled context.
-                if compact:
-                    state["inputs"].append({"event": seq, "role": message["role"]})
-                else:
-                    path = ("Input-" if state.get("layout") == "turns" else "Inputs/") + f"{seq:08d}-{message['role']}.md"
-                    files[path] = _blocks(message.get("content"))
-                    state["inputs"].append({"path": path, "role": message["role"]})
+                # Compact traces still need a durable, discoverable copy of
+                # later inputs. Keep it separate from the one-page Turn file.
+                path = ("Input-" if state.get("layout") == "turns" else "Inputs/") + f"{seq:08d}-{name(message['role'])}.md"
+                files[path] = _blocks(message.get("content"))
+                state["inputs"].append({"path": path, "role": message["role"], "event": seq})
         elif kind in {"tool_requested", "tool_started"}:
             call = data.get("tool_call") or data.get("call") or data
             tool = _tool(state, call, seq, files)
@@ -424,9 +422,10 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                             attempt["status"] = "interrupted"
         elif kind == "context_changed":
             state["context_event"] = seq
-            if not compact:
-                state["contexts"][str(data["context_version"])] = {"message_count": data["message_count"]}
+            state["contexts"][str(data["context_version"])] = {"message_count": data["message_count"]}
         state["event_cursor"] = seq
+        if compact and kind in {"created", "message_added", "context_changed"}:
+            files["README.md"] = _readme(state)
         if compact or state.get("layout") == "turns":
             _compact_turn_files(state, files, changed_files, kind, dirty, previous_turn, tool and tool["turn"])
         else:
