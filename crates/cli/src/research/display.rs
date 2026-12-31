@@ -245,6 +245,20 @@ pub(super) fn render_message(
     decisions: &Value,
     inline: bool,
 ) -> String {
+    message_with_files(
+        message,
+        skip_goal,
+        decisions,
+        published_files(message, inline),
+    )
+}
+
+fn message_with_files(
+    message: &Value,
+    skip_goal: bool,
+    decisions: &Value,
+    files: impl IntoIterator<Item = String>,
+) -> String {
     let mut actor = actor(field(message, "actor")).to_owned();
     if field(message, "actor") == "human" {
         if let Some(human) = message["human_user_id"].as_str() {
@@ -310,7 +324,7 @@ pub(super) fn render_message(
             plain(field(&source["ref"], "version_id"))
         ));
     }
-    content.extend(published_files(message, inline));
+    content.extend(files);
     if skip_goal && content.is_empty() {
         return String::new();
     }
@@ -1035,6 +1049,47 @@ pub(super) fn opening(session: &Value, status: &str, command: &str) -> String {
     session_text(session, status, true, command, None)
 }
 
+fn wait_files(data: &Value, mut title: String) -> Option<String> {
+    let files: Vec<_> = file_references(data)
+        .map(|file| {
+            let source = if file.snapshot.is_some() {
+                "Snapshot"
+            } else {
+                "Current"
+            };
+            (
+                file.artifact_index,
+                plain(&format!("{source} · {}", file.path)),
+            )
+        })
+        .chain(
+            errors(data)
+                .iter()
+                .map(|e| (e["artifact_index"].as_u64(), file_error(e))),
+        )
+        .collect();
+
+    if files.is_empty() {
+        return None;
+    }
+    if files.iter().any(|(index, _)| index.is_some()) {
+        if !title.is_empty() {
+            title.push_str(" · ");
+        }
+        title.push_str("artifacts[n]");
+    }
+    for (index, file) in files {
+        if !title.is_empty() {
+            title.push('\n');
+        }
+        if let Some(n) = index {
+            title.push_str(&format!("[{n}] "));
+        }
+        title.push_str(&file);
+    }
+    Some(title)
+}
+
 pub(super) fn session_text(
     session: &Value,
     status: &str,
@@ -1103,7 +1158,16 @@ pub(super) fn session_text(
             && item["actor"] == "human"
             && first["type"] == "text"
             && field(first, "text").trim() == goal;
-        let rendered = render_message(item, repeated_goal, &session["decisions"], recent);
+        let rendered = if result.is_some() {
+            message_with_files(
+                item,
+                repeated_goal,
+                &session["decisions"],
+                wait_files(item, String::new()),
+            )
+        } else {
+            render_message(item, repeated_goal, &session["decisions"], recent)
+        };
         if !rendered.is_empty() {
             text.push_str("\n\n");
             if publication.is_some_and(|id| item["id"] == id) {
@@ -1130,40 +1194,16 @@ pub(super) fn session_text(
                 plain(field(note, "text"))
             ));
         }
-        let files: Vec<_> = file_references(data)
-            .map(|file| {
-                let source = if file.snapshot.is_some() {
-                    "Snapshot"
-                } else {
-                    "Current"
-                };
-                (
-                    file.artifact_index,
-                    plain(&format!("{source} · {}", file.path)),
-                )
-            })
-            .chain(
-                errors(data)
-                    .iter()
-                    .map(|e| (e["artifact_index"].as_u64(), file_error(e))),
-            )
-            .collect();
-        if !files.is_empty() {
-            if publication.is_some() {
-                text.push_str("\n\nClosing publication files");
-            } else if let Some(step) = data["step"].as_u64() {
-                text.push_str(&format!("\n\nFiles from Step {step}"));
-            }
-            if files.iter().any(|(index, _)| index.is_some()) {
-                text.push_str(" · artifacts[n]");
-            }
-            for (index, file) in files {
-                text.push('\n');
-                if let Some(n) = index {
-                    text.push_str(&format!("[{n}] "));
-                }
-                text.push_str(&file);
-            }
+        let heading = if publication.is_some() {
+            "Closing publication files".to_owned()
+        } else if let Some(step) = data["step"].as_u64() {
+            format!("Files from Step {step}")
+        } else {
+            String::new()
+        };
+        if let Some(files) = wait_files(data, heading) {
+            text.push_str("\n\n");
+            text.push_str(&files);
         }
     }
     if recent
@@ -1400,6 +1440,28 @@ mod status_tests {
             "Files from Step 3 · artifacts[n]\n[2] Current · data.csv\n",
             "[0] Missing from snapshot: gone.csv\nMissing from snapshot: other.csv"
         )));
+    }
+
+    #[test]
+    fn active_publication_keeps_snapshot_handles_in_history_only() {
+        let item = json!({"id":"note","kind":"communication","actor":"Agent1","active_number":1,
+        "content":[{"type":"text","text":"Peak position"}],
+        "outputs":{"source_run_id":"core","files":[
+            {"mode":"snapshot","artifact_index":0,"snapshot_id":"saved-id",
+             "snapshot_path":"workspace/测量 B.csv","path":"Sessions/s/workspace/测量 B.csv"},
+            {"mode":"current","artifact_index":1,"path":"Knowledge/other.csv"}
+        ]}});
+        let session = json!({"conversation":[item]});
+        let result = json!({"publication_message_id":"note","answer":"Peak position","step":1,
+                            "outputs":item["outputs"]});
+        let text = session_text(&session, "Complete", false, "cli", Some(&result));
+        assert!(text.contains(concat!(
+            "Closing publication · Orchestrator · #1\nPeak position\n",
+            "Snapshot · workspace/测量 B.csv\nCurrent · Knowledge/other.csv"
+        )));
+        assert_eq!(text.matches("测量 B.csv").count(), 1);
+        assert!(!text.contains("saved-id"));
+        assert!(message(&item).contains("File (snapshot saved-id): workspace/测量 B.csv"));
     }
 
     #[test]
