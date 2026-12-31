@@ -354,10 +354,15 @@ class ResearchService:
                     if briefing not in saved["directories"]:
                         saved["directories"].append(briefing)
                 self.store.remember(command_id, "create_session", request, saved)
-        ensure_directory = getattr(self.gateway, "ensure_directory", None)
-        if ensure_directory:
-            # A retry completes the exact original layout after SQL was committed.
-            for directory in saved.get("directories", [self.store.require("research_sessions", ident)["working_directory"]]):
+        # Replay the committed layout in order, with all Host I/O outside SQL.
+        directories = saved.get("directories")
+        ensure_directories = getattr(self.gateway, "ensure_directories", None)
+        if directories and ensure_directories:
+            ensure_directories(directories)
+        elif ensure_directory := getattr(self.gateway, "ensure_directory", None):
+            if directories is None:
+                directories = [self.store.require("research_sessions", ident)["working_directory"]]
+            for directory in directories:
                 ensure_directory(directory)
         if sync_instruction_files:
             from aros_research.instruction_files import sync

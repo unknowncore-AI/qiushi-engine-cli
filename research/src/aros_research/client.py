@@ -175,6 +175,15 @@ class HttpHarnessClient:
     def ensure_directory(self, path):
         return self._json("/v1/files/directory", {"path": path})
 
+    def ensure_directories(self, paths):
+        try:
+            return self._json("/v1/files/directories", [{"path": path} for path in paths])
+        except HarnessError as exc:
+            # An old Host has no batch route. A file error may follow a partial write.
+            if exc.status not in (404, 405) or exc.error.get("code") != "http_error":
+                raise
+            return [self.ensure_directory(path) for path in paths]
+
     def read_text(self, path):
         with self.open_file(path) as response:
             return response.read().decode("utf-8")

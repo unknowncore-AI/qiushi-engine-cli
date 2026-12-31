@@ -4,10 +4,11 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
 
 from aros_research import trace_files
 from aros_research.api import ResearchApplication
+from aros_research.client import HarnessError, HttpHarnessClient
 from aros_research.core.service import ResearchService
 from aros_research.database import connect
 from aros_research.workspace_layout import initial_directories, model_location
@@ -61,6 +62,50 @@ class SessionLayoutTests(unittest.TestCase):
                 service.db.execute("UPDATE research_commands SET request=:body WHERE id='explicit'",
                                    {"body": json.dumps(saved)})
             self.assertEqual(service.create_session(working_directory=".", **request)["id"], session["id"])
+
+    def test_retry_sends_the_saved_layout_after_commit(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        client = HttpHarnessClient()
+        app = ResearchApplication(root, client)
+        request = dict(goal="Compare", scope={"user_id": "u", "workspace_id": "w"}, workspace_root=root,
+                       model={"model": "fixture"}, command_id="create", sync_instruction_files=False,
+                       include_snapshot=False)
+        with app.service() as service:
+            def interrupted(route, payload):
+                self.assertFalse(service.db.in_transaction)
+                raise ConnectionError("Directory response lost")
+
+            with patch.object(client, "_json", side_effect=interrupted) as first, self.assertRaises(ConnectionError):
+                service.create_session(**request)
+        with app.service() as service:
+            row = service.store.one("SELECT result FROM research_commands WHERE id='create'")
+            saved = json.loads(row["result"])
+            expected = [{"path": path} for path in saved["directories"]]
+            first.assert_called_once_with("/v1/files/directories", expected)
+            with patch.object(client, "_json") as retry:
+                self.assertEqual(service.create_session(**request)["id"], saved["id"])
+            retry.assert_called_once_with("/v1/files/directories", expected)
+            self.assertEqual(len(service.store.all("SELECT id FROM research_sessions")), 1)
+            self.assertEqual(len(service.store.all("SELECT id FROM research_messages")), 1)
+
+    def test_only_an_absent_batch_route_falls_back_to_single_directory_requests(self):
+        client = HttpHarnessClient()
+        paths = ["work", "work/notes"]
+        for status in (404, 405):
+            missing = HarnessError(status, {"code": "http_error"})
+            with patch.object(client, "_json", side_effect=[missing, {}, {}]) as submit:
+                client.ensure_directories(paths)
+                self.assertEqual(submit.call_args_list, [
+                    call("/v1/files/directories", [{"path": path} for path in paths]),
+                    call("/v1/files/directory", {"path": "work"}),
+                    call("/v1/files/directory", {"path": "work/notes"}),
+                ])
+        for status, code in ((404, "not_found"), (403, "permission_denied"), (503, "http_error")):
+            with patch.object(client, "_json", side_effect=HarnessError(status, {"code": code})) as submit:
+                with self.assertRaises(HarnessError) as error:
+                    client.ensure_directories(paths)
+                self.assertEqual(error.exception.status, status)
+                submit.assert_called_once()
 
     def test_work_folders_only_in_a_standard_workspace(self):
         root = "Sessions/S0101A01"

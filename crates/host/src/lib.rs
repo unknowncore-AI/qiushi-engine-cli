@@ -288,6 +288,7 @@ impl Host {
             .route("/v1/files/capture", get(files_capture::capture))
             .route("/v1/files/observations", post(files::observations))
             .route("/v1/files/directory", post(files::directory))
+            .route("/v1/files/directories", post(files::directories))
             .route("/v1/files/extract", post(files::extract))
             .route("/v1/files/read", get(files::read))
             .route("/v1/files/text", get(files::text))

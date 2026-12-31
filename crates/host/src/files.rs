@@ -566,19 +566,43 @@ pub async fn directory(
     scope: Option<Extension<Workspace>>,
     Json(request): Json<aros_protocol::DirectoryCreateRequest>,
 ) -> Result<Json<aros_protocol::DirectoryEntry>, ApiError> {
-    execution_blocking(move || {
+    execution_blocking(move || create_directory(&selected_workspace(&host, scope), &request.path))
+        .await
+        .map(Json)
+}
+
+pub async fn directories(
+    State(host): State<Host>,
+    scope: Option<Extension<Workspace>>,
+    RequestJson(requests): RequestJson<Vec<aros_protocol::DirectoryCreateRequest>>,
+) -> Result<Response, ApiError> {
+    execution_json(move || {
+        if requests.len() > 256 {
+            return Err(aros_execution::ExecutionError::InvalidPath(
+                "Create at most 256 directories per request".into(),
+            ));
+        }
         let workspace = selected_workspace(&host, scope);
-        let path = workspace.ensure_directory(&request.path)?;
-        let relative = path
-            .strip_prefix(workspace.root())
-            .expect("ensure_directory stays inside workspace");
-        let name = relative.to_string_lossy().replace('\\', "/");
-        Ok(aros_protocol::DirectoryEntry {
-            path: if name.is_empty() { ".".into() } else { name },
-            kind: aros_protocol::EntryKind::Directory,
-            size_bytes: std::fs::metadata(path)?.len(),
-        })
+        requests
+            .iter()
+            .map(|request| create_directory(&workspace, &request.path))
+            .collect::<aros_execution::Result<Vec<_>>>()
     })
     .await
-    .map(Json)
+}
+
+fn create_directory(
+    workspace: &Workspace,
+    path: &str,
+) -> aros_execution::Result<aros_protocol::DirectoryEntry> {
+    let path = workspace.ensure_directory(path)?;
+    let relative = path
+        .strip_prefix(workspace.root())
+        .expect("ensure_directory stays inside workspace");
+    let name = relative.to_string_lossy().replace('\\', "/");
+    Ok(aros_protocol::DirectoryEntry {
+        path: if name.is_empty() { ".".into() } else { name },
+        kind: aros_protocol::EntryKind::Directory,
+        size_bytes: std::fs::metadata(path)?.len(),
+    })
 }
