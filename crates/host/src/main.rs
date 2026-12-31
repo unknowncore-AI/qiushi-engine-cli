@@ -234,7 +234,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown = host.clone();
     #[cfg(feature = "licensing")]
     let _license_refresh = host.start_license_refresh();
-    axum::serve(aros_host::http_listener(listener), host.router())
+    axum::serve(aros_host::http_listener(listener), host.router().into_make_service())
         .with_graceful_shutdown(async move {
             if let Err(error) = shutdown_signal().await {
                 tracing::error!(%error,"Shutdown signal listener failed");
