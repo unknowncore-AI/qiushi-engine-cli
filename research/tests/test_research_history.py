@@ -173,6 +173,24 @@ class SessionRunPageTests(TestCase):
             self.assertEqual(result["execution_control"]["session_id"], self.sid)
             self.assertEqual(result["execution_control"]["readers"], 0)
 
+    def test_empty_progress_page_keeps_state_and_distinguishes_unknown_session(self):
+        from aros_research.views import progress
+
+        cursor = self.service.store.event_cursor(self.sid)
+        page = progress(self.service, self.sid, events_after=cursor)
+        self.assertEqual(page["event_page"], [])
+        self.assertEqual(page["status"], self.service._status(self.sid))
+        step = self.service.store.require("research_steps", self.step)
+        self.assertEqual(page["current_loop"], step["loop_id"])
+        self.assertEqual(page["main_run"]["id"], self.main)
+        with self.assertRaises(KeyError) as missing:
+            progress(self.service, "absent", events_after=cursor)
+        self.assertEqual(missing.exception.args, ("absent",))
+        with self.assertRaises(KeyError):
+            self.service.events("absent", after=cursor)
+        with self.assertRaises(ValueError):
+            progress(self.service, self.sid, events_after=-1)
+
     def test_progress_can_follow_the_same_event_sequence_across_a_page_boundary(self):
         url = f"/v1/research/sessions/{self.sid}"
         with self.service.store.transaction(self.sid):

@@ -172,15 +172,10 @@ def progress(service, session_id, *, events_after=None):
     """Read current work and optionally a page of its events in one transaction."""
     from .core.status import update_activity
     with read_snapshot(service.db):
-        row = service.store.one("""SELECT id,scope,current_loop,goal_revision,max_steps
-            FROM research_sessions WHERE id=:id""", {"id": session_id})
-        if row is None:
-            raise KeyError(session_id)
-        session = decode(row, "scope")
-        session["status"] = service._status(session_id)
-        update_activity(service, [session])
+        session = {"id": session_id}
+        update_activity(service, [session], include_session=True)
         if events_after is not None:
-            session["event_page"] = service.events(session_id, after=events_after)
+            session["event_page"] = service._event_page(session_id, after=events_after)
         return session
 
 

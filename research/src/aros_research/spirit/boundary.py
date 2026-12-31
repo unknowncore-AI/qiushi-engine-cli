@@ -131,13 +131,13 @@ def awaiting_retry_sql(dialect, run_id):
     return f"EXISTS(SELECT 1 FROM research_commands review WHERE {retry_condition_sql(dialect, run_id)})"
 
 
-def attention_sql(service):
+def attention_sql(dialect):
     return f"""EXISTS(SELECT 1 FROM research_steps t JOIN research_runs r ON r.id=({latest_review_sql('t.id')})
-        WHERE {current_step_sql('s')} AND {awaiting_retry_sql(service.db.dialect, 'r.id')})"""
+        WHERE {current_step_sql('s')} AND {awaiting_retry_sql(dialect, 'r.id')})"""
 
 
 def needs_attention(service, session_id):
-    return service.store.one(f"SELECT s.id FROM research_sessions s WHERE s.id=:session AND {attention_sql(service)}",
+    return service.store.one(f"SELECT s.id FROM research_sessions s WHERE s.id=:session AND {attention_sql(service.db.dialect)}",
                              {"session": session_id}) is not None
 
 
