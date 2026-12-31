@@ -588,7 +588,7 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
             .iter()
             .map(|child| child.receipt(receipt.state == "ready"))
             .collect();
-        match listener.accept() {
+        let idle = match listener.accept() {
             Ok((stream, peer)) if peer.ip().is_loopback() => {
                 let migration = receipt.migration.clone();
                 let host_pid = children
@@ -617,11 +617,12 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
                     Err(error) => eprintln!("Service control request failed: {error}"),
                 }
                 changed |= migration != receipt.migration;
+                false
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
             Err(error) => return Err(error.into()),
-        }
+        };
         if !stopping
             && receipt.state == "starting"
             && receipt.migration.is_none()
@@ -780,7 +781,11 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
                 .collect();
             store.write("receipt.json", &receipt)?;
         }
-        std::thread::sleep(Duration::from_millis(40));
+        // Recheck the children between requests, but don't charge the idle
+        // poll interval to every client in a burst.
+        if idle {
+            std::thread::sleep(Duration::from_millis(40));
+        }
     }
     Ok(())
 }
