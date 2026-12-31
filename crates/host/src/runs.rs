@@ -76,13 +76,13 @@ async fn read_tool_call(
     Query(query): Query<ToolRead>,
 ) -> Result<Response, ApiError> {
     blocking(move || {
+        let limit = query.source_limit.unwrap_or(8192).clamp(1, 32768);
         if query.display_offset.is_some() || query.source_offset.is_some() || query.summary {
             let page = host.harness.project_tool_text(&run_id, &tool_call_id, |record, size, len, positions, read| {
                 if let Some(offset) = query.display_offset {
                     Ok(tool_page::read_text(&record, offset, len, read)?.map(|p| Json(p).into_response()))
                 } else if let Some(offset) = query.source_offset {
                     let Some(stops) = positions else { return Ok(None) };
-                    let limit = query.source_limit.unwrap_or(8192).clamp(1, 32768);
                     Ok(tool_page::source_page(&record, offset, limit, len, stops, read)?.map(|p| Json(p).into_response()))
                 } else {
                     Ok(tool_page::text_summary(record, size, len, read)?.map(|p| Json(p).into_response()))
@@ -95,6 +95,10 @@ async fn read_tool_call(
         let record = host.harness.read_tool_call(&run_id, &tool_call_id)?;
         if let Some(offset) = query.display_offset {
             if let Some(page) = tool_page::read(&record, offset)? {
+                return Ok(Json(page).into_response());
+            }
+        } else if let Some(offset) = query.source_offset {
+            if let Some(page) = tool_page::source_record(&record, offset, limit) {
                 return Ok(Json(page).into_response());
             }
         } else if query.summary {

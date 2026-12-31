@@ -147,14 +147,17 @@ pub(super) struct Page<'a> {
     next_offset: Option<usize>,
 }
 
-pub(super) fn read(record: &RunToolRecord, offset: usize) -> Result<Option<Page<'_>>> {
-    if has_float(&record.call.arguments)
+fn contains_float(record: &RunToolRecord) -> bool {
+    has_float(&record.call.arguments)
         || record
             .result
             .iter()
             .flat_map(|r| &r.content)
             .any(|block| matches!(block, ContentBlock::Native { data, .. } if has_float(data)))
-    {
+}
+
+pub(super) fn read(record: &RunToolRecord, offset: usize) -> Result<Option<Page<'_>>> {
+    if contains_float(record) {
         return Ok(None);
     }
     let mut out = Window {
@@ -205,6 +208,75 @@ pub(super) fn read_text<'a>(
 
 // Agent source cursors count Unicode characters in compact, key-sorted
 // JSON. Keep these distinct from terminal offsets in pretty-printed JSON.
+fn source_body(record: &RunToolRecord) -> Value {
+    let mut body = serde_json::json!({
+        "name": record.call.name, "arguments": record.call.arguments, "result": record.result,
+    });
+    body.sort_all_objects();
+    body
+}
+
+fn source_response(
+    record: &RunToolRecord,
+    offset: usize,
+    end: usize,
+    total: usize,
+    text: String,
+) -> Value {
+    serde_json::json!({
+        "name": record.call.name, "working_directory": record.working_directory,
+        "source_page": {"text": text, "total_characters": total, "offset": offset,
+                        "next_offset": (end < total).then_some(end)}
+    })
+}
+
+// Legacy and mixed results have no byte index. Count the entire sorted
+// rendering for the caller's cursor, but retain only its requested page.
+struct SourceWindow {
+    offset: usize,
+    end: usize,
+    total: usize,
+    text: String,
+}
+
+impl std::fmt::Write for SourceWindow {
+    fn write_str(&mut self, part: &str) -> std::fmt::Result {
+        let start = self.total;
+        let ascii = part.is_ascii();
+        self.total += if ascii {
+            part.len()
+        } else {
+            part.chars().count()
+        };
+        if self.total > self.offset && start < self.end {
+            let skip = self.offset.saturating_sub(start);
+            let stop = self.end.min(self.total) - start;
+            if ascii {
+                self.text.push_str(&part[skip..stop]);
+            } else {
+                self.text.extend(part.chars().skip(skip).take(stop - skip));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn source_record(record: &RunToolRecord, offset: usize, limit: usize) -> Option<Value> {
+    use std::fmt::Write;
+    if contains_float(record) {
+        return None;
+    }
+    let end = offset.saturating_add(limit);
+    let mut page = SourceWindow {
+        offset,
+        end,
+        total: 0,
+        text: String::new(),
+    };
+    write!(page, "{}", source_body(record)).ok()?;
+    Some(source_response(record, offset, end, page.total, page.text))
+}
+
 pub(super) fn source_page(
     record: &RunToolRecord,
     offset: usize,
@@ -216,11 +288,7 @@ pub(super) fn source_page(
     if has_float(&record.call.arguments) {
         return Ok(None);
     }
-    let mut body = serde_json::json!({
-        "name": record.call.name, "arguments": record.call.arguments, "result": record.result,
-    });
-    body.sort_all_objects();
-    let body = body.to_string();
+    let body = source_body(record).to_string();
     // Arguments come before the result. Only the latter contains our placeholder.
     let marker = r#""text":"""#;
     let Some(index) = body.rfind(marker) else {
@@ -266,11 +334,7 @@ pub(super) fn source_page(
                 .take(end.saturating_sub(offset.max(header + chars))),
         );
     }
-    Ok(Some(serde_json::json!({
-        "name": record.call.name, "working_directory": record.working_directory,
-        "source_page": {"text": text, "total_characters": total, "offset": offset,
-                        "next_offset": (end < total).then_some(end)}
-    })))
+    Ok(Some(source_response(record, offset, end, total, text)))
 }
 
 fn finish(
@@ -477,6 +541,43 @@ mod tests {
     }
 
     #[test]
+    fn mixed_source_pages_keep_original_assets_and_unicode_offsets() {
+        let mut record = RunToolRecord::default();
+        record.call.name = "read".into();
+        record.call.arguments = json!({"path":"α","offset":0});
+        record.result = Some(
+            serde_json::from_value(json!({
+                "tool_call_id":"tool",
+                "content":[{"type":"text","text":"λ🧪\n\0"},
+                           {"type":"native","provider":"table","data":{"z":1,"a":false}}],
+                "assets":[{"uri":"a/测","asset_id":"a","media_type":"text/plain"}]
+            }))
+            .unwrap(),
+        );
+        let expected = concat!(
+            r#"{"arguments":{"offset":0,"path":"α"},"name":"read","result":{"assets":["#,
+            r#"{"asset_id":"a","media_type":"text/plain","uri":"a/测"}],"content":["#,
+            r#"{"text":"λ🧪\n\u0000","type":"text"},"#,
+            r#"{"data":{"a":false,"z":1},"provider":"table","type":"native"}],"#,
+            r#""is_error":false,"tool_call_id":"tool"}}"#,
+        );
+        let total = expected.chars().count();
+        for offset in (0..=total).step_by(7).chain([total, total + 1]) {
+            let response = source_record(&record, offset, 7).unwrap();
+            let page = &response["source_page"];
+            assert_eq!(
+                page["text"],
+                expected.chars().skip(offset).take(7).collect::<String>()
+            );
+            assert_eq!(page["total_characters"], total);
+            assert_eq!(
+                page["next_offset"],
+                json!((offset + 7 < total).then_some(offset + 7))
+            );
+        }
+    }
+
+    #[test]
     fn full_last_page_and_float_fallback() {
         let mut record = RunToolRecord::default();
         record.call.arguments = json!("");
@@ -487,6 +588,7 @@ mod tests {
         assert_eq!(page.next_offset, None);
         record.call.arguments = json!({"data": [1e-7]});
         assert!(read(&record, 0).unwrap().is_none());
+        assert!(source_record(&record, 0, 20).is_none());
         record.call.arguments = json!(null);
         record.result = Some(ToolResult {
             content: vec![ContentBlock::Native {
@@ -496,5 +598,6 @@ mod tests {
             ..ToolResult::default()
         });
         assert!(read(&record, 0).unwrap().is_none());
+        assert!(source_record(&record, 0, 20).is_none());
     }
 }
