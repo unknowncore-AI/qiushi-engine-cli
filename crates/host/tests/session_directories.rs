@@ -72,6 +72,7 @@ async fn directory_batch_keeps_the_single_path_scope_order_and_first_error() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error["code"], "invalid_request");
     assert_eq!(error["retryable"], false);
+    assert_eq!(error["details"]["reason"], "not_a_directory");
     assert_eq!(
         post(&app, &scope, batch, json!([blocked, last])).await,
         (status, error)

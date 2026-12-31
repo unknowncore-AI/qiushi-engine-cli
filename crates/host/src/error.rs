@@ -127,6 +127,7 @@ impl From<ExecutionError> for ApiError {
             );
         }
         let internal = (StatusCode::INTERNAL_SERVER_ERROR, "execution_error");
+        let mut details = Default::default();
         let (status, code) = match &error {
             ExecutionError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
             ExecutionError::ParserBusy(_) => (StatusCode::CONFLICT, "parser_busy"),
@@ -144,7 +145,9 @@ impl From<ExecutionError> for ApiError {
                 ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty => {
                     (StatusCode::CONFLICT, "conflict")
                 }
-                ErrorKind::InvalidInput | ErrorKind::NotADirectory => {
+                ErrorKind::InvalidInput => (StatusCode::BAD_REQUEST, "invalid_request"),
+                ErrorKind::NotADirectory => {
+                    details = [("reason".into(), serde_json::json!("not_a_directory"))].into();
                     (StatusCode::BAD_REQUEST, "invalid_request")
                 }
                 ErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, "permission_denied"),
@@ -164,7 +167,7 @@ impl From<ExecutionError> for ApiError {
                 code: code.into(),
                 message,
                 retryable: matches!(error, ExecutionError::ParserBusy(_)),
-                ..Default::default()
+                details,
             },
         )
     }
