@@ -381,23 +381,26 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
             selected_goal["fork_revision"] = service._revise_goal(session, selected_goal["goal"],
                 "Continue the goal at the selected historical Step", None,
                 actor=selected_goal["actor"], source_actor=selected_goal.get("source_actor"))
-        legacy = legacy_json_field(service.db.dialect, "environments", "s.checkpoint",
-            json_text(service.db.dialect, "s.checkpoint", "execution_environments"), when="e.content IS NULL")
+        # Only the committed checkpoint establishes what a Step recorded. A capture
+        # can exist separately even when an older checkpoint has no environment.
+        dialect = service.db.dialect
+        earlier = legacy_json_field(dialect, "environments", "checkpoint",
+            json_text(dialect, "checkpoint", "execution_environments"), when="id<>:selected")
         history = [dict(row) for row in service.db.execute(
-            f"""SELECT s.id,s.loop_id,s.run_id,s.ordinal,s.role,s.phase,s.status,s.meta_trace,s.artifacts,
-                e.content AS frozen,{legacy}
-                FROM research_steps s LEFT JOIN research_environment_snapshots e ON e.step_id=s.id AND e.run_id=s.run_id
-                WHERE s.session_id=:session AND s.ordinal<=:ordinal AND s.status='committed' ORDER BY s.ordinal""",
-            {"session": source_session, "ordinal": step["ordinal"]})]
+            f"""SELECT id,loop_id,run_id,ordinal,role,phase,status,meta_trace,artifacts,{earlier}
+                FROM research_steps WHERE session_id=:session AND ordinal<=:ordinal AND status='committed' ORDER BY ordinal""",
+            {"session": source_session, "ordinal": step["ordinal"], "selected": step_id})]
         for item in history:
-            frozen, previous = item.pop("frozen"), item.pop("environments")
+            projected = item.pop("environments")
             original = item.pop("original_environments", None)
-            if original is not None:
+            if item["id"] == step_id:
+                environments = checkpoint.get("execution_environments")
+            elif original is not None:
                 environments = json.loads(original).get("execution_environments")
-                if environments is not None:
-                    item["execution_environments"] = environments
-            elif frozen is not None or previous is not None:
-                item["execution_environments"] = json.loads(frozen if frozen is not None else previous)
+            else:
+                environments = json.loads(projected) if projected is not None else None
+            if environments is not None:
+                item["execution_environments"] = environments
             item.update(meta_trace=json.loads(item["meta_trace"]), artifacts=json.loads(item["artifacts"]), source_session_id=source_session)
         prior = inherited(service, source_session)
         native_id = checkpoint["completed_run_snapshot"]["id"]
