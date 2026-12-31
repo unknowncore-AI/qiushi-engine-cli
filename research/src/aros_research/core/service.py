@@ -624,7 +624,11 @@ class ResearchService:
 
     def context_state(self, session_id, *, recheck: Literal["core", "dialogue", "branch"] | None = None):
         """Load compiler inputs, or the fields needed to admit an already prepared request."""
-        session = decoded(self.store.require("research_sessions", session_id), "scope", "model", "tools", "execution_target")
+        return self.context_from_row(self.store.require("research_sessions", session_id), recheck=recheck)
+
+    def context_from_row(self, row, *, recheck):
+        session_id = row["id"]
+        session = decoded(row, "scope", "model", "tools", "execution_target")
         from .context_policy import configuration
         session["context_policy"] = configuration(self, session_id)["context_policy"]
         from aros_research.history import inherited

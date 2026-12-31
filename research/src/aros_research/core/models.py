@@ -22,7 +22,7 @@ def initialize(db):
 
 
 def configuration(service, session_id):
-    session = service.store.require("research_sessions", session_id)
+    session = service.store.require("research_sessions", session_id, columns="model")
     rows = service.store.all("SELECT * FROM research_role_models WHERE session_id=:session", {"session": session_id})
     choices = {row["actor"]: {**json.loads(row["config"]), "revision": row["revision"]}
                for row in rows if row["actor"] not in MODEL_OWNERS}

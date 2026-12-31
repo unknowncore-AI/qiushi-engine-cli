@@ -40,7 +40,7 @@ def prepare_run(service, session, *, actor, kind, messages=None, step=None, pare
                 parent_spec=None, initial_job_deliveries=(), terminal_review=False, step_handoff=False,
                 run_id=None, step_input=None):
     from .allowance import register
-    service.lifecycle.ensure_active("session", session["id"])
+    service.lifecycle.ensure_active("session", session["id"], scope_only=True)
     if step_input is not None:
         tools = step_input.tools
         messages = step_input.messages
@@ -197,8 +197,8 @@ def admit_step(service, session_id, *, execution_allowed=None):
             return
         if admission_blocked(service, session_id):
             return
-        service.lifecycle.ensure_active("session", session_id)
-        session = service.context_state(session_id, recheck="core" if prepared is not None else None)
+        row = service.lifecycle.ensure_active("session", session_id)
+        session = service.context_from_row(row, recheck="core" if prepared is not None else None)
         if prepared is not None and service.admission_context_source(session) != prepared.source:
             return
         if session["paused"] or session["cancelled"] or service._pending_decisions(session_id):
@@ -289,7 +289,7 @@ def admission_blocked(service, session_id):
     from aros_research.spirit.boundary import waiting as spirit_waiting
     from aros_research.storage.sql import json_text
     plan_kind = json_text(service.db.dialect, "q.plan", "kind")
-    session = service.store.require("research_sessions", session_id)
+    session = service.store.require("research_sessions", session_id, columns="paused,cancelled")
     return (session["paused"] or session["cancelled"] or service._pending_decisions(session_id)
             or spirit_waiting(service, session_id)
             or service.store.one("""SELECT b.id FROM research_branches b JOIN research_runs r ON r.id=b.source_run_id

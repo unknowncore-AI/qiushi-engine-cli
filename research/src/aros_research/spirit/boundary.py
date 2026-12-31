@@ -568,7 +568,7 @@ def prepare(service, session_id):
     from aros_research.loop_work import coordinate
     from aros_research.core.dispatch import prepare_run, StepInput
     with coordinate(service, session_id):
-        session = service.store.require("research_sessions", session_id)
+        session = service.store.require("research_sessions", session_id, columns="paused,cancelled")
         if session["paused"] or session["cancelled"] or service._pending_decisions(session_id):
             return
         step = service.store.one(LATEST_STEP, {"session": session_id})
@@ -684,7 +684,7 @@ def prepare(service, session_id):
         latest_step = service.store.one(LATEST_STEP, {"session": session_id})
         if not latest_step or latest_step["id"] != step["id"] or _latest_run(service, step) != previous:
             return
-        session = service.context_state(session_id, recheck="dialogue")
+        session = service.context_from_row(current, recheck="dialogue")
         if _dialogue_source(service, session, "SessionSpirit", "spirit", previous["id"] if previous else None) != prepared_source:
             return
         run = prepare_run(service, session, actor="SessionSpirit", kind="spirit", step=step, step_handoff=True,
