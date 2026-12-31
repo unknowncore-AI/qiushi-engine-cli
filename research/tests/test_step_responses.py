@@ -93,8 +93,21 @@ class StepResponseTests(unittest.TestCase):
         step["trace_record"] = None
         self.assertEqual(notice(), "")
 
-    def test_failed_handoff_reports_only_the_current_unretried_review(self):
+    def _consume_review(self, review, record):
         from aros_research.core.dispatch import consume
+
+        service, sid = self.service, self.sid
+        spec = json.loads(review["spec"])
+        content = [{"type": "text", "text": json.dumps(record)}]
+        snapshot = {"revision": 1, "spec": spec, "result": {"content": content},
+                    "messages": [*spec["messages"], {"role": "assistant", "message_id": review["id"] + ":end",
+                                                     "content": content}]}
+        with service.store.transaction(sid):
+            service.db.execute("UPDATE research_runs SET status='completed',snapshot=:value WHERE id=:run",
+                               {"value": json.dumps(snapshot), "run": review["id"]})
+        consume(service, review["id"])
+
+    def test_failed_handoff_reports_only_the_current_unretried_review(self):
         from aros_research.spirit.boundary import prepare
         from aros_research.views import progress, session_view
 
@@ -102,15 +115,7 @@ class StepResponseTests(unittest.TestCase):
         review = self._closing_run()
         end = {"state": "End", "next_loop": {"stage": "delivery", "mode": "writing"}}
         for attempt, record in enumerate((end, {"Method": "Spirit-Response", "handoff": end}, end)):
-            spec = json.loads(review["spec"])
-            content = [{"type": "text", "text": json.dumps(record)}]
-            snapshot = {"revision": 1, "spec": spec, "result": {"content": content},
-                        "messages": [*spec["messages"], {"role": "assistant", "message_id": review["id"] + ":end",
-                                                         "content": content}]}
-            with service.store.transaction(sid):
-                service.db.execute("UPDATE research_runs SET status='completed',snapshot=:value WHERE id=:run",
-                                   {"value": json.dumps(snapshot), "run": review["id"]})
-            consume(service, review["id"])
+            self._consume_review(review, record)
             if attempt < 2:
                 self.assertNotIn("handoff_error", progress(service, sid))
                 prepare(service, sid)
@@ -290,3 +295,33 @@ class StepResponseTests(unittest.TestCase):
         row, = conversation(self.service, self.sid, response_step_id=self.step)["items"]
         self.assertEqual(publication["published_message_id"], row["id"])
         self.assertIsNone(row["outputs"])
+
+    def test_nested_handoff_deliverables_and_string_artifacts_recover_into_closing_publication(self):
+        from aros_research.spirit.boundary import prepare
+
+        service, sid = self.service, self.sid
+        uri = f"workspace:///Sessions/{sid}/deliverables/calibration.csv"
+        review = self._closing_run({"Research-Relay": {"state": "End"}})
+
+        response = {"Method": "Spirit-Response", "understanding": "The two wavelength estimates agree."}
+        reply = {**response, "message": "The corrected peak is at 1528 nm.", "handoff": {"state": "End"}}
+        for invalid, explanation in (
+                ({**response, "handoff": {"state": "End", "deliverables": [uri]}}, "handoff.deliverables"),
+                ({**reply, "artifacts": [uri]}, "reference objects")):
+            self._consume_review(review, invalid)
+            self.assertEqual(service.snapshot(sid)["status"], "running")
+            self.assertEqual(conversation(service, sid, response_step_id=self.step)["items"], [])
+            correction = prepare(service, sid)
+            self.assertEqual(correction["parent_run_id"], review["id"])
+            self.assertIn(explanation, json.dumps(json.loads(correction["spec"])["messages"]))
+            review = correction
+
+        self._consume_review(review, {**reply, "artifacts": [{"uri": uri}]})
+        state = service.snapshot(sid)
+        self.assertEqual(state["status"], "idle")
+        self.assertEqual([(loop["stage"], loop["status"]) for loop in state["loops"]], [("research", "completed")])
+        reply, = conversation(service, sid, response_step_id=self.step)["items"]
+        self.assertEqual(reply["content"][0]["text"],
+                         "The corrected peak is at 1528 nm.")
+        file, = reply["outputs"]["files"]
+        self.assertEqual((file["mode"], file["path"]), ("current", f"Sessions/{sid}/deliverables/calibration.csv"))

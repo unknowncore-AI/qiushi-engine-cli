@@ -86,6 +86,54 @@ class WorkEndTests(unittest.TestCase):
         corrected = {**response, "handoff": route, "understanding": reason}
         self.assertIsNone(boundary._handoff_error({"routing": True}, corrected))
 
+    def test_closing_publication_is_explicit_and_separate_from_routing(self):
+        route = {"state": "End"}
+        corrected = {"Method": "Spirit-Response", "understanding": "Finished.", "handoff": route}
+        review = {"routing": True}
+        internal = {"message": "Check the source.", "files": ["private/curve.csv"]}
+        for handoff in ({"state": "Continue", "agent": "Agent1", "phase": "Explore"},
+                        {**route, "next_loop": {"stage": "delivery", "mode": "writing"}},
+                        {**route, "delivery": "pending"}):
+            self.assertIsNone(boundary._handoff_error(review, {**corrected, "handoff": {**handoff, **internal}}))
+        ambiguous = {**corrected, "handoff": {**route, **internal}}
+        error = boundary._handoff_error(review, ambiguous)
+        self.assertIn("handoff.message", error)
+        self.assertIn("handoff.files", error)
+        self.assertNotIn("Check the source", error)
+        self.assertIsNone(boundary._handoff_error(review, {**ambiguous, "message": "Done",
+                                                         "artifacts": [{"path": "spectrum.csv"}]}))
+        self.assertIsNone(boundary._handoff_error(review, {**ambiguous, "completion": "stop"}))
+        self.assertIsNone(boundary._handoff_error({**review, "delivery_goal_revision": 1, "goal_revision": 1},
+                                                 ambiguous))
+        for field, secret in (("message", "Confidential spectral fit"),
+                              ("published_message_id", 1),
+                              ("artifacts", [{"path": "private/curve.csv"}]),
+                              ("deliverables", ["private/curve.csv"]),
+                              ("files", ["private/curve.csv"]),
+                              ("outputs", {"files": ["private/curve.csv"]})):
+            nested = {**corrected, "handoff": {**route, field: secret}}
+            error = boundary._handoff_error({"routing": True}, nested)
+            self.assertIn(f"handoff.{field}", error)
+            self.assertIn("top level", error)
+            self.assertNotIn("private", error)
+            self.assertNotIn("Confidential", error)
+        for alias in ("deliverables", "files"):
+            misnamed = {**corrected, alias: [{"path": "private/curve.csv"}]}
+            error = boundary._handoff_error({"routing": True}, misnamed)
+            self.assertIn(alias, error)
+            self.assertIn("artifacts", error)
+            self.assertNotIn("private", error)
+        for bad_artifacts in (["private/curve.csv"], "private/curve.csv", [None]):
+            error = boundary._handoff_error({"routing": True}, {**corrected, "artifacts": bad_artifacts})
+            self.assertIn("artifacts", error)
+            self.assertNotIn("private", error)
+        self.assertIn("message", boundary._handoff_error({"routing": True}, {**corrected, "message": ["not a string"]}))
+        empty_nested = {**corrected, "handoff": {**route, "message": "  ", "artifacts": [], "deliverables": []}}
+        self.assertIsNone(boundary._handoff_error({"routing": True}, empty_nested))
+        valid_refs = {**corrected, "artifacts": [{"path": "../deliverables/curve.csv"},
+                                                 {"ref": {"object_id": "protocol", "version_id": "v1"}}]}
+        self.assertIsNone(boundary._handoff_error({"routing": True}, valid_refs))
+
     def test_stop_is_bound_to_the_current_loop_and_expires_with_its_goal(self):
         current = self.instruction()
         old = self.review()

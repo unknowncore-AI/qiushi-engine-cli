@@ -253,6 +253,32 @@ def completion_decision(review, record):
     return value if isinstance(value, str) else None
 
 
+def _publication_error(record, handoff):
+    """Ask Spirit to resolve a closing reply that would otherwise be silently discarded."""
+    def supplied(value):
+        return bool(value.strip() if isinstance(value, str) else value)
+
+    fields = []
+    message = record.get("message")
+    if message is not None and not isinstance(message, str):
+        fields.append("message")
+    if not supplied(message) and not supplied(record.get("published_message_id")):
+        fields.extend(f"handoff.{key}" for key in ("message", "published_message_id") if supplied(handoff.get(key)))
+    artifacts = record.get("artifacts")
+    if artifacts is not None and (not isinstance(artifacts, list)
+                                  or any(not isinstance(item, dict) for item in artifacts)):
+        fields.append("artifacts")
+    if not supplied(artifacts):
+        fields.extend(f"handoff.{key}" for key in ("artifacts", "deliverables", "files", "outputs")
+                      if supplied(handoff.get(key)))
+        fields.extend(key for key in ("deliverables", "files") if supplied(record.get(key)))
+    if fields:
+        return (f"Cannot publish {', '.join(fields)}. Put only the intended reply at the top level: "
+                "message as text or published_message_id for an existing reply, and artifacts as a list of "
+                'reference objects such as {"path":"report.csv"} or {"uri":"workspace:///..."}. '
+                "Omit unused fields. Keep internal directions out of the reply.")
+
+
 def _handoff_error(review, record):
     from aros_research.core.loops import valid_route
     from aros_research.core.service import MODES
@@ -295,6 +321,9 @@ def _handoff_error(review, record):
             return "Use handoff.delivery=pending|fulfilled|withdrawn for the agreed deliverable."
         if not starts_delivery and delivery is None and review["delivery_goal_revision"] != review["goal_revision"]:
             return "The goal changed. Reassess the agreed deliverable and set handoff.delivery=pending|fulfilled|withdrawn."
+    pending = delivery == "pending" or (delivery is None and "delivery_goal_revision" in review)
+    if decision == "complete" and next_loop is None and not pending:
+        return _publication_error(record, handoff)
     return None
 
 
