@@ -29,6 +29,9 @@ _POSTGRES_ENGINES = OrderedDict()
 _ENGINE_LOCK = Lock()
 POSTGRES_POOL_SIZE = 4
 SQLITE_POOL_SIZE = 4
+# Only the main file serves every Session reader. Keep its idle handle budget
+# independent of launch admission, progress batching and worker concurrency.
+SQLITE_RESEARCH_IDLE = 16
 
 
 def _dispose_postgres_engines():
@@ -116,9 +119,10 @@ def _sqlite_engine(target, *, pooled=False):
     create = ((lambda: leased_connect(connect_sqlite, target.local_path, timeout=5, check_same_thread=False))
               if pooled else (lambda: connect_sqlite(target.local_path, timeout=5,
                                                      check_same_thread=str(target.local_path) == ":memory:")))
+    retained = SQLITE_RESEARCH_IDLE if target.domain == "research" else SQLITE_POOL_SIZE
     engine = sa.create_engine(sa.URL.create("sqlite+pysqlite", database=str(target.local_path)),
         isolation_level="AUTOCOMMIT", hide_parameters=True, creator=create,
-        **({"poolclass": RetainedSQLitePool, "pool_size": SQLITE_POOL_SIZE, "max_overflow": -1}
+        **({"poolclass": RetainedSQLitePool, "pool_size": retained, "max_overflow": -1}
            if pooled else {"poolclass": NullPool}))
 
     @sa.event.listens_for(engine, "connect")
