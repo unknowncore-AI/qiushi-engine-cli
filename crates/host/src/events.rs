@@ -90,12 +90,19 @@ pub async fn stream(
                     EventView::Work => harness.read_work_events(&run_id, cursor, last_seq, count, 1024 * 1024),
                     EventView::Receipts => harness.read_receipt_events(&run_id, cursor, last_seq, count, 1024 * 1024),
                     EventView::Full => harness.read_events_bounded(&run_id, cursor, count, 1024 * 1024),
-                };
-                events.map(|events| events.into_iter().map(|event| {
+                }?;
+                // Axum scans for line breaks on every JSON write. Frame each
+                // delta at once in bounded batches. A single oversized event
+                // must still stream directly into the frame without a copy.
+                let batched = events.len() > 1;
+                Ok(events.into_iter().map(|event| {
                     let seq = event.seq;
-                    let frame = Event::default().id(seq.to_string())
-                        .event(event.kind.as_str()).json_data(event)
-                        .expect("RunEvent is JSON serializable");
+                    let frame = Event::default().id(seq.to_string()).event(event.kind.as_str());
+                    let frame = if batched && event.kind == aros_protocol::RunEventKind::ModelDelta {
+                        frame.data(serde_json::to_string(&event).expect("RunEvent is JSON serializable"))
+                    } else {
+                        frame.json_data(event).expect("RunEvent is JSON serializable")
+                    };
                     (seq, frame)
                 }).collect::<Vec<_>>())
             }).await;
