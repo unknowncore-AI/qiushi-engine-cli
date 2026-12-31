@@ -329,9 +329,9 @@ fn follow(
             Ok(true) => break,
             Ok(false) => {}
             Err(error) => {
-                let text = error.to_string();
+                let (_, text) = reply::request_failure(error.as_ref());
                 if text != previous_error {
-                    if updates.send(Observation::Error(format!("{actor}: live updates interrupted; reconnecting from the saved position.\n{}", display::plain(&text)))).is_err() { break; }
+                    if updates.send(Observation::Error(format!("{actor}: live updates interrupted; reconnecting from the saved position.\n{text}"))).is_err() { break; }
                     previous_error = text;
                 }
             }

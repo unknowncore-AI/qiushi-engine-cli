@@ -251,6 +251,8 @@ If you have several connections, add `--connection lab`. Choose one command per 
 qiushi session wait "$ID" --jsonl --after "$SEQ"
 ```
 
+If a read fails while following a study, the command exits with a nonzero status. With `--jsonl` or `--json`, stderr carries a single `read_error` JSON object with the session `id`, `code`, `message`, `http_status` when available, and a `resume` command. Only `run` can confirm `start_accepted: true`. `session wait` leaves it null. For JSON Lines, `after` is the last event written, or the starting cursor if no event was written. Use your last processed sequence if it differs. An open chat reconnects automatically from its saved position.
+
 To download a result as published, use `snapshot_id` and `snapshot_path` from the **same** entry in the final record's `outputs.files`. Set `SNAPSHOT_ID` and `SNAPSHOT_PATH` to those values.
 
 ```bash

@@ -1,6 +1,6 @@
 //! Current-reply presentation and recovery over the shared Host protocol.
 use super::{checked, display, endpoint, field, ResearchApi, Result, Value};
-use std::time::Duration;
+use std::{error::Error, io, time::Duration};
 
 pub(super) fn active_main(run: &Value) -> bool {
     matches!(
@@ -120,20 +120,57 @@ impl ResearchApi {
             }
             Err(error) => text.push_str(&format!(
                 "\nCould not read the current reply: {}",
-                display::plain(&error.to_string())
+                request_failure(error.as_ref()).1
             )),
         }
         text
     }
 }
 
-pub(super) fn observation_error(error: &(dyn std::error::Error + 'static)) -> String {
-    let heading = match error.downcast_ref::<reqwest::Error>() {
-        Some(error) if error.is_connect() => "Cannot connect to the research service",
-        Some(error) if error.is_timeout() => "The conversation update request timed out",
-        _ => "Could not update this conversation",
+// A transport error's Display includes the request URL but omits its cause.
+pub(super) fn request_failure(error: &(dyn Error + 'static)) -> (&'static str, String) {
+    let Some(request) = error.downcast_ref::<reqwest::Error>() else {
+        let code = if error.is::<crate::ApiFailure>() {
+            "http_error"
+        } else {
+            "invalid_response"
+        };
+        return (code, display::plain(&error.to_string()));
     };
-    format!("{heading}: {error}\nExisting conversation and reading position are retained.")
+    let causes = || std::iter::successors(request.source(), |&e| e.source());
+    let (code, message) = if request.is_timeout() {
+        ("timeout", "The research service request timed out.")
+    } else if request.is_connect() {
+        if causes().any(|e| {
+            e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+        }) {
+            (
+                "connection_refused",
+                "The connection to the research service was refused.",
+            )
+        } else {
+            ("cannot_connect", "Cannot connect to the research service.")
+        }
+    } else if causes().any(|e| e.is::<serde_json::Error>()) {
+        (
+            "invalid_json",
+            "The research service returned invalid JSON.",
+        )
+    } else if request.is_decode() || request.is_body() {
+        (
+            "incomplete_response",
+            "Could not read the complete response from the research service.",
+        )
+    } else if request.is_request() {
+        (
+            "no_response",
+            "No HTTP response was received from the research service.",
+        )
+    } else {
+        ("request_failed", "The research service request failed.")
+    };
+    (code, message.into())
 }
 
 #[test]

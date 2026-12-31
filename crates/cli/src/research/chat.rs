@@ -290,7 +290,17 @@ pub(super) fn run(
     let data_dir = data_dir.map(std::path::absolute).transpose()?;
     let data_dir = data_dir.as_deref();
     let state = crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?;
-    let mut snapshot = api.chat_workspace(&args.session)?;
+    let open = |id: &str| {
+        api.chat_workspace(id).map_err(|error| {
+            let (_, message) = reply::request_failure(error.as_ref());
+            let resume = api.resume_command(id, data_dir);
+            format!(
+                "Could not open session {}. {message}\nReturn with {resume}",
+                display::plain(id)
+            )
+        })
+    };
+    let mut snapshot = open(&args.session)?;
     let mut notice = None;
     loop {
         let selected = match conversation(
@@ -336,7 +346,7 @@ pub(super) fn run(
             }
         };
         if let Some(id) = selected {
-            match api.chat_workspace(&id) {
+            match open(&id) {
                 Ok(next) => {
                     args.session = id;
                     args.result = None;
@@ -344,10 +354,10 @@ pub(super) fn run(
                     snapshot = next;
                     continue;
                 }
-                Err(error) => notice = Some(format!("Could not open {id}. {error}")),
+                Err(error) => notice = Some(error),
             }
         }
-        snapshot = api.chat_workspace(&args.session)?;
+        snapshot = open(&args.session)?;
     }
 }
 
@@ -547,7 +557,7 @@ fn conversation(
                         cursor = next;
                     }
                     Err(error) => {
-                        let message = error.to_string();
+                        let (_, message) = reply::request_failure(error.as_ref());
                         if message != last_error {
                             if updates
                                 .send(Observation::Status("Reconnecting…".into()))
@@ -556,7 +566,9 @@ fn conversation(
                                 break;
                             }
                             if updates
-                                .send(Observation::Error(reply::observation_error(error.as_ref())))
+                                .send(Observation::Error(format!(
+                                    "Could not update session {session_id}. {message}\nExisting conversation and reading position are retained."
+                                )))
                                 .is_err()
                             {
                                 break;

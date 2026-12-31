@@ -1,5 +1,6 @@
 use super::{
-    display, field, json, number, print, Cursor, Duration, Output, ResearchApi, Result, Value,
+    display, field, json, number, print, reply, Cursor, Duration, Output, ResearchApi, Result,
+    Value,
 };
 use std::io::{self, IsTerminal, Write};
 
@@ -668,6 +669,7 @@ pub(super) fn start(
                 }
             }
             let recovery = start_recovery(api, id, command_id, &start_id, jsonl);
+            let (_, error) = reply::request_failure(error.as_ref());
             Err(format!(
                 "Session {id} was created. Could not confirm research start. {error}\n{recovery}"
             ))
@@ -739,6 +741,7 @@ pub(super) fn finish(
     }
     let followed = follow(api, id, json, &output, &mut cursor, initial);
     let command = api.command_prefix();
+    let session_id = id;
     let id = super::routing::shell_arg(id);
     // Reading an older page for the closing answer can fail after the last event.
     let resume = |error: Box<dyn std::error::Error>| {
@@ -754,7 +757,26 @@ pub(super) fn finish(
         } else {
             String::new()
         };
-        format!("{error}\nResume with {command} session wait {id}{mode}").into()
+        let resume = format!("{command} session wait {id}{mode}");
+        let (code, message) = reply::request_failure(error.as_ref());
+        if output.jsonl || json {
+            // Keep stdout limited to events and results. Only run has a launch receipt.
+            let status = error
+                .downcast_ref::<crate::ApiFailure>()
+                .map(|e| e.status.as_u16());
+            let detail = json!({
+                "type": "read_error", "id": session_id, "code": code, "message": message,
+                "http_status": status, "start_accepted": initial.map(|_| true),
+                "after": output.jsonl.then_some(cursor.events), "resume": resume,
+            });
+            return detail.to_string().into();
+        }
+        let accepted = if initial.is_some() {
+            "Research start accepted. "
+        } else {
+            ""
+        };
+        format!("{accepted}Could not read session {id}. {message}\nResume with {resume}").into()
     };
     let (session, result) = followed.map_err(resume)?;
     if output.jsonl {
@@ -1050,6 +1072,54 @@ mod tests {
                 "GET other:start",
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn read_errors_identify_the_session_without_claiming_a_new_start() -> Result<()> {
+        use axum::{http::StatusCode, routing::get, Router};
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let listener = server.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let base = format!("http://{}/?token=private-value", listener.local_addr()?).parse()?;
+        let app = Router::new()
+            .route(
+                "/v1/research/sessions/S",
+                get(|| async { (StatusCode::TOO_MANY_REQUESTS, "Read limit") }),
+            )
+            .route("/v1/research/sessions/T", get(|| async { "{broken" }));
+        server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
+        let receipt = json!({"id":"S","current_loop":"A"});
+        let stream = Output {
+            jsonl: true,
+            print: false,
+        };
+        let error = finish(&api, "S", false, stream, 7, Some(&receipt))
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("private-value"));
+        let detail: Value = serde_json::from_str(&error)?;
+        assert_eq!(detail["type"], "read_error");
+        assert_eq!(detail["id"], "S");
+        assert_eq!(detail["http_status"], 429);
+        assert_eq!(detail["start_accepted"], true);
+        assert_eq!(detail["after"], 7);
+        assert!(field(&detail, "resume").ends_with(" session wait S --jsonl --after 7"));
+
+        let summary = Output {
+            jsonl: false,
+            print: false,
+        };
+        let error = finish(&api, "T", true, summary, 0, None)
+            .unwrap_err()
+            .to_string();
+        let detail: Value = serde_json::from_str(&error)?;
+        assert_eq!(detail["code"], "invalid_json");
+        assert!(detail["start_accepted"].is_null() && detail["after"].is_null());
+        assert!(field(&detail, "resume").ends_with(" session wait T --json"));
         Ok(())
     }
 
