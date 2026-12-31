@@ -464,8 +464,7 @@ fn request(
         "status" | "shutdown" => {}
         _ => return Ok(None),
     }
-    serde_json::to_writer(&mut stream, receipt)?;
-    stream.write_all(b"\n")?;
+    store::write_frame(&mut stream, receipt)?;
     Ok((command.operation == "shutdown").then_some(command.force))
 }
 
