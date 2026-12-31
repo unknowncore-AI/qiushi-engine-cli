@@ -1019,7 +1019,11 @@ def collect_run(service, run_id):
 
 
 def advance(service, session_id, *, include_snapshot=True, observe_runs=True):
-    service.store.require("research_sessions", session_id)
+    # Before the first Step there is no handoff to prepare. Leave the Loop
+    # available to the initiating Spirit. Admission still checks current work.
+    has_steps = service.store.require("research_sessions", session_id, columns="""
+        (SELECT ordinal FROM research_steps t WHERE t.session_id=research_sessions.id
+         ORDER BY ordinal DESC LIMIT 1) IS NOT NULL AS has_steps""")["has_steps"]
     dispatch_domain_controls(service, session_id)
     from .allowance import sync
     if not sync(service, session_id):
@@ -1027,7 +1031,7 @@ def advance(service, session_id, *, include_snapshot=True, observe_runs=True):
     from aros_research.spirit.boundary import prepare as prepare_spirit
     from .execution_control import blocked
     execution_allowed = not blocked(service, session_id)
-    if execution_allowed:
+    if execution_allowed and has_steps:
         prepare_spirit(service, session_id)
     admit_step(service, session_id, execution_allowed=execution_allowed)
     failed_deliveries = dispatch(service, session_id)
@@ -1063,9 +1067,11 @@ def advance(service, session_id, *, include_snapshot=True, observe_runs=True):
     if execution_allowed:
         from .loops import continue_handoff
         continue_handoff(service, session_id)
-        spirit = prepare_spirit(service, session_id)
-        if spirit is not None:
-            prepared.append(spirit["id"])
+        # A synchronous advance may have just consumed the first Step.
+        if has_steps or observe_runs:
+            spirit = prepare_spirit(service, session_id)
+            if spirit is not None:
+                prepared.append(spirit["id"])
     if execution_allowed:
         if spirit_consumed:
             prepared.append(admit_step(service, session_id))
