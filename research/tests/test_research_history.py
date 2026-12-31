@@ -43,6 +43,12 @@ class ResearchHistoryTests(TestCase):
                 self.assertEqual(indexes["research_runs_session_consumed"], ["session_id", "consumed"])
                 context = inspector.get_indexes("research_context_requests")
                 self.assertIn(["run_id", "seq"], [i["column_names"] for i in context])
+                from aros_research.storage.heads import HEADS
+                migrate(db, HEADS["research"])
+                self.assertEqual([dict(row) for row in db.execute("SELECT * FROM research_runs")], [run])
+                family = next(i for i in sa.inspect(db.connection).get_indexes("research_runs")
+                              if i["name"] == "research_run_family")
+                self.assertEqual(family["column_names"][:3], ["session_id", "step_id", "parent_run_id"])
 
     def test_unrelated_index_is_not_replaced_on_a_failed_merge(self):
         with closing(connect(self.root / "research.sqlite")) as db, db.session():
@@ -103,7 +109,14 @@ class SessionRunPageTests(TestCase):
             self.assertEqual(workspace["usage"]["known_total_tokens"], 270 * 7)
             self.assertEqual([row["id"] for row in workspace["runs"]], [self.main])
             title.assert_not_called()
-            page = trace_history.page(service, sid, section="knowledge", around="scan-257", limit=4)
+            visited = []
+            resolve = trace_history.locations
+            def located(rows):
+                visited.extend(row["id"] for row in rows)
+                return resolve(rows)
+            with patch.object(trace_history, "locations", located):
+                page = trace_history.page(service, sid, section="knowledge", around="scan-257", limit=4)
+            self.assertCountEqual(visited, [self.main, "scan-254", "scan-255", "scan-256", "scan-257"])
             self.assertEqual(title.call_count, 4)
         self.assertEqual([row["title"] for row in page["items"]], [f"scan-{i} 测量" for i in range(254, 258)])
         self.assertEqual(page["start"], 254)
@@ -117,6 +130,34 @@ class SessionRunPageTests(TestCase):
         self.assertEqual(next_page["first_id"], "scan-258")
         self.assertEqual(page, trace_history.page(service, sid, section="knowledge",
                                                   before=next_page["first_id"], limit=4))
+        for field, cursor, start in (("before", "scan-000", 0), ("after", "scan-269", 270)):
+            edge = trace_history.page(service, sid, section="knowledge", **{field: cursor})
+            self.assertEqual((edge["items"], edge["start"], edge["has_before"], edge["has_after"]),
+                             ([], start, start > 0, start == 0))
+        with self.assertRaisesRegex(ValueError, "not in this history section"):
+            trace_history.page(service, sid, section="scaling", around="scan-257")
+
+    def test_a_parent_in_another_session_is_not_a_path_to_its_step(self):
+        from aros_research import trace_history
+        from aros_research.core.dispatch import admit_step
+
+        service = self.service
+        session = service.store.require("research_sessions", self.sid)
+        other = service.create_session("A separate project", scope={"user_id": "other", "workspace_id": "lab"},
+            workspace_root=session["workspace_root"], model={"model": "fixture"}, tools=[],
+            sync_instruction_files=False)["id"]
+        service.start_loop(other, include_snapshot=False)
+        other_run = admit_step(service, other, execution_allowed=True)
+        with service.store.transaction(self.sid):
+            service.db.execute("""UPDATE research_runs SET parent_run_id=:foreign_run WHERE id=:id""",
+                               {"foreign_run": other_run, "id": self.main})
+        for selection in ({}, {"run_id": self.main}, {"step_id": self.step}):
+            page = trace_history.page(service, self.sid, **selection)
+            self.assertEqual([row["id"] for row in page["items"]], [self.main])
+            self.assertEqual(page["ancestors"], [])
+        self.assertEqual(trace_history.page(service, self.sid, run_id=other_run)["items"], [])
+        with self.assertRaisesRegex(ValueError, "not in this history section"):
+            trace_history.page(service, self.sid, after=other_run)
 
     def test_review_and_nested_task_keep_the_parent_step_and_core_totals(self):
         from aros_research import trace_history, views
@@ -146,3 +187,5 @@ class SessionRunPageTests(TestCase):
         reader = trace_history.page(service, sid, section="scaling", step_id=self.step)
         self.assertEqual(reader["items"][0]["id"], "reader")
         self.assertEqual(reader["ancestors"][0]["owner_ref"]["job_id"], "memory")
+        self.assertEqual(trace_history.page(service, sid, run_id="reader"), reader)
+        self.assertEqual(trace_history.page(service, sid, section="scaling"), reader)
