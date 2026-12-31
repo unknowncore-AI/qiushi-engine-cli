@@ -30,6 +30,7 @@ def received_conversation_id(service, step, native, source_id):
 
 def _observed_wait_goal(service, step, native, source_id):
     """A wait can deliver a correction before its separate live input arrives."""
+    from aros_research.spirit.awaiting import wait_inputs
     from aros_research.spirit.communication import tool_result
 
     if (not native or native[-1]["role"] != "assistant" or native[-1].get("tool_calls")
@@ -60,7 +61,7 @@ def _observed_wait_goal(service, step, native, source_id):
         if not saved:
             continue
         result = json.loads(saved["result"])
-        for item in result.get("human_messages", []):
+        for item in wait_inputs(result):
             if (item["id"] == source_id and item.get("kind") == "goal_revision"
                     and item.get("goal_revision") == saved["goal_revision"]
                     and item["content"] == json.loads(saved["content"]) == [{"type": "text", "text": saved["goal"]}]

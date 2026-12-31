@@ -39,9 +39,9 @@ class WaitDependencies(TestCase):
         self.runs[run_id] = {"status": "waiting", "waiting_reason": "external_tools", "spec": spec}
         return run
 
-    def wait(self, run, call="watch", **condition):
+    def wait(self, run, call="watch", *, link_wait_input=False, **condition):
         reply = self.service.handle_session(run["session_id"], {"action": "wait_for", "condition": condition},
-                         actor=run["actor"], run_id=run["id"], tool_call_id=call)
+                         actor=run["actor"], run_id=run["id"], tool_call_id=call, link_wait_input=link_wait_input)
         if reply["status"] == "completed":
             return json.loads(reply["result"]["content"][0]["text"])
         return reply
@@ -169,7 +169,28 @@ class WaitDependencies(TestCase):
                                  include_snapshot=False)
         self.assertEqual(self.wait(peer, not_before=until), result)
 
+    def test_wait_links_only_the_latest_message_and_replays_the_original_shape(self):
+        session = self.session()
+        run = self.observe(session)
+        condition = {"not_before": 4000000000}
+        self.wait(run, **condition)
+        same = "Use the lower limit."
+        first = self.service.message(session, same)
+        latest = self.service.message(session, same, recipient=run["actor"])
+        receipt = self.wait(run, link_wait_input=True, **condition)
+        older, link = receipt["human_messages"]
+        self.assertEqual((older["id"], older["content"]), (first["id"], first["content"]))
+        self.assertEqual(link, {"id": latest["id"], "content_reference": "human_message"})
+        self.assertEqual(receipt["human_message"]["content"], latest["content"])
+        self.assertEqual(receipt["human_message"]["recipient"], run["actor"])
+        self.assertEqual(self.wait(run, **condition), receipt)
+
     def test_only_a_complete_wait_receipt_before_the_answer_covers_that_goal_edit(self):
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                self._check_wait_observation(linked)
+
+    def _check_wait_observation(self, linked):
         from aros_research.core.continuation_context import received_conversation_id
         from aros_research.spirit.communication import tool_result
 
@@ -181,7 +202,9 @@ class WaitDependencies(TestCase):
         self.assertEqual(self.wait(run, not_before=until)["status"], "waiting_for_condition")
         text = "Exclude uncalibrated values below 3 degrees."
         self.service.revise_goal(session, text, reason="New limit", expected_revision=1, include_snapshot=False)
-        receipt = self.wait(run, not_before=until)
+        receipt = self.wait(run, not_before=until, link_wait_input=linked)
+        self.assertEqual(self.wait(run, not_before=until, link_wait_input=not linked), receipt)
+        self.assertEqual(json.dumps(receipt).count(text), 1 if linked else 2)
         source = receipt["human_message"]["id"]
         request = {"message_id": "request", "role": "assistant", "tool_calls": [
             {"tool_call_id": "watch", "name": "session", "arguments": {"action": "wait_for"}}]}

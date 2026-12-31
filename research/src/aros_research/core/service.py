@@ -1158,10 +1158,10 @@ class ResearchService:
             return {"status": "waiting_for_human", "decision": decision}
         raise ValueError("active supports communication, inquiry or decision")
 
-    def handle_session(self, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None):
+    def handle_session(self, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None, link_wait_input=False):
         from aros_research.spirit.control import handle_session
         return handle_session(self, session_id, arguments, actor=actor, run_id=run_id,
-                              tool_call_id=tool_call_id, snapshot=snapshot)
+                              tool_call_id=tool_call_id, snapshot=snapshot, link_wait_input=link_wait_input)
 
     def advance(self, session_id, *, include_snapshot=True, observe_runs=True):
         from .dispatch import advance

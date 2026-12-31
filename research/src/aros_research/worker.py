@@ -718,7 +718,8 @@ class ResearchWorker:
                     if call["name"] == "active":
                         handled = service.handle_active(sid, call["arguments"], **caller)
                     else:
-                        handled = service.handle_session(sid, call["arguments"], snapshot=run, **caller)
+                        handled = service.handle_session(sid, call["arguments"], snapshot=run,
+                                                         link_wait_input=True, **caller)
                     return handled.get("result")
 
                 handlers = {"active": control, "session": control, **self.application.tool_handlers(service)}

@@ -303,7 +303,20 @@ def _pending_notice(service, run_id, condition):
     return any(row["task_id"] in tasks or json.loads(row["result"])["run_id"] in runs for row in rows)
 
 
-def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None):
+def _latest_input(message):
+    return {"id": message["id"], "content_reference": "human_message"}
+
+
+def wait_inputs(result):
+    """Read the exact batch from either a linked or a full wait receipt."""
+    messages = result.get("human_messages", [])
+    latest = result.get("human_message")
+    if messages and latest and messages[-1] == _latest_input(latest):
+        return [*messages[:-1], latest]
+    return messages
+
+
+def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None, link_wait_input=False):
     from ..support_results import partial_wait_group
     from .communication import MAIN_ACTORS, tool_result
     condition = _condition(arguments.get("condition"))
@@ -396,8 +409,12 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, 
                 for item in humans:
                     if current and item["id"] == current["id"]:
                         item["goal_revision"] = current["goal_revision"]
-            result["human_messages"] = humans
+            # Keep the complete latest input at its original address. Freeze this
+            # choice with the receipt, so retries see the same bytes across upgrades.
             result["human_message"] = humans[-1]
+            if link_wait_input:
+                humans[-1] = _latest_input(humans[-1])
+            result["human_messages"] = humans
         service.db.execute("UPDATE research_waits SET status=:status,result=:result,resolved_at=:time WHERE id=:id",
                            {"status": status, "result": encode(result), "time": now(), "id": identifier})
         service.store.event(session_id, "wait_resolved", {"run_id": run_id, "tool_call_id": tool_call_id, "status": status})

@@ -220,7 +220,7 @@ def _input_start_source(service, run, tool_call_id):
     return None
 
 
-def handle_session(service, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None):
+def handle_session(service, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None, link_wait_input=False):
     from aros_research.instruction_access import session_action
 
     arguments = metadata(arguments)
@@ -228,7 +228,7 @@ def handle_session(service, session_id, arguments, *, actor, run_id, tool_call_i
     if action == "wait_for":
         from .awaiting import handle_wait
         return handle_wait(service, session_id, arguments, actor=actor, run_id=run_id,
-                           tool_call_id=tool_call_id, snapshot=snapshot)
+                           tool_call_id=tool_call_id, snapshot=snapshot, link_wait_input=link_wait_input)
     if action in {"start_loop", "continue_research"}:
         from aros_research.loop_work import coordinate, refresh
         with coordinate(service, session_id):
