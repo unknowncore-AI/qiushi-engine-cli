@@ -482,15 +482,23 @@ def waiting(service, session_id):
     if not step:
         return bool(pending_initiators(service, session_id))
     run = _latest_run(service, step)
-    if run and (_review(service, run["id"]) or _terminal(step)):
+    if not run:
+        return True
+    if run["consumed"]:
         result = _outcome(service, run["id"])
-        if result and result["status"] == "complete" and result.get("routing") and step["loop_status"] == "active":
-            return True
-        if not run["consumed"] or (result and result["status"] in {
-                "needs_attention", "waiting_for_human", "reassess", "protocol_correction", "waiting_for_work"}):
-            return True
-    return run is None or (not run["consumed"] and not service.store.one(
-        "SELECT id FROM research_waits WHERE run_id=:run AND status='waiting' LIMIT 1", {"run": run["id"]}))
+        if not result:
+            return False
+        if result["status"] == "complete":
+            if not result.get("routing") or step["loop_status"] != "active":
+                return False
+        elif result["status"] not in {
+                "needs_attention", "waiting_for_human", "reassess", "protocol_correction", "waiting_for_work"}:
+            return False
+    elif not service.store.one(
+            "SELECT id FROM research_waits WHERE run_id=:run AND status='waiting' LIMIT 1", {"run": run["id"]}):
+        return True
+    # Only these outcomes can block a consumed Run. Older records may lack a review.
+    return bool(_review(service, run["id"]) or _terminal(step))
 
 
 def _route_reminder(steps, step):
