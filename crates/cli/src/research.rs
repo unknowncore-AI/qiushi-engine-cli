@@ -714,6 +714,9 @@ impl ResearchApi {
 
     fn command_result(result: Result<Value>, command_id: &str) -> Result<Value> {
         result.map_err(|error| {
+            if wait::superseded(error.as_ref()) {
+                return error;
+            }
             format!(
                 "{error}\nCommand identity: {command_id}; retain it when retrying the same input."
             )

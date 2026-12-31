@@ -254,6 +254,17 @@ class SessionLayoutTests(unittest.TestCase):
             service.start_loop("first", command_id="another")
         with self.assertRaises(ApiError):
             app.dispatch("GET", path + query)
+        from aros_research.client import HarnessError
+        wake.clear()
+        for suffix in ("", "?view=receipt"):
+            with self.assertRaises(HarnessError) as error:
+                app.dispatch("POST", path + "/loops" + suffix, {"command_id": "fit:start"})
+            self.assertEqual(error.exception.status, 409)
+            self.assertEqual(error.exception.error["code"], "loop_superseded")
+        self.assertEqual(wake, [])
+        current = app.dispatch("POST", path + "/loops", {"command_id": "another"})
+        self.assertEqual(len(current["loops"]), 2)
+        self.assertNotEqual(current["current_loop"], receipt["current_loop"])
 
     def test_explicit_root_is_not_a_retry_of_default_session_storage(self):
         from aros_research.core.store import CommandConflict

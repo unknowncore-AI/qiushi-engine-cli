@@ -440,7 +440,8 @@ class ResearchService:
         opening = launch_queue.turn() if queued else nullcontext()
         with opening, self.store.transaction(session_id, command_id=command_id):
             check(self, session_id)
-            if not self.store.replay(command_id, "start_loop", request):
+            saved = self.store.replay(command_id, "start_loop", request)
+            if not saved:
                 check_controls()
                 session = self.lifecycle.ensure_active("session", session_id)
                 if self._pending_decisions(session_id):
@@ -491,7 +492,10 @@ class ResearchService:
                 self.store.remember(command_id, "start_loop", request, {"id": ident, **transition})
                 current_loop = ident
             else:
-                current_loop = self.store.require("research_sessions", session_id)["current_loop"]
+                current_loop = saved["id"]
+                if current_loop != self.store.require("research_sessions", session_id)["current_loop"]:
+                    raise HarnessError(409, {"code": "loop_superseded", "message":
+                        "This command already started an earlier Loop. The Session has since moved on."})
             check(self, session_id)
         return {"id": session_id, "current_loop": current_loop}
 

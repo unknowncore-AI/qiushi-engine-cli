@@ -620,6 +620,15 @@ fn start_recovery(
     )
 }
 
+pub(super) fn superseded(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<crate::ApiFailure>()
+        .is_some_and(|failure| {
+            failure.status == reqwest::StatusCode::CONFLICT
+                && failure.code.as_deref() == Some("loop_superseded")
+        })
+}
+
 fn confirmed_launch(api: &ResearchApi, id: &str, start_id: &str, receipt: bool) -> Option<Value> {
     let saved = api
         .request(
@@ -676,6 +685,13 @@ pub(super) fn start(
                 if let Some(saved) = confirmed_launch(api, id, &start_id, receipt) {
                     return Ok(saved);
                 }
+            }
+            if superseded(error.as_ref()) {
+                return Err(format!(
+                    "Session {id} has moved on since this command started research. See {} session history {}.",
+                    api.command_prefix(),
+                    super::routing::shell_arg(id)
+                ));
             }
             let recovery = start_recovery(api, id, command_id, &start_id, jsonl);
             let (_, error) = reply::request_failure(error.as_ref());
@@ -1028,6 +1044,10 @@ mod tests {
                     writes.lock().unwrap().push(format!("POST {id}"));
                     match id {
                         "ok:start" => (StatusCode::OK, Json(json!({"id":"S","current_loop":"A"}))),
+                        "earlier:start" => (
+                            StatusCode::CONFLICT,
+                            Json(json!({"code":"loop_superseded","message":"An earlier Loop."})),
+                        ),
                         "deny:start" => (StatusCode::CONFLICT, Json(json!({"message":"Rejected"}))),
                         _ => (
                             StatusCode::BAD_GATEWAY,
@@ -1071,6 +1091,20 @@ mod tests {
             "Measure"
         );
         assert!(start(&api, "S", "moved", false, false).is_err());
+        let earlier = start(&api, "S", "earlier", false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(earlier.contains("session history S"));
+        assert!(!earlier.contains("--command-id"));
+        let direct = api
+            .command(
+                &["sessions", "S", "loops"],
+                json!({}),
+                Some("earlier:start".into()),
+            )
+            .unwrap_err();
+        assert!(superseded(direct.as_ref()));
+        assert!(!direct.to_string().contains("retrying"));
         for key in ["deny", "wrong", "legacy", "other"] {
             let error = start(&api, "S", key, false, true).unwrap_err().to_string();
             assert!(error.contains(if key == "deny" {
@@ -1092,6 +1126,8 @@ mod tests {
                 "POST moved:start",
                 "GET moved:start",
                 "GET session",
+                "POST earlier:start",
+                "POST earlier:start",
                 "POST deny:start",
                 "POST wrong:start",
                 "GET wrong:start",
