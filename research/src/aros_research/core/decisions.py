@@ -9,6 +9,15 @@ from aros_research.storage.sql import json_bool, json_text
 from . import active_numbers
 
 
+def pending_sql(owner, *, batch, column="session_id"):
+    # A correlated probe can rescan the decision history once per Session.
+    # Keep its first-match exit for a single owner. Unbound questions must
+    # not turn another Run's NOT IN into an unknown result.
+    if batch:
+        return f"({owner} IN (SELECT {column} FROM research_decisions WHERE status='pending' AND {column} IS NOT NULL))"
+    return f"EXISTS(SELECT 1 FROM research_decisions d WHERE d.{column}={owner} AND d.status='pending')"
+
+
 def _text(value, label):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be nonempty text")

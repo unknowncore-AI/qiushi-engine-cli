@@ -28,19 +28,20 @@ def waiting_review_sql(dialect):
                 WHERE newer.session_id=s.id AND newer.loop_id=step.loop_id AND newer.ordinal>step.ordinal)"""
 
 
-def session_status_sql(service):
-    return _session_status(service.db.dialect)
+def session_status_sql(service, *, batch=False):
+    return _session_status(service.db.dialect, batch)
 
 
-@lru_cache(maxsize=2)
-def _session_status(dialect):
+@lru_cache(maxsize=4)
+def _session_status(dialect, batch):
     from aros_research.spirit.boundary import UNPREPARED, attention_sql
+    from .decisions import pending_sql
     from .loops import alignment_pending_sql
 
     working = """EXISTS(SELECT 1 FROM research_runs r WHERE r.session_id=s.id
         AND r.kind!='auxiliary' AND r.consumed=0 AND r.status IN ('ready','running','pending_create'))"""
     return f"""CASE WHEN s.cancelled=1 THEN 'cancelled' WHEN s.paused=1 THEN 'paused'
-        WHEN EXISTS(SELECT 1 FROM research_decisions d WHERE d.session_id=s.id AND d.status='pending') THEN 'waiting_for_human'
+        WHEN {pending_sql('s.id', batch=batch)} THEN 'waiting_for_human'
         WHEN EXISTS(SELECT 1 FROM research_steps t WHERE t.session_id=s.id AND t.status='needs_attention') THEN 'needs_attention'
         WHEN EXISTS(SELECT 1 FROM research_replies q WHERE q.session_id=s.id AND q.state='needs_attention') THEN 'needs_attention'
         WHEN {attention_sql(dialect)} THEN 'needs_attention'
@@ -169,9 +170,9 @@ def update_activity(service, sessions, *, include_session=False):
 
 
 @lru_cache(maxsize=4)
-def _activity_sql(dialect, placeholders, include_session):
+def _activity_sql(dialect, placeholders, include_session, batch):
     from .loops import handoff_status_sql
-    extra = (f"s.scope,s.goal_revision,s.max_steps,{_session_status(dialect)} AS session_status,"
+    extra = (f"s.scope,s.goal_revision,s.max_steps,{_session_status(dialect, batch)} AS session_status,"
              if include_session else "")
     return f"""SELECT s.id,s.current_loop,{extra}
         active_loop.status AS loop_status,active_loop.stage AS loop_stage,
@@ -179,7 +180,7 @@ def _activity_sql(dialect, placeholders, include_session):
         CASE WHEN {json_text(dialect, 'ending.data', 'status')}='stop'
                  AND {json_int(dialect, 'ending.data', 'goal_revision')}=s.goal_revision
             THEN {json_text(dialect, 'ending.data', 'source_message_id')} END AS stopped_by_message_id,
-        CASE WHEN active_loop.status='completed' THEN {handoff_status_sql(dialect)} END AS handoff_status,
+        CASE WHEN active_loop.status='completed' THEN {handoff_status_sql(dialect, batch=batch)} END AS handoff_status,
         step.ordinal AS step_number,step.phase AS step_phase,
         c.command_id,{json_text(dialect, 'c.payload', 'action')} AS action,
         c.state AS control_state,c.created_at AS requested_at,c.error AS control_error,
@@ -233,7 +234,7 @@ def activity(service, session_ids, *, include_session=False):
     values = {f"session_{index}": ident for index, ident in enumerate(session_ids)}
     placeholders = ",".join(f":{name}" for name in values)
     dialect = service.db.dialect
-    rows = service.store.all(_activity_sql(dialect, placeholders, include_session), values)
+    rows = service.store.all(_activity_sql(dialect, placeholders, include_session, len(values) > 1), values)
     result = {row["id"]: {
         **({"stopped_by_message_id": row["stopped_by_message_id"]} if row["stopped_by_message_id"] else {}),
         "loop_status": row["loop_status"], "loop_stage": row["loop_stage"],

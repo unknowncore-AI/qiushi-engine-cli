@@ -766,7 +766,7 @@ class ResearchService:
           g.goal, s.max_steps, {LIST_COLUMNS}, ld.deleted_at, COALESCE(ld.revision,0) AS lifecycle_revision,
           (SELECT COUNT(*) FROM research_steps st WHERE st.session_id=s.id) AS steps_used,
           (SELECT COALESCE(MAX(seq),0) FROM research_events e WHERE e.session_id=s.id) AS last_event_seq,
-          {session_status_sql(self)} AS status
+          {session_status_sql(self, batch=True)} AS status
           FROM research_sessions s JOIN research_goals g ON g.session_id=s.id AND g.revision=s.goal_revision {LIST_JOIN}
           LEFT JOIN research_deleted_objects ld ON ld.kind='session' AND ld.id=s.id"""
         if conditions:
@@ -792,7 +792,8 @@ class ResearchService:
 
     def pending_sessions(self):
         from aros_research.spirit.boundary import awaiting_retry_sql
-        from .dispatch import PARKED_CORE_SQL
+        from .decisions import pending_sql
+        from .dispatch import parked_core_sql
         from .loops import handoff_spirit_sql, pending_handoff_sessions_sql
         # Filter in the operation/state/sequence index before opening outbox rows.
         # A backlog of trace files should not load their payloads on every poll.
@@ -810,7 +811,7 @@ class ResearchService:
           UNION
           SELECT r.session_id FROM research_runs r JOIN research_sessions s ON s.id=r.session_id
             WHERE s.paused=0 AND s.cancelled=0 AND r.kind!='auxiliary' AND r.consumed=0
-              AND NOT {PARKED_CORE_SQL}
+              AND NOT {parked_core_sql(batch=True)}
           UNION
           SELECT q.session_id FROM research_replies q JOIN research_sessions s ON s.id=q.session_id
             WHERE s.paused=0 AND s.cancelled=0 AND q.state IN ('pending','awaiting')
@@ -823,7 +824,7 @@ class ResearchService:
             WHERE c.status='active' AND s.paused=0 AND s.cancelled=0
             AND s.id NOT IN (SELECT h.session_id FROM handoff_spirit h
                 WHERE {awaiting_retry_sql(self.db.dialect, 'h.run_id')})
-            AND NOT EXISTS(SELECT 1 FROM research_decisions d WHERE d.session_id=s.id AND d.status='pending')
+            AND NOT {pending_sql('s.id', batch=True)}
             AND NOT EXISTS(SELECT 1 FROM research_steps t WHERE t.session_id=s.id AND t.status='needs_attention'))
           SELECT s.id FROM research_sessions s JOIN pending p ON p.id=s.id ORDER BY s.created_at,s.id""")]
 

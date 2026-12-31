@@ -108,6 +108,40 @@ class SessionRunPageTests(TestCase):
         self.main = admit_step(self.service, self.sid, execution_allowed=True)
         self.step = self.service.store.require("research_runs", self.main)["step_id"]
 
+    def test_unbound_questions_block_only_their_session_and_leave_other_branches_ready(self):
+        import json
+        from aros_research.core.dispatch import consume, observe, pending_runs
+
+        service = self.service
+        other = service.create_session("Check the clock", scope={"user_id": "u", "workspace_id": "w"},
+            workspace_root=str(self.app.data_dir), model={"model": "fixture"}, tools=[],
+            sync_instruction_files=False)["id"]
+        service.start_loop(other, include_snapshot=False)
+        question = service.request_decision(other, "Change units?", ["Yes", "No"], actor="SessionSpirit")
+        branch = service.branch(self.sid, self.main, "Repeat the measurement.")
+        run = branch["run_id"]
+        spec = json.loads(service.store.require("research_runs", run)["spec"])
+        reply = {"content": [{"type": "text", "text": "A second reading agrees."}]}
+        observe(service, dict(spec=spec, status="completed", revision=1, turn_count=1, last_event_seq=1,
+            result=reply, messages=spec["messages"] + [dict(reply, role="assistant", message_id="report")]))
+        consume(service, run)
+
+        def check():
+            self.assertEqual([r["id"] for r in pending_runs(service)], [run])
+            self.assertEqual(pending_runs(service), pending_runs(service, self.sid))
+            self.assertFalse(pending_runs(service, other))
+
+        self.assertEqual([s["id"] for s in service.list_sessions(status="waiting_for_human")], [other])
+        check()
+        bound = service.request_decision(self.sid, "Repeat again?", [], actor="Agent1", run_id=run)
+        self.assertFalse(pending_runs(service))
+        service.withdraw_decision(bound["id"], reason="The answer is available.", command_id="withdraw")
+        check()
+        self.assertEqual(service._status(other), "waiting_for_human")
+        service.resolve_decision(question["id"], "No")
+        self.assertFalse(service.list_sessions(status="waiting_for_human"))
+        check()
+
     def test_short_references_survive_paging_other_sessions_and_reply_only_reads(self):
         from aros_research.core import active_numbers, decisions
         from aros_research.views import conversation

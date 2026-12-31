@@ -961,21 +961,25 @@ def _consume(service, run_id, *, retry_step_id=None):
 
 # A terminal Core has already saved its result when its Step enters this
 # wait. The last answer or withdrawal makes the same Run eligible again.
-PARKED_CORE_SQL = """(r.kind='core' AND r.status IN ('completed','failed','cancelled')
+def parked_core_sql(*, batch):
+    from .decisions import pending_sql
+    return f"""(r.kind='core' AND r.status IN ('completed','failed','cancelled')
     AND EXISTS(SELECT 1 FROM research_steps t WHERE t.id=r.step_id AND t.run_id=r.id
         AND t.status='waiting_for_human')
-    AND EXISTS(SELECT 1 FROM research_decisions d WHERE d.session_id=r.session_id AND d.status='pending'))"""
+    AND {pending_sql('r.session_id', batch=batch)})"""
 
 
 def pending_runs(service, session_id=None):
+    from .decisions import pending_sql
+    batch = session_id is None
     selected = " AND r.session_id=:session" if session_id is not None else ""
     branches = " AND b.session_id=:session" if session_id is not None else ""
     return service.store.all(f"""SELECT r.id,r.session_id,r.status,r.kind,r.revision,r.consumed FROM research_runs r
         WHERE r.kind!='auxiliary' AND r.status!='pending_create'
-        AND r.id IN (SELECT r.id FROM research_runs r WHERE r.consumed=0{selected} AND NOT {PARKED_CORE_SQL}
+        AND r.id IN (SELECT r.id FROM research_runs r WHERE r.consumed=0{selected} AND NOT {parked_core_sql(batch=batch)}
             UNION ALL SELECT b.run_id FROM research_branches b
             WHERE b.status IN ('completed','failed','cancelled'){branches}
-            AND NOT EXISTS(SELECT 1 FROM research_decisions d WHERE d.run_id=b.run_id AND d.status='pending'))
+            AND NOT {pending_sql('b.run_id', batch=batch, column='run_id')})
         AND NOT EXISTS(SELECT 1 FROM research_deleted_objects d
             WHERE d.kind='session' AND d.id=r.session_id AND d.deleted_at IS NOT NULL)
         {selected} ORDER BY r.created_at,r.id""", {"session": session_id} if selected else {})

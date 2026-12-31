@@ -100,7 +100,8 @@ def _has_budget_sql(dialect):
         AND (owner.max_total_tokens IS NULL OR ({used})<owner.max_total_tokens)"""
 
 
-def _handoff_ready_sql(dialect):
+def _handoff_ready_sql(dialect, *, batch):
+    from .decisions import pending_sql
     from aros_research.storage.sql import json_int, json_text
     next_stage = json_text(dialect, "review.result", "next_loop", "stage")
     human_seq = json_int(dialect, "review.result", "human_seq")
@@ -108,7 +109,7 @@ def _handoff_ready_sql(dialect):
         AND ({next_stage} IS NOT NULL OR {_pending_delivery_sql(dialect)})
         AND NOT EXISTS(SELECT 1 FROM research_commands done WHERE done.id='delivery-handoff:' || c.id)
         AND NOT EXISTS(SELECT 1 FROM research_commands done WHERE done.id='loop-handoff:' || c.id)
-        AND NOT EXISTS(SELECT 1 FROM research_decisions d WHERE d.session_id=owner.id AND d.status='pending')
+        AND NOT {pending_sql('owner.id', batch=batch)}
         AND NOT EXISTS(SELECT 1 FROM research_replies q WHERE q.session_id=owner.id
             AND q.state IN ('pending','awaiting','needs_attention'))
         AND NOT EXISTS(SELECT 1 FROM research_messages m LEFT JOIN research_replies q ON q.message_id=m.id
@@ -126,14 +127,14 @@ def pending_handoff_sessions_sql(dialect):
         JOIN research_commands review ON review.id=COALESCE(replay.id,'spirit-completion:' || r.run_id)
         WHERE {json_text(dialect, 'review.result', 'status')}='complete'
             AND {json_int(dialect, 'review.result', 'goal_revision')}=owner.goal_revision
-            AND {_handoff_ready_sql(dialect)} AND {_has_budget_sql(dialect)}"""
+            AND {_handoff_ready_sql(dialect, batch=True)} AND {_has_budget_sql(dialect)}"""
 
 
-def handoff_status_sql(dialect):
+def handoff_status_sql(dialect, *, batch=False):
     """A saved next stage may still need more steps or tokens."""
     state = f"CASE WHEN {_has_budget_sql(dialect)} THEN 'pending' ELSE 'budget_exhausted' END"
     return f"""({_completed_loop(dialect, columns=state)}
-        AND owner.id=s.id AND {_handoff_ready_sql(dialect)} LIMIT 1)"""
+        AND owner.id=s.id AND {_handoff_ready_sql(dialect, batch=batch)} LIMIT 1)"""
 
 
 def valid_route(agent, phase):
