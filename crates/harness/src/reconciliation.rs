@@ -260,21 +260,15 @@ impl Harness {
                 .lock()
                 .map_err(|_| HarnessError::LockPoisoned)?;
             connection
-                .query_row(STATE, params![id, call_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                })
+                .query_row(Sql::new("unresolved tool owner",
+                    "SELECT call,execution_id FROM tool_calls WHERE run_id=?1 AND tool_call_id=?2 AND status='uncertain'",
+                    "SELECT call,execution_id FROM tool_calls WHERE run_id=$1 AND tool_call_id=$2 AND status='uncertain'"),
+                    params![id, call_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))
                 .optional()?
         };
-        let Some((call, status, execution_id)) = row else {
+        let Some((call, execution_id)) = row else {
             return Ok(());
         };
-        if status != "uncertain" {
-            return Ok(());
-        }
         let call: ToolCall = serde_json::from_str(&call)?;
         if is_mcp(&call) {
             match self.inner.mcp.receipt(&format!("mcp-{call_id}")) {
