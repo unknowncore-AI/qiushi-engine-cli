@@ -11,7 +11,7 @@ import socket
 import threading
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .client import HarnessError
+from .client import HarnessError, host_metadata
 from .database import StorageConfig, connect
 from .storage.connection import SQLITE_POOL_SIZE
 from .storage.sqlite_pool import SQLiteQueue
@@ -243,11 +243,11 @@ class ResearchApplication:
                 query["user_id"] = [self.user_id]
         if parts == ["seedenv"]:
             from .seedenv_api import dispatch
-            workspace = self.gateway.capabilities()["workspace_root"]
+            workspace = host_metadata(self.gateway)["workspace_root"]
             return dispatch(self, workspace, method, query, payload, command_id)
         if parts == ["extensions"]:
             from .extension_api import dispatch
-            workspace = self.gateway.capabilities()["workspace_root"]
+            workspace = host_metadata(self.gateway)["workspace_root"]
             return dispatch(self, workspace, method, query, payload, command_id)
         if parts[0] in {"ttcs", "dreaming", "universe", "knowledge"}:
             from .support_api import SupportAPI
@@ -288,7 +288,7 @@ class ResearchApplication:
             if parts == ["legacy", "v08", "continuation"] and method == "POST":
                 from .knowledge_access import source_path
                 from .legacy_continuation import continue_v08
-                root = self.gateway.capabilities()["workspace_root"]
+                root = host_metadata(self.gateway)["workspace_root"]
                 source = source_path(payload.pop("source"), root, resolve=False, gateway=self.gateway)
                 runtime_source = payload.pop("runtime_source", None)
                 if runtime_source is not None:

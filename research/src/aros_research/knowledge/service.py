@@ -12,7 +12,7 @@ from aros_research.loop_compat import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
-from ..client import HarnessError
+from ..client import HarnessError, host_metadata
 from ..database import connect, local_path, migrate
 from ..harness import RunGateway
 from ..storage.heads import HEADS
@@ -127,7 +127,7 @@ class KnowledgeService:
 
     def _workspace_root(self):
         if self.workspace_root is None and callable(getattr(self.gateway, "capabilities", None)):
-            self.workspace_root = self.gateway.capabilities()["workspace_root"]
+            self.workspace_root = host_metadata(self.gateway)["workspace_root"]
         return self.workspace_root
 
     def _files(self):

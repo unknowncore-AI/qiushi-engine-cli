@@ -3,12 +3,13 @@ from pathlib import Path
 import os
 from urllib.parse import unquote
 
+from .client import host_metadata
 from .knowledge._storage import visible_scope
 
 
 def material_workspace(application, scope, *, session_id=None, working_directory=None):
     """Bind HTTP material reads to a Session, or the standalone user workspace."""
-    root = Path(application.gateway.capabilities()["workspace_root"]).resolve()
+    root = Path(host_metadata(application.gateway)["workspace_root"]).resolve()
     if session_id is None:
         return root, working_directory if working_directory is not None else "."
     import json

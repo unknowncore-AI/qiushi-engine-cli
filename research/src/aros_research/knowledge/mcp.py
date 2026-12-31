@@ -24,7 +24,7 @@ from aros_protocol import (KnowledgeBibliographyExportRequest, KnowledgeBibliogr
                            KnowledgeDocumentReadRequest, KnowledgeDocumentSaveRequest,
                            KnowledgeFindRequest, KnowledgeHistoryRequest, KnowledgeQueryRequest,
                            KnowledgeReadRequest, KnowledgeRelatedRequest, KnowledgeTaskResultRequest)
-from ..client import HarnessError, HttpHarnessClient, _HarnessProxyHandler
+from ..client import HarnessError, HttpHarnessClient, _HarnessProxyHandler, host_metadata
 from .bibliography_import import PAGE_SIZE as BIBLIOGRAPHY_PAGE_SIZE
 from .model_view import PAGE_SIZE, result_view
 
@@ -125,7 +125,7 @@ class KnowledgeMCP:
         if self.shared_owner:
             return {}
         if self._scope is None:
-            self._scope = dict(self.client.capabilities()["default_scope"])
+            self._scope = dict(host_metadata(self.client)["default_scope"])
             if self.project_id:
                 self._scope["project_id"] = self.project_id
         return {"scope": dict(self._scope)}

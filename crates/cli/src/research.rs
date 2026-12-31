@@ -556,13 +556,12 @@ impl ResearchApi {
             ..Self::new(client, base)
         }
     }
-    fn capabilities(&self) -> Result<HostCapabilities> {
-        Ok(checked(
-            self.client
-                .get(endpoint(&self.base, &["v1", "capabilities"])?)
-                .send()?,
-        )?
-        .json()?)
+    fn capabilities(&self, include_tools: bool) -> Result<HostCapabilities> {
+        let mut url = endpoint(&self.base, &["v1", "capabilities"])?;
+        if !include_tools {
+            url.query_pairs_mut().append_pair("include_tools", "false");
+        }
+        Ok(checked(self.client.get(url).send()?)?.json()?)
     }
     fn request(
         &self,
@@ -1192,7 +1191,7 @@ fn create_session(api: &ResearchApi, task: Goal, entry: Entry) -> Result<(Value,
         // Authenticated ServerProjectAccess supplies the owner scope
         // and workspace. The client supplies neither an actor nor a root.
     } else {
-        let capabilities = api.capabilities()?;
+        let capabilities = api.capabilities(false)?;
         let resolved = scope.resolve_with(api, &capabilities)?;
         defaults_user = Some(resolved.user_id.clone());
         body["scope"] = serde_json::to_value(resolved)?;

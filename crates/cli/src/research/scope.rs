@@ -14,7 +14,7 @@ pub(super) struct ScopeArgs {
 }
 impl ScopeArgs {
     pub fn resolve(&self, api: &ResearchApi) -> Result<Scope> {
-        let capabilities = api.capabilities()?;
+        let capabilities = api.capabilities(false)?;
         self.resolve_with(api, &capabilities)
     }
     pub fn resolve_with(
@@ -64,7 +64,7 @@ impl ScopeArgs {
             route.check_project(self.project.as_deref())?;
             return Ok((Vec::new(), None)); // The server injects the selected project's scope.
         }
-        let caps = api.capabilities()?;
+        let caps = api.capabilities(false)?;
         let scope = self.resolve_with(api, &caps)?;
         let root = (caps.workspace_mode == aros_protocol::WorkspaceMode::Single
             && !caps.workspace_root.is_empty())

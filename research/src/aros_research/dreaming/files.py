@@ -11,7 +11,7 @@ from pathlib import Path
 import unicodedata
 from urllib.parse import quote, unquote
 
-from ..client import HarnessError
+from ..client import HarnessError, host_metadata
 from ..database import connect, local_path, migrate, transaction
 from ..knowledge.client import UniverseConflict, UniverseNotFound
 from ..knowledge.files import MaterialFiles, _filename
@@ -238,7 +238,7 @@ class DreamingFiles:
 
     def publish(self, job, publication, ref):
         scope = job["scope"]
-        root = Path(self.gateway.capabilities()["workspace_root"]).resolve()
+        root = Path(host_metadata(self.gateway)["workspace_root"]).resolve()
         directory = self._directory(scope, root)
         with closing(connect(self.material_state_path)) as db:
             migrate(db, "knowledge_0004")

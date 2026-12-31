@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 
 from sqlalchemy.exc import DataError
 
-from .client import HarnessError
+from .client import HarnessError, host_metadata
 from .context.meta_trace import result_text
 from .core.closure import read_record
 from .core.decisions import freeze_answers
@@ -96,8 +96,8 @@ def capture_run(service, run):
     if service.store.one("SELECT step_id FROM research_workspace_snapshots WHERE step_id=:step AND run_id=:run",
                          {"step": step["id"], "run": run["id"]}):
         return
-    capabilities = getattr(service.gateway, "capabilities", None)
-    if capabilities is None or not capabilities().get("workspace_snapshots", False):
+    if (getattr(service.gateway, "capabilities", None) is None
+            or not host_metadata(service.gateway).get("workspace_snapshots", False)):
         return
     with service.store.transaction(run["session_id"]):
         step = _capture_step(service, run)

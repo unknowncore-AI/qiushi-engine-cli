@@ -89,6 +89,13 @@ def sse_events(stream: BinaryIO) -> Iterator[dict[str, Any]]:
         yield event
 
 
+def host_metadata(gateway) -> HostCapabilities:
+    """Skip tool definitions on HTTP reads without changing in-process gateways."""
+    if isinstance(gateway, HttpHarnessClient):
+        return gateway.capabilities(include_tools=False)
+    return gateway.capabilities()
+
+
 class HttpHarnessClient:
     def __init__(self, base_url: str = "http://127.0.0.1:8780", timeout: float = 30, *, bearer_token: str | None = None):
         self.base_url = base_url.rstrip("/")
@@ -337,7 +344,7 @@ class HttpHarnessClient:
 
     def job_inbox(self, session_id, *, after=0, limit=100):
         if self._job_result_inbox is None:
-            self.capabilities()
+            self.capabilities(include_tools=False)
         if not self._job_result_inbox:
             return {"items": [], "has_more": False, "next_after": after}
         return self._json("/v1/jobs/inbox?" + urlencode({"session_id": session_id, "after": after, "limit": limit}))

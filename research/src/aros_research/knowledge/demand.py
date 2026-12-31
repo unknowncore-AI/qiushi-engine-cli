@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import json
 
+from ..client import host_metadata
 from ..storage.sql import json_text
 from ._storage import identity, normalize_scope
 from .work import _prune_positions, _records, _scope_page, _sequence_cut
@@ -308,7 +309,7 @@ class DemandDiscovery:
         roots = self._mains(research)
         if roots and self.native is None:
             method = getattr(gateway, "model_dependencies", None)
-            self.native = bool(callable(method) and gateway.capabilities().get("model_dependencies", False))
+            self.native = bool(callable(method) and host_metadata(gateway).get("model_dependencies", False))
         definitions = {source.name: source for source in sources(knowledge.db.dialect)}
         allowance = max(1, self.capacity // max(1, len(roots)))
         for root in roots:

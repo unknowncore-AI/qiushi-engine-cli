@@ -5,6 +5,7 @@ from contextlib import contextmanager
 
 from aros_research.source_tools import external_names
 from .api import ApiError
+from .client import host_metadata
 from .context.measurement import summary_counter
 from .universe_adapter import DreamingPublisher
 
@@ -223,7 +224,7 @@ class SupportAPI:
                 return service.plan(scope) if parts[1] == "plans" else service.mind(scope)
             if parts == ["dreaming", "plans"] and method == "POST":
                 scope = payload.pop("scope")
-                payload["workspace_root"] = self.app.gateway.capabilities()["workspace_root"]
+                payload["workspace_root"] = host_metadata(self.app.gateway)["workspace_root"]
                 if (payload.get("enabled") and "tools" not in payload
                         and "tools" not in service.automatic_config(scope)["config"]):
                     payload.update(self.support_profile({}))

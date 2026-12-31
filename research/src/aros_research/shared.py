@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import json
 from urllib.parse import quote, urlencode
 
+from .client import host_metadata
 from .human_identity import human_request
 
 
@@ -271,7 +272,7 @@ def dispatch(app, method, project_id, tail, query, body, access, *, read_only=Fa
     if method == "POST" and (tail in (["sessions"], ["groups"]) or tail[0] in {"projects", "groups"} and len(tail) == 2):
         payload["scope"] = scope
         if creates_session:
-            payload["workspace_root"] = app.gateway.capabilities()["workspace_root"]
+            payload["workspace_root"] = host_metadata(app.gateway)["workspace_root"]
     target = "/v1/research/" + "/".join(quote(part, safe="") for part in tail)
     if query:
         target += "?" + urlencode(query, doseq=True)
