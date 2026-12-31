@@ -35,6 +35,25 @@ class SQLiteWriterTests(unittest.TestCase):
             other.execute("INSERT INTO samples VALUES (1)")
         self.assertEqual(other.execute("PRAGMA busy_timeout").fetchone()[0], 10)
 
+    def test_confirmed_history_upgrade_reopens_while_another_writer_is_active(self):
+        from aros_research.core import ResearchService
+        from aros_research.long_memory.human_inputs import upgrade_capture
+
+        service = ResearchService(self.owner, None)
+        service.create_session("Measure", scope={"user_id": "u", "workspace_id": "w"},
+            model={"model": "fixture"}, workspace_root=str(self.path.parent), session_id="lab")
+        upgrade_capture(service, "lab")
+        with service.store.transaction("lab"):
+            self.owner.execute("INSERT INTO research_history_cursors(session_id,ordinal) VALUES('lab',3)")
+        other = connect(self.path)
+        self.addCleanup(other.close)
+        reopened = ResearchService(other, None)
+        other.execute("PRAGMA busy_timeout=10")
+        with self.owner.transaction(write=True):
+            upgrade_capture(reopened, "lab")
+        row = other.execute("SELECT ordinal FROM research_history_cursors WHERE session_id='lab'").fetchone()
+        self.assertEqual(row[0], 3)
+
     def test_contending_writers_do_not_serialize_independent_files(self):
         def insert(i, path):
             with self.pool.use():

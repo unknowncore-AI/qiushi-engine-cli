@@ -17,6 +17,8 @@ def upgrade_capture(research, session_id):
     """Replay old capture cursors once; immutable sources/jobs stay untouched."""
     command = CAPTURE_COMMAND + session_id
     request = {"session_id": session_id, "source_format": "history-human-inputs.v2"}
+    if research.store.replay(command, "upgrade_history_capture", request) is not None:
+        return
     with research.store.transaction(session_id, command_id=command):
         if research.store.replay(command, "upgrade_history_capture", request) is not None:
             return
