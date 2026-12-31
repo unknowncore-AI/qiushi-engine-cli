@@ -883,25 +883,31 @@ pub const EXECUTION_IDS: Sql<'static> = Sql::new(
     r#"SELECT execution_id FROM tool_calls WHERE run_id=$1 AND execution_id IS NOT NULL AND (status='running' OR (EXISTS(SELECT 1 FROM job_watches w WHERE w.execution_id=tool_calls.execution_id AND w.run_id=tool_calls.run_id AND w.tool_call_id=tool_calls.tool_call_id) AND NOT EXISTS(SELECT 1 FROM job_results r WHERE r.execution_id=tool_calls.execution_id)))"#,
 );
 
+// Settle interrupted requests before testing the balance of their waiting peers.
+// A running request occurs in both sets and must be recovered only once.
 pub const RECOVERY_RUN_IDS: Sql<'static> = Sql::new(
     "recovery_run_ids",
-    r#"SELECT run_id FROM runs WHERE json_extract(snapshot,'$.status')='running'
+    r#"SELECT run_id FROM (
+       SELECT run_id, 1 AS phase FROM runs WHERE json_extract(snapshot,'$.status')='running'
         OR (json_extract(snapshot,'$.status')='waiting' AND json_extract(snapshot,'$.waiting_reason') IN ('budget','budget_group'))
-       UNION
-       SELECT r.run_id FROM runs r JOIN (
+       UNION ALL
+       SELECT r.run_id, 0 FROM runs r JOIN (
          SELECT run_id FROM turns WHERE status='requesting'
          UNION SELECT run_id FROM tool_calls WHERE execution_id IS NULL
            AND rowid IN (SELECT rowid FROM tool_calls WHERE status='running')
        ) interrupted ON interrupted.run_id=r.run_id
-       WHERE json_extract(r.snapshot,'$.status') NOT IN ('completed','cancelled','failed')"#,
-    r#"SELECT run_id FROM runs WHERE snapshot::jsonb->>'status'='running'
+       WHERE json_extract(r.snapshot,'$.status') NOT IN ('completed','cancelled','failed')
+    ) candidates GROUP BY run_id ORDER BY MIN(phase), run_id"#,
+    r#"SELECT run_id FROM (
+       SELECT run_id, 1 AS phase FROM runs WHERE snapshot::jsonb->>'status'='running'
         OR (snapshot::jsonb->>'status'='waiting' AND snapshot::jsonb->>'waiting_reason' IN ('budget','budget_group'))
-       UNION
-       SELECT r.run_id FROM runs r JOIN (
+       UNION ALL
+       SELECT r.run_id, 0 FROM runs r JOIN (
          SELECT run_id FROM turns WHERE status='requesting'
          UNION SELECT run_id FROM tool_calls WHERE status='running' AND execution_id IS NULL
        ) interrupted ON interrupted.run_id=r.run_id
-       WHERE r.snapshot::jsonb->>'status' NOT IN ('completed','cancelled','failed')"#,
+       WHERE r.snapshot::jsonb->>'status' NOT IN ('completed','cancelled','failed')
+    ) candidates GROUP BY run_id ORDER BY MIN(phase), run_id"#,
 );
 
 pub const INTERRUPTED_TOOLS: Sql<'static> = Sql::new(

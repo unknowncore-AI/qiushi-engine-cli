@@ -698,12 +698,16 @@ mod tests {
 
     #[test]
     fn restart_replaces_a_settled_reservation_with_the_exhausted_group_wait() {
-        let fixture = Fixture::new(Some(1_000));
+        assert_exhausted_after_restart(Default::default());
+    }
+
+    fn assert_exhausted_after_restart(storage: aros_storage::StoreConfig) {
+        let fixture = Fixture::with_storage(Some(1_000), storage.clone());
         fixture.run("holder");
         let (turn, attempt) = fixture.admit("holder", None, &forecast(700, 0, 0)).unwrap();
-        fixture.run("waiter");
-        assert!(fixture.admit("waiter", None, &forecast(400, 0, 0)).is_none());
-        let waiter = fixture.harness.get_run("waiter").unwrap();
+        fixture.run("earlier-waiter");
+        assert!(fixture.admit("earlier-waiter", None, &forecast(400, 0, 0)).is_none());
+        let waiter = fixture.harness.get_run("earlier-waiter").unwrap();
         assert_eq!(waiter.error.unwrap().code, "budget_headroom_reserved");
 
         // The final usage arrived, but the stream did not close before shutdown.
@@ -713,8 +717,8 @@ mod tests {
         })).unwrap();
         let path = fixture.root.path().join("harness.sqlite");
         drop(fixture.harness);
-        let harness = Harness::open(&path, fixture.executor.clone()).unwrap();
-        let after = harness.get_run("waiter").unwrap();
+        let harness = Harness::open_with_storage(&path, fixture.executor.clone(), Default::default(), storage.clone()).unwrap();
+        let after = harness.get_run("earlier-waiter").unwrap();
         assert_eq!(harness.budget_group("group").unwrap().usage.total_tokens, Some(1_000));
         assert_eq!(after.status, RunStatus::Waiting);
         assert_eq!(after.waiting_reason.as_deref(), Some("budget_group"));
@@ -722,8 +726,8 @@ mod tests {
         assert_eq!(after.turn_count, 0);
         assert_eq!(after.last_event_seq, waiter.last_event_seq + 1);
         drop(harness);
-        let reopened = Harness::open(path, fixture.executor).unwrap();
-        assert_eq!(reopened.get_run("waiter").unwrap(), after);
+        let reopened = Harness::open_with_storage(path, fixture.executor, Default::default(), storage).unwrap();
+        assert_eq!(reopened.get_run("earlier-waiter").unwrap(), after);
     }
 
     #[test]
@@ -887,6 +891,7 @@ mod tests {
         assert_single_closing_owner(storage.domain("owner"));
         assert_unreported_settlement(storage.domain("missing"));
         assert_interrupted_stream(storage.domain("stream"));
+        assert_exhausted_after_restart(storage.domain("exhausted"));
         assert_historical_usage(storage.domain("history"));
         assert_later_input(storage.domain("later"));
         let fixture = Fixture::with_storage(Some(10_000), storage);
