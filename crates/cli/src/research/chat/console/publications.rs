@@ -15,6 +15,7 @@ pub(super) struct Publications {
     record: Value,
     notice: String,
     preview: Option<Browser>,
+    alternate: Option<Browser>,
     current: bool,
 }
 
@@ -75,6 +76,14 @@ impl Publications {
     }
 
     fn open_file(&mut self, api: &ResearchApi, session: &Value, current: bool) {
+        if let Some(mut other) = self.alternate.take() {
+            if current {
+                other.refresh();
+            }
+            self.alternate = self.preview.replace(other);
+            self.current = current;
+            return;
+        }
         let Some(file) = display::file_references(&self.record).nth(self.selected) else {
             return;
         };
@@ -83,7 +92,7 @@ impl Publications {
         {
             Ok(preview) => {
                 self.current = current || file.snapshot.is_none();
-                self.preview = Some(preview);
+                self.alternate = self.preview.replace(preview).filter(Browser::paged);
             }
             Err(error) => self.notice = display::plain(&error.to_string()),
         }
@@ -102,6 +111,7 @@ impl Publications {
                 self.notice.clear();
                 return true;
             }
+            self.alternate = None;
             return self.preview.take().is_some();
         }
         if !key.modifiers.is_empty() {
@@ -110,7 +120,6 @@ impl Publications {
         if self.preview.is_some() {
             match key.code {
                 Char('c') if self.snapshot() => self.open_file(api, session, !self.current),
-                Char('r') => self.open_file(api, session, self.current),
                 _ => {
                     self.preview.as_mut().unwrap().key(key);
                 }

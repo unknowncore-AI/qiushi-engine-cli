@@ -5,8 +5,11 @@ use unicode_width::UnicodeWidthStr;
 
 const MAX_COL_WIDTH: usize = 28;
 
+type Records = Vec<(usize, Vec<String>)>;
+
 pub(super) struct Table {
-    records: Vec<(usize, Vec<String>)>,
+    records: Records,
+    pub(super) consumed: usize,
     widths: Vec<usize>,
     numeric: Vec<bool>,
     has_header: bool,
@@ -29,9 +32,9 @@ fn is_numeric_cell(cell: &str) -> bool {
     )
 }
 
-fn parse_tsv(text: &str, truncated: bool) -> Option<Vec<(usize, Vec<String>)>> {
-    let complete = if truncated && !text.ends_with('\n') {
-        text.rsplit_once('\n')?.0
+fn parse_tsv(text: &str, truncated: bool) -> Option<(Records, usize)> {
+    let complete = if truncated {
+        &text[..=text.rfind('\n')?]
     } else {
         text
     };
@@ -44,7 +47,7 @@ fn parse_tsv(text: &str, truncated: bool) -> Option<Vec<(usize, Vec<String>)>> {
         let cells = line.split('\t').map(|c| clean_cell(c, true)).collect();
         rows.push((line_no, cells));
     }
-    Some(rows)
+    Some((rows, complete.len()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,9 +58,15 @@ enum FieldState {
     Unquoted,
 }
 
-fn parse_csv(text: &str, truncated: bool) -> Option<Vec<(usize, Vec<String>)>> {
+fn parse_csv(text: &str, truncated: bool) -> Option<(Records, usize)> {
+    let text = if truncated {
+        text.strip_suffix('\r').unwrap_or(text)
+    } else {
+        text
+    };
     let mut rows = Vec::new();
-    let mut chars = text.chars().peekable();
+    let mut chars = text.char_indices().peekable();
+    let mut consumed = 0;
     let mut row = Vec::new();
     let mut cell = String::new();
     let mut state = FieldState::Start;
@@ -65,16 +74,16 @@ fn parse_csv(text: &str, truncated: bool) -> Option<Vec<(usize, Vec<String>)>> {
     let mut line_no = 0usize;
     let mut row_line = 0usize;
 
-    while let Some(ch) = chars.next() {
+    while let Some((offset, ch)) = chars.next() {
         match state {
             FieldState::Quoted => match ch {
-                '"' if chars.peek() == Some(&'"') => {
+                '"' if matches!(chars.peek(), Some((_, '"'))) => {
                     chars.next();
                     cell.push('"');
                 }
                 '"' => state = FieldState::AfterQuote,
                 '\r' => {
-                    if chars.peek() == Some(&'\n') {
+                    if matches!(chars.peek(), Some((_, '\n'))) {
                         chars.next();
                         line_no += 1;
                         cell.push(' ');
@@ -96,8 +105,9 @@ fn parse_csv(text: &str, truncated: bool) -> Option<Vec<(usize, Vec<String>)>> {
                     quoted = false;
                     state = FieldState::Start;
                 }
-                '\r' if chars.peek() == Some(&'\n') => {}
+                '\r' if matches!(chars.peek(), Some((_, '\n'))) => {}
                 '\n' => {
+                    consumed = offset + 1;
                     row.push(clean_cell(&cell, false));
                     rows.push((row_line, std::mem::take(&mut row)));
                     cell.clear();
@@ -126,12 +136,13 @@ fn parse_csv(text: &str, truncated: bool) -> Option<Vec<(usize, Vec<String>)>> {
                     state = FieldState::Start;
                 }
                 '\r' => {
-                    if chars.peek() == Some(&'\n') {
+                    if matches!(chars.peek(), Some((_, '\n'))) {
                         continue;
                     }
                     return None;
                 }
                 '\n' => {
+                    consumed = offset + 1;
                     if !row.is_empty() || !cell.trim().is_empty() || quoted {
                         if row.is_empty() && state == FieldState::Start {
                             row_line = line_no;
@@ -155,23 +166,26 @@ fn parse_csv(text: &str, truncated: bool) -> Option<Vec<(usize, Vec<String>)>> {
         }
     }
 
-    if state == FieldState::Quoted {
-        return if truncated { Some(rows) } else { None };
+    if truncated {
+        return Some((rows, consumed));
     }
-    if !truncated && (!row.is_empty() || !cell.trim().is_empty() || quoted) {
+    if state == FieldState::Quoted {
+        return None;
+    }
+    if !row.is_empty() || !cell.trim().is_empty() || quoted {
         if row.is_empty() && state == FieldState::Start {
             row_line = line_no;
         }
         row.push(clean_cell(&cell, !quoted));
         rows.push((row_line, row));
     }
-    Some(rows)
+    Some((rows, text.len()))
 }
 
 impl Table {
     pub(super) fn parse(path: &str, text: &str, truncated: bool) -> Option<Self> {
         let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
-        let records = match ext.as_str() {
+        let (records, consumed) = match ext.as_str() {
             "csv" => parse_csv(text, truncated)?,
             "tsv" => parse_tsv(text, truncated)?,
             _ => return None,
@@ -213,6 +227,7 @@ impl Table {
             .collect();
         Some(Self {
             records,
+            consumed,
             widths,
             numeric,
             has_header,
@@ -222,6 +237,20 @@ impl Table {
 
     pub(super) fn cols(&self) -> usize {
         self.widths.len()
+    }
+
+    pub(super) fn continue_from(&mut self, previous: &Self, first_page: bool) {
+        self.col_offset = previous.col_offset.min(self.cols() - 1);
+        if !first_page {
+            self.has_header = previous.has_header && previous.cols() == self.cols();
+            if self.has_header {
+                let header = &previous.records[0].1;
+                for (width, label) in self.widths.iter_mut().zip(header) {
+                    *width = (*width).max(label.width());
+                }
+                self.records.insert(0, (0, header.clone()));
+            }
+        }
     }
 
     fn data_start(&self, height: usize) -> usize {
@@ -323,7 +352,6 @@ impl Table {
         width: usize,
         height: usize,
         position: usize,
-        truncated: bool,
     ) -> (Vec<String>, String, bool) {
         let visible = self.visible_columns(width);
         let panned = visible.len() < self.cols();
@@ -339,11 +367,7 @@ impl Table {
         for (_, cells) in data.iter().skip(top).take(data_h) {
             out.push(clip(&self.format_row(cells, &visible, false), width));
         }
-        let row_part = if truncated {
-            "First 64 KiB".to_owned()
-        } else {
-            format!("{}/{}", (top + data_h).min(data.len()), data.len())
-        };
+        let row_part = format!("{}/{}", (top + data_h).min(data.len()), data.len());
         let counter = if panned {
             let first_col = visible.first().map_or(1, |(c, _)| c + 1);
             let last_col = visible.last().map_or(1, |(c, _)| c + 1);
@@ -372,14 +396,14 @@ mod tests {
         assert!(table.has_header);
         assert_eq!(table.numeric, vec![false, false, true, false]);
 
-        let (wide_rows, wide_counter, wide_panned) = table.rows(80, 6, 0, false);
+        let (wide_rows, wide_counter, wide_panned) = table.rows(80, 6, 0);
         assert!(!wide_panned);
         assert_eq!(wide_counter, "2/2");
         assert!(wide_rows[0].contains("样品,编号") && wide_rows[0].contains("超导相"));
         assert!(wide_rows[1].contains("LaH10, A") && wide_rows[1].contains("高压 稳定"));
         assert!(wide_rows[2].contains("   39.0"));
 
-        let (narrow_rows, narrow_counter, narrow_panned) = table.rows(24, 5, 0, false);
+        let (narrow_rows, narrow_counter, narrow_panned) = table.rows(24, 5, 0);
         assert!(narrow_panned);
         assert_eq!(narrow_counter, "2/2 c1-3/4");
         for row in &narrow_rows {
@@ -387,7 +411,7 @@ mod tests {
         }
         assert!(table.navigate_columns(KeyCode::Char(']')));
         assert!(table.navigate_columns(KeyCode::Char(']')));
-        let (panned_rows, panned_counter, _) = table.rows(24, 5, 0, false);
+        let (panned_rows, panned_counter, _) = table.rows(24, 5, 0);
         assert!(panned_counter.contains("/4"), "{panned_counter}");
         assert!(panned_rows.join("\n").contains("250.0"));
     }
@@ -400,8 +424,8 @@ mod tests {
             ("scan.tsv", "nm\tA\tB\n1500\t0.12\t0.15\n1501\t0.18\t0.2"),
         ] {
             let table = Table::parse(path, text, true).unwrap();
-            let (rows, counter, _) = table.rows(40, 6, 0, true);
-            assert_eq!(counter, "First 64 KiB");
+            let (rows, counter, _) = table.rows(40, 6, 0);
+            assert_eq!(counter, "1/1");
             assert_eq!(rows.len(), 2, "{path}: {rows:?}");
             assert!(rows[1].contains("1500") && !rows.join("\n").contains("1501"));
         }

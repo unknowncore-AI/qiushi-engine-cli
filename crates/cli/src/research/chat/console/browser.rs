@@ -199,10 +199,19 @@ fn text_page(path: &str, chunk: &aros_protocol::FileChunk) -> Result<Content> {
             size(chunk.total_bytes)
         )));
     };
-    let text = if chunk.truncated {
-        if text.is_empty() {
-            return Err("No complete character in file page".into());
-        }
+    if text.is_empty() && chunk.truncated {
+        return Err("No complete character in file page".into());
+    }
+    let bom = if chunk.offset == 0 && text.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let text = &text[bom..];
+    let table = Table::parse(path, text, chunk.truncated);
+    let text = if let Some(table) = &table {
+        &text[..table.consumed]
+    } else if chunk.truncated {
         match text.rfind('\n') {
             Some(at) if at >= text.len() * 3 / 4 => &text[..=at],
             _ => text,
@@ -210,18 +219,14 @@ fn text_page(path: &str, chunk: &aros_protocol::FileChunk) -> Result<Content> {
     } else {
         text
     };
-    let next = chunk.truncated.then(|| chunk.offset + text.len() as u64);
-    let text = if chunk.offset == 0 {
-        text.strip_prefix('\u{feff}').unwrap_or(text)
-    } else {
-        text
-    };
+    let next = chunk
+        .truncated
+        .then(|| chunk.offset + (bom + text.len()) as u64);
     let plot = if chunk.truncated || chunk.offset != 0 {
         None
     } else {
         Plot::parse(path, text.trim_end_matches(['\r', '\n']))
     };
-    let table = Table::parse(path, text, chunk.truncated);
     Ok(Content::Text {
         chars: display::plain(text).replace('\t', "    ").chars().collect(),
         view: View::default(),
@@ -354,7 +359,7 @@ impl Browser {
         let (path, request) = files.publication_request(file, current)?;
         let mut page = Page::new(path.into(), Source::File);
         page.anchor = previous
-            .filter(|v| v.page.offsets.len() == 1)
+            .filter(|v| !v.paged())
             .and_then(|v| v.page.reading_position());
         page.publication = Some(request);
         let mut browser = Self {
@@ -370,6 +375,11 @@ impl Browser {
 
     pub(super) fn refresh(&mut self) {
         self.request(Read::Refresh);
+    }
+
+    pub(super) fn paged(&self) -> bool {
+        self.page.offsets.len() > 1
+            || matches!(self.page.content, Content::Text { next: Some(_), .. })
     }
 
     fn trace_file(&self) -> Option<(&str, &str)> {
@@ -472,7 +482,7 @@ impl Browser {
             return false;
         };
         let read = *read;
-        let content = match receiver.try_recv() {
+        let mut content = match receiver.try_recv() {
             Ok(content) => content,
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => Content::ReadError("Read interrupted".into()),
@@ -513,6 +523,18 @@ impl Browser {
         }
         if matches!(read, Read::Refresh) && self.page.source != Source::Folder {
             self.page.anchor = self.page.reading_position();
+        }
+        if let (
+            Content::Text {
+                table: Some(previous),
+                ..
+            },
+            Content::Text {
+                table: Some(table), ..
+            },
+        ) = (&self.page.content, &mut content)
+        {
+            table.continue_from(previous, self.page.offsets.len() == 1);
         }
         self.page.content = content;
         true
@@ -785,8 +807,19 @@ impl Browser {
             self.page.position = self.page.position.min(self.page.limit(self.height));
         }
         let at = self.page.position;
-        let paged = self.page.offsets.len() > 1
-            || matches!(self.page.content, Content::Text { next: Some(_), .. });
+        let page = self.paged().then(|| {
+            let back = if self.page.offsets.len() > 1 {
+                "PgUp "
+            } else {
+                ""
+            };
+            let more = if matches!(self.page.content, Content::Text { next: Some(_), .. }) {
+                " PgDn"
+            } else {
+                ""
+            };
+            format!("{back}Page {}{more}", self.page.offsets.len())
+        });
         let counter = match &self.page.content {
             Content::Text { .. } if self.page.plotting => String::new(),
             Content::Notice(_) | Content::ReadError(_) => {
@@ -837,12 +870,9 @@ impl Browser {
                 }
             }
             Content::Text {
-                table: Some(table),
-                next,
-                ..
+                table: Some(table), ..
             } if tabling => {
-                let (table_rows, count, panned) =
-                    table.rows(width, self.height, at, next.is_some());
+                let (table_rows, count, panned) = table.rows(width, self.height, at);
                 rows.extend(table_rows);
                 toggle = match (plot_fits, panned, width >= 44) {
                     (true, true, true) => "[] cols  t raw  p plot  ",
@@ -850,18 +880,16 @@ impl Browser {
                     (true, true, false) | (false, true, _) => "[] cols  t raw  ",
                     (false, false, _) => "t raw  ",
                 };
-                if paged {
-                    format!("Page {}  {count}", self.page.offsets.len())
-                } else {
-                    count
+                match page {
+                    Some(label) if label.width() + count.width() + toggle.len() + 2 <= width => {
+                        format!("{label}  {count}")
+                    }
+                    Some(label) => label,
+                    None => count,
                 }
             }
             Content::Text {
-                chars,
-                view,
-                next,
-                table,
-                ..
+                chars, view, table, ..
             } => {
                 for range in view.rows.iter().skip(at).take(self.height) {
                     let line: String = chars[range.clone()].iter().collect();
@@ -873,21 +901,13 @@ impl Browser {
                     (false, true, _) => "t table  ",
                     (false, false, _) => "",
                 };
-                if paged {
-                    let back = if self.page.offsets.len() > 1 {
-                        "PgUp "
-                    } else {
-                        ""
-                    };
-                    let more = if next.is_some() { " PgDn" } else { "" };
-                    format!("{back}Page {}{more}", self.page.offsets.len())
-                } else {
+                page.unwrap_or_else(|| {
                     format!(
                         "{}/{}",
                         (at + self.height).min(view.rows.len()),
                         view.rows.len()
                     )
-                }
+                })
             }
         };
         if height > 1 {
@@ -1044,6 +1064,36 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn csv_pages_keep_record_boundaries_when_quotes_and_utf8_cross_the_cut() {
+        let head = "\u{feff}id,note\r\n1,ok\r\n";
+        let item = "2,\"甲,\"\"乙\"\"\r\n丙\"\r\n";
+        let source = format!("{head}{item}3,last");
+        for cut in head.len()..head.len() + item.len() {
+            let Content::Text {
+                next,
+                table: Some(first),
+                ..
+            } = page_of(source.as_bytes(), 0, cut)
+            else {
+                panic!("lost first page at byte {cut}");
+            };
+            assert_eq!(next, Some(head.len() as u64), "byte {cut}");
+            let Content::Text {
+                table: Some(mut rest),
+                ..
+            } = page_of(source.as_bytes(), head.len(), source.len())
+            else {
+                panic!("lost continuation");
+            };
+            rest.continue_from(&first, false);
+            let (rows, _, _) = rest.rows(40, 3, 0);
+            assert!(rows[0].contains("note"));
+            assert!(rows[1].contains("甲,\"乙\" 丙"));
+            assert!(rows[2].contains("last"));
+        }
     }
 
     #[test]
