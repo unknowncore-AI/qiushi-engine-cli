@@ -141,8 +141,16 @@ def lookup(path, query, body):
                                     title=FILE, tool_call_id="sample-table", run_id="sample")])
         if path.endswith("/tool-history/sample/sample-table"):
             text = json.dumps(dict(content=FILES[FILE], path=FILE), ensure_ascii=False)
-            return dict(call=dict(name="read", arguments=dict(path=FILE)),
-                        result=dict(is_error=False, content=[dict(type="text", text=text)]))
+            arguments = dict(path=FILE)
+            result = dict(is_error=False, content=[dict(type="text", text=text)])
+            if "offset" in query:
+                def pretty(value):
+                    return json.dumps(value, ensure_ascii=False, indent=2)
+                data = f"Arguments\n{pretty(arguments)}\n\nResult\n{pretty(result)}".encode()
+                start = int(query["offset"][0])
+                return dict(name="read", status="completed", is_error=False,
+                            text=data[start:].decode(), next_offset=None)
+            return dict(call=dict(name="read", arguments=arguments), result=result, status="completed")
     resources = demo_resources.lookup(path, query)
     return resources if resources is not None else projects.lookup(path, query)
 
