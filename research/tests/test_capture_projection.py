@@ -298,6 +298,25 @@ class CaptureProjectionTests(unittest.TestCase):
         self.assertEqual(selected, {**ref, "content_index": 1})
         self.assertEqual(read(ref=selected, original=True)[1], [audio])
 
+    def test_retry_after_a_lost_restore_receipt_keeps_one_portable_destination(self):
+        service, sid, run, step, checkpoint = self.prepare_step()
+        service.gateway = Mock()
+        service.gateway.restore_workspace.side_effect = ConnectionError
+        checkpoint["workspace_snapshot"] = {"relative_path": "study", "snapshot_id": "files"}
+        checkpoint["workspace_capture"] = {"command_id": "step-files:" + run,
+                                           "relative_path": "study", "working_directory": "workspace"}
+        with service.store.transaction(sid):
+            service.db.execute("UPDATE research_steps SET status='committed',checkpoint=:checkpoint WHERE id=:id",
+                               {"id": step, "checkpoint": json.dumps(checkpoint)})
+        for path in (r"Projects\Grid #2", "./Projects/Grid #2/", "workspace:///Projects/Grid%20%232"):
+            with self.assertRaises(ConnectionError):
+                fork(service, sid, step, target_directory=path, command_id="new-grid")
+        self.assertEqual([call.args for call in service.gateway.restore_workspace.call_args_list],
+                         [("files", "Projects/Grid #2", "fork-files:new-grid")] * 3)
+        with self.assertRaises(ValueError):
+            fork(service, sid, step, target_directory="D:/Other", command_id="wrong-drive")
+        self.assertEqual(service.gateway.restore_workspace.call_count, 3)
+
     def test_stale_snapshot_cannot_be_restored_by_replaying_a_pending_fork(self):
         service, sid, run, step, checkpoint = self.prepare_step()
         service.gateway = Mock()

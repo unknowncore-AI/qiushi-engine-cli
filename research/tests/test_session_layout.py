@@ -10,10 +10,58 @@ from aros_research import trace_files
 from aros_research.api import ResearchApplication
 from aros_research.core.service import ResearchService
 from aros_research.database import connect
-from aros_research.workspace_layout import initial_directories
+from aros_research.workspace_layout import initial_directories, model_location
 
 
 class SessionLayoutTests(unittest.TestCase):
+    def test_portable_directory_aliases_reopen_the_same_session_and_deliverables(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        gateway = Mock(spec=["ensure_directory"])
+        with ResearchApplication(root, gateway).service() as service:
+            def create(**options):
+                return service.create_session("Measure", scope={"user_id": "u", "workspace_id": "w"},
+                    model={"model": "test"}, workspace_root=root, sync_instruction_files=False, **options)
+
+            options = dict(command_id="open", session_id="optics")
+            session = create(working_directory="./Sessions/optics//workspace/", **options)
+            self.assertEqual(session["working_directory"], "Sessions/optics/workspace")
+            self.assertEqual(session["session_directory"], "Sessions/optics")
+            self.assertEqual(session["file_locations"]["deliverables"], "workspace:///Sessions/optics/deliverables")
+            self.assertEqual(model_location("workspace:///", session["working_directory"]), "../../..")
+            self.assertEqual(model_location(session["file_locations"]["deliverables"], "workspace:///"),
+                             "Sessions/optics/deliverables")
+            for alias in (r"Sessions\optics\workspace", "workspace:///Sessions/optics/workspace"):
+                self.assertEqual(create(working_directory=alias, **options)["id"], "optics")
+            custom = create(session_directory=r"Projects\测量 #1", working_directory="Projects/测量 #1/runs")
+            self.assertEqual(custom["session_directory"], "Projects/测量 #1")
+            self.assertEqual(custom["working_directory"], "Projects/测量 #1/runs")
+            for path in ("D:/data", r"D:data", r"\\lab\share", r"X\..\data", "workspace:///A/%2E%2E/data"):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    create(working_directory=path)
+
+    def test_explicit_root_is_not_a_retry_of_default_session_storage(self):
+        from aros_research.core.store import CommandConflict
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        with ResearchApplication(root, None).service() as service:
+            request = dict(goal="Compare", scope={"user_id": "u", "workspace_id": "w"}, workspace_root=root,
+                           model={"model": "fixture"}, command_id="create", sync_instruction_files=False)
+            service.create_session(**request)
+            with self.assertRaises(CommandConflict):
+                service.create_session(working_directory=".", **request)
+            request["command_id"] = "explicit"
+            session = service.create_session(working_directory=".", **request)
+            with self.assertRaises(CommandConflict):
+                service.create_session(**request)
+            # Earlier receipts omitted a literal ".". Keep their exact directory on replay.
+            with service.store.transaction(session["id"]):
+                row = service.store.one("SELECT request FROM research_commands WHERE id='explicit'")
+                saved = json.loads(row["request"])
+                del saved["working_directory"]
+                service.db.execute("UPDATE research_commands SET request=:body WHERE id='explicit'",
+                                   {"body": json.dumps(saved)})
+            self.assertEqual(service.create_session(working_directory=".", **request)["id"], session["id"])
+
     def test_work_folders_only_in_a_standard_workspace(self):
         root = "Sessions/S0101A01"
         paths = initial_directories(root + "/workspace", root)

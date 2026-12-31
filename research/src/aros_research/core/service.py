@@ -15,7 +15,7 @@ from aros_research.database import Connection
 from aros_research.storage.sql import json_text
 from aros_research.spirit.communication import validate_actor, tool_result
 from aros_research.workspace_layout import session_directory as standard_session_directory
-from aros_research.workspace_layout import initial_directories
+from aros_research.workspace_layout import initial_directories, workspace_directory
 from .session_ids import allocate_session_id
 from .context_policy import UNSET
 from .store import ResearchStore, encode, identity, now, validate_session_id
@@ -197,16 +197,10 @@ class ResearchService:
             nonempty(goal, "goal")
         nonempty(workspace_root, "workspace_root")
         if working_directory is not None:
-            directory = PurePosixPath(nonempty(working_directory, "working_directory"))
-            if directory.is_absolute() or ".." in directory.parts or "\\" in working_directory:
-                raise ValueError("working_directory must be relative to the user workspace")
-        declared_root = None
+            working_directory = workspace_directory(working_directory, "working_directory", allow_root=True)
         if session_directory is not None:
-            parent = PurePosixPath(nonempty(session_directory, "session_directory"))
-            if parent.is_absolute() or not parent.parts or ".." in parent.parts or "\\" in session_directory:
-                raise ValueError("session_directory must be a non-root directory relative to the user workspace")
-            declared_root = parent.as_posix()
-            if working_directory is not None and not PurePosixPath(working_directory).is_relative_to(parent):
+            session_directory = workspace_directory(session_directory, "session_directory")
+            if working_directory is not None and not PurePosixPath(working_directory).is_relative_to(session_directory):
                 raise ValueError("working_directory must be inside session_directory")
         if mode not in MODES or (max_steps is not None and (type(max_steps) is not int or max_steps < 1)):
             raise ValueError("Select a supported research mode and a positive or unspecified Step budget")
@@ -244,7 +238,7 @@ class ResearchService:
         human_id = current_user_id()
         if human_id is not None:
             request["human_user_id"] = human_id
-        if working_directory not in (None, "."):
+        if working_directory is not None:
             request["working_directory"] = working_directory
         if session_directory is not None:
             request["session_directory"] = session_directory
@@ -267,6 +261,15 @@ class ResearchService:
             if previous and previous["operation"] == "create_session":
                 retained = json.loads(previous["request"])
                 prior = dict(retained)
+                for key in ("working_directory", "session_directory"):
+                    if prior.get(key):
+                        prior[key] = PurePosixPath(prior[key]).as_posix()
+                if working_directory == "." and "working_directory" not in prior:
+                    # Older receipts omitted "." and the default Session cwd alike.
+                    original = self.store.one("SELECT working_directory FROM research_sessions WHERE id=:id",
+                                              {"id": json.loads(previous["result"])["id"]})
+                    if original and original["working_directory"] == ".":
+                        prior["working_directory"] = "."
                 if default_steps and prior.get("max_steps") is None:
                     # Older creation commands did not distinguish omission from null.
                     prior.pop("max_steps", None)
@@ -305,8 +308,8 @@ class ResearchService:
                         ident = allocate_session_id(self.store)
                     if self.store.one("SELECT id FROM research_deleted_objects WHERE kind='session' AND id=:id", {"id": ident}):
                         raise ValueError("Session id is already retained by its lifecycle record")
-                    directory = working_directory if working_directory is not None else (declared_root or f"Sessions/{ident}") + "/workspace"
-                    parent = declared_root if declared_root is not None else standard_session_directory(ident, directory)
+                    directory = working_directory if working_directory is not None else (session_directory or f"Sessions/{ident}") + "/workspace"
+                    parent = session_directory or standard_session_directory(ident, directory)
                     original_goal = initial_goal(goal, directory, briefing_files)
                     inserted = self.db.execute("""INSERT INTO research_sessions
                         (id,original_goal,goal_revision,scope,workspace_root,model,tools,mode,
