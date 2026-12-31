@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
 from aros_research import session_projects, shared, support_results, trace_files, trace_native, trace_tools
@@ -195,6 +195,29 @@ class TurnReaderTests(TestCase):
         self.gateway.read_input_page.assert_not_called()
         owner = shared.ProjectAccess("researcher", "researcher", "lab", project, "owner")
         self.assertEqual(self.app.dispatch("GET", url, project_access=owner)["text"], "测🌐")
+
+    def test_first_input_keeps_stream_buffers_in_storage_and_accepts_older_indexes(self):
+        path = self.export(self.run, [("read-blue", "read")])
+        command = {"cmd": f"trace-native:{self.sid}:{self.run}"}
+        state = json.loads(self.service.store.one(
+            "SELECT payload FROM research_outbox WHERE command_id=:cmd", command)["payload"])
+        index = state["projection"]
+        index["created_event"] = 1
+        first = index["initial_turn"] = 'a/b."科学"'
+        turn = index["turns"].pop("measurement")
+        index["turns"] = {"earlier-key": {**turn, "ordinal": 2, "directory": "Turn_2"}, first: turn}
+        index["pages"] = {"active": {"output.md": "波" * 200000}}
+        self.gateway.read_input_page = Mock(return_value={"text": "initial"})
+        for legacy in (False, True):
+            if legacy:
+                index.pop("initial_turn")
+            self.service.db.execute("UPDATE research_outbox SET payload=:payload WHERE command_id=:cmd",
+                                    {**command, "payload": json.dumps(state, ensure_ascii=False)})
+            with patch.object(json, "loads", wraps=json.loads) as decode:
+                self.assertEqual(trace_tools.read_input(self.service, self.sid, path)["text"], "initial")
+                self.assertLess(max(len(args[0]) for args, _ in decode.call_args_list), 4096)
+            with self.assertRaises(KeyError):
+                trace_tools.read_input(self.service, self.sid, path.replace("Turn_1", "Turn_2"))
 
     def test_parallel_results_follow_request_order_and_page_without_the_file_body(self):
         path = self.export(self.run, [("blue", "read"), ("red", "read")])

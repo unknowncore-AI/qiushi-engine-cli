@@ -289,7 +289,25 @@ def _knowledge_traces(service, session_id, run_id, call_id):
     return list(dict.fromkeys(path for row in rows if (path := _first_turn(row, session_id))))
 
 
-def _trace_page(service, session_id, path, cwd):
+_INPUT_FIELDS = ("run_id", "source_session", "target_session", "contexts", "inputs",
+                 "created_event", "initial_turn")
+
+
+def _input_projection(dialect):
+    """Return only the input index and the first Turn, not all turns, tools and stream buffers."""
+    if dialect == "postgresql":
+        fields = ",".join(f"p->'{field}'" for field in _INPUT_FIELDS)
+        return f"""(SELECT CAST(jsonb_build_array({fields},
+            CASE WHEN p->>'initial_turn' IS NULL THEN p->'turns'
+                 ELSE p->'turns'->(p->>'initial_turn') END) AS TEXT)
+            FROM (SELECT CAST(o.payload AS jsonb)->'projection' AS p OFFSET 0) saved)"""
+    paths = ",".join(f"'$.projection.{field}'" for field in _INPUT_FIELDS)
+    initial = "json_extract(o.payload,'$.projection.initial_turn')"
+    return f"""json_extract(o.payload,{paths},'$.projection.turns' ||
+        CASE WHEN {initial} IS NULL THEN '' ELSE '.' || json_quote({initial}) END)"""
+
+
+def _trace_page(service, session_id, path, cwd, *, inputs=False):
     """Resolve a page through its acknowledged export, never through editable Markdown."""
     from .trace_files import trace_directory
 
@@ -325,7 +343,8 @@ def _trace_page(service, session_id, path, cwd):
         parameters["ordinal"] = int(step[1])
         step_filter = """AND (r.step_id IS NULL OR r.step_id=(
             SELECT id FROM research_steps WHERE session_id=:session AND ordinal=:ordinal))"""
-    rows = service.store.all(f"""SELECT r.id,o.payload FROM research_runs r
+    selection = _input_projection(service.db.dialect) if inputs else "o.payload"
+    rows = service.store.all(f"""SELECT r.id,{selection} AS payload FROM research_runs r
         JOIN research_outbox o ON o.session_id=r.session_id
           AND o.command_id='trace-native:' || r.session_id || ':' || r.id
         WHERE r.session_id=:session {step_filter}
@@ -334,7 +353,16 @@ def _trace_page(service, session_id, path, cwd):
     if len(rows) != 1:
         raise missing
     row, = rows
-    index = json.loads(row["payload"])["projection"]
+    payload = json.loads(row["payload"])
+    if inputs:
+        index = dict(zip(_INPUT_FIELDS, payload))
+        # Older projections only have the ordinal, and JSON key order can change.
+        first = payload[-1]
+        if not index["initial_turn"]:
+            first = min((first or {}).values(), key=lambda turn: turn["ordinal"], default=None)
+        index["first"] = first
+    else:
+        index = payload["projection"]
     if (index.get("run_id") != row["id"] or index.get("source_session") != session_id
             or index.get("target_session") != session_id):
         raise missing
@@ -344,21 +372,19 @@ def _trace_page(service, session_id, path, cwd):
 def read_input(service, session_id, path, *, cwd=None, offset=0, limit=8192, caller=None):
     if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
         raise ValueError("Use a nonnegative offset and positive character limit")
-    index, page = _trace_page(service, session_id, path, cwd)
+    index, page = _trace_page(service, session_id, path, cwd, inputs=True)
     if caller and caller["domain"].get("kind") == "research_task" and caller["run_id"] != index["run_id"]:
         # A delegated task does not inherit the other agents' assembled inputs.
         # The supplied assignment and task-specific readers govern those sources.
         raise KeyError("Choose an input from this task's own Run")
     # A compact Run can predate input links. Its first published Turn still
     # identifies the original messages, even after a later context replacement.
-    first = index["turns"].get(index.get("initial_turn"))
-    if first is None:
-        first = min(index["turns"].values(), key=lambda turn: turn["ordinal"], default=None)
+    first = index["first"]
     if ((first and first.get("page_available") and page == first["directory"] + ".md" and index.get("created_event"))
-            or index.get("contexts", {}).get("0", {}).get("path") == page):
+            or (index.get("contexts") or {}).get("0", {}).get("path") == page):
         event = None
     else:
-        entries = [*index.get("inputs", []), *index.get("contexts", {}).values()]
+        entries = [*(index.get("inputs") or []), *(index.get("contexts") or {}).values()]
         matching = [entry["event"] for entry in entries if entry.get("path") == page and entry.get("event")]
         if len(matching) != 1:
             raise KeyError("Choose the first Turn or a saved input from this Session")
