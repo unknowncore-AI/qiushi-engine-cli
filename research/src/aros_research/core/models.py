@@ -3,7 +3,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 import json
 
-from aros_research.storage.sql import json_bool, json_text
+from aros_research.storage.sql import json_bool, json_text, read_json_metadata
 from .store import encode, identity, now
 from .modes import MODES
 
@@ -290,12 +290,15 @@ def initialize_choices(service, session_id, model, models, *, defaults_revision=
 
 
 def enqueue_updates(service, session_id, before, after, command_id, *, actor=None, mode=None):
-    step_mode = f"CASE WHEN r.kind IN ('core','branch') THEN {json_text(service.db.dialect, 's.checkpoint', 'mode')} END"
-    updated = []
-    for run in service.store.all(f"""SELECT r.id,r.actor,r.status,{step_mode} AS mode
+    def active(checkpoint):
+        step_mode = f"CASE WHEN r.kind IN ('core','branch') THEN {json_text(service.db.dialect, checkpoint, 'mode')} END"
+        return service.store.all(f"""SELECT r.id,r.actor,r.status,{step_mode} AS mode
             FROM research_runs r LEFT JOIN research_steps s ON s.id=r.step_id
             WHERE r.session_id=:session AND r.consumed=0
-            AND r.status IN ('pending_create','ready','running','waiting','paused')""", {"session": session_id}):
+            AND r.status IN ('pending_create','ready','running','waiting','paused')""", {"session": session_id})
+
+    updated = []
+    for run in read_json_metadata(service.db, active, "s.checkpoint"):
         run_actor = _run_actor(service, run)
         if run_actor is None:
             continue

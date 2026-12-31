@@ -744,7 +744,7 @@ class ResearchService:
             session["lifecycle"] = self.lifecycle.get("session", session_id)
             session.update(deleted_at=session["lifecycle"]["deleted_at"], lifecycle_revision=session["lifecycle"]["revision"])
             from .modes import view as mode_view
-            session["mode_selection"] = mode_view(self, session_id)
+            session["mode_selection"] = mode_view(self, session_id, steps=steps)
             from aros_research.workspace_layout import context_locations
             session["file_locations"] = context_locations(session["working_directory"], session["session_directory"], session_id=session_id)
         from .execution_control import detail
