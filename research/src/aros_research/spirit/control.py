@@ -312,12 +312,16 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
         _check_start(service, session_id, arguments)
         active = service.store.one("SELECT id,stage FROM research_loops WHERE session_id=:session AND status='active'",
                                    {"session": session_id})
-        if action == "continue_research" and active:
-            _active_loop_arguments(arguments, active)
+        command = f"session-decision:{run_id}:{tool_call_id}"
+        if active:
+            if action == "continue_research":
+                _active_loop_arguments(arguments, active)
+            elif not service.store.one("SELECT id FROM research_commands WHERE id=:id", {"id": command}):
+                raise ValueError("This Session already has an active Loop. During Step review, "
+                                 "use the Spirit-Response handoff to continue or end that Loop.")
         question, choices = _start_question(service.store.require("research_sessions", session_id))
         decision = service.request_decision(session_id, question, choices,
-            actor=actor, run_id=run_id, tool_call_id=tool_call_id,
-            command_id=f"session-decision:{run_id}:{tool_call_id}")
+            actor=actor, run_id=run_id, tool_call_id=tool_call_id, command_id=command)
         return {"status": "waiting_for_human", "decision": decision}
     command = f"research-control:{session_id}:{authorization}"
     request = {"action": action, "mode": arguments.get("mode"), "authorization": authorization}
