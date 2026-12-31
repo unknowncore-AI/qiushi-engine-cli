@@ -289,25 +289,39 @@ def _knowledge_traces(service, session_id, run_id, call_id):
     return list(dict.fromkeys(path for row in rows if (path := _first_turn(row, session_id))))
 
 
-_INPUT_FIELDS = ("run_id", "source_session", "target_session", "contexts", "inputs",
-                 "created_event", "initial_turn")
+_TRACE_FIELDS = ("run_id", "source_session", "target_session")
+_INPUT_FIELDS = _TRACE_FIELDS + ("contexts", "inputs", "created_event", "initial_turn")
 
 
-def _input_projection(dialect):
-    """Return only the input index and the first Turn, not all turns, tools and stream buffers."""
+def _trace_projection(dialect, inputs):
+    """Keep unfinished output and unrelated turns in storage when paging a saved source."""
+    names = _INPUT_FIELDS if inputs else _TRACE_FIELDS
     if dialect == "postgresql":
-        fields = ",".join(f"p->'{field}'" for field in _INPUT_FIELDS)
-        return f"""(SELECT CAST(jsonb_build_array({fields},
-            CASE WHEN p->>'initial_turn' IS NULL THEN p->'turns'
-                 ELSE p->'turns'->(p->>'initial_turn') END) AS TEXT)
+        fields = ",".join(f"p->'{field}'" for field in names)
+        detail = """CASE WHEN p->>'initial_turn' IS NULL THEN p->'turns'
+                         ELSE p->'turns'->(p->>'initial_turn') END""" if inputs else """
+            (SELECT jsonb_agg(jsonb_build_array(id,call,p->'tools'->call->>'turn'))
+             FROM (SELECT key AS id,value->'tool_ids'->>CAST(:position AS integer) AS call
+                   FROM jsonb_each(p->'turns')
+                   WHERE value->>'page_available'='true' AND (value->>'directory') || '.md'=:page
+                   LIMIT 2) matching)"""
+        return f"""(SELECT CAST(jsonb_build_array({fields},{detail}) AS TEXT)
             FROM (SELECT CAST(o.payload AS jsonb)->'projection' AS p OFFSET 0) saved)"""
-    paths = ",".join(f"'$.projection.{field}'" for field in _INPUT_FIELDS)
+    if not inputs:
+        fields = ",".join(f"json_extract(o.payload,'$.projection.{field}')" for field in names)
+        return f"""json_array({fields},json((SELECT json_group_array(json_array(id,call,
+            json_extract(o.payload,'$.projection.tools.' || json_quote(call) || '.turn')))
+            FROM (SELECT key AS id,json_extract(value,'$.tool_ids[' || :position || ']') AS call
+                  FROM json_each(o.payload,'$.projection.turns')
+                  WHERE json_extract(value,'$.page_available') AND json_extract(value,'$.directory') || '.md'=:page
+                  LIMIT 2) matching)))"""
+    paths = ",".join(f"'$.projection.{field}'" for field in names)
     initial = "json_extract(o.payload,'$.projection.initial_turn')"
     return f"""json_extract(o.payload,{paths},'$.projection.turns' ||
         CASE WHEN {initial} IS NULL THEN '' ELSE '.' || json_quote({initial}) END)"""
 
 
-def _trace_page(service, session_id, path, cwd, *, inputs=False):
+def _trace_page(service, session_id, path, cwd, *, call=None):
     """Resolve a page through its acknowledged export, never through editable Markdown."""
     from .trace_files import trace_directory
 
@@ -343,7 +357,9 @@ def _trace_page(service, session_id, path, cwd, *, inputs=False):
         parameters["ordinal"] = int(step[1])
         step_filter = """AND (r.step_id IS NULL OR r.step_id=(
             SELECT id FROM research_steps WHERE session_id=:session AND ordinal=:ordinal))"""
-    selection = _input_projection(service.db.dialect) if inputs else "o.payload"
+    if call is not None:
+        parameters.update(page=page, position=call - 1)
+    selection = _trace_projection(service.db.dialect, call is None)
     rows = service.store.all(f"""SELECT r.id,{selection} AS payload FROM research_runs r
         JOIN research_outbox o ON o.session_id=r.session_id
           AND o.command_id='trace-native:' || r.session_id || ':' || r.id
@@ -354,7 +370,7 @@ def _trace_page(service, session_id, path, cwd, *, inputs=False):
         raise missing
     row, = rows
     payload = json.loads(row["payload"])
-    if inputs:
+    if call is None:
         index = dict(zip(_INPUT_FIELDS, payload))
         # Older projections only have the ordinal, and JSON key order can change.
         first = payload[-1]
@@ -362,7 +378,8 @@ def _trace_page(service, session_id, path, cwd, *, inputs=False):
             first = min((first or {}).values(), key=lambda turn: turn["ordinal"], default=None)
         index["first"] = first
     else:
-        index = payload["projection"]
+        index = dict(zip(_TRACE_FIELDS, payload))
+        index["matches"] = payload[-1] or []
     if (index.get("run_id") != row["id"] or index.get("source_session") != session_id
             or index.get("target_session") != session_id):
         raise missing
@@ -372,7 +389,7 @@ def _trace_page(service, session_id, path, cwd, *, inputs=False):
 def read_input(service, session_id, path, *, cwd=None, offset=0, limit=8192, caller=None):
     if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
         raise ValueError("Use a nonnegative offset and positive character limit")
-    index, page = _trace_page(service, session_id, path, cwd, inputs=True)
+    index, page = _trace_page(service, session_id, path, cwd)
     if caller and caller["domain"].get("kind") == "research_task" and caller["run_id"] != index["run_id"]:
         # A delegated task does not inherit the other agents' assembled inputs.
         # The supplied assignment and task-specific readers govern those sources.
@@ -395,15 +412,14 @@ def read_input(service, session_id, path, *, cwd=None, offset=0, limit=8192, cal
 def read_turn(service, session_id, path, call, *, cwd=None, offset=None, links=True, source=None):
     if type(call) is not int or call < 1:
         raise ValueError("Choose a Turn file and a call number starting at 1")
-    index, page = _trace_page(service, session_id, path, cwd)
     missing = KeyError("No saved tool call at this position in the Session trace")
-    turns = [(key, turn) for key, turn in index["turns"].items()
-             if turn.get("page_available") and turn["directory"] + ".md" == page]
-    if len(turns) != 1 or call > len(turns[0][1].get("tool_ids", [])):
+    if call > 2**31:
         raise missing
-    turn_id, turn = turns[0]
-    call_id = turn["tool_ids"][call - 1]
-    if index["tools"][call_id]["turn"] != turn_id:
+    index, _ = _trace_page(service, session_id, path, cwd, call=call)
+    if len(index["matches"]) != 1:
+        raise missing
+    (turn_id, call_id, owner), = index["matches"]
+    if not call_id or owner != turn_id:
         raise missing
     return read(service, session_id, index["run_id"], call_id, offset=offset, links=links, source=source)
 

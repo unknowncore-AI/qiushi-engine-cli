@@ -219,6 +219,34 @@ class TurnReaderTests(TestCase):
             with self.assertRaises(KeyError):
                 trace_tools.read_input(self.service, self.sid, path.replace("Turn_1", "Turn_2"))
 
+    def test_tool_page_resolves_one_published_owner_without_copying_active_output(self):
+        call = 'scan."颜色"/blue'
+        path = self.export(self.run, [(call, "read")])
+        command = {"cmd": f"trace-native:{self.sid}:{self.run}"}
+        state = json.loads(self.service.store.one(
+            "SELECT payload FROM research_outbox WHERE command_id=:cmd", command)["payload"])
+        index = state["projection"]
+        index["pages"] = {"active": {"output.md": "波" * 200000}}
+
+        def save():
+            self.service.db.execute("UPDATE research_outbox SET payload=:payload WHERE command_id=:cmd",
+                                    {**command, "payload": json.dumps(state, ensure_ascii=False)})
+        save()
+        with patch.object(json, "loads", wraps=json.loads) as decode:
+            self.assertEqual(trace_tools.read_turn(self.service, self.sid, path, 1), self.calls[self.run, call])
+            self.assertLess(max(len(args[0]) for args, _ in decode.call_args_list), 4096)
+        self.gateway.read_tool_call.reset_mock()
+        index["turns"]["other"] = index["turns"]["measurement"]
+        save()
+        with self.assertRaises(KeyError):
+            trace_tools.read_turn(self.service, self.sid, path, 1)
+        del index["turns"]["other"]
+        index["tools"][call]["turn"] = "other"
+        save()
+        with self.assertRaises(KeyError):
+            trace_tools.read_turn(self.service, self.sid, path, 1)
+        self.gateway.read_tool_call.assert_not_called()
+
     def test_parallel_results_follow_request_order_and_page_without_the_file_body(self):
         path = self.export(self.run, [("blue", "read"), ("red", "read")])
         self.assertIn("2. read · completed", self.files[path])
