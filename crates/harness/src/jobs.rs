@@ -83,7 +83,7 @@ impl Harness {
         let selection = selection::Selection { scope, session, agent_loop, domain, origin_run, outstanding };
         let cursor = selection.decode(after)?;
         let after = cursor.as_deref();
-        let (rows, producers, identities, admitted) = {
+        let (rows, producers, runs, mut admitted) = {
             let mut db = self.inner.store.reader()?;
             let snapshot = db.snapshot_transaction()?;
             let mut query = snapshot.prepare(crate::store::queries::SCOPED_JOBS)?;
@@ -129,7 +129,6 @@ impl Harness {
                 )?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let mut runs = Vec::new();
-            let mut owners = std::collections::BTreeSet::new();
             let mut admitted = Vec::new();
             for row in snapshot.query(
                 crate::store::queries::JOB_CANDIDATES,
@@ -138,27 +137,32 @@ impl Harness {
                 let run = row.get::<_, String>(0)?;
                 if let Some(id) = row.get::<_, Option<String>>(1)? {
                     admitted.push((id, run.clone()));
-                    owners.insert(run.clone());
                 }
                 runs.push(run);
             }
-            // A finished Run without a watch can still own native work.
-            // Read only index keys until this snapshot has checked project,
-            // Loop and domain for every possible owner.
-            let registered = self.inner.executor.owned_execution_ids(&runs).map_err(execution)?;
-            owners.extend(registered.into_iter().map(|(_, run)| run));
-            let mut identities = BTreeMap::new();
-            if !owners.is_empty() {
-                for row in snapshot.query(
-                    crate::store::queries::JOB_RUN_IDENTITIES,
-                    params![serde_json::to_string(&owners)?, scope.project_id, agent_loop, domain],
-                )? {
-                    identities.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
-                }
-            }
-            admitted.retain(|(_, run)| identities.contains_key(run));
-            (rows, producers, identities, admitted)
+            (rows, producers, runs, admitted)
         };
+
+        // Execution registration can wait on its own writer. Do not hold a
+        // Harness reader while looking for native work that outlived its Run.
+        let registered = self.inner.executor.owned_execution_ids(&runs).map_err(execution)?;
+        let owners = registered.into_iter().map(|(_, run)| run)
+            .chain(admitted.iter().map(|(_, run)| run.clone()))
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut identities = BTreeMap::new();
+        if !owners.is_empty() {
+            // Recheck the full scope of these immutable Run identities before
+            // reading any native receipts outside the original snapshot.
+            let db = self.inner.store.reader()?;
+            for row in db.query(
+                crate::store::queries::JOB_RUN_IDENTITIES,
+                params![serde_json::to_string(&owners)?, scope.project_id, agent_loop, domain,
+                    scope.user_id, scope.workspace_id, session],
+            )? {
+                identities.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+            }
+        }
+        admitted.retain(|(_, run)| identities.contains_key(run));
         let has_more = rows.len() > limit;
         let mut items = Vec::new();
         for (

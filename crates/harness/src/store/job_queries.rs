@@ -24,8 +24,12 @@ pub const JOB_CANDIDATES: Sql<'static> = Sql::new(
 
 pub const JOB_RUN_IDENTITIES: Sql<'static> = Sql::new(
     "job_run_identities",
-    r#"SELECT n.run_id,json_extract(n.snapshot,'$.spec.domain')
-       FROM runs n WHERE n.run_id IN (SELECT value FROM json_each(?1))
+    r#"WITH owners AS MATERIALIZED (
+           SELECT run_id,snapshot FROM runs WHERE run_id IN (SELECT value FROM json_each(?1)))
+       SELECT n.run_id,json_extract(n.snapshot,'$.spec.domain')
+       FROM owners n WHERE json_extract(n.snapshot,'$.spec.scope.user_id')=?5
+         AND json_extract(n.snapshot,'$.spec.scope.workspace_id')=?6
+         AND json_extract(n.snapshot,'$.spec.domain.session_id')=?7
          AND json_extract(n.snapshot,'$.spec.scope.project_id') IS ?2
          AND (?3 IS NULL OR COALESCE(json_extract(n.snapshot,'$.spec.domain.loop_id'),json_extract(n.snapshot,'$.spec.domain.cycle_id'))=?3)
          AND (?4 IS NULL OR json_extract(n.snapshot,'$.spec.domain.id')=?4)"#,
@@ -33,7 +37,10 @@ pub const JOB_RUN_IDENTITIES: Sql<'static> = Sql::new(
            SELECT run_id,snapshot::jsonb->'spec' AS spec FROM runs
            WHERE run_id IN (SELECT jsonb_array_elements_text($1::jsonb)))
        SELECT run_id,(spec->'domain')::text FROM owners
-       WHERE spec#>>'{scope,project_id}' IS NOT DISTINCT FROM $2::text
+       WHERE spec#>>'{scope,user_id}'=$5
+         AND spec#>>'{scope,workspace_id}'=$6
+         AND spec#>>'{domain,session_id}'=$7
+         AND spec#>>'{scope,project_id}' IS NOT DISTINCT FROM $2::text
          AND ($3::text IS NULL OR COALESCE(spec#>>'{domain,loop_id}',spec#>>'{domain,cycle_id}')=$3)
          AND ($4::text IS NULL OR spec#>>'{domain,id}'=$4)"#,
 );

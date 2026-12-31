@@ -154,6 +154,7 @@ impl LocalExecutor {
     /// real terminal receipt. Rebuilding this index restores every row as a
     /// candidate; the request/receipt files remain the sole execution authority.
     pub fn owned_execution_ids(&self, runs: &[String]) -> Result<Vec<(String, String)>> {
+        if runs.is_empty() { return Ok(Vec::new()); }
         let db = self.index.lock().unwrap();
         let mut result = Vec::new();
         for chunk in runs.chunks(400) {
