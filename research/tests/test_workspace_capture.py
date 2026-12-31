@@ -10,6 +10,20 @@ from aros_research.client import HarnessError, HttpHarnessClient
 
 
 class InspectionTests(TestCase):
+    def test_snapshot_replays_the_same_command_after_the_receipt_stream_ends(self):
+        client = HttpHarnessClient()
+        interrupted = io.BytesIO(b"")
+        interrupted.headers = {"Content-Type": "text/event-stream"}
+        receipt = {"snapshot_id": "saved", "relative_path": "study"}
+        recovered = io.BytesIO(
+            b'event: snapshot\ndata: ' + json.dumps(receipt).encode("utf-8") + b"\n\n"
+        )
+        recovered.headers = {"Content-Type": "text/event-stream"}
+        with patch.object(client, "_open", side_effect=[interrupted, recovered]) as opened:
+            self.assertEqual(client.snapshot_workspace("study", "step-files:a"), receipt)
+        self.assertEqual(opened.call_count, 2)
+        self.assertEqual(opened.call_args_list[0], opened.call_args_list[1])
+
     def test_only_a_missing_route_uses_the_original_snapshot_request(self):
         client = HttpHarnessClient()
         receipt = {"snapshot_id": "saved", "relative_path": "study"}
