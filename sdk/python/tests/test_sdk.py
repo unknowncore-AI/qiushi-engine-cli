@@ -198,7 +198,6 @@ class ArosSdkTests(unittest.TestCase):
             self.assertFalse(failed.exists())
             self.assertEqual(read.call_count, 2)
 
-
     def test_tree_download_normalizes_windows_paths_and_rejects_external_roots(self):
         client = ArosClient(bearer_token="")
         file = {"artifact_index": 0, "mode": "current", "path": r"study\deliverables\报告.csv"}
@@ -211,13 +210,21 @@ class ArosSdkTests(unittest.TestCase):
             self.assertEqual(client.download_step("S1", destination, tree=True), 0)
             self.assertEqual((destination / "study/deliverables/报告.csv").read_bytes(), content)
 
-        for invalid in (r"C:\temp\bad.csv", r"\rooted\bad.csv", r"..\outside.csv", "workspace:///outside.csv"):
+        for invalid in (r"C:\temp\bad.csv", r"\rooted\bad.csv", r"..\outside.csv", "workspace:///outside.csv",
+                        "./C:/report.csv", r"study\D:report.csv", "study/C:/report.csv", "https://host/file", "a\0b"):
             bad = {"artifact_index": 0, "mode": "current", "path": invalid}
-            with tempfile.TemporaryDirectory() as root, patch.object(
-                    client.results, "step", return_value={"outputs": {"files": [bad]}}):
+            with (
+                self.subTest(path=invalid),
+                tempfile.TemporaryDirectory() as root,
+                patch.object(client.results, "step", return_value={"outputs": {"files": [bad]}}),
+                patch.object(client.results, "open_file") as transfer,
+                patch("sys.stdout", new_callable=StringIO) as log,
+            ):
                 destination = Path(root) / "tree"
                 self.assertEqual(client.download_step("S1", destination, tree=True), 1)
-                self.assertFalse((destination / "outside.csv").exists())
+                self.assertIn("workspace-relative filename", log.getvalue())
+                transfer.assert_not_called()
+                self.assertEqual(list(destination.iterdir()), [])
 
     def test_download_does_not_replace_a_file_created_during_the_transfer(self):
         client = ArosClient(bearer_token="")

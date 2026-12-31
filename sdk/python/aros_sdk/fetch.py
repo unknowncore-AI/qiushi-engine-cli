@@ -2,7 +2,7 @@
 import argparse
 import os
 from http.client import HTTPException
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from shutil import copyfileobj
 
@@ -36,14 +36,13 @@ def _workspace_relative_path(value):
     if not isinstance(value, str) or not value:
         raise ValueError("Expected a workspace-relative filename")
     normalized = value.replace("\\", "/")
-    if (normalized.startswith("/")
-            or normalized.startswith("workspace://")
-            or (len(normalized) >= 2 and normalized[0].isalpha() and normalized[1] == ":")):
-        raise ValueError("Expected a workspace-relative filename")
     path = PurePosixPath(normalized)
-    if not path.name or ".." in path.parts:
+    # A drive in a later component can also reset the download directory on Windows.
+    if (path.is_absolute() or not path.name or ".." in path.parts or "\0" in normalized or "://" in normalized
+            or any(PureWindowsPath(part).drive for part in path.parts)):
         raise ValueError("Expected a workspace-relative filename")
     return Path(*path.parts)
+
 
 def download_files(results, publication, destination, *, tree=False, latest_step=False):
     outputs = publication.get("outputs") or {}
