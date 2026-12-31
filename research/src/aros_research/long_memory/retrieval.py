@@ -154,7 +154,7 @@ def _human_match(record, terms, archived):
                     return row, block, match
 
 
-def _human_excerpt(record, hit, item, fits):
+def _human_excerpt(record, hit, item, fits, extend):
     row, block, match = hit
     text, message, part = encode(record), encode(row), encode(block)
     start = text.index(message, text.index('"human_inputs":')) + message.index(part)
@@ -165,7 +165,7 @@ def _human_excerpt(record, hit, item, fits):
     # The range addresses the saved JSON, including escapes before the hit.
     position = start + len(encode(match.string[:match.start()])) - 1
     return _source_range(text, position, position + len(match[0]), item, fits,
-                         bounds=(start + 1, start + len(encode(match.string)) - 1))
+                         bounds=(start + 1, start + len(encode(match.string)) - 1), extend=extend)
 
 
 def _search_excerpt(record, hit, item, fits):
@@ -204,26 +204,32 @@ def _search_excerpt(record, hit, item, fits):
     return _source_range(text, start, start + len(anchor), item, fits)
 
 
-def _source_range(text, start, end, item, fits, *, bounds=None):
+def _source_range(text, start, end, item, fits, *, bounds=None, extend=None):
     first, last = bounds or (max(0, start - 120), min(len(text), max(end, start + 160)))
     byte_start = len(text[:start].encode("utf-8"))
 
-    def window(radius):
-        left = max(first, start - radius)
-        right = min(last, end + radius)
+    def span(left, right):
         excerpt = text[left:right]
         offset = byte_start - len(text[left:start].encode("utf-8"))
         return {**item, "complete": False, "excerpt_kind": "source_range",
                 "excerpt": excerpt, "character_range": [left, right],
                 "byte_range": [offset, offset + len(excerpt.encode("utf-8"))]}
 
+    def window(radius):
+        return span(max(first, start - radius), min(last, end + radius))
+
     if bounds:
-        whole = window(last - first)
+        whole = span(first, last)
         if fits(whole):
             return whole
     low, high = 0, 160
     best = window(high)
     if fits(best):
+        left, right = best["character_range"]
+        if extend and first < left and right < last:
+            # A condition may precede or follow the match. Finish the
+            # nearer end of this message if it fits alongside the other hits.
+            extend(span(first, right) if left - first <= last - right else span(left, last))
         return best
     if bounds is None:
         # Character offsets identify the same saved source. Keep the full
@@ -279,8 +285,15 @@ and freezes it in its checkpoint. Reading does not attest new Step coverage.
               "items": [], "max_tokens": max_tokens,
               "token_measure": "estimated" if service.count else "utf8_byte_estimate"}
 
+    items = result["items"]
+    extensions = []
+
     def fits(item):
-        return service._tokens(encode({**result, "items": [*result["items"], item]})) <= max_tokens
+        return service._tokens(encode({**result, "items": [*items, item]})) <= max_tokens
+
+    def extend(candidate):
+        if fits(candidate):
+            extensions.append((len(items), candidate))
 
     if service._tokens(encode(result)) > max_tokens:
         return {"published_memory": published, "retrieved_history": result}
@@ -298,13 +311,17 @@ and freezes it in its checkpoint. Reading does not attest new Step coverage.
             if match:
                 if archived is not None:
                     item["human_message_id"] = match[0]["id"]
-                item = _human_excerpt(source["record"], match, item, fits)
+                item = _human_excerpt(source["record"], match, item, fits, extend)
             elif already_shown:
                 continue
             else:
                 item = _search_excerpt(source["record"], hit, item, fits)
         if item:
-            result["items"].append(item)
-            if len(result["items"]) == limit:
+            items.append(item)
+            if len(items) == limit:
                 break
+    for index, candidate in extensions:
+        expanded = [*items[:index], candidate, *items[index + 1:]]
+        if service._tokens(encode({**result, "items": expanded})) <= max_tokens:
+            items[index] = candidate
     return {"published_memory": published, "retrieved_history": result}

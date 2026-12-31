@@ -107,6 +107,24 @@ class MemoryPassages(TestCase):
         self.assertIn("[A] linewidth 6.2 MHz", excerpt["excerpt"])
         self.assertEqual(excerpt["excerpt_kind"], "source_range")
 
+    def test_spare_room_keeps_the_qualification_on_either_side_of_a_human_match(self):
+        qualifier = "At 5 K use 3.8 dB, not 2.7 dB."
+        context = "Calibration offset measured. " * 8
+        background = 'Δ "Ω"\n' * 1200
+        for parts in ((qualifier, context, "Attenuation.", background),
+                      (background, "Attenuation.", context, qualifier)):
+            note = {"actor": "human", "session_id": "lab", "kind": "communication", "recipient": None,
+                    "id": "message_1", "content": [{"type": "text", "text": " ".join(parts)}]}
+            self.memory.record_steps("lab", [{**self.step, "human_inputs": [note]}])
+            reading = self.memory.select_memory("lab", task="attenuation", max_tokens=1600)["retrieved_history"]
+            self.assertLessEqual(len(encode(reading).encode()), 1600)
+            item, = retrieved(reading)["items"]
+            self.assertIn(qualifier, item["excerpt"])
+            self.assertIn("Attenuation.", item["excerpt"])
+            first, last = item["byte_range"]
+            page = read_source(self.root, self.gateway, item["ref"], scope=self.scope, offset=first, limit=last-first)
+            self.assertEqual(page["text"], item["excerpt"])
+
     def test_a_retained_step_does_not_cover_its_archived_user_message(self):
         condition = "Never extrapolate the impedance beyond 3 kHz."
         text = 'Impedance "α"\n' + "Table. " * 1200 + condition + " See sensor_loss.db. " + " Sample. " * 400
