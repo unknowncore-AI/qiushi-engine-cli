@@ -407,6 +407,9 @@ class SpiritMemory:
         Cache only observation keys and due results, never material or coverage.
         Eligibility remains a live SQL query, including pauses and pending jobs.
         """
+        # The listing index carries created_at. Fetching it from each SQLite row
+        # would traverse the full tool catalog even for an idle Session.
+        listing = " INDEXED BY research_sessions_listing" if self.service.db.dialect == "sqlite" else ""
         rows = self.service.store.all(f"""SELECT s.id,s.created_at,
             COALESCE(m.revision,0) AS memory_revision,COALESCE(m.through_event,0) AS through_event,
             COALESCE(c.revision,0) AS config_revision,p.policy,
@@ -415,7 +418,7 @@ class SpiritMemory:
             (SELECT MAX(e.seq) FROM research_events e WHERE e.session_id=s.id AND e.kind IN ({KINDS_SQL})
                 AND (e.kind!='run_consumed' OR EXISTS(SELECT 1 FROM research_runs r
                     WHERE r.id={self._event_run_sql()} AND r.session_id=e.session_id AND r.kind!='auxiliary'))) AS source_seq
-            FROM research_sessions s
+            FROM research_sessions s{listing}
             LEFT JOIN research_spirit_memory m ON m.session_id=s.id AND m.revision=(
                 SELECT MAX(previous.revision) FROM research_spirit_memory previous WHERE previous.session_id=s.id)
             LEFT JOIN research_spirit_memory_config c ON c.session_id=s.id

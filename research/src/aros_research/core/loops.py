@@ -88,7 +88,8 @@ def handoff_spirit_sql(dialect):
     # latest-ordinal lookup for each. Start from each active Session instead.
     join = "CROSS JOIN" if dialect == "sqlite" else "JOIN"
     return f"""handoff_spirit AS MATERIALIZED (
-        SELECT owner.id AS session_id,({latest_review_sql('t.id')}) AS run_id
+        SELECT owner.id,owner.current_loop,owner.paused,owner.cancelled,owner.goal_revision,
+            owner.max_steps,owner.max_total_tokens,({latest_review_sql('t.id')}) AS run_id
         FROM research_sessions owner {join} research_steps t ON {current_step_sql('owner')}
         WHERE owner.paused=0 AND owner.cancelled=0 AND t.status='committed')"""
 
@@ -119,12 +120,14 @@ def _handoff_ready_sql(dialect, *, batch):
 
 def pending_handoff_sessions_sql(dialect):
     from aros_research.storage.sql import json_int, json_text
-    return f"""SELECT r.session_id FROM handoff_spirit r
-        JOIN research_sessions owner ON owner.id=r.session_id
-        JOIN research_loops c ON c.id=owner.current_loop AND c.status='completed'
-        LEFT JOIN research_commands replay ON replay.id='spirit-completion-replay:' || r.run_id
+    # On SQLite, start with the materialized owners and look up both IDs.
+    # Reversing either join can walk every historical Loop or review.
+    join = "CROSS JOIN" if dialect == "sqlite" else "JOIN"
+    return f"""SELECT owner.id FROM handoff_spirit owner
+        {join} research_loops c ON c.id=owner.current_loop AND c.status='completed'
+        LEFT JOIN research_commands replay ON replay.id='spirit-completion-replay:' || owner.run_id
             AND replay.operation='spirit_completion'
-        JOIN research_commands review ON review.id=COALESCE(replay.id,'spirit-completion:' || r.run_id)
+        {join} research_commands review ON review.id=COALESCE(replay.id,'spirit-completion:' || owner.run_id)
         WHERE {json_text(dialect, 'review.result', 'status')}='complete'
             AND {json_int(dialect, 'review.result', 'goal_revision')}=owner.goal_revision
             AND {_handoff_ready_sql(dialect, batch=True)} AND {_has_budget_sql(dialect)}"""

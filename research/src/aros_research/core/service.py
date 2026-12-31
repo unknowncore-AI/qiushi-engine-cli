@@ -838,13 +838,13 @@ class ResearchService:
           SELECT q.session_id FROM research_replies q JOIN research_sessions s ON s.id=q.session_id
             WHERE s.paused=0 AND s.cancelled=0 AND q.state IN ('pending','awaiting')
           UNION
-          SELECT session_id FROM handoff_spirit WHERE run_id IS NULL
+          SELECT id FROM handoff_spirit WHERE run_id IS NULL
           UNION
           {pending_handoff_sessions_sql(self.db.dialect)}
           UNION
           SELECT s.id FROM research_loops c JOIN research_sessions s ON s.id=c.session_id
             WHERE c.status='active' AND s.paused=0 AND s.cancelled=0
-            AND s.id NOT IN (SELECT h.session_id FROM handoff_spirit h
+            AND s.id NOT IN (SELECT h.id FROM handoff_spirit h
                 WHERE {awaiting_retry_sql(self.db.dialect, 'h.run_id')})
             AND NOT {pending_sql('s.id', batch=True)}
             AND NOT EXISTS(SELECT 1 FROM research_steps t WHERE t.session_id=s.id AND t.status='needs_attention'))
