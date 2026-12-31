@@ -67,18 +67,16 @@ use std::{net::SocketAddr, sync::Arc};
 use tokio::net::{TcpListener, TcpStream};
 
 pub fn bind_http(address: SocketAddr) -> std::io::Result<TcpListener> {
-    use tokio::net::TcpSocket;
-    let socket = if address.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
-    };
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
     #[cfg(unix)]
-    socket.set_reuseaddr(true)?;
-    socket.bind(address)?;
-    // Simultaneous client launches can fill Tokio's default queue before accept runs.
-    // The kernel clamps the request to its configured connection backlog.
-    socket.listen(4096)
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    // A burst of clients can fill the default queue before accept runs. Winsock
+    // uses SOMAXCONN_HINT(n) = -n to request more than the provider default.
+    socket.listen(if cfg!(windows) { -4096 } else { 4096 })?;
+    TcpListener::from_std(socket.into())
 }
 
 pub fn http_listener(listener: TcpListener) -> impl Listener<Io = TcpStream, Addr = SocketAddr> {
