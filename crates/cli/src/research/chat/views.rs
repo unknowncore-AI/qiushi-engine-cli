@@ -58,7 +58,7 @@ pub(super) enum View {
     History(Option<u64>),
     Jobs,
     Trace(Option<u64>),
-    Tool(u64),
+    Tool { number: u64, offset: u64 },
     TurnTool {
         path: String,
         call: NonZeroUsize,
@@ -128,6 +128,30 @@ impl View {
             }),
             "/jobs" if arg.is_empty() => Self::Jobs,
             "/trace" if arg.is_empty() => Self::Trace(None),
+            "/tool"
+                if arg
+                    .split_whitespace()
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .is_some() =>
+            {
+                let usage = "Use /tool <number> [--offset N].";
+                let mut args = arg.split_whitespace();
+                let number = args
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|&n| n > 0 && n < i64::MAX as u64)
+                    .ok_or(usage)?;
+                let offset = match (args.next(), args.next()) {
+                    (None, None) => 0,
+                    (Some("--offset"), Some(value)) => value.parse().map_err(|_| usage)?,
+                    _ => return Err(usage.into()),
+                };
+                if args.next().is_some() {
+                    return Err(usage.into());
+                }
+                Self::Tool { number, offset }
+            }
             "/tool" if arg.contains(char::is_whitespace) => {
                 let usage = "Use /tool <Turn file> <call number>. Calls start at 1.";
                 // Split from the right so spaces and Windows separators are literal.
@@ -161,7 +185,7 @@ impl View {
                 if name == "/trace" {
                     Self::Trace(Some(number))
                 } else {
-                    Self::Tool(number)
+                    Self::Tool { number, offset: 0 }
                 }
             }
             "/history" => {
@@ -235,8 +259,10 @@ impl View {
                 let cli = api.shared.is_none().then(|| api.command_prefix());
                 return jobs(&work, cli.as_deref());
             }
-            Self::Trace(before) => return trace(api, id, before, None),
-            Self::Tool(number) => return trace(api, id, Some(number + 1), Some(number)),
+            Self::Trace(before) => return trace(api, id, before, None, 0),
+            Self::Tool { number, offset } => {
+                return trace(api, id, Some(number + 1), Some(number), offset)
+            }
             Self::TurnTool { path, call, offset } => {
                 let page = api.request(
                     &["sessions", id, "tool-history", "turn"],
@@ -342,7 +368,7 @@ impl View {
             Self::Files { root, path } => return files(api, &session, root, &path),
             Self::History(_)
             | Self::Trace(_)
-            | Self::Tool(_)
+            | Self::Tool { .. }
             | Self::TurnTool { .. }
             | Self::Jobs
             | Self::Progress
@@ -585,28 +611,6 @@ pub(super) fn call_detail_page(
     })
 }
 
-pub(super) fn call_detail(api: &ResearchApi, id: &str, item: &Value) -> Result<String> {
-    let seq = item["sequence"].as_u64().ok_or("Missing call number.")?;
-    let actor = display::actor(field(item, "actor"));
-    let record = api.request(
-        &[
-            "sessions",
-            id,
-            "tool-history",
-            item["run_id"].as_str().ok_or("Missing run ID.")?,
-            item["tool_call_id"].as_str().ok_or("Missing call ID.")?,
-        ],
-        &[],
-        None,
-    )?;
-    let mut text = format!(
-        "#{seq}  {actor}  ·  {}",
-        super::streams::saved_tool(&record)
-    );
-    related_traces(&mut text, &record);
-    Ok(text)
-}
-
 fn related_traces(text: &mut String, record: &Value) {
     if let Some(paths) = record["related_traces"]
         .as_array()
@@ -649,6 +653,7 @@ fn trace(
     id: &str,
     before: Option<u64>,
     selected: Option<u64>,
+    offset: u64,
 ) -> Result<String> {
     let page = calls(api, id, before, if selected.is_some() { 1 } else { 12 })?;
     if let Some(number) = selected {
@@ -657,7 +662,12 @@ fn trace(
             .first()
             .filter(|item| item["sequence"] == number)
             .ok_or("Call not found in this study. Use /trace.")?;
-        return call_detail(api, id, item);
+        let detail = call_detail_page(api, id, item, offset)?;
+        let mut text = detail.text;
+        if let Some(next) = detail.next {
+            text.push_str(&format!("\n\nContinue  /tool {number} --offset {next}"));
+        }
+        return Ok(text);
     }
     if page.items.is_empty() && page.next.is_none() {
         return Ok("No saved tool calls on this page.".into());
@@ -1000,6 +1010,10 @@ mod tests {
 
     #[test]
     fn turn_commands_preserve_paths_and_require_positive_call_numbers() -> Result<()> {
+        assert!(matches!(
+            View::parse("/tool 42 --offset 32768")?,
+            Some(View::Tool { number: 42, offset: 32768 })
+        ));
         for path in [
             "trace/Step_2/Agent1_1/Turn_3.md",
             "Step_2/Knowledge_1/Turn_1.md",
