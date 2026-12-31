@@ -53,7 +53,12 @@ pub(super) enum View {
     Branch(NonZeroUsize),
     Budget,
     Steps(usize),
-    Outputs(Option<u64>, Option<NonZeroUsize>, bool),
+    Outputs {
+        step: Option<u64>,
+        file: Option<NonZeroUsize>,
+        current: bool,
+        offset: u64,
+    },
     Decisions,
     History(Option<u64>),
     Jobs,
@@ -114,19 +119,25 @@ impl View {
             "/budget" if arg.is_empty() => Self::Budget,
             "/decisions" if arg.is_empty() => Self::Decisions,
             "/outputs" => {
-                let usage = "Use /outputs [step [file number [current]]]. File numbers start at 1.";
-                let mut args = arg.split_whitespace();
+                let usage = "Use /outputs [step [file number [current] [--offset N]]]. File numbers start at 1.";
+                let mut args = arg.split_whitespace().peekable();
                 let step = args.next().map(str::parse).transpose().map_err(|_| usage)?;
                 let file = args.next().map(str::parse).transpose().map_err(|_| usage)?;
-                let current = match args.next() {
-                    None => false,
-                    Some("current") if file.is_some() => true,
-                    Some(_) => return Err(usage.into()),
+                let current = file.is_some() && args.next_if_eq(&"current").is_some();
+                let offset = if file.is_some() && args.next_if_eq(&"--offset").is_some() {
+                    args.next().ok_or(usage)?.parse().map_err(|_| usage)?
+                } else {
+                    0
                 };
                 if args.next().is_some() {
                     return Err(usage.into());
                 }
-                Self::Outputs(step, file, current)
+                Self::Outputs {
+                    step,
+                    file,
+                    current,
+                    offset,
+                }
             }
             "/steps" => Self::Steps(if arg.is_empty() {
                 8
@@ -293,7 +304,18 @@ impl View {
             }
             _ => {}
         }
-        let session = api.workspace(id)?;
+        let session = if let Self::Outputs { step, .. } = &self {
+            let mut query = vec![
+                ("view", "workspace".into()),
+                ("projection", "outputs".into()),
+            ];
+            if let Some(n) = step {
+                query.push(("step", n.to_string()));
+            }
+            api.request(&["sessions", id], &query, None)?
+        } else {
+            api.workspace(id)?
+        };
         let decisions = || display::decisions(&session, &api.command_prefix());
         Ok(match self {
             Self::Goal => {
@@ -305,20 +327,37 @@ impl View {
                     format!("Original objective\n{original}\n\nCurrent objective\n{current}")
                 }
             }
-            Self::Outputs(number, file, current) => {
-                let step = output_step(&session, number)?;
-                let record = api.step_record(
-                    id,
-                    step["id"].as_str().ok_or("Missing step ID.")?,
-                    step["run_id"].as_str().ok_or("Missing step run ID.")?,
-                )?;
+            Self::Outputs {
+                step,
+                file,
+                current,
+                offset,
+            } => {
+                let step = output_step(&session, step)?;
+                if session["id"] != id {
+                    return Err(
+                        "The selected session changed while reading its publication.".into(),
+                    );
+                }
+                let legacy;
+                let record = if step.get("outputs").is_some() && step["session_id"] == id {
+                    step
+                } else {
+                    // Older services ignore projection and return a workspace summary.
+                    legacy = api.step_record(
+                        id,
+                        step["id"].as_str().ok_or("Missing step ID.")?,
+                        step["run_id"].as_str().ok_or("Missing step run ID.")?,
+                    )?;
+                    &legacy
+                };
                 if let Some(index) = file {
                     let files = SessionFiles::new(api.clone(), &session, FileRoot::Session)?;
-                    files.preview_output(&record, index, current)?
+                    files.preview_output(record, index, current, offset)?
                 } else {
                     let has_results =
                         display::results_directory(&session).is_some() || api.shared.is_some();
-                    step_files(&record, has_results)?
+                    step_files(record, has_results)?
                 }
             }
             Self::Steps(count) => {
@@ -922,7 +961,13 @@ impl SessionFiles {
             .then_some(relative)
     }
 
-    fn preview_output(&self, record: &Value, index: NonZeroUsize, current: bool) -> Result<String> {
+    fn preview_output(
+        &self,
+        record: &Value,
+        index: NonZeroUsize,
+        current: bool,
+        offset: u64,
+    ) -> Result<String> {
         let number = record["ordinal"].as_u64().ok_or("Missing step number.")?;
         let file = display::file_references(record)
             .nth(index.get() - 1)
@@ -957,27 +1002,48 @@ impl SessionFiles {
             };
             (path, "current", link)
         };
+        if offset != 0 {
+            if !current && file.snapshot.is_none() {
+                return Err(
+                    "The published snapshot is unavailable. Open the current file explicitly."
+                        .into(),
+                );
+            }
+            request = request.query(&[("offset", offset)]);
+        }
         let chunk = read_chunk(request.query(&[("path", path)]))?;
-        let body = format_preview_body(&chunk);
+        if chunk.offset != offset {
+            return Err("The file service returned a different page.".into());
+        }
+        let mode = if version == "current" { " current" } else { "" };
+        let body = format_preview_body(&chunk, number, index, mode)?;
         Ok(display::plain(&format!(
             "Step {number} · {version} · {path}\n{body}{link}"
         )))
     }
 }
 
-fn format_preview_body(chunk: &FileChunk) -> String {
-    match chunk_text(chunk) {
+fn format_preview_body(
+    chunk: &FileChunk,
+    step: u64,
+    index: NonZeroUsize,
+    mode: &str,
+) -> Result<String> {
+    Ok(match chunk_text(chunk) {
         None => format!("Binary file · {} bytes", chunk.total_bytes),
+        Some("") if chunk.truncated || chunk.offset > 0 => {
+            return Err(
+                "No complete text at this offset. Reopen the file from the beginning.".into(),
+            );
+        }
         Some("") => "Empty file".into(),
         Some(text) if chunk.truncated => {
-            format!(
-                "{text}\n… (first {} of {} bytes)",
-                text.len(),
-                chunk.total_bytes
-            )
+            // The last UTF-8 character may belong to the next page.
+            let next = chunk.offset + text.len() as u64;
+            format!("{text}\n… ({next} of {} bytes)\nContinue  /outputs {step} {index}{mode} --offset {next}", chunk.total_bytes)
         }
         Some(text) => text.to_owned(),
-    }
+    })
 }
 
 fn read_chunk(request: reqwest::blocking::RequestBuilder) -> Result<FileChunk> {
@@ -1226,7 +1292,7 @@ mod tests {
             {"ordinal": 6, "status": "prepared"}
         ]});
         let select = |line| {
-            let Some(View::Outputs(number, _, _)) = View::parse(line)? else {
+            let Some(View::Outputs { step: number, .. }) = View::parse(line)? else {
                 panic!()
             };
             output_step(&session, number)
@@ -1235,7 +1301,7 @@ mod tests {
         assert_eq!(select("/outputs 2").unwrap()["ordinal"], 2);
         assert!(matches!(
             View::parse("/outputs 2 1 current").unwrap(),
-            Some(View::Outputs(Some(2), Some(n), true)) if n.get() == 1
+            Some(View::Outputs { step: Some(2), file: Some(n), current: true, offset: 0 }) if n.get() == 1
         ));
         for line in [
             "/outputs 0",
@@ -1247,6 +1313,9 @@ mod tests {
             "/outputs current",
             "/outputs 2 2 3",
             "/outputs 2 1 current extra",
+            "/outputs 2 --offset 7",
+            "/outputs 2 1 --offset -2",
+            "/outputs 2 1 current --offset",
         ] {
             assert!(select(line).is_err());
         }
@@ -1294,6 +1363,10 @@ mod tests {
             get(|Query(q): Query<HashMap<String, String>>| async move {
                 let saved = q.get("snapshot_id").map(String::as_str) == Some("v2")
                     && q["path"] == "work/光 %20.csv";
+                if saved && q.get("offset").map(String::as_str) == Some("2") {
+                    return Json(json!({"path": q["path"], "data":"光".as_bytes(),
+                        "offset":2, "next_offset":5, "total_bytes":5, "truncated":false}));
+                }
                 Json(json!({
                     "path": q["path"], "data": if saved { b"old" } else { b"new" },
                     "offset": 0, "next_offset": 3, "total_bytes": 3, "truncated": false,
@@ -1312,15 +1385,21 @@ mod tests {
             {"mode": "snapshot", "path": "Sessions/S/current.csv",
              "snapshot_id": "v2", "snapshot_path": "work/光 %20.csv"}
         ]}});
-        let Some(View::Outputs(Some(2), Some(index), false)) = View::parse("/outputs 2 2")? else {
+        let Some(View::Outputs {
+            step: Some(2),
+            file: Some(index),
+            current: false,
+            offset: 0,
+        }) = View::parse("/outputs 2 2")?
+        else {
             panic!("Expected a preview");
         };
         assert_eq!(
-            files.preview_output(&record, index, false)?,
+            files.preview_output(&record, index, false, 0)?,
             "Step 2 · snapshot · work/光 %20.csv\nold\nCurrent file: /outputs 2 2 current"
         );
         assert_eq!(
-            files.preview_output(&record, index, true)?,
+            files.preview_output(&record, index, true, 0)?,
             "Step 2 · current · Sessions/S/current.csv\nnew\nPublished snapshot: /outputs 2 2"
         );
         let unlinked = json!({"ordinal": 2, "outputs": {"files": [
@@ -1329,16 +1408,22 @@ mod tests {
         ]}});
         let first = NonZeroUsize::MIN;
         assert!(!files
-            .preview_output(&unlinked, first, false)?
+            .preview_output(&unlinked, first, false, 0)?
             .contains("Current file:"));
-        assert!(files.preview_output(&unlinked, first, true).is_err());
+        assert!(files.preview_output(&unlinked, first, true, 0).is_err());
         assert!(step_files(&json!({"ordinal": 3}), true)?.contains("Current files: /results"));
         assert!(files
-            .preview_output(&record, NonZeroUsize::MIN, false)?
+            .preview_output(&record, NonZeroUsize::MIN, false, 0)?
             .ends_with("\nnew"));
         assert!(files
-            .preview_output(&record, NonZeroUsize::new(3).unwrap(), false)
+            .preview_output(&record, NonZeroUsize::new(3).unwrap(), false, 0)
             .is_err());
+        assert_eq!(
+            files.preview_output(&record, index, false, 2)?,
+            "Step 2 · snapshot · work/光 %20.csv\n光\nCurrent file: /outputs 2 2 current"
+        );
+        assert!(files.preview_output(&record, index, false, 3).is_err());
+        assert!(files.preview_output(&record, first, false, 2).is_err());
         Ok(())
     }
 
@@ -1353,6 +1438,14 @@ mod tests {
             truncated: true,
         };
         assert_eq!(chunk_text(&chunk), Some("12"));
+        let second = NonZeroUsize::new(2).unwrap();
+        for (mode, live) in [("", false), (" current", true)] {
+            let preview = format_preview_body(&chunk, 5, second, mode).unwrap();
+            let (_, command) = preview.split_once("Continue  ").unwrap();
+            assert!(matches!(View::parse(command).unwrap(),
+                Some(View::Outputs { step: Some(5), file: Some(n), current, offset: 2 })
+                if n == second && current == live));
+        }
         chunk.truncated = false;
         assert!(chunk_text(&chunk).is_none());
         chunk.data = vec![65, 0, 66];

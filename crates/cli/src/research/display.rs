@@ -111,7 +111,7 @@ pub(super) fn message(message: &Value) -> String {
 }
 
 pub(super) fn history_message(message: &Value, decisions: &Value) -> String {
-    render_message(message, false, decisions)
+    render_message(message, false, decisions, false)
 }
 
 pub(super) fn previous_files_step(record: &Value) -> Option<u64> {
@@ -149,8 +149,14 @@ pub(super) fn file_references(message: &Value) -> impl Iterator<Item = Published
         })
 }
 
-pub(super) fn published_files(message: &Value) -> impl Iterator<Item = String> + '_ {
-    file_references(message).map(|PublishedFile { path, snapshot, .. }| {
+pub(super) fn published_files(message: &Value, inline: bool) -> impl Iterator<Item = String> + '_ {
+    let step = message["step_ordinal"].as_u64().filter(|&n| n > 0);
+    file_references(message).map(move |PublishedFile { path, snapshot, .. }| {
+        // History keeps exact snapshot handles. The panel also needs them
+        // to group files from the same capture before drawing the transcript.
+        if let (true, Some(_), Some(n)) = (inline, snapshot, step) {
+            return plain(&format!("Snapshot · {path}  /outputs {n}"));
+        }
         let version = snapshot.map_or_else(|| "current".to_owned(), |id| format!("snapshot {id}"));
         plain(&format!("File ({version}): {path}"))
     })
@@ -172,7 +178,7 @@ fn reply_answers<'a>(message: &'a Value, decisions: &'a Value) -> Option<&'a [Va
     decision["answers"].as_array().map(Vec::as_slice)
 }
 
-fn render_message(message: &Value, skip_goal: bool, decisions: &Value) -> String {
+pub(super) fn render_message(message: &Value, skip_goal: bool, decisions: &Value, inline: bool) -> String {
     let mut actor = actor(field(message, "actor")).to_owned();
     if field(message, "actor") == "human" {
         if let Some(human) = message["human_user_id"].as_str() {
@@ -231,7 +237,7 @@ fn render_message(message: &Value, skip_goal: bool, decisions: &Value) -> String
             plain(field(&source["ref"], "version_id"))
         ));
     }
-    content.extend(published_files(message));
+    content.extend(published_files(message, inline));
     if skip_goal && content.is_empty() {
         return String::new();
     }
@@ -935,7 +941,7 @@ pub(super) fn session_text(
             && item["actor"] == "human"
             && first["type"] == "text"
             && field(first, "text").trim() == goal;
-        let rendered = render_message(item, repeated_goal, &session["decisions"]);
+        let rendered = render_message(item, repeated_goal, &session["decisions"], recent);
         if !rendered.is_empty() {
             text.push_str("\n\n");
             if publication.is_some_and(|id| item["id"] == id) {
@@ -949,7 +955,7 @@ pub(super) fn session_text(
         if let Some(answer) = data["answer"].as_str() {
             text.push_str(&format!("\n\nClosing answer\n{}", plain(answer)));
         }
-        for file in published_files(data) {
+        for file in published_files(data, false) {
             text.push_str(&format!("\n{file}"));
         }
     }
@@ -1157,6 +1163,12 @@ mod status_tests {
             message(&publication),
             "Spirit\nFile (snapshot original): figures/plot.pdf\nFile (current): draft/figure #2.pdf"
         );
+        assert_eq!(render_message(&publication, false, &Value::Null, true), message(&publication));
+        let mut numbered = publication.clone();
+        numbered["step_ordinal"] = json!(3);
+        assert_eq!(render_message(&numbered, false, &Value::Null, true),
+            "Spirit\nSnapshot · figures/plot.pdf  /outputs 3\nFile (current): draft/figure #2.pdf");
+        assert_eq!(message(&numbered), message(&publication));
     }
 
     #[test]

@@ -84,13 +84,13 @@ impl Streams {
 
     /// Keep the durable domain message authoritative; avoid printing the exact
     /// same authored text twice when its live response was already displayed.
-    pub fn message(&mut self, message: &Value, decisions: &Value) -> Option<String> {
+    pub fn message(&mut self, message: &Value, decisions: &Value, inline: bool) -> Option<String> {
         let id = field(message, "source_run_id");
         // Decisions and progress messages share a run with its later response.
         if !id.is_empty() && matches!(field(message, "kind"), "response" | "branch_result") {
             let mut reply = self.replies.entry(id.into()).or_default().lock().unwrap();
             if !reply.actor.is_empty() && reply.actor != field(message, "actor") {
-                return Some(display::history_message(message, decisions));
+                return Some(display::render_message(message, false, decisions, inline));
             }
             reply.canonical = true;
             let streamed = std::mem::take(&mut reply.text);
@@ -109,13 +109,13 @@ impl Streams {
                     .join("\n")
                     == streamed
             {
-                let files = display::published_files(message)
+                let files = display::published_files(message, inline)
                     .collect::<Vec<_>>()
                     .join("\n");
                 return (!files.is_empty()).then_some(files);
             }
         }
-        Some(display::history_message(message, decisions))
+        Some(display::render_message(message, false, decisions, inline))
     }
 }
 
@@ -146,7 +146,7 @@ fn stream_retention_follows_publication_and_the_message_cursor() {
         "source_run_id":"late", "actor":"Agent2", "kind":"response",
         "content":[{"type":"text", "text":"回复"}]
     });
-    assert_eq!(streams.message(&reply, &Value::Null), None);
+    assert_eq!(streams.message(&reply, &Value::Null, false), None);
     streams.observe(&session, 201);
     assert_eq!(streams.replies.len(), 2);
     assert!(streams.replies.contains_key("draining"));
@@ -163,7 +163,7 @@ fn repeated_live_text_does_not_hide_a_new_attachment() {
         &reqwest::blocking::Client::new(),
         &"http://localhost/".parse().unwrap(),
     );
-    let (updates, _receiver) = std::sync::mpsc::sync_channel(2);
+    let (updates, _receiver) = std::sync::mpsc::sync_channel(3);
     let mut streams = Streams::new(api, Arc::default(), updates);
     let mut message = serde_json::json!({
         "source_run_id":"main", "actor":"Agent2", "kind":"response",
@@ -178,13 +178,20 @@ fn repeated_live_text_does_not_hide_a_new_attachment() {
                 canonical: false,
             })),
         );
-        streams.message(message, &Value::Null)
+        streams.message(message, &Value::Null, true)
     };
     assert_eq!(send(&message), None);
     message["outputs"] = serde_json::json!({"files":[{"mode":"current","path":"study/fit.csv"}]});
     assert_eq!(
         send(&message).as_deref(),
         Some("File (current): study/fit.csv")
+    );
+    message["step_ordinal"] = 3.into();
+    message["outputs"] = serde_json::json!({"files":[{"mode":"snapshot",
+        "path":"live.csv","snapshot_path":"deliverables/光谱.csv","snapshot_id":"original"}]});
+    assert_eq!(
+        send(&message).as_deref(),
+        Some("Snapshot · deliverables/光谱.csv  /outputs 3")
     );
 }
 

@@ -26,7 +26,7 @@ use uuid::Uuid;
 const HELP: &str = "Sessions   /new  /switch  /exit   (other studies keep running)
 Study      /study  /goal  /revise  /progress  /status  /budget  /steps [count]  /decisions
 Views      /views  /observe  /sessions  /projects  /knowledge  /extensions  /env  /schedules
-Files      /files [directory]  /results [directory]  /outputs [step [file number [current]]]
+Files      /files [directory]  /results [directory]  /outputs [step [file number [current] [--offset N]]]
 Chat       /history [before]  /answer <number> <text>  /choose <number>  /to <recipient>
 Research   /start [steps]  /pause  /resume  /cancel  /retry-step
 Commands   /jobs lists executions   /pause and /cancel affect the whole study
@@ -504,7 +504,7 @@ fn conversation(
                         let mut lines: Vec<String> = update
                             .messages
                             .iter()
-                            .filter_map(|message| streams.message(message, update.decisions()))
+                            .filter_map(|message| streams.message(message, update.decisions(), !full))
                             .collect();
                         if let Some(snapshot) = update.snapshot {
                             streams.observe(&snapshot, next.messages);
