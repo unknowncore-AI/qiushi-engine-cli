@@ -181,7 +181,8 @@ class ResearchService:
                        session_id=None, command_id=None, working_directory=None, tool_policy="fixed",
                        session_directory=None, sync_instruction_files=True, include_snapshot=True,
                        context_policy=UNSET, sources=None, source_validator=None, briefing_files=None,
-                       briefing_sha256=None, briefing_references=None, draft=False, execution_target=UNSET):
+                       briefing_sha256=None, briefing_references=None, draft=False, execution_target=UNSET,
+                       on_recorded=None):
         from .briefing import initial_goal, initial_message, normalize_files, normalize_references, normalize_sha256, reference_text
         from aros_research.knowledge.human_sources import normalize
         from aros_research.human_identity import current_user_id
@@ -355,6 +356,8 @@ class ResearchService:
                     if briefing not in saved["directories"]:
                         saved["directories"].append(briefing)
                 self.store.remember(command_id, "create_session", request, saved)
+        if on_recorded is not None:
+            on_recorded()
         # Replay the committed layout in order, with all Host I/O outside SQL.
         directories = saved.get("directories")
         ensure_directories = getattr(self.gateway, "ensure_directories", None)

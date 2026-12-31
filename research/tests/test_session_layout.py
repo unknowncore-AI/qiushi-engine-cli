@@ -40,6 +40,66 @@ class SessionLayoutTests(unittest.TestCase):
                 with self.subTest(path=path), self.assertRaises(ValueError):
                     create(working_directory=path)
 
+    def test_launches_yield_to_new_sessions_while_host_prepares_directories(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from aros_research.api import ApiError
+        from aros_research.storage.connection import SQLITE_POOL_SIZE
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        waiting = Barrier(SQLITE_POOL_SIZE + 1, timeout=10)
+        host = Mock(spec=["ensure_directories", "capabilities"])
+        host.ensure_directories.side_effect = lambda paths: waiting.wait()
+        app = ResearchApplication(root, host)
+        with self.assertRaises(ApiError):
+            app.dispatch("POST", "/v1/research/sessions?view=bogus", {})
+        with self.assertRaises(KeyError):
+            app.dispatch("POST", "/v1/research/sessions", {})
+        host.capabilities.assert_not_called()
+
+        def create(i):
+            return app.dispatch("POST", "/v1/research/sessions?view=receipt", {
+                "command_id": f"measure-{i}", "goal": f"Inspect {i}", "scope": {"user_id": "u", "workspace_id": "w"},
+                "workspace_root": root, "tools": [], "model": {"model": "fixture"}, "sync_instruction_files": False})
+
+        with ThreadPoolExecutor(max_workers=waiting.parties) as clients:
+            receipts = list(clients.map(create, range(waiting.parties)))
+        self.assertEqual(len({item["id"] for item in receipts}), waiting.parties)
+        self.assertEqual(host.ensure_directories.call_count, waiting.parties)
+
+    def test_waiting_sqlite_clients_receive_the_next_opening_in_order(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from queue import Queue
+        from threading import Event
+        from aros_research.storage.sqlite_pool import SQLiteQueue
+
+        arrivals = Queue()
+        entered = []
+        queue = SQLiteQueue(1)
+
+        class Waiting(Event):
+            def wait(self):
+                arrivals.put(self)
+                if not super().wait(10):
+                    raise AssertionError("SQLite opening was lost")
+
+        def use(number):
+            with queue.turn():
+                entered.append(number)
+                if number == 1:
+                    raise ValueError("aborted")
+
+        with patch("aros_research.storage.sqlite_pool.Event", Waiting), ThreadPoolExecutor(max_workers=2) as clients:
+            with queue.turn():
+                first = clients.submit(use, 1)
+                arrivals.get(timeout=5)
+                second = clients.submit(use, 2)
+                arrivals.get(timeout=5)
+            with self.assertRaisesRegex(ValueError, "aborted"):
+                first.result()
+            second.result()
+        self.assertEqual(entered, [1, 2])
+
     def test_loop_receipt_starts_once_and_keeps_the_full_view_available(self):
         root = self.enterContext(tempfile.TemporaryDirectory())
         wake = []

@@ -1,7 +1,7 @@
 """Local research-domain adapter. The Rust host remains the execution owner."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .client import HarnessError
 from .database import StorageConfig, connect
 from .storage.connection import SQLITE_POOL_SIZE
+from .storage.sqlite_pool import SQLiteQueue
 from .knowledge import UniverseError
 from .http_body import BodyError, read_body
 from .ttcs import Conflict, NotReady
@@ -44,8 +45,9 @@ class ResearchApplication:
                                  if personal_user_id is None else personal_user_id)
         self.storage = storage or StorageConfig.from_environment()
         # Bursts of watchers otherwise open and discard a copy of the SQLite schema per client.
-        self._progress_readers = (threading.BoundedSemaphore(SQLITE_POOL_SIZE)
-                                  if self.storage.kind == "sqlite" else nullcontext())
+        self._progress_readers = (SQLiteQueue(SQLITE_POOL_SIZE)
+                                  if self.storage.kind == "sqlite" else None)
+        self._launches = SQLiteQueue(SQLITE_POOL_SIZE) if self.storage.kind == "sqlite" else None
         from .storage.transfer import assert_import_complete
         assert_import_complete(self.data_dir, self.storage)
         from .core.store import ResearchStore
@@ -157,6 +159,33 @@ class ResearchApplication:
                 len(parts) == 3 and parts[0] == "sessions" and parts[2] in {"messages", "events", "usage", "runs"} or
                 len(parts) == 4 and parts[0] == "sessions" and parts[2] == "steps")
 
+    def _create_session(self, payload, query, command_id, project_access):
+        from .knowledge.human_sources import bind, validate
+        from .views import session_view
+
+        view = query.get("view", ["full"])[0]
+        if view not in {"full", "receipt"}:
+            raise ApiError(400, "invalid_request", "Choose full or receipt for Session creation")
+        goal = payload.pop("goal")
+        if "tools" not in payload:
+            payload["tools"] = self.default_tools()
+            payload["tool_policy"] = "host"
+
+        # Source validation can wait on Universe. Directory work runs after commit.
+        with ExitStack() as opening:
+            if self._launches and not payload.get("sources"):
+                opening.enter_context(self._launches.turn())
+            with self.service() as service:
+                created = service.create_session(goal, command_id=command_id,
+                    include_snapshot=False, on_recorded=opening.close, **payload,
+                    source_validator=lambda session, sources: validate(self, session, sources, project_access=project_access))
+                original = service.store.one("""SELECT * FROM research_messages
+                    WHERE session_id=:session AND kind='original_goal' ORDER BY seq LIMIT 1""", {"session": created["id"]})
+                if original and json.loads(original["sources"]):
+                    from .core.service import decoded
+                    bind(self, service, created["id"], decoded(original, "content"))
+                return created if view == "receipt" else session_view(service, created["id"])
+
     def dispatch(self, method: str, target: str, body=None, *, project_access=None, read_only=False):
         url = urlsplit(target)
         if method == "GET" and url.path == "/health":
@@ -208,9 +237,12 @@ class ResearchApplication:
             from .core.execution_control import attach_control
             from .views import progress
             after = int(query["events_after"][0]) if "events_after" in query else None
-            with self._progress_readers, self.service(sql_only=True) as service:
+            readers = self._progress_readers.turn() if self._progress_readers else nullcontext()
+            with readers, self.service(sql_only=True) as service:
                 session = progress(service, parts[1], events_after=after)
             return attach_control(self.gateway, session)
+        if method == "POST" and parts == ["sessions"]:
+            return self._create_session(payload, query, command_id, project_access)
         with self.service() as service:
             if parts == ["model-defaults"]:
                 from .core.model_defaults import configure, read
@@ -311,26 +343,6 @@ class ResearchApplication:
                                                  page=query.get("page", ["0"])[0] == "1", archive=query.get("archive", ["active"])[0],
                                                  life=query.get("life", ["active"])[0],
                                                  project_filter=query.get("project_filter", ["all"])[0])
-                if method == "POST":
-                    view = query.get("view", ["full"])[0]
-                    if view not in {"full", "receipt"}:
-                        raise ApiError(400, "invalid_request", "Choose full or receipt for Session creation")
-                    goal = payload.pop("goal")
-                    if "tools" not in payload:
-                        payload["tools"] = self.default_tools()
-                        payload["tool_policy"] = "host"
-                    from .knowledge.human_sources import bind, validate
-                    created = service.create_session(goal, command_id=command_id,
-                        include_snapshot=False, **payload,
-                        source_validator=lambda session, sources: validate(self, session, sources, project_access=project_access))
-                    original = service.store.one("""SELECT * FROM research_messages
-                        WHERE session_id=:session AND kind='original_goal' ORDER BY seq LIMIT 1""", {"session": created["id"]})
-                    if original and json.loads(original["sources"]):
-                        from .core.service import decoded
-                        bind(self, service, created["id"], decoded(original, "content"))
-                    if view == "receipt":
-                        return created
-                    return session_view(service, created["id"])
             if len(parts) >= 2 and parts[0] == "sessions":
                 session_id = parts[1]
                 action = parts[2] if len(parts) == 3 else None
@@ -608,8 +620,12 @@ class ResearchApplication:
                                                     command_id="reply:" + result["id"])
                     elif action == "loops":
                         from .loop_compat import start_fields
-                        result = service.start_loop(session_id, command_id=command_id, include_snapshot=False,
-                                                    **start_fields(payload))
+                        from .loop_work import coordinate
+                        # Wait for this Session before competing with other launches.
+                        launch = self._launches.turn() if self._launches else nullcontext()
+                        with coordinate(service, session_id), launch:
+                            result = service.start_loop(session_id, command_id=command_id, include_snapshot=False,
+                                                        **start_fields(payload))
                     elif action == "control":
                         operation = payload.pop("action")
                         controls = {"pause": service.pause, "resume": service.resume,
