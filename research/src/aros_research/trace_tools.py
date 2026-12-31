@@ -94,6 +94,69 @@ def read(service, session_id, run_id, tool_call_id, *, offset=None, summary=Fals
     return record
 
 
+class ScalingReceipts:
+    """Share only immutable result membership across readers of one application."""
+
+    def __init__(self):
+        from collections import OrderedDict
+        from threading import Lock
+        self.recent = OrderedDict()
+        self.lock = Lock()
+
+    def read(self, service, row):
+        from concurrent.futures import Future
+
+        key = (row["work_id"], row["result_id"])
+        with self.lock:
+            pending = self.recent.get(key)
+            if pending is None:
+                self.recent[key] = current = Future()
+            else:
+                self.recent.move_to_end(key)
+        if pending is not None:
+            return pending.result()
+        # Other assignments can proceed during the DB read. A concurrent
+        # reader of the same result never needs the full collection.
+        try:
+            index = _scaling_index(service, row)
+        except BaseException as error:
+            with self.lock:
+                del self.recent[key]
+            current.set_exception(error)
+            raise
+        with self.lock:
+            current.set_result(index)
+            if index is None or len(index[0]) > 1024:
+                del self.recent[key]
+            elif len(self.recent) > 32:
+                oldest = next(k for k, value in self.recent.items() if value.done())
+                del self.recent[oldest]
+        return index
+
+
+def _scaling_index(service, row):
+    saved = service.store.one("""SELECT result FROM research_support_results
+        WHERE id=:result AND work_id=:work""", {"result": row["result_id"], "work": row["work_id"]})
+    if not saved:
+        return
+    task = json.loads(saved["result"])
+    if not task.get("terminal") or task.get("task_id") != row["task_id"]:
+        return
+    branches = task.get("branches", [])
+    # Old receipts saved run_id directly. A staged branch can own several Runs.
+    ids = {}
+    runs = task.get("runs") or [*branches, *([task["integration"]] if task.get("integration") else [])]
+    for item in runs:
+        ref = item.get("trace_ref") or {}
+        if ref.get("task_id", row["task_id"]) != row["task_id"]:
+            continue
+        target = ref.get("run_id") or item.get("run_id")
+        if target:
+            ids[target] = None
+    return (tuple(ids), task.get("status", "unknown"), len(branches),
+            sum(branch.get("status") == "completed" for branch in branches))
+
+
 def _scaling_results(service, session_id, run_id, call_id=None):
     """Keep the submitted call intact. Resolve physical Runs from published work."""
     from .support_results import FINAL_RECEIPT
@@ -109,29 +172,19 @@ def _scaling_results(service, session_id, run_id, call_id=None):
         prefix = "'ttcs:' || w.task_id || ':'"
         selection = f"""EXISTS (SELECT 1 FROM research_runs child WHERE child.id=:run
             AND child.session_id=w.session_id AND substr({domain},1,length({prefix}))={prefix})"""
-    rows = service.db.execute(f"""SELECT w.task_id,w.origin_run_id,w.tool_call_id,r.result
+    rows = service.db.execute(f"""SELECT w.task_id,w.origin_run_id,w.tool_call_id,w.id AS work_id,r.id AS result_id
         FROM research_support_work w JOIN research_support_results r ON r.work_id=w.id
         WHERE w.session_id=:session AND w.kind='ttcs' AND {selection} AND {FINAL_RECEIPT}
         ORDER BY r.created_at DESC,r.id DESC""", params)
+    # Authorize the assignment again and use fresh export paths every time.
+    # A continuation publishes a new result ID even for the same submission.
     for row in rows:
-        task = json.loads(row["result"])
-        if not task.get("terminal") or task.get("task_id") != row["task_id"]:
+        index = (service.scaling_receipts.read(service, row) if service.scaling_receipts is not None
+                 else _scaling_index(service, row))
+        if index is None or (call_id is None and run_id not in index[0]):
             continue
-        branches = task.get("branches", [])
-        # Old receipts saved run_id directly. A staged branch can own several Runs.
-        ids = {}
-        fallback = [*branches, *([task["integration"]] if task.get("integration") else [])]
-        for item in task.get("runs") or fallback:
-            ref = item.get("trace_ref") or {}
-            if ref.get("task_id", row["task_id"]) != row["task_id"]:
-                continue
-            target = ref.get("run_id") or item.get("run_id")
-            if target:
-                ids[target] = None
-        if call_id is None and run_id not in ids:
-            continue
-        yield row, list(ids), {"status": task.get("status", "unknown"), "total": len(branches),
-            "completed": sum(branch.get("status") == "completed" for branch in branches)}
+        ids, status, total, completed = index
+        yield row, ids, {"status": status, "total": total, "completed": completed}
 
 
 def _scaling_links(service, session_id, run_id, call_id):

@@ -53,7 +53,7 @@ class ResearchService:
 
     def __init__(self, database: Connection, gateway: RunGateway, *, shared_context=None, history_context=None,
                  knowledge_context=None, tool_catalog=None, support_work=None, support_control=None,
-                 bind_deferred_models=None):
+                 bind_deferred_models=None, scaling_receipts=None):
         self.store = ResearchStore(database)
         self.db = database
         self.gateway = gateway
@@ -64,6 +64,7 @@ class ResearchService:
         self.support_work = support_work
         self.support_control = support_control
         self.bind_deferred_models = bind_deferred_models
+        self.scaling_receipts = scaling_receipts
         from aros_research.lifecycle import ResearchLifecycle
         self.lifecycle = ResearchLifecycle(self)
         from aros_research.organization import ResearchOrganization

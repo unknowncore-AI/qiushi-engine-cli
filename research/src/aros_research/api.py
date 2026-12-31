@@ -34,6 +34,8 @@ class ResearchApplication:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.gateway = gateway
         self._pending_session_areas = {}
+        from .trace_tools import ScalingReceipts
+        self.scaling_receipts = ScalingReceipts()
         self.wake = wake or (lambda _: None)
         self.universe_executable = universe_executable
         self.user_id = os.environ.get("AROS_USER_ID") if user_id is None else user_id
@@ -119,6 +121,7 @@ class ResearchApplication:
             from .support_controls import control as support_control
             from .knowledge.model_binding import bind_pending
             service = ResearchService(db, self.gateway,
+                                  scaling_receipts=self.scaling_receipts,
                                   shared_context=shared_context,
                                   history_context=(lambda session_id, **kwargs: selected(self, session_id, **kwargs)) if self.universe_executable else None,
                                   knowledge_context=(lambda scope, session_id, **kwargs: context_map(self, scope, session_id, **kwargs)) if self.universe_executable else None,

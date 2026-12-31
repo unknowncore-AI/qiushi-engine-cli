@@ -436,6 +436,49 @@ class TurnReaderTests(TestCase):
             self.assertEqual(answer["requested_by"]["call"], 2)
             self.assertEqual(self.read(answer["requested_by"])["text"], view["text"])
 
+    def test_parallel_readers_share_only_the_published_run_ids_and_counts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from unittest.mock import patch
+
+        self.export(self.run, [("delegate", "ttcs")])
+        task = self.run + ":delegate"
+        support_results.register(self.service, "ttcs", task, session_id=self.sid,
+                                 origin_run_id=self.run, tool_call_id="delegate")
+        register_related_run(self.service, {**self.spec, "run_id": "branch",
+            "domain": {**self.spec["domain"], "kind": "research_task", "id": f"ttcs:{task}:1:1"}},
+            "TTCS/Generator")
+        receipt = {"task_id": task, "terminal": True, "status": "completed",
+                   "branches": [{"status": "completed", "run_id": "branch"}]}
+        support_results.publish(self.service, "ttcs", task, receipt, source_version="first")
+
+        start = Barrier(6, timeout=20)
+        def open_submission(_):
+            with self.app.service() as service:
+                start.wait()
+                return trace_tools.read(service, self.sid, self.run, "delegate")
+
+        with patch.object(trace_tools, "_scaling_index", wraps=trace_tools._scaling_index) as load:
+            with ThreadPoolExecutor(max_workers=6) as workers:
+                results = list(workers.map(open_submission, range(6)))
+            self.assertTrue(all(r["related_traces"] == [] for r in results))
+            self.assertEqual(load.call_count, 1)
+            # A late file acknowledgement should appear without a new result.
+            path = self.export("branch", [("inspect", "read")])
+            reopened = trace_tools.read(self.service, self.sid, self.run, "delegate")
+            self.assertEqual(reopened["related_traces"], [path])
+            reopened["scaling_result"]["completed"] = 99
+            self.assertEqual(results[0]["scaling_result"]["completed"], 1)
+            self.assertEqual(load.call_count, 1)
+            with self.assertRaises(KeyError):
+                trace_tools.read(self.service, self.session(), self.run, "delegate")
+            updated = {**receipt, "status": "failed",
+                       "branches": [*receipt["branches"], {"status": "failed"}]}
+            support_results.publish(self.service, "ttcs", task, updated, source_version="continued")
+            current = trace_tools.read(self.service, self.sid, self.run, "delegate")
+            self.assertEqual(current["scaling_result"], {"status": "failed", "total": 2, "completed": 1})
+            self.assertEqual(load.call_count, 2)
+
     def test_live_knowledge_child_links_to_the_exact_request_after_parent_export(self):
         child = "live-child"
         register_related_run(self.service, {**self.spec, "run_id": child,
