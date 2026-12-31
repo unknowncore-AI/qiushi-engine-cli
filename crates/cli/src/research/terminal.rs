@@ -1,7 +1,7 @@
 use crossterm::style::{style, Color::AnsiValue, Stylize};
 use std::sync::LazyLock;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Copy)]
 pub(super) enum Tone {
@@ -140,11 +140,29 @@ pub(super) fn composer(label: &str, input: &str, width: usize, placeholder: bool
     )
 }
 
+// A direct VTE advances each non-combining code point, even inside a
+// joined emoji. A multiplexer may inherit VTE_VERSION but owns its grid.
+static VTE_COLUMNS: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var_os("VTE_VERSION").is_some()
+        && std::env::var("TERM").is_ok_and(|term| term.starts_with("xterm"))
+        && ["TMUX", "STY", "ZELLIJ", "TERM_PROGRAM"]
+            .iter()
+            .all(|name| std::env::var_os(name).is_none())
+});
+
+pub(super) fn grapheme_width(g: &str) -> usize {
+    if !g.is_ascii() && *VTE_COLUMNS {
+        g.chars().filter_map(UnicodeWidthChar::width).sum()
+    } else {
+        g.width()
+    }
+}
+
 pub(super) fn clip(value: &str, width: usize) -> String {
     clip_with_room(value, width).0
 }
 
-fn clip_with_room(value: &str, width: usize) -> (String, usize) {
+pub(super) fn clip_with_room(value: &str, width: usize) -> (String, usize) {
     let mut room = width;
     let mut text = String::new();
     // Keep the last complete prefix that still has space for an ellipsis.
@@ -153,7 +171,7 @@ fn clip_with_room(value: &str, width: usize) -> (String, usize) {
         .graphemes(true)
         .filter(|g| !g.starts_with(char::is_control))
     {
-        let Some(left) = room.checked_sub(g.width()) else {
+        let Some(left) = room.checked_sub(grapheme_width(g)) else {
             if width > 0 {
                 text.truncate(prefix.0);
                 text.push('…');
@@ -168,4 +186,14 @@ fn clip_with_room(value: &str, width: usize) -> (String, usize) {
         }
     }
     (text, room)
+}
+
+#[test]
+fn joined_emoji_and_accents_take_the_terminals_columns() {
+    let columns = if *VTE_COLUMNS { 6 } else { 2 };
+    let text = "汉e\u{301}👩🏽‍🔬";
+    let room = 3 + columns;
+    assert_eq!(grapheme_width("👩🏽‍🔬"), columns);
+    assert_eq!(clip_with_room(text, room), (text.to_owned(), 0));
+    assert_eq!(clip(text, room - 1), "汉e\u{301}…");
 }

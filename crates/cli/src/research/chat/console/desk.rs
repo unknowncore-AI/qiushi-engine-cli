@@ -8,7 +8,7 @@ use super::{
 };
 use crate::research::{
     scope::{self, ScopeArgs},
-    terminal::{composer, selected},
+    terminal::{clip_with_room, composer, selected},
     Value,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -522,14 +522,15 @@ impl Page {
                 let chars: Vec<_> = text.chars().collect();
                 view.layout(&chars, 0, room.max(1), usize::MAX);
                 for (row, range) in view.rows.iter().enumerate() {
-                    let text = clip(&chars[range.clone()].iter().collect::<String>(), room);
+                    let (text, left) =
+                        clip_with_room(&chars[range.clone()].iter().collect::<String>(), room);
                     let lead = if row == 0 {
                         std::mem::take(&mut prefix)
                     } else {
                         " ".repeat(indent)
                     };
                     if matches!(tone, Tone::Question) {
-                        let pad = " ".repeat(room.saturating_sub(text.width()));
+                        let pad = " ".repeat(left);
                         self.layout
                             .push(crate::research::terminal::surface(&format!(
                                 "{lead}{text}{pad}"

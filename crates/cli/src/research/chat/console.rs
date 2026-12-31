@@ -33,10 +33,10 @@ use std::{
     time::Duration,
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 pub(in crate::research) use welcome::Home;
 
-use super::super::terminal::{clip, paint, Tone};
+use super::super::terminal::{clip, grapheme_width, paint, Tone};
 
 // Button tracking includes the wheel without streaming every pointer movement
 // over SSH. Windows consoles need the native event mode.
@@ -77,7 +77,7 @@ fn for_each_cell(text: &[char], mut visit: impl FnMut(std::ops::Range<usize>, us
     let mut start = 0;
     for g in line.graphemes(true) {
         let end = start + g.chars().count();
-        visit(start..end, g.width());
+        visit(start..end, grapheme_width(g));
         start = end;
     }
 }
@@ -1741,19 +1741,25 @@ mod tests {
 
     #[test]
     fn composer_wrap_and_caret_use_the_same_grapheme_widths() {
-        let text: Vec<_> = "甲👩‍🔬x\n1234".chars().collect();
+        let col = 2 + grapheme_width("👩‍🔬");
+        let text: Vec<_> = format!("甲👩‍🔬x\n{}", "1".repeat(col)).chars().collect();
         let mut view = View::default();
-        view.layout(&text, text.len(), 5, 3);
-        assert_eq!(view.rows, [0..5, 6..10]);
+        view.layout(&text, text.len(), col + 1, 3);
+        assert_eq!(view.rows, [0..5, 6..6 + col]);
         assert_eq!(view.vertical(&text, text.len(), true), Some(4));
         assert_eq!(view.at_column(&text, 0, 3), Some(1));
-        assert_eq!(width_of(&text[..4]), 4);
+        assert_eq!(width_of(&text[..4]), col);
+        assert_eq!(width_of(&['标', '\t', '数']), 5);
     }
 
     #[test]
     fn composer_clips_emoji_presentation_at_the_right_margin() {
         let row = crate::research::terminal::composer("› ", "❤️", 3, false);
-        assert!(row.contains('…'));
+        assert!(row.contains(if grapheme_width("❤️") == 1 {
+            "❤️"
+        } else {
+            "…"
+        }));
     }
 
     #[test]
