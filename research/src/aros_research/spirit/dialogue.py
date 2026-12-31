@@ -315,7 +315,7 @@ def _dialogue_run(service, session_id, task, *, actor, kind, command_id, input_i
     with service.store.transaction(session_id, command_id=command_id):
         run_id = _existing_dialogue(service, request, command_id, input_id, actor=actor, kind=kind, operation=operation)
         if not run_id:
-            session = service.context_state(session_id)
+            session = service.context_state(session_id, recheck="dialogue")
             if (omitted.intersection(session["pending_human_message_ids"])
                     or _dialogue_source(service, session, actor, kind, source_run_id) != source):
                 raise DialoguePreparationChanged("Session changed during dialogue preparation; retry with the current context")
@@ -434,7 +434,7 @@ def branch(service, session_id, run_id, prompt, *, command_id=None, input_id=Non
         if saved:
             return service.store.require("research_branches", saved["id"])
         service.lifecycle.ensure_active("session", session_id)
-        session = service.context_state(session_id)
+        session = service.context_state(session_id, recheck="branch")
         if session["cancelled"]:
             raise ValueError("Session is cancelled")
         if session["paused"]:
@@ -489,7 +489,12 @@ def branch(service, session_id, run_id, prompt, *, command_id=None, input_id=Non
         session["model"] = deepcopy(captured["snapshot"]["spec"]["model"])
         session["tools"] = deepcopy(captured["snapshot"]["spec"].get("tools", []))
         # A dialogue's Step reference is provenance, not Core execution ownership.
-        step = service.store.require("research_steps", source["step_id"]) if source["step_id"] and source["kind"] != "dialogue" else None
+        step = None
+        if source["step_id"] and source["kind"] != "dialogue":
+            step = service.store.one("SELECT id,loop_id FROM research_steps WHERE id=:step AND session_id=:session",
+                                     {"step": source["step_id"], "session": session_id})
+            if step is None:
+                raise KeyError(source["step_id"])
         run = prepare_run(service, session, actor=source["actor"], kind="branch", messages=messages, step=step, parent=run_id,
                           parent_spec=captured["snapshot"]["spec"])
         service.db.execute("""INSERT INTO research_branches

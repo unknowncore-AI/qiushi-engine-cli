@@ -18,6 +18,47 @@ def message(key, role, text, **fields):
 
 
 class ContextInputsTests(TestCase):
+    def test_admission_recheck_preserves_goal_attribution_budget_and_concurrent_input(self):
+        from aros_research.spirit.dialogue import _dialogue_source
+
+        root = self.enterContext(TemporaryDirectory())
+        db = connect(Path(root) / "research.sqlite")
+        self.addCleanup(db.close)
+        service = ResearchService(db, None)
+        sid = service.create_session("Resolve two lines", scope=dict(user_id="u", workspace_id="w"),
+            workspace_root=root, model={"model": "fixture"}, max_total_tokens=12000,
+            sync_instruction_files=False)["id"]
+        service.start_loop(sid, include_snapshot=False)
+        run = admit_step(service, sid, execution_allowed=True)
+        with service.store.transaction(sid):
+            source = service.store.message(sid, "human", [{"type": "text", "text": "Allow drift."}])
+            db.execute("UPDATE research_runs SET usage=:usage WHERE id=:run",
+                       {"usage": json.dumps({"total_tokens": 137}), "run": run})
+        service.revise_goal(sid, "Fit both lines with drift", reason="Shared baseline",
+            expected_revision=1, source_message_id=source, author="Agent1", include_snapshot=False)
+        with service.store.transaction(sid):
+            service.store.message(sid, "human", [{"type": "text", "text": "More data " * 3000}])
+        full = service.context_state(sid)
+        core = service.context_state(sid, recheck="core")
+        dialogue = service.context_state(sid, recheck="dialogue")
+        branch = service.context_state(sid, recheck="branch")
+        self.assertEqual(core["goal_source"]["actor"], "Agent1")
+        self.assertNotIn("steps", branch)
+        for state in (core, dialogue, branch):
+            self.assertEqual(state["goal_source"], full["goal_source"])
+            self.assertEqual(state["usage"]["known_total_tokens"], 137)
+        self.assertNotIn("artifacts", core["steps"][0])
+        self.assertNotIn("More data", json.dumps(core["conversation"]))
+        expected = service.admission_context_source(full)
+        self.assertEqual(service.admission_context_source(core), expected)
+        def spirit(state):
+            return _dialogue_source(service, state, "SessionSpirit", "spirit", None)
+        self.assertEqual(spirit(full), spirit(dialogue))
+        with service.store.transaction(sid):
+            service.store.message(sid, "human", [{"type": "text", "text": "Ignore the last sample."}])
+        self.assertNotEqual(service.admission_context_source(service.context_state(sid, recheck="core")), expected)
+        self.assertNotEqual(spirit(service.context_state(sid, recheck="dialogue")), spirit(full))
+
     def test_a_correction_after_a_tool_does_not_consume_the_result(self):
         pair = [message("request", "assistant", "", tool_calls=[dict(tool_call_id="read")]),
                 message("output", "tool", "coefficient = 0.3", tool_call_id="read")]

@@ -7,7 +7,7 @@ from functools import cached_property
 import base64
 import json
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from aros_research.context import ContextCompiler, MODES, ROLES
 from aros_research.context.compiler import text_message
@@ -578,8 +578,8 @@ class ResearchService:
         return self.store.one(f"SELECT {session_status_sql(self)} AS status FROM research_sessions s WHERE s.id=:session",
                               {"session": session_id})["status"]
 
-    def context_state(self, session_id):
-        """Context inputs only; do not recursively load historical Run payloads."""
+    def context_state(self, session_id, *, recheck: Literal["core", "dialogue", "branch"] | None = None):
+        """Load compiler inputs, or the fields needed to admit an already prepared request."""
         session = decoded(self.store.require("research_sessions", session_id), "scope", "model", "tools", "execution_target")
         from .context_policy import configuration
         session["context_policy"] = configuration(self, session_id)["context_policy"]
@@ -590,20 +590,42 @@ class ResearchService:
             WHERE g.session_id=:session AND g.revision=:revision""",
             {"session": session_id, "revision": session["goal_revision"]})
         session["goal"] = goal.pop("goal")
-        session["loops"] = self.store.all("SELECT * FROM research_loops WHERE session_id=:session ORDER BY ordinal", {"session": session_id})
-        session["steps"] = [decoded(row, "meta_trace", "artifacts") for row in self.store.all(
-            "SELECT id,loop_id,ordinal,role,phase,status,run_id,meta_trace,artifacts,created_at,committed_at FROM research_steps WHERE session_id=:session ORDER BY ordinal", {"session": session_id})]
-        session["conversation"] = [decoded(row, "content") for row in self.store.all(
-            "SELECT * FROM research_messages WHERE session_id=:session ORDER BY seq", {"session": session_id})]
+        params = {"session": session_id}
+        if recheck in {"core", "branch"}:
+            # The admission source compares the last sequence. Only goal_editor
+            # needs any message body, including when a later reply follows it.
+            messages = self.store.all("""SELECT seq,id,actor,kind,source_message_id,
+                CASE WHEN kind='goal_revision' THEN content END AS content
+                FROM research_messages WHERE session_id=:session AND seq IN (
+                    SELECT MAX(seq) FROM research_messages WHERE session_id=:session
+                    UNION ALL SELECT MAX(seq) FROM research_messages WHERE session_id=:session AND kind='goal_revision')
+                ORDER BY seq""", params)
+        else:
+            messages = self.store.all("SELECT * FROM research_messages WHERE session_id=:session ORDER BY seq", params)
+        session["conversation"] = [decoded(row, "content") for row in messages]
         from aros_research.context.conversation import goal_editor
         session["goal_source"] = goal_editor(session, goal)
-        from .decisions import annotate
-        annotate(self, session_id, session["conversation"], for_model=True)
+        if not recheck or session["max_total_tokens"] is not None:
+            session["usage"] = self._usage(session_id)
+        if recheck == "branch":
+            return session
+        session["loops"] = self.store.all("SELECT * FROM research_loops WHERE session_id=:session ORDER BY ordinal", params)
+        if recheck:
+            session["steps"] = self.store.history_rows(
+                {name: name for name in ("id", "loop_id", "run_id", "status")},
+                "research_steps WHERE session_id=:session", "ordinal", params)
+        else:
+            session["steps"] = [decoded(row, "meta_trace", "artifacts") for row in self.store.all(
+                "SELECT id,loop_id,ordinal,role,phase,status,run_id,meta_trace,artifacts,created_at,committed_at FROM research_steps WHERE session_id=:session ORDER BY ordinal", params)]
+        if recheck != "core":
+            from .decisions import annotate
+            annotate(self, session_id, session["conversation"], for_model=True)
         session["pending_human_message_ids"] = [row["message_id"] for row in self.store.all(
             "SELECT message_id FROM research_replies WHERE session_id=:session AND state IN ('pending','awaiting','needs_attention')",
             {"session": session_id})]
+        if recheck:
+            return session
         session["spirit_memory"] = decoded(self.store.one("SELECT * FROM research_spirit_memory WHERE session_id=:session ORDER BY revision DESC LIMIT 1", {"session": session_id}), "content", "artifacts", "source_cut")
-        session["usage"] = self._usage(session_id)
         session["budget"] = self._budget(session)
         return session
 
