@@ -886,7 +886,10 @@ impl Harness {
         };
         // The attempt's writer has drained. Its events and provider are
         // immutable, so recovering usage need not block unrelated writers.
-        let recovered = budgets::read_attempt_usage(attempt_id, || self.inner.store.reader())?;
+        let mut counters = costs::StreamCounters::new();
+        let recovered = budgets::read_attempt_usage(
+            attempt_id, || self.inner.store.reader(), |event| counters.observe(event),
+        )?;
         self.inner.store.mutate_state(id, |transaction, snapshot| {
             if settled(transaction)? { return Ok(Vec::new()); }
             crate::model_attempts::settle_interrupt(transaction, snapshot, attempt_id, status)?;
@@ -901,7 +904,7 @@ impl Harness {
                 }
             }
             let reported = budgets::save_attempt_usage(transaction, attempt_id, recovered)?;
-            costs::record(transaction, attempt_id)?;
+            costs::record_with_stream(transaction, attempt_id, Some(counters))?;
             if let Some(usage) = reported {
                 emit(transaction, snapshot, RunEventKind::UsageRecorded,
                     json!({"turn_id":turn_id,"attempt_id":attempt_id,"usage":usage,"source":"terminal_response"}))?;

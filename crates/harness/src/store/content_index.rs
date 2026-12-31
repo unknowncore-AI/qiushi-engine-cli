@@ -52,11 +52,15 @@ pub(crate) fn message(value: &Message) -> Result<String> {
     Ok(index.to_string())
 }
 
+pub(crate) fn stream_usage(data: &Value) -> Option<&Value> {
+    let raw = data.get("data")?;
+    [raw.get("usage"), raw.get("usageMetadata"), raw["message"].get("usage"),
+        raw["delta"].get("usage"), raw["response"].get("usage"), raw["metadata"].get("usage")]
+        .into_iter().flatten().find(|value| !value.is_null())
+}
+
 pub(crate) fn event(value: &RunEvent) -> Result<String> {
     let data = &value.data;
-    let usage = ["/data/usage", "/data/usageMetadata", "/data/message/usage", "/data/delta/usage",
-        "/data/response/usage", "/data/metadata/usage"].into_iter()
-        .find_map(|path| data.pointer(path).filter(|value| !value.is_null()));
     let mut fields = json!({
         "turn_id":text(&data["turn_id"]),
         "attempt_id":text(&data["attempt_id"])
@@ -74,7 +78,7 @@ pub(crate) fn event(value: &RunEvent) -> Result<String> {
         fields["import_source"] = json!({});
     }
     let mut indexed = json!({"kind": value.kind, "occurred_at": value.occurred_at, "data": fields});
-    if let Some(usage) = usage {
+    if let Some(usage) = stream_usage(data) {
         indexed["usage_json"] = Value::String(usage.to_string());
     }
     Ok(indexed.to_string())

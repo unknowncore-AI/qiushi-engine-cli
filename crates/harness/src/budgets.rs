@@ -40,13 +40,14 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
 }
 
 pub(crate) fn recover_attempt_usage(db: &Connection, attempt: &str) -> Result<Option<Usage>> {
-    let recovered = read_attempt_usage(attempt, || Ok(db))?;
+    let recovered = read_attempt_usage(attempt, || Ok(db), |_| {})?;
     save_attempt_usage(db, attempt, recovered)
 }
 
 pub(crate) fn read_attempt_usage<C: std::ops::Deref<Target = Connection>>(
     attempt: &str,
     connection: impl Fn() -> Result<C>,
+    mut observe: impl FnMut(&Value),
 ) -> Result<(Option<Usage>, &'static str)> {
     let (run, response, model, operation): (Option<String>, Option<String>, Option<String>, Option<String>) = connection()?.query_row(
         crate::store::queries::ATTEMPT_USAGE_CONTEXT, [attempt], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
@@ -72,6 +73,7 @@ pub(crate) fn read_attempt_usage<C: std::ops::Deref<Target = Connection>>(
                 after = row.get(0)?;
                 let event: RunEvent = serde_json::from_str(&row.get::<_, String>(1)?)?;
                 stream.observe(&event.data);
+                observe(&event.data);
             }
             if last { break; }
         }

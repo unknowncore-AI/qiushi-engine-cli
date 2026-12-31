@@ -877,7 +877,10 @@ mod tests {
             let (turn, attempt) = fixture.admit(id, None, &forecast(800, 1500, 1500)).unwrap();
             let delta = |data| json!({"turn_id":turn,"attempt_id":attempt,"event_type":"message","data":data});
             let store = &harness.inner.store;
-            store.append_model_delta(id, delta(json!({"choices":[{"index":0,"finish_reason":null}]}))).unwrap();
+            store.append_model_delta(id, delta(json!({
+                "choices":[{"index":0,"finish_reason":null}],
+                "usage":{"prompt_tokens_details":{"cached_tokens":9,"audio_tokens":2}}
+            }))).unwrap();
             let fragments = vec![delta(json!({"choices":[{"index":1,"delta":{"content":"Δ"}}]})); 128];
             for _ in 0..3 {
                 store.append_model_deltas(id, &fragments).unwrap();
@@ -887,10 +890,25 @@ mod tests {
                 choices.push(json!({"index":0,"finish_reason":"stop"}));
             }
             store.append_model_delta(id, delta(json!({"choices":choices,
-                "usage":{"prompt_tokens":31,"completion_tokens":7,"total_tokens":38}}))).unwrap();
+                "usage":{"prompt_tokens":31,"completion_tokens":7,"total_tokens":38,
+                    "prompt_tokens_details":{"audio_tokens":3}}}))).unwrap();
             let error = HarnessError::Provider("Stream closed before DONE".into());
             harness.record_attempt_error(id, &turn, &attempt, &error, "failed").unwrap();
             assert_eq!(harness.run_usage_summary(id).unwrap().total_tokens, expected);
+            let db = store.connection.lock().unwrap();
+            let saved = || db.query_row(Sql::new("saved interrupted cost",
+                "SELECT projection,reference_usage FROM attempt_costs WHERE attempt_id=?1",
+                "SELECT projection,reference_usage FROM attempt_costs WHERE attempt_id=$1"),
+                [&attempt], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?))).unwrap();
+            let initial = saved();
+            let raw: Value = serde_json::from_str(&initial.1).unwrap();
+            if expected.is_some() {
+                assert_eq!(raw["usage"]["prompt_tokens_details"], json!({"cached_tokens":9,"audio_tokens":3}));
+            } else {
+                assert!(raw.is_null());
+            }
+            crate::costs::record(&db, &attempt).unwrap();
+            assert_eq!(saved(), initial, "repricing from durable events must reproduce the live counters");
         }
     }
 

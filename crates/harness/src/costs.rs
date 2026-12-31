@@ -54,7 +54,12 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
     Ok(())
 }
 pub(crate) fn record(db: &Connection, id: &str) -> Result<()> {
-    let input = input::read(db, &[id])?
+    record_with_stream(db, id, None)
+}
+
+pub(crate) fn record_with_stream(db: &Connection, id: &str, stream: Option<StreamCounters>) -> Result<()> {
+    let merged = stream.and_then(|counters| counters.0);
+    let input = input::read(db, &[id], merged.map(|value| (id, value)))?
         .pop()
         .ok_or(aros_storage::Error::NoRows)?;
     let cost = estimate_at(
@@ -75,6 +80,27 @@ pub(crate) fn record(db: &Connection, id: &str) -> Result<()> {
     )?;
     Ok(())
 }
+// Use the same metadata as the durable event index while recovering a live
+// attempt. Only the usage owner can establish that the report is terminal.
+pub(crate) struct StreamCounters(Option<Value>);
+
+impl StreamCounters {
+    pub(crate) fn new() -> Self {
+        Self(Some(json!({})))
+    }
+
+    pub(crate) fn observe(&mut self, event: &Value) {
+        if let Some(value) = crate::store::content_index::stream_usage(event) {
+            if !value.is_object() {
+                // Leave nonstandard values to the original backend-specific reader.
+                self.0 = None;
+            } else if let Some(merged) = &mut self.0 {
+                merge(merged, value);
+            }
+        }
+    }
+}
+
 // Only called after the common usage owner has established a terminal report.
 // Fetch metadata, not the model's possibly very large text/image stream.
 fn stream_counters(db: &Connection, run: &str, id: &str, provider: &str) -> Result<Value> {
@@ -85,11 +111,15 @@ fn stream_counters(db: &Connection, run: &str, id: &str, provider: &str) -> Resu
             merge(&mut merged, &serde_json::from_str(&value)?);
         }
     }
-    Ok(if matches!(provider, "gemini" | "vertex_gemini") {
+    Ok(reported_counters(provider, merged))
+}
+
+fn reported_counters(provider: &str, merged: Value) -> Value {
+    if matches!(provider, "gemini" | "vertex_gemini") {
         json!({"usageMetadata":merged})
     } else {
         json!({"usage":merged})
-    })
+    }
 }
 fn merge(target: &mut Value, value: &Value) {
     if let (Some(target), Some(value)) = (target.as_object_mut(), value.as_object()) {
