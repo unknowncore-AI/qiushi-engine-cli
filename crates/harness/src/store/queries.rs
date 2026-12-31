@@ -1003,10 +1003,12 @@ CREATE TABLE IF NOT EXISTS run_messages(run_id TEXT NOT NULL REFERENCES runs(run
                attempt_id TEXT PRIMARY KEY REFERENCES attempt_models(attempt_id) ON DELETE CASCADE,
                until_ms INTEGER NOT NULL
              );
+             -- Keep the tool directory before either large JSON body. Reading
+             -- a trailing field can require walking every SQLite overflow page.
              CREATE TABLE IF NOT EXISTS tool_calls (
                tool_call_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id),
                turn_id TEXT NOT NULL REFERENCES turns(turn_id), position INTEGER NOT NULL,
-               call TEXT NOT NULL, execution_id TEXT, status TEXT NOT NULL, result TEXT
+               execution_id TEXT, status TEXT NOT NULL, index_data TEXT, call TEXT NOT NULL, result TEXT
              );
              CREATE INDEX IF NOT EXISTS events_by_kind ON events(run_id,json_extract(event,'$.kind'),seq);
              CREATE INDEX IF NOT EXISTS events_by_attempt ON events(run_id,json_extract(event,'$.data.attempt_id'),seq) WHERE json_extract(event,'$.kind')='model_delta';

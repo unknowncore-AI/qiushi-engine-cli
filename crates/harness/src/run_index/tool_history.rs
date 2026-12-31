@@ -13,6 +13,9 @@ fn text_field(postgres: bool, field: &str) -> String {
     format!("CASE WHEN {kind} THEN SUBSTR({value},1,240) END")
 }
 
+const SQLITE_TOOL_ERROR: &str =
+    "COALESCE(json_extract(t.index_data,'$.is_error'),json_extract(t.result,'$.is_error'))";
+
 fn projection(postgres: bool, sequence: &str) -> String {
     // SQLite keeps old rows without an index. Only those rows need the
     // original call and result. A missing title is normal on indexed calls.
@@ -26,7 +29,7 @@ fn projection(postgres: bool, sequence: &str) -> String {
             ELSE json_extract(json_extract(t.index_data,'$.title_json'),'$') END")
     };
     let error = if postgres { "(t.index_data::jsonb->>'is_error')::boolean" }
-        else { "COALESCE(json_extract(t.index_data,'$.is_error'),json_extract(t.result,'$.is_error'))" };
+        else { SQLITE_TOOL_ERROR };
     let action = if postgres { text_field(true, "arguments.action") } else {
         format!("CASE WHEN json_type(t.index_data,'$.arguments.action') IS NULL THEN {} \
             ELSE SUBSTR(json_extract(t.index_data,'$.arguments.action'),1,240) END", text_field(false, "arguments.action"))
@@ -101,11 +104,11 @@ fn statistics(postgres: bool, named: bool, exclude_observers: bool) -> String {
     let scoped = format!("SELECT r.run_id FROM runs r WHERE {}={} AND {}={} AND {}={}{observers}",
         field("scope.user_id"), parameter(1), field("scope.workspace_id"), parameter(2),
         field("domain.session_id"), parameter(3));
-    let tools = if postgres { "tool_calls t" } else { "tool_calls t INDEXED BY tools_statistics" };
-    let error = if postgres { "(t.index_data::jsonb->>'is_error')::boolean=true" }
-        else { "json_extract(t.result,'$.is_error')=1" };
-    // Keep the error expression in an index predicate, not an aggregate over
-    // result bodies. Both counts use only the compact statistics index.
+    let tools = if !postgres && named { "tool_calls t INDEXED BY tools_statistics" } else { "tool_calls t" };
+    // A GROUP BY aggregate can spool the whole result before testing the
+    // error flag. Filter first using the same compact field as the list.
+    let error = if postgres { "(t.index_data::jsonb->>'is_error')::boolean=true".into() }
+        else { format!("{SQLITE_TOOL_ERROR}=1") };
     let counts = |extra: &str| format!("SELECT t.run_id,t.status,COUNT(*) AS count \
         FROM scoped s JOIN {tools} ON t.run_id=s.run_id WHERE 1=1{filter}{extra} GROUP BY t.run_id,t.status");
     format!("WITH scoped AS ({scoped}), totals AS ({}), errors AS ({}) \
@@ -249,4 +252,31 @@ impl Harness {
         tx.commit()?;
         Ok(out)
     }
+}
+
+#[test]
+fn sqlite_counts_indexed_and_legacy_errors_in_their_original_status() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(crate::store::queries::BASE_SCHEMA).unwrap();
+    db.execute_batch(Sql::new("fixture tools", r#"
+        INSERT INTO runs(run_id,snapshot) VALUES('r',
+            '{"spec":{"scope":{"user_id":"u","workspace_id":"w"},"domain":{"session_id":"s"}}}');
+        INSERT INTO turns(turn_id,run_id,ordinal,status,request) VALUES('t','r',1,'tools','{}');
+        INSERT INTO tool_calls(tool_call_id,run_id,turn_id,position,call,status,result,index_data) VALUES
+            ('a','r','t',0,'{"name":"read"}','completed','{"is_error":true}',NULL),
+            ('b','r','t',1,'{"name":"read"}','completed','{"is_error":false}','{"is_error":false}'),
+            ('c','r','t',2,'{"name":"write"}','completed','{"is_error":true}','{"is_error":true}'),
+            ('d','r','t',3,'{"name":"read"}','external',NULL,'{"is_error":null}');
+    "#, "")).unwrap();
+    let counts = |args: &[&str]| {
+        let sql = statistics(false, args.len() == 4, true);
+        db.query(Sql::new("tool counts", &sql, ""), args.iter().map(|v| Cell::Text((*v).into())).collect::<Vec<_>>()).unwrap()
+            .into_iter().map(|r| (
+                r.get::<_, String>(1).unwrap(), r.get::<_, u64>(2).unwrap(), r.get::<_, u64>(3).unwrap(),
+            )).collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(counts(&["u", "w", "s"]),
+        [("completed".into(), 3, 2), ("external".into(), 1, 0)].into());
+    assert_eq!(counts(&["u", "w", "s", "read"]),
+        [("completed".into(), 2, 1), ("external".into(), 1, 0)].into());
 }
