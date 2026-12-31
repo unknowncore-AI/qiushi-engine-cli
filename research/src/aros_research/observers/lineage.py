@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 
 from aros_research.outputs import visible_files
-from aros_research.storage.sql import json_array_length, json_text, read_json_metadata
+from aros_research.storage.sql import json_array_length, json_text, legacy_json_field, read_json_metadata
 from aros_research.context.meta_trace import research_relay, relay_state
 from aros_research.run_projection import step_relay_sql
 from aros_research.spirit.boundary import latest_review_sql
@@ -73,6 +73,25 @@ def _forks(service, session_id):
     return origin, forks
 
 
+def _steps(service, values):
+    dialect = service.db.dialect
+
+    relay = legacy_json_field(dialect, "relay", "meta_trace", step_relay_sql(dialect, "meta_trace"),
+                              when="trace_record IS NULL")
+    outputs = legacy_json_field(dialect, "outputs", "checkpoint", json_text(dialect, "checkpoint", "outputs"),
+                                when="trace_record IS NULL AND status='committed'")
+
+    def read(checkpoint, trace):
+        return service.store.all(f"""SELECT id,loop_id,ordinal,role,phase,status,run_id,trace_record,
+            ({latest_review_sql('research_steps.id')}) AS review_id,{relay},{outputs},
+            CASE WHEN status='committed' AND (trace_record IS NULL OR
+                {json_array_length(dialect, trace, 'outputs', 'files')} > 0)
+                THEN {json_text(dialect, checkpoint, 'workspace_capture', 'command_id')} END AS capture_command,
+            created_at,committed_at FROM research_steps WHERE session_id=:session ORDER BY ordinal""", values)
+
+    return read_json_metadata(service.db, read, "checkpoint", "trace_record")
+
+
 def lineage(service, session_id):
     session = service.store.require("research_sessions", session_id)
     values = {"session": session_id}
@@ -83,18 +102,16 @@ def lineage(service, session_id):
     steps = []
     by_step = {}
     review_ids = {}
-    for row in service.store.all(f"""SELECT id,loop_id,ordinal,role,phase,status,run_id,trace_record,
-            ({latest_review_sql('research_steps.id')}) AS review_id,
-            CASE WHEN trace_record IS NULL THEN {step_relay_sql(service.db.dialect, 'meta_trace')} END AS relay,
-            CASE WHEN trace_record IS NULL AND status='committed'
-                THEN {json_text(service.db.dialect, 'checkpoint', 'outputs')} END AS outputs,
-            CASE WHEN status='committed' AND (trace_record IS NULL OR
-                {json_array_length(service.db.dialect, 'trace_record', 'outputs', 'files')} > 0)
-                THEN {json_text(service.db.dialect, 'checkpoint', 'workspace_capture', 'command_id')} END AS capture_command,
-            created_at,committed_at FROM research_steps WHERE session_id=:session ORDER BY ordinal""", values):
+    for row in _steps(service, values):
         if row["trace_record"] is None:
-            relay = research_relay({"Research-Relay": json.loads(row["relay"] or "null")})
-            outputs = json.loads(row["outputs"]) if row["outputs"] else None
+            if row.get("original_relay"):
+                relay = research_relay(json.loads(row["original_relay"]))
+            else:
+                relay = research_relay({"Research-Relay": json.loads(row["relay"] or "null")})
+            if row.get("original_outputs"):
+                outputs = json.loads(row["original_outputs"]).get("outputs")
+            else:
+                outputs = json.loads(row["outputs"]) if row["outputs"] else None
         else:
             saved = json.loads(row["trace_record"])
             relay, outputs = saved["relay"], saved["outputs"]

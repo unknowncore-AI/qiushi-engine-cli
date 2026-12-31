@@ -15,7 +15,7 @@ from .core.session_ids import allocate_session_id
 from .database import migrate
 from .outputs import capture_matches, capture as capture_outputs
 from .storage.locks import OperationBusy
-from .storage.sql import json_int, json_text
+from .storage.sql import json_int, json_text, legacy_json_field
 from .trace_files import file_lock
 from .workspace_layout import workspace_directory
 
@@ -381,15 +381,23 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
             selected_goal["fork_revision"] = service._revise_goal(session, selected_goal["goal"],
                 "Continue the goal at the selected historical Step", None,
                 actor=selected_goal["actor"], source_actor=selected_goal.get("source_actor"))
+        legacy = legacy_json_field(service.db.dialect, "environments", "s.checkpoint",
+            json_text(service.db.dialect, "s.checkpoint", "execution_environments"), when="e.content IS NULL")
         history = [dict(row) for row in service.db.execute(
-            f"""SELECT id,loop_id,run_id,ordinal,role,phase,status,meta_trace,artifacts,
-                {json_text(service.db.dialect, 'checkpoint', 'execution_environments')} AS execution_environments
-                FROM research_steps WHERE session_id=:session AND ordinal<=:ordinal AND status='committed' ORDER BY ordinal""",
+            f"""SELECT s.id,s.loop_id,s.run_id,s.ordinal,s.role,s.phase,s.status,s.meta_trace,s.artifacts,
+                e.content AS frozen,{legacy}
+                FROM research_steps s LEFT JOIN research_environment_snapshots e ON e.step_id=s.id AND e.run_id=s.run_id
+                WHERE s.session_id=:session AND s.ordinal<=:ordinal AND s.status='committed' ORDER BY s.ordinal""",
             {"session": source_session, "ordinal": step["ordinal"]})]
         for item in history:
-            frozen = item.pop("execution_environments")
-            if frozen is not None:
-                item["execution_environments"] = json.loads(frozen)
+            frozen, previous = item.pop("frozen"), item.pop("environments")
+            original = item.pop("original_environments", None)
+            if original is not None:
+                environments = json.loads(original).get("execution_environments")
+                if environments is not None:
+                    item["execution_environments"] = environments
+            elif frozen is not None or previous is not None:
+                item["execution_environments"] = json.loads(frozen if frozen is not None else previous)
             item.update(meta_trace=json.loads(item["meta_trace"]), artifacts=json.loads(item["artifacts"]), source_session_id=source_session)
         prior = inherited(service, source_session)
         native_id = checkpoint["completed_run_snapshot"]["id"]

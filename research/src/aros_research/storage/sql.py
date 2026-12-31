@@ -22,6 +22,16 @@ def read_json_metadata(db, read, *columns):
     return read(*(rf"replace(replace({column},'\\','\u005c'),'\u0000','\ufffd')" for column in columns))
 
 
+def legacy_json_field(dialect, name, original, projection, *, when):
+    """Return one field from an old record, keeping unprojectable originals lossless."""
+    if dialect != "postgresql":
+        return f"CASE WHEN {when} THEN {projection} END AS {name}"
+    # Authored content must not be changed even if jsonb rejects an escaped NUL.
+    raw = rf"strpos({original},'\u0000')>0"
+    return (f"CASE WHEN {when} AND {raw} THEN {original} END AS original_{name},"
+            f"CASE WHEN {when} AND NOT ({raw}) THEN {projection} END AS {name}")
+
+
 def _paths(keys: tuple[str, ...]) -> tuple[str, str]:
     if any(not key.isidentifier() for key in keys):
         raise ValueError("JSON field keys must be identifiers")
