@@ -98,25 +98,28 @@ class ResearchService:
         instruction_files = refresh_instructions(self, session_id)
         with self.db.transaction():
             source_cursor = self.store.event_cursor(session_id)
-            session = decoded(self.store.require("research_sessions", session_id), "scope", "tools")
             state = self.context_state(session_id) if not task or self.history_context or for_admission else None
+            session = state if state is not None else decoded(
+                self.store.require("research_sessions", session_id, columns="scope,workspace_root"), "scope")
+            scope = deepcopy(session["scope"])
             admission_source = self.admission_context_source(state) if for_admission else None
             review = None
             if not task:
                 from aros_research.context.conversation import retrieval_input
                 from aros_research.context.meta_trace import research_relay
                 from aros_research.spirit.boundary import continuation
-                review = continuation(self, session_id)
+                review = (deepcopy(admission_source["completion_review"]) if for_admission
+                          else continuation(self, session_id))
                 previous = next((step for step in reversed(state["steps"])
                     if step["loop_id"] == state["current_loop"] and step["status"] == "committed"), None)
                 relay = research_relay(previous["meta_trace"]).get("rx_task", "") if previous else ""
                 text = retrieval_input(state["conversation"])
                 task = "\n".join(dict.fromkeys(item for item in (state["goal"], relay, text) if item))
-        entries = deepcopy(self.shared_context(session["scope"], task=task))
+        entries = deepcopy(self.shared_context(scope, task=task))
         history = {}
         if self.history_context:
             history = self.history_context(session_id, task=task, history_state=state) or {}
-        knowledge = self.knowledge_context(session["scope"], session_id, workspace_root=session["workspace_root"])
+        knowledge = self.knowledge_context(scope, session_id, workspace_root=session["workspace_root"])
         guidance = None
         if for_admission and run_id is not None:
             from aros_research.context.skills import writing_guidance
