@@ -88,12 +88,16 @@ def refresh(service, session_id):
 
 def retire_cancelled_creates(service, session_id):
     """Close local preparations only after reconciliation confirmed no native Run."""
+    pending = """SELECT id FROM research_runs WHERE session_id=:session
+        AND status='pending_create' AND snapshot IS NULL AND EXISTS(
+            SELECT 1 FROM research_outbox o WHERE o.run_id=research_runs.id
+            AND o.operation='reconcile_create' AND o.state='retained')"""
+    params = {"session": session_id}
+    if not service.store.one(pending + " LIMIT 1", params):
+        return
     with coordinate(service, session_id), service.store.transaction(session_id):
         check(service, session_id)
-        absent = service.store.all("""SELECT id FROM research_runs WHERE session_id=:session
-            AND status='pending_create' AND snapshot IS NULL AND EXISTS(
-                SELECT 1 FROM research_outbox o WHERE o.run_id=research_runs.id
-                AND o.operation='reconcile_create' AND o.state='retained')""", {"session": session_id})
+        absent = service.store.all(pending, params)
         for run in absent:
             service.db.execute("UPDATE research_runs SET status='cancelled',consumed=1 WHERE id=:id", run)
             service.store.event(session_id, "run_creation_cancelled", {"run_id": run["id"], "native_exists": False})

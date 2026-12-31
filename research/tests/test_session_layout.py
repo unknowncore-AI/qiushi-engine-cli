@@ -100,6 +100,30 @@ class SessionLayoutTests(unittest.TestCase):
             second.result()
         self.assertEqual(entered, [1, 2])
 
+    def test_cancel_during_job_lookup_does_not_restart_the_session(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        host = Mock(spec=["jobs"])
+        app = ResearchApplication(root, host)
+        with app.service() as service:
+            sid = service.create_session("Inspect", scope={"user_id": "u", "workspace_id": "w"},
+                workspace_root=root, model={"model": "fixture"}, sync_instruction_files=False,
+                include_snapshot=False)["id"]
+
+        def cancel_while_reading(*args, **kwargs):
+            with app.service() as service:
+                service.cancel(sid, command_id="cancel", include_snapshot=False)
+            return {"items": [], "has_more": False}
+
+        host.jobs.side_effect = cancel_while_reading
+        with self.assertRaises(HarnessError) as failure:
+            app.dispatch("POST", f"/v1/research/sessions/{sid}/loops?view=receipt", {"command_id": "start"})
+        self.assertEqual(failure.exception.status, 409)
+        self.assertEqual(failure.exception.error["code"], "execution_control_conflict")
+        with app.service() as service:
+            self.assertTrue(service.store.require("research_sessions", sid)["cancelled"])
+            self.assertFalse(service.store.one("SELECT id FROM research_loops"))
+            self.assertFalse(service.store.one("SELECT id FROM research_commands WHERE id='start'"))
+
     def test_loop_receipt_starts_once_and_keeps_the_full_view_available(self):
         root = self.enterContext(tempfile.TemporaryDirectory())
         wake = []

@@ -377,20 +377,24 @@ class ResearchService:
 
     def start_loop(self, session_id, *, goal=None, mode=None, max_steps=UNSET, stage=None,
                     agent=None, phase=None, delivery=False, command_id=None, caller_run_id=None,
-                    expected_domain_revision=None, include_snapshot=True):
+                    expected_domain_revision=None, include_snapshot=True, launch_queue=None):
         from aros_research.loop_work import coordinate, refresh
+        from .execution_control import command_cursor
+        # A later cancellation must not turn an outstanding start into a restart.
+        observed_controls = command_cursor(self, session_id)
         with coordinate(self, session_id):
             if not self.db.in_transaction:
                 refresh(self, session_id)
             result = self._start_loop(session_id, goal=goal, mode=mode, max_steps=max_steps, stage=stage,
                                       agent=agent, phase=phase, delivery=delivery,
                                       command_id=command_id, caller_run_id=caller_run_id,
-                                      expected_domain_revision=expected_domain_revision)
+                                      expected_domain_revision=expected_domain_revision,
+                                      observed_controls=observed_controls, launch_queue=launch_queue)
             return self.snapshot(session_id) if include_snapshot else result
 
     def _start_loop(self, session_id, *, goal=None, mode=None, max_steps=UNSET, stage=None,
                     agent=None, phase=None, delivery=False, command_id=None, caller_run_id=None,
-                    expected_domain_revision=None):
+                    expected_domain_revision=None, observed_controls=None, launch_queue=None):
         from aros_research.loop_work import can_start, cancelled_handoff, check
         from aros_research.client import HarnessError
         from .execution_control import command_cursor, dispatch_controls, read
@@ -411,25 +415,31 @@ class ResearchService:
                 retained = start_fields(json.loads(previous["request"]))
                 if retained.get("max_steps") is None and {key: value for key, value in retained.items() if key != "max_steps"} == request:
                     request = retained
+        def check_controls():
+            if observed_controls is not None and command_cursor(self, session_id) != observed_controls:
+                raise HarnessError(409, {"code": "execution_control_conflict", "message": "Session control changed before this Loop could start"})
+
         domain_revision = None
-        observed_controls = None
         restarting = self.store.require("research_sessions", session_id)["cancelled"]
         if not self.store.replay(command_id, "start_loop", request) and (restarting or expected_domain_revision is not None):
+            check_controls()
             dispatch_controls(self, session_id)
             if self.store.one("""SELECT command_id FROM research_outbox WHERE session_id=:session
                     AND operation='domain_control' AND state='pending' LIMIT 1""", {"session": session_id}):
                 raise HarnessError(503, {"code": "execution_control_pending", "message": "The earlier Session control is still pending"})
-            observed_controls = command_cursor(self, session_id)
+            if observed_controls is None:
+                observed_controls = command_cursor(self, session_id)
             actual_revision = read(self, session_id)["revision"]
             if expected_domain_revision is not None and actual_revision != expected_domain_revision:
                 raise HarnessError(409, {"code": "execution_control_conflict", "message": "Session control changed before this Loop could start"})
             if restarting:
                 domain_revision = actual_revision
-        with self.store.transaction(session_id, command_id=command_id):
+        # Network observations and the per-Session lock must not hold up other launches.
+        opening = launch_queue.turn() if launch_queue is not None else nullcontext()
+        with opening, self.store.transaction(session_id, command_id=command_id):
             check(self, session_id)
             if not self.store.replay(command_id, "start_loop", request):
-                if observed_controls is not None and command_cursor(self, session_id) != observed_controls:
-                    raise HarnessError(409, {"code": "execution_control_conflict", "message": "Session control changed before this Loop could start"})
+                check_controls()
                 self.lifecycle.ensure_active("session", session_id)
                 session = self.store.require("research_sessions", session_id)
                 if self._pending_decisions(session_id):

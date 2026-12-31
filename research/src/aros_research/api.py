@@ -620,12 +620,9 @@ class ResearchApplication:
                                                     command_id="reply:" + result["id"])
                     elif action == "loops":
                         from .loop_compat import start_fields
-                        from .loop_work import coordinate
-                        # Wait for this Session before competing with other launches.
-                        launch = self._launches.turn() if self._launches else nullcontext()
-                        with coordinate(service, session_id), launch:
-                            result = service.start_loop(session_id, command_id=command_id, include_snapshot=False,
-                                                        **start_fields(payload))
+                        result = service.start_loop(session_id, command_id=command_id,
+                                                    include_snapshot=False, launch_queue=self._launches,
+                                                    **start_fields(payload))
                     elif action == "control":
                         operation = payload.pop("action")
                         controls = {"pause": service.pause, "resume": service.resume,
