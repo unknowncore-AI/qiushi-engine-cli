@@ -224,10 +224,13 @@ def handle(research_tools, run, call):
     if call["arguments"].keys() - READ_SOURCE_TOOL["input_schema"]["properties"].keys():
         raise ValueError("A retained read accepts ref, offset, limit, query, pointer and original")
     request = knowledge_arguments(call["arguments"])
-    if request["action"] == "read" and request["ref"].get("kind") in {"trace_tool", "trace_input"}:
+    kind = request.get("ref", {}).get("kind")
+    if kind in {"trace_tool", "trace_input", "published_file"}:
         from .tools import tool_result
         from .trace_tools import read_source
-        return tool_result(call, read_source(research_tools.research, run["spec"], call["arguments"]))
+        from .outputs import read_published
+        reader = read_published if kind == "published_file" else read_source
+        return tool_result(call, reader(research_tools.research, run["spec"], call["arguments"]))
     result = research_tools._knowledge(run, {**call, "arguments": request})
     if request["action"] == "map":
         # A map's continuation and source links remain deterministic reads.

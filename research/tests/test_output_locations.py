@@ -118,6 +118,66 @@ class OutputLocationTests(unittest.TestCase):
                                   "current": ["workspace:///Project/%E6%96%B0%20%E5%9B%BE%2520.csv"]} for version in ("snapshot-a", "snapshot-b")])
         self.assertEqual(checkpoint["conversation_message_ids"], ["first", "second"])
 
+    def test_published_text_follows_the_received_message_and_original_artifact_index(self):
+        from aros_research.api import ResearchApplication
+        from aros_research.core.dispatch import prepare_run
+        from aros_research.source_tools import add_sources
+        from aros_research.tools import ResearchTools
+
+        with TemporaryDirectory() as root, ResearchApplication(root, None, user_id="u").service() as service:
+            tools = [{"name": "read", "input_schema": {"properties": {"format": {}}}}]
+            add_sources(tools, knowledge=False)
+            session = service.create_session("Read the original", scope={"user_id": "u", "workspace_id": "w"},
+                workspace_root=root, model={"model": "fixture"}, tools=tools, sync_instruction_files=False)
+            sid = session["id"]
+
+            def reader(actor):
+                state = service.snapshot(sid)
+                messages, _ = ContextCompiler().compile(state, actor=actor,
+                    message_output_source=lambda items: outputs.messages(service, items))
+                run = prepare_run(service, state, actor=actor, kind="dialogue", messages=messages)
+                return json.loads(run["spec"])
+
+            def publish(version):
+                run = {"id": version, "kind": "core", "spec": {"working_directory": "lab"}}
+                result = outputs.authored(run, {"artifacts": [{"path": "../draft"}, {"path": "round.csv"}]},
+                    checkpoint={"workspace_snapshot": {"snapshot_id": version, "relative_path": "lab"}})
+                mid = service.store.message(sid, "Agent1", [], recipient="Agent2", source_run_id=version)
+                outputs.associate(service, mid, result)
+                return mid
+
+            with service.store.transaction(sid):
+                first = publish("before")
+                original = reader("Agent2")
+                later = publish("after")
+                revised = reader("Agent2")
+                other = reader("Agent3")
+            gateway = service.gateway = unittest.mock.Mock()
+            gateway.snapshot_text.return_value = {"text": "°", "offset": 7, "next_offset": 9, "truncated": False}
+            handler = ResearchTools(root, gateway, service)
+
+            def read(caller, ref):
+                result = handler.read_source({"spec": caller}, {"name": "read", "tool_call_id": "read-file",
+                    "arguments": {"ref": ref, "offset": 7, "limit": 6}})
+                return json.loads(result["content"][0]["text"])
+
+            directory, = [m for m in revised["messages"] if m["message_id"] == "context-delivered-files"]
+            rows = json.loads(directory["content"][0]["text"].split("\n", 1)[1])
+            refs = [entry["published"][0]["ref"] for entry in rows]
+            self.assertEqual(refs, [{"kind": "published_file", "message_id": mid, "artifact_index": 1}
+                                    for mid in (first, later)])
+            for caller, ref in ((original, refs[1]), (other, refs[0]), (revised, {**refs[0], "artifact_index": 0}),
+                                ({**revised, "scope": {**revised["scope"], "user_id": "other"}}, refs[0])):
+                with self.assertRaises(KeyError):
+                    read(caller, ref)
+            with self.assertRaises(ValueError):
+                read(revised, {**refs[0], "snapshot_id": "other"})
+            gateway.snapshot_text.assert_not_called()
+            for ref, version in zip(refs, ("before", "after")):
+                page = read(revised, ref)
+                self.assertEqual((page["text"], page["next_offset"]), ("°", None))
+                gateway.snapshot_text.assert_called_with(version, "round.csv", offset=7, limit=6)
+
     def test_working_file_and_sibling_delivery_share_the_capture_root(self):
         root = "Projects/A #1"
         session = dict(id="s", mode="discovery", tools=[], model={}, goal="Compute", original_goal="Compute",

@@ -201,6 +201,10 @@ class HttpHarnessClient:
             query["snapshot_id"] = snapshot_id
         return self._open("/v1/files/content?" + urlencode(query))
 
+    def snapshot_text(self, snapshot_id, path, *, offset, limit):
+        return self._json("/v1/files/text?" + urlencode({
+            "snapshot_id": snapshot_id, "path": path, "offset": offset, "max_bytes": limit}))
+
     def file_stat(self, path):
         return self._json("/v1/files/stat?" + urlencode({"path": path}))
 

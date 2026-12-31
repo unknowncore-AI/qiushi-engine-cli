@@ -254,3 +254,66 @@ def step(item):
     if not capture_matches(command, run):
         item = {**item, "checkpoint": {**checkpoint, "outputs": result, "workspace_snapshot": None}}
     return {**item, "outputs": deepcopy(result)}
+
+
+def published_ref(message, file):
+    """A message binds its authored artifacts once. Use their original, unfiltered indices."""
+    index = file.get("artifact_index")
+    if (file["mode"] == "snapshot" and file.get("snapshot_id") and file.get("snapshot_path")
+            and message.get("source_run_id") and message["source_run_id"] == message["outputs"].get("source_run_id")
+            and type(index) is int and index >= 0):
+        return {"kind": "published_file", "message_id": message["id"], "artifact_index": index}
+
+
+def _received_file(spec, ref):
+    """Check the original, program-generated directory even after context replacement."""
+    for message in spec.get("messages", []):
+        if message["message_id"] == "context-delivered-files" and message["role"] == "user":
+            entries = json.loads(message["content"][0]["text"].partition("\n")[2])
+            return any(item["ref"] == ref for entry in entries for item in entry.get("published", []))
+    return False
+
+
+def read_published(service, caller, arguments):
+    """Resolve only the published file this Run received, never the live workspace path."""
+    from .client import HarnessError
+    from .core.run_identity import registered
+
+    ref = arguments["ref"]
+    offset, limit = arguments.get("offset", 0), arguments.get("limit", 8192)
+    if (set(ref) != {"kind", "message_id", "artifact_index"} or not isinstance(ref["message_id"], str)
+            or type(ref["artifact_index"]) is not int or ref["artifact_index"] < 0
+            or arguments.keys() - {"ref", "offset", "limit"}):
+        raise ValueError("Copy the published_file ref. Only offset and limit may be added.")
+    if type(offset) is not int or not 0 <= offset < 2**64 or type(limit) is not int or limit < 1:
+        raise ValueError("Use a nonnegative byte offset and positive byte limit")
+    sid = caller["domain"].get("session_id")
+    missing = KeyError("No such published file was delivered to this Run")
+    if not sid or not registered(service, sid, caller) or not _received_file(caller, ref):
+        raise missing
+    message = service.store.one("""SELECT m.id,m.source_run_id,s.scope FROM research_messages m
+        JOIN research_runs r ON r.session_id=m.session_id
+        JOIN research_sessions s ON s.id=m.session_id
+        WHERE m.id=:message AND r.id=:run AND m.session_id=:session
+          AND (m.recipient IS NULL OR m.recipient=r.actor)""",
+        {"message": ref["message_id"], "run": caller["run_id"], "session": sid})
+    if not message:
+        raise missing
+    scope = json.loads(message["scope"])
+    if any(scope.get(k) != caller["scope"].get(k) for k in ("user_id", "workspace_id")):
+        raise missing
+    published, = messages(service, [message])
+    files = (published["outputs"] or {}).get("files", [])
+    found = [file for file in files if published_ref(published, file) == ref]
+    if len(found) != 1:
+        raise missing
+    binding, = found
+    try:
+        page = service.gateway.snapshot_text(binding["snapshot_id"], binding["snapshot_path"],
+                                             offset=offset, limit=min(limit, 32768))
+    except HarnessError as error:
+        if error.status in (400, 403, 404) or error.error.get("code") == "execution_error":
+            raise ValueError(f"Cannot read the published file as UTF-8 text: {error}") from error
+        raise
+    return {**page, "ref": ref, "path": binding["path"], "offset_unit": "bytes",
+            "next_offset": page["next_offset"] if page["truncated"] else None}

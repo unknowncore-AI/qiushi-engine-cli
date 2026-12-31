@@ -206,12 +206,19 @@ class ContextCompiler:
             else:
                 label = "Earlier Spirit response. Its historical coverage is unknown."
             messages.append(text_message("context-spirit", "user", label + "\n" + _model_json(view)))
-        deliveries = delivered_files(session, actor, conversation, history, message_output_source)
+        deliveries = delivered_files(session, actor, conversation, history, message_output_source,
+                                     readable=available(tools))
         if deliveries:
+            labels = []
+            if any("current" in entry for entry in deliveries):
+                labels.append("Use current links as written to read live files.")
+            if any("published" in entry for entry in deliveries):
+                labels.append(f"Read published UTF-8 text with {read_call(tools)}. Offset and limit count bytes.")
+            if any("snapshot" in entry for entry in deliveries):
+                labels.append("Snapshot names are relative to the research root. Where available, snapshot_id and "
+                              "snapshot_paths identify the published copies in order.")
             messages.append(text_message("context-delivered-files", "user",
-                "Use current links as written to read live files. Snapshot names are relative to the research root. "
-                "Where available, snapshot_id and snapshot_paths identify the published copies in order.\n"
-                + _model_json(deliveries)))
+                                         " ".join(labels) + "\n" + _model_json(deliveries)))
         conversation_start = len(messages)
         latest_revision = next((row for row in reversed(session["conversation"]) if row["kind"] == "goal_revision"), None)
         for row in conversation:
