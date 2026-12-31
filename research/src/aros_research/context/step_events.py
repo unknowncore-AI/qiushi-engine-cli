@@ -313,11 +313,17 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
 
 
 def _reference(event, *, arguments=True):
+    # The saved projection includes body size. Transient candidates never expose it.
+    result = _without_body(event, arguments=arguments)
+    if "body_bytes" not in result:
+        result["body_bytes"] = len(_json(event).encode("utf-8"))
+    return result
+
+
+def _without_body(event, *, arguments=True):
     result = {key: deepcopy(value) for key, value in event.items()
               if key not in {"content", "call", "tool_calls", "selection"}}
     result["selection"] = "reference_only"
-    if "body_bytes" not in result:
-        result["body_bytes"] = len(_json(event).encode("utf-8"))
     if event.get("call"):
         call = event["call"]
         result["call"] = {"source": deepcopy(call["source"]),
@@ -332,11 +338,11 @@ def _reference(event, *, arguments=True):
 def _candidates(event):
     yield event
     if event["selection"] == "complete":
-        event = _reference(event)
+        event = _without_body(event)
         yield event
     if "arguments" in event.get("call", {}).get("request", {}) or any(
             "arguments" in item for item in event.get("tool_calls", [])):
-        yield _reference(event, arguments=False)
+        yield _without_body(event, arguments=False)
 
 
 def _model_header(header):
