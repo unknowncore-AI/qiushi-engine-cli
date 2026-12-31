@@ -406,6 +406,28 @@ mod tests {
     }
 
     #[test]
+    fn missing_managed_config_does_not_adopt_a_replacement_at_the_saved_path() {
+        use crate::service;
+
+        let disk = tempfile::tempdir().unwrap();
+        let data = fs::canonicalize(disk.path()).unwrap();
+        let workspace = data.join("workspace");
+        let state = data.join("host/execution");
+        drop(aros_execution::LocalExecutor::open(&workspace, &state).unwrap());
+        fs::rename(&workspace, data.join("original")).unwrap();
+        fs::create_dir_all(workspace.join("Sessions")).unwrap();
+        let store = Store::open(&data).unwrap();
+        let mut receipt = service::empty(&data);
+        receipt.instance_id = Some("prior-service".into());
+        store.write("receipt.json", &receipt).unwrap();
+        let binding = service::Binding::selected(&data, &[]).unwrap();
+        let error = service::up(&data, binding, &Default::default()).unwrap_err();
+        assert!(error.to_string().contains("service/config.json"));
+        assert!(!workspace.join("System").exists());
+        assert!(!store.root.join("config.json").exists());
+    }
+
+    #[test]
     fn old_execution_binding_requires_the_original_workspace_before_adoption() {
         let root = tempfile::tempdir().unwrap();
         let volume = root.path().join("drive");

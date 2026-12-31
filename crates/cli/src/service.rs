@@ -205,6 +205,12 @@ fn up(data_dir: &Path, mut binding: Binding, args: &UpArgs) -> Result<ServiceRec
         drop(operation);
         return wait_for_startup(&store, &config, None, None);
     };
+    if old.is_none() && existing.instance_id.is_some() {
+        return Err(format!(
+            "Missing service/config.json for the recorded instance at {}. Restore the original configuration or choose a new --data-dir.",
+            data_dir.display()
+        ).into());
+    }
     if supervisor::owned_endpoint_alive(&existing) {
         return Err("A matching managed service remains reachable without its supervisor. Refusing to start a second owner; inspect service status and logs.".into());
     }
