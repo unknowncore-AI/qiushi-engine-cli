@@ -1182,7 +1182,7 @@ pub fn launch(
     let interactive = entry != Entry::Noninteractive;
     if !task.input.has_goal() {
         if interactive {
-            match home::read(&api, &mut task, data_dir, None)? {
+            match home::read(&api, &mut task, data_dir, None, entry)? {
                 home::Choice::Start(goal) => task.input.goal = Some(goal),
                 home::Choice::Resume(id) => return join(api, &id, data_dir),
                 home::Choice::Exit => return Ok(()),

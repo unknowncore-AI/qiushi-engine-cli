@@ -31,6 +31,7 @@ pub(super) struct Workspace {
     study: Study,
     show_preparation: bool,
     trace: Option<Trace>,
+    trace_back: Place,
     offset: usize,
     page: usize,
     place: Place,
@@ -61,6 +62,7 @@ impl Workspace {
             study: Study::new(session),
             show_preparation: false,
             trace: None,
+            trace_back: Chat,
             offset: 0,
             page: 1,
             place: Chat,
@@ -125,7 +127,9 @@ impl Workspace {
         let old = std::mem::replace(&mut self.place, place);
         match place {
             Calls => {
-                if self.trace.is_none() || old != Chooser {
+                if self.trace.is_none() || old != Chooser || self.desk.back != Calls {
+                    let source = if old == Chooser { self.desk.back } else { old };
+                    self.trace_back = if source == Study { Study } else { Chat };
                     self.trace = Some(Trace::open(&self.api, field(&self.roots, "id")));
                 }
             }
@@ -328,7 +332,11 @@ impl Workspace {
                 self.select(Chat);
                 self.transcript.toggle_tools();
             }
-            F(6) => self.select(if self.place == Calls { Chat } else { Calls }),
+            F(6) => self.select(if self.place == Calls {
+                self.trace_back
+            } else {
+                Calls
+            }),
             F(7) => self.select(Observer),
             F(8) => self.select(Progress),
             Left | Right if arrows && MAIN.contains(&self.place) => {
@@ -339,7 +347,7 @@ impl Workspace {
             _ if self.place == Calls => {
                 if let Some(trace) = &mut self.trace {
                     if !trace.key(key.code, &self.api, field(&self.roots, "id")) {
-                        self.select(Chat);
+                        self.select(self.trace_back);
                     }
                 }
             }
@@ -483,11 +491,11 @@ impl Workspace {
             _ => {
                 let hint = match self.place {
                     Calls => self.trace.as_ref().unwrap().hint(width),
-                    Study if self.study.has_preparation() && w < 67 => {
-                        "0 Spirit   Home latest   Enter tools   Esc chat"
+                    Study if self.study.has_preparation() && w < 71 => {
+                        "0 Spirit   Home latest   Enter all tools   Esc chat"
                     }
                     Study if self.study.has_preparation() => {
-                        "0 Preparation   Home latest   Enter tools   ↑↓ scroll   Esc chat"
+                        "0 Preparation   Home latest   Enter all tools   ↑↓ scroll   Esc chat"
                     }
                     Study if w < 49 => "Enter tools   ↑↓ scroll   Esc chat",
                     Study => "Enter tools   ↑↓ scroll   ← → views   Esc chat",

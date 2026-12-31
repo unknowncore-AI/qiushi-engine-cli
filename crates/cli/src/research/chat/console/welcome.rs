@@ -1,6 +1,6 @@
 use super::super::{display, field, ResearchApi, Result};
 use super::{clip, paint, Console, Input, Tone};
-use crate::research::scope::ScopeArgs;
+use crate::research::{scope::ScopeArgs, Entry};
 use crossterm::{execute, terminal::EnterAlternateScreen};
 use std::{env, io, sync::mpsc, thread};
 use unicode_width::UnicodeWidthStr;
@@ -36,6 +36,7 @@ pub(super) struct Attachment {
 pub(super) struct Welcome {
     host: String,
     directory: String,
+    entry: Entry,
     project: Option<String>,
     pub materials: Vec<Attachment>,
     pub note: String,
@@ -44,7 +45,12 @@ pub(super) struct Welcome {
 }
 
 impl Home {
-    pub fn open(api: &ResearchApi, scope: &ScopeArgs, project: Option<&str>) -> Result<Self> {
+    pub fn open(
+        api: &ResearchApi,
+        scope: &ScopeArgs,
+        project: Option<&str>,
+        entry: Entry,
+    ) -> Result<Self> {
         let mut console = Console::open()?;
         let directory = env::current_dir()?;
         let directory = env::var_os("HOME")
@@ -61,7 +67,8 @@ impl Home {
         }
         console.home = Some(Welcome {
             host,
-            directory: directory.display().to_string(),
+            entry,
+            directory: display::plain(&directory.display().to_string()),
             materials: Vec::new(),
             note: String::new(),
             project: project.map(display::plain),
@@ -165,12 +172,12 @@ impl Home {
 }
 
 fn location(text: &str, width: usize) -> String {
-    if text.width() > width {
-        if let Some((prefix, last)) = text.trim_end_matches('/').rsplit_once('/') {
-            if !last.is_empty() && width > 2 {
-                let tail = clip(last, width - 2);
-                return format!("{}/{}", clip(prefix, width - tail.width() - 1), tail);
-            }
+    if text.width() > width && width > 2 {
+        let path = text.trim_end_matches(['/', '\\']);
+        if let Some(separator) = path.rfind(['/', '\\']) {
+            let (prefix, tail) = path.split_at(separator);
+            let tail = clip(tail, width - 1);
+            return format!("{}{tail}", clip(prefix, width - tail.width()));
         }
     }
     clip(text, width)
@@ -185,7 +192,21 @@ impl Welcome {
         let mark = |s: &str| paint(Tone::Accent, s);
         let faint = |s: &str| paint(Tone::Muted, s);
         let name = paint(Tone::Title, clip(crate::PRODUCT, width - 2));
-        rows.push(format!("  {name}"));
+        let start = if self.entry == Entry::Prepare {
+            "Step 0 · Spirit"
+        } else {
+            "Step 1 · Direct"
+        };
+        let title_width = 2 + crate::PRODUCT.width();
+        rows.push(
+            if width >= title_width + "   New study   ".width() + start.width() {
+                format!("  {name}   {}   {}", faint("New study"), mark(start))
+            } else if width >= title_width + 3 + start.width() {
+                format!("  {name}   {}", mark(start))
+            } else {
+                format!("  {name}")
+            },
+        );
         if let Some(label) = &self.project {
             if rows.len() < height {
                 rows.push(format!(
@@ -197,15 +218,15 @@ impl Welcome {
         if rows.len() < height && width >= 24 {
             rows.push(format!(
                 "  {}  {}",
-                faint("Dir "),
-                location(&self.directory, width - 8)
+                faint("Launch"),
+                location(&self.directory, width - 10)
             ));
         }
         if rows.len() < height && width >= 24 {
             rows.push(format!(
                 "  {}  {}",
-                faint("Host"),
-                faint(&clip(&self.host, width - 8))
+                faint("Host  "),
+                faint(&clip(&self.host, width - 10))
             ));
         }
         let room = height - rows.len();
@@ -338,5 +359,17 @@ impl Welcome {
             .take(height)
             .map(|s| format!("  {}", clip(s, width.saturating_sub(2))))
             .collect()
+    }
+}
+
+#[test]
+fn narrow_paths_keep_the_source_file_name_with_its_native_separator() {
+    for path in [
+        r"D:\measurements\2026\光谱.csv",
+        "/srv/measurements/2026/光谱.csv",
+    ] {
+        let tail = location(path, 16);
+        assert!(tail.width() <= 16);
+        assert!(tail.ends_with(&path[path.len() - "光谱.csv".len() - 1..]));
     }
 }

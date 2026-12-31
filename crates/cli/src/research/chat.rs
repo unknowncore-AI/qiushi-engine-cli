@@ -306,7 +306,13 @@ pub(super) fn run(
                     mode: "discovery".into(),
                     ..Default::default()
                 };
-                match super::home::read(&api, &mut task, data_dir, project_label)? {
+                match super::home::read(
+                    &api,
+                    &mut task,
+                    data_dir,
+                    project_label,
+                    super::Entry::Prepare,
+                )? {
                     super::home::Choice::Start(goal) => {
                         task.input.goal = Some(goal);
                         match super::prepare_study(&api, task) {

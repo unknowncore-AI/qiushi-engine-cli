@@ -205,13 +205,13 @@ impl Trace {
                 "← back   Esc calls   ↑↓ scroll   r refresh"
             };
         }
-        match (self.detail.is_some(), width >= 66) {
+        match (self.detail.is_some(), width >= 75) {
             (true, true) => {
                 "→ arguments and result   ↑↓ scroll   PgUp PgDn   r refresh   Esc calls"
             }
             (true, false) => "→ I/O   Esc calls   ↑↓ scroll",
             (false, true) => {
-                "↑↓ select   Enter summary   I original I/O   ← → pages   r refresh   Esc close"
+                "↑↓ select   Enter summary   I original   ← → pages   r refresh   Esc back"
             }
             (false, false) => "Enter summary   I original   Esc back   ← → pages",
         }
