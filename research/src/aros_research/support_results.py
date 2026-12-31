@@ -284,9 +284,8 @@ def wait_notice(service, spec, kind, task, *, snapshot=None, scaling=None, revis
         run_id = spec["run_id"]
         queued = set()
         if spec["domain"].get("kind") in {"research_step", "spirit", "standalone"}:
-            field = json_text(service.db.dialect, "payload", "message_id")
-            queued = {item["input_id"] for item in service.store.all(f"""SELECT {field} AS input_id
-                FROM research_outbox WHERE session_id=:session AND run_id=:run
+            queued = {item["input_id"] for item in service.store.input_rows("""SELECT {input_id} AS input_id
+                FROM research_outbox o WHERE session_id=:session AND run_id=:run
                 AND operation='input' AND state='done'""", {"session": session, "run": run_id})}
             queued.difference_update(item["message_id"] for item in messages if item["role"] == "user")
         if queued or scaling is not None:

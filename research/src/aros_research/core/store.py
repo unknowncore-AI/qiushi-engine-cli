@@ -57,6 +57,25 @@ class ResearchStore:
     def all(self, sql, parameters=None):
         return [dict(row) for row in self.db.execute(sql, parameters).fetchall()]
 
+    def input_rows(self, query, parameters):
+        """Project the native input ID from the caller's scoped outbox rows."""
+        from sqlalchemy.exc import DataError
+        from aros_research.storage.sql import json_text
+
+        # PostgreSQL rejects an escaped NUL anywhere in an envelope. Avoid
+        # the cast inside a transaction, where an error would abort its owner.
+        if self.db.dialect != "postgresql" or not self.db.in_transaction:
+            field = json_text(self.db.dialect, "o.payload", "message_id")
+            try:
+                return self.all(query.format(input_id=field), parameters)
+            except DataError as error:
+                if getattr(error.orig, "sqlstate", None) != "22P05":
+                    raise
+        rows = self.all(query.format(input_id="o.payload"), parameters)
+        for row in rows:
+            row["input_id"] = json.loads(row["input_id"]).get("message_id")
+        return rows
+
     def history_rows(self, columns, source, order, parameters):
         """Read an ordered projection of scalar fields from a Session history."""
         fields = ",".join(f"{expr} AS {key}" for key, expr in columns.items())

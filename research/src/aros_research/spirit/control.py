@@ -170,30 +170,6 @@ def _start_question(session):
     return "Go on with the research as the goal now stands?", ["Go on", "Keep discussing"]
 
 
-def _start_deliveries(service, run):
-    from sqlalchemy.exc import DataError
-    from aros_research.storage.sql import json_text
-
-    def select(field):
-        return service.store.all(f"""SELECT m.id AS message_id,m.seq,{field}
-            FROM research_outbox o JOIN research_messages m ON m.session_id=o.session_id
-              AND o.command_id='input:' || :run || ':' || m.id
-            WHERE o.run_id=:run AND o.session_id=:session AND o.operation='input'
-              AND m.actor='human' AND m.kind NOT IN ('goal_revision','mode_revision')""",
-            {"session": run["session_id"], "run": run["id"]})
-
-    try:
-        return select(json_text(service.db.dialect, "o.payload", "message_id") + " AS input_id")
-    except DataError as error:
-        # An escaped NUL anywhere in a message prevents PostgreSQL JSON extraction.
-        if getattr(error.orig, "sqlstate", None) != "22P05" or service.db.in_transaction:
-            raise
-    rows = select("o.payload")
-    for row in rows:
-        row["input_id"] = json.loads(row.pop("payload")).get("message_id")
-    return rows
-
-
 def _input_start_source(service, run, tool_call_id):
     snapshot = json.loads(run["snapshot"] or "{}")
     messages = snapshot.get("messages", [])
@@ -208,7 +184,12 @@ def _input_start_source(service, run, tool_call_id):
         JOIN research_messages m ON m.id=q.message_id AND m.session_id=q.session_id
         WHERE q.session_id=:session AND q.run_id=:run AND m.actor='human'""",
         {"session": run["session_id"], "run": run["id"]})
-    bindings.extend(_start_deliveries(service, run))
+    bindings.extend(service.store.input_rows("""SELECT m.id AS message_id,m.seq,{input_id} AS input_id
+        FROM research_outbox o JOIN research_messages m ON m.session_id=o.session_id
+          AND o.command_id='input:' || :run || ':' || m.id
+        WHERE o.run_id=:run AND o.session_id=:session AND o.operation='input'
+          AND m.actor='human' AND m.kind NOT IN ('goal_revision','mode_revision')""",
+        {"session": run["session_id"], "run": run["id"]}))
     context = service.store.one("SELECT checkpoint FROM research_run_contexts WHERE run_id=:run",
                                 {"run": run["id"]})
     source = json.loads(context["checkpoint"]).get("source_message_id") if context else None
