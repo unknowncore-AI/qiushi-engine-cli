@@ -76,9 +76,11 @@ class PendingResearch:
         with self.app.service(sql_only=True) as service:
             items = [("main_tools", row["id"]) for row in pending_runs(service)]
             external = json_array_length(service.db.dialect, "r.control_data", "spec", "external_tools")
-            rows = service.store.all(f"""SELECT r.id FROM research_runs r
-                JOIN research_sessions s ON s.id=r.session_id
-                WHERE r.kind='auxiliary' AND r.consumed=0 AND r.status IN ('ready','running','waiting')
+            # Start from Sessions on SQLite to seek unconsumed Runs in each one.
+            join = "CROSS JOIN" if service.db.dialect == "sqlite" else "JOIN"
+            rows = service.store.all(f"""SELECT r.id FROM research_sessions s
+                {join} research_runs r ON r.session_id=s.id AND r.consumed=0
+                WHERE r.kind='auxiliary' AND r.status IN ('ready','running','waiting')
                   AND s.paused=0 AND s.cancelled=0 AND {external}>0""")
             return self._research(service, [*items, *(("support_tools", row["id"]) for row in rows)])
 

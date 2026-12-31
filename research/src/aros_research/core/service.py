@@ -785,10 +785,14 @@ class ResearchService:
         from aros_research.spirit.boundary import awaiting_retry_sql
         from .dispatch import PARKED_CORE_SQL
         from .loops import handoff_spirit_sql, pending_handoff_sessions_sql
+        # Filter in the operation/state/sequence index before opening outbox rows.
+        # A backlog of trace files should not load their payloads on every poll.
+        outbox = """SELECT session_id AS id FROM research_outbox WHERE seq IN (
+            SELECT seq FROM research_outbox WHERE state='pending' AND operation!='trace_export')"""
+        if self.db.dialect != "sqlite":
+            outbox = "SELECT session_id AS id FROM research_outbox WHERE state='pending' AND operation!='trace_export'"
         return [row["id"] for row in self.store.all(f"""WITH {handoff_spirit_sql(self.db.dialect)}, pending AS (
-          SELECT s.id FROM research_sessions s WHERE EXISTS(
-            SELECT 1 FROM research_outbox o
-            WHERE o.session_id=s.id AND o.state='pending' AND o.operation!='trace_export')
+          {outbox}
           UNION
           SELECT b.session_id FROM research_budget_groups b WHERE b.revision>b.synced_revision
           UNION
