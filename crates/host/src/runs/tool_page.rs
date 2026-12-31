@@ -127,13 +127,16 @@ fn encode(out: &mut Window, record: &RunToolRecord) -> Result<()> {
     Ok(())
 }
 
-// Python can spell an exponent differently (1e-07 vs 1e-7). For these
-// receipts let the original reader format every page, including old cursors.
-fn has_float(value: &Value) -> bool {
+// Both readers use the shortest round-tripping digits. For decimal
+// exponents -9 through -5 Python uses e-09 through e-05 where serde_json
+// writes e-9 through e-6 or a fixed decimal. Keep Python's original offsets.
+fn needs_python_number(value: &Value) -> bool {
     match value {
-        Value::Number(n) => n.is_f64(),
-        Value::Array(items) => items.iter().any(has_float),
-        Value::Object(fields) => fields.values().any(has_float),
+        Value::Number(n) => {
+            n.is_f64() && n.as_f64().is_some_and(|x| (1e-9..1e-4).contains(&x.abs()))
+        }
+        Value::Array(items) => items.iter().any(needs_python_number),
+        Value::Object(fields) => fields.values().any(needs_python_number),
         _ => false,
     }
 }
@@ -149,17 +152,15 @@ pub(super) struct Page<'a> {
     next_offset: Option<usize>,
 }
 
-fn contains_float(record: &RunToolRecord) -> bool {
-    has_float(&record.call.arguments)
-        || record
-            .result
-            .iter()
-            .flat_map(|r| &r.content)
-            .any(|block| matches!(block, ContentBlock::Native { data, .. } if has_float(data)))
+fn needs_python_format(record: &RunToolRecord) -> bool {
+    needs_python_number(&record.call.arguments)
+        || record.result.iter().flat_map(|r| &r.content).any(
+            |block| matches!(block, ContentBlock::Native { data, .. } if needs_python_number(data)),
+        )
 }
 
 pub(super) fn read(record: &RunToolRecord, offset: usize) -> Result<Option<Page<'_>>> {
-    if contains_float(record) {
+    if needs_python_format(record) {
         return Ok(None);
     }
     let mut out = Window {
@@ -179,7 +180,7 @@ pub(super) fn read_text<'a>(
     encoded_len: usize,
     fetch: &dyn Fn(usize, usize) -> Result<Vec<u8>>,
 ) -> Result<Option<Page<'a>>> {
-    if has_float(&record.call.arguments) {
+    if needs_python_number(&record.call.arguments) {
         return Ok(None);
     }
     let result = serde_json::to_string_pretty(&record.result)?;
@@ -265,7 +266,7 @@ impl std::fmt::Write for SourceWindow {
 
 pub(super) fn source_record(record: &RunToolRecord, offset: usize, limit: usize) -> Option<Value> {
     use std::fmt::Write;
-    if contains_float(record) {
+    if needs_python_format(record) {
         return None;
     }
     let end = offset.saturating_add(limit);
@@ -287,7 +288,7 @@ pub(super) fn source_page(
     stops: &[(usize, usize)],
     fetch: &dyn Fn(usize, usize) -> Result<Vec<u8>>,
 ) -> Result<Option<Value>> {
-    if has_float(&record.call.arguments) {
+    if needs_python_number(&record.call.arguments) {
         return Ok(None);
     }
     let body = source_body(record).to_string();
@@ -578,6 +579,26 @@ mod tests {
                 page["next_offset"],
                 json!((offset + 7 < total).then_some(offset + 7))
             );
+        }
+    }
+
+    #[test]
+    fn numeric_pages_retain_the_saved_python_spelling() {
+        let mut record = RunToolRecord::default();
+        record.call.arguments = json!([-0.0, 0.0001, -1e-10, 1e16, 5e-324]);
+        let expected = "[-0.0,0.0001,-1e-10,1e+16,5e-324]";
+        let source = source_record(&record, r#"{"arguments":"#.len(), expected.len()).unwrap();
+        assert_eq!(source["source_page"]["text"], expected);
+        let page = read(&record, 0).unwrap().unwrap();
+        assert_eq!(
+            page.text,
+            "Arguments\n[\n  -0.0,\n  0.0001,\n  -1e-10,\n  1e+16,\n  5e-324\n]\n\nResult\nnull"
+        );
+
+        for number in [1e-9, -1e-8, 5.960464477539062e-7, -1e-6, 1e-5] {
+            record.call.arguments = json!({"values": [number]});
+            assert!(read(&record, 0).unwrap().is_none());
+            assert!(source_record(&record, 10, 20).is_none());
         }
     }
 
