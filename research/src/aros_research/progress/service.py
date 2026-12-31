@@ -41,8 +41,12 @@ def pending(service, *, limit=100, positions=None):
     overview = json_bool(service.db.dialect, "j.request", "overview_only")
     explanation = json_bool(service.db.dialect, "j.request", "explanations_only")
     follow = json_bool(service.db.dialect, "j.request", "follow_session_control")
+    running = "j.state='running'"
+    if service.db.dialect == "sqlite":
+        # Read the session/state index before loading any saved requests.
+        running = "j.rowid IN (SELECT rowid FROM research_progress_jobs WHERE state='running')"
     jobs = page(service, "progress_job", f"""SELECT j.id,j.created_at FROM research_progress_jobs j
-        WHERE j.state='running' AND NOT EXISTS (
+        WHERE {running} AND NOT EXISTS (
             SELECT 1 FROM research_sessions s JOIN research_observer_runs r ON r.session_id=s.id
             WHERE s.id=j.session_id AND r.run_id=j.run_id AND r.status='pending_create'
               AND s.paused=1 AND NOT COALESCE({overview},FALSE)

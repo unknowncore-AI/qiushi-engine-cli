@@ -212,15 +212,21 @@ def _pending_page(service, limit, after, through):
     if through:
         parameters.update(through_created=through[0], through_run=through[1])
         selected += " AND (r.created_at<:through_created OR (r.created_at=:through_created AND r.id<=:through_run))"
-    observed = json_int(service.db.dialect, "r.control_data", "snapshot", "last_event_seq")
+    # Keep the idle scan on the Run family and pending trace indexes. SQLite
+    # only needs the large row for a live Run or a missing Core cursor.
+    snapshot = "r.snapshot IS NOT NULL"
+    control = "r.control_data"
+    if service.db.dialect == "sqlite":
+        snapshot = "EXISTS(SELECT 1 FROM research_runs d WHERE d.rowid=r.rowid AND d.snapshot IS NOT NULL)"
+        control = "(SELECT d.control_data FROM research_runs d WHERE d.rowid=r.rowid)"
+    observed = json_int(service.db.dialect, control, "snapshot", "last_event_seq")
     return service.store.all(f"""SELECT r.id,r.created_at FROM research_runs r
-        LEFT JOIN research_run_contexts c ON c.run_id=r.id
         LEFT JOIN research_run_cursors events ON events.run_id=r.id
-        WHERE (r.trace_spec IS NULL OR r.trace_snapshot IS NULL
-            OR (c.run_id IS NOT NULL AND c.trace_checkpoint IS NULL)
+        WHERE (r.id IN (SELECT id FROM research_runs WHERE trace_spec IS NULL OR trace_snapshot IS NULL)
+            OR r.id IN (SELECT run_id FROM research_run_contexts WHERE trace_checkpoint IS NULL)
             OR (r.id,r.step_id) IN (SELECT run_id,id FROM research_steps
                 WHERE status='committed' AND trace_record IS NULL)
-            OR (r.kind='core' AND r.consumed=1 AND r.snapshot IS NOT NULL AND events.tool_event_seq IS NULL)
+            OR (r.kind='core' AND r.consumed=1 AND events.tool_event_seq IS NULL AND {snapshot})
             OR (r.kind!='auxiliary' AND r.consumed=0 AND r.status NOT IN ('pending_create','completed','failed','cancelled')
                 AND (events.tool_event_seq IS NULL OR COALESCE({observed},0)>events.tool_event_seq))
             OR (r.kind='auxiliary' AND r.consumed=0 AND r.status!='pending_create'))
