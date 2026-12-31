@@ -219,14 +219,21 @@ impl Browser {
         // Session tool history only resolves Runs registered to this study.
         // Inherited Steps and observer conversations have distinct owners.
         let (folder, file) = path.rsplit_once('/')?;
-        let actor = folder.rsplit('/').next()?;
         if folder.starts_with("trace/Inherited/")
-            || actor.starts_with("Copilot_")
-            || actor.starts_with("Progress_")
+            || folder.split('/').any(|part| {
+                let actor = part
+                    .rsplit_once(['_', '-'])
+                    .filter(|(_, number)| number.parse::<u64>().is_ok())
+                    .map_or(part, |(label, _)| label);
+                matches!(actor, "Copilot" | "Progress" | "Memory-Progress")
+            })
         {
             return None;
         }
-        let ordinal = file.strip_prefix("Turn_")?.strip_suffix(".md")?;
+        let ordinal = file
+            .strip_prefix("Turn_")
+            .or_else(|| file.strip_prefix("Turn-"))?
+            .strip_suffix(".md")?;
         ordinal.parse::<u64>().ok().map(|_| path.as_str())
     }
 
@@ -649,11 +656,20 @@ mod tests {
         );
         browser.page.file = false;
         assert_eq!(browser.turn_path(), None);
+        let legacy = "trace/Step-000002/SessionSpirit-01/Turn-000010.md";
+        browser.page = Page::new(legacy.into(), true);
+        assert_eq!(browser.turn_path(), Some(legacy));
+        browser.page.file = false;
+        assert_eq!(browser.turn_path(), None);
         for path in [
             "workspace/Turn_1.md",
             "trace/Inherited/S1/Step_1/Agent1_1/Turn_1.md",
             "trace/Activity/Copilot_3/Turn_1.md",
             "trace/Activity/Progress_2/Turn_1.md",
+            "trace/Session/Memory-Progress-02/Turn-000001.md",
+            "trace/Session/Copilot-03/Turn-000001.md",
+            "trace/Session/Copilot/Run-000003/Turn-000001.md",
+            "trace/Inherited/S1/Step-000001/Agent1-01/Turn-000001.md",
             "trace/Step_2/Summary.md",
             "trace/Turn_notes.md",
         ] {
