@@ -998,7 +998,7 @@ class ResearchService:
             else:
                 session = self.store.require("research_sessions", session_id)
                 if run_id:
-                    run = self.store.require("research_runs", run_id)
+                    run = self.store.require("research_runs", run_id, columns="session_id,actor,step_id")
                     if run["session_id"] != session_id or run["actor"] != actor:
                         raise ValueError("Decision actor and Session must match the owning Run")
                     step_id = step_id or run["step_id"]
@@ -1095,12 +1095,13 @@ class ResearchService:
         return withdraw(self, decision_id, reason=reason, command_id=command_id)
 
     def handle_active(self, session_id, arguments, *, actor, run_id, tool_call_id):
-        run = self.store.require("research_runs", run_id)
+        mode = arguments.get("mode")
+        is_question = mode in ("inquiry", "decision", "decision_request")
+        run = self.store.require("research_runs", run_id, columns="id,session_id,actor" if is_question else "*")
         if run["session_id"] != session_id or run["actor"] != actor:
             raise ValueError("Use the actual Run's actor and Session")
         from .active_numbers import numbers, short_ref
         command = f"active:{run_id}:{tool_call_id}"
-        mode = arguments.get("mode")
         if "inquiry_id" in arguments:
             from .decisions import require_inquiry
             if mode != "decision" or set(arguments) != {"mode", "inquiry_id"}:
@@ -1130,7 +1131,7 @@ class ResearchService:
                     "Use message for new content. For file delivery, include references in artifacts even "
                     "when reusing this message. Workspace links alone open the current files. "
                     "Keep all required fields, including the full Meta-Trace for a Core Step."})}
-        if mode in ("inquiry", "decision", "decision_request"):
+        if is_question:
             decision = self.request_decision(session_id, arguments.get("message"), arguments.get("options", []),
                 actor=actor, questions=arguments.get("questions"), run_id=run_id,
                 tool_call_id=tool_call_id, command_id=command, inquiry=mode == "inquiry")

@@ -26,12 +26,9 @@ class SessionMethodTests(unittest.TestCase):
                                              run_id=self.run, tool_call_id=key)
         return json.loads(result["result"]["content"][0]["text"])
 
-    def test_session_read_checks_the_stored_caller_without_fetching_run_history(self):
+    def track_run_columns(self):
         import sqlite3
-        from unittest.mock import Mock
 
-        self.service.gateway = Mock()
-        self.service.gateway.budget_group.return_value = {"usage": {"known_total_tokens": 0}}
         columns = set()
 
         def track(action, table, column, *_):
@@ -42,6 +39,33 @@ class SessionMethodTests(unittest.TestCase):
         driver = self.service.db.connection.connection.driver_connection
         driver.set_authorizer(track)
         self.addCleanup(driver.set_authorizer, None)
+        return columns
+
+    def test_inquiry_and_wait_keep_the_same_published_question_without_reading_run_history(self):
+        from aros_research.views import conversation
+
+        columns = self.track_run_columns()
+        caller = {"actor": "SessionSpirit", "run_id": self.run}
+        question = {"mode": "inquiry", "message": "Use the original calibration?"}
+        receipt = self.service.handle_active(self.sid, question, **caller, tool_call_id="ask")
+        number = json.loads(receipt["result"]["content"][0]["text"])["inquiry_id"]
+        wait = {"mode": "decision", "inquiry_id": number}
+        pending = self.service.handle_active(self.sid, wait, **caller, tool_call_id="wait")
+        self.assertEqual(pending["status"], "waiting_for_human")
+        self.assertEqual(pending["decision"]["question"], question["message"])
+        self.assertEqual(self.service.handle_active(self.sid, question, **caller, tool_call_id="ask"), receipt)
+        self.assertNotIn("snapshot", columns)
+        last = conversation(self.service, self.sid, limit=1)
+        self.assertEqual(str(last["items"][0]["active_number"]), number)
+        earlier = conversation(self.service, self.sid, before=last["next_before"], limit=1)
+        self.assertEqual(earlier["items"][0]["kind"], "original_goal")
+
+    def test_session_read_checks_the_stored_caller_without_fetching_run_history(self):
+        from unittest.mock import Mock
+
+        self.service.gateway = Mock()
+        self.service.gateway.budget_group.return_value = {"usage": {"known_total_tokens": 0}}
+        columns = self.track_run_columns()
         with self.assertRaisesRegex(ValueError, "actual Run actor"):
             self.service.handle_session(self.sid, {"action": "read"}, actor="Agent1", run_id=self.run,
                                         tool_call_id="wrong", snapshot={"actor": "Agent1"})
