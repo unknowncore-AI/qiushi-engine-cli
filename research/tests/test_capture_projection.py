@@ -254,7 +254,7 @@ class CaptureProjectionTests(unittest.TestCase):
         from aros_research.context.native_source import read_source, reference
         from aros_research.core.dispatch import observe
         from aros_research.source_tools import READ_SOURCE_TOOL
-        from aros_research.spirit.branch_context import observations
+        from aros_research.spirit import branch_context
         from aros_research.spirit.observations import model_messages
 
         service, sid, run, _, _ = self.prepare_step()
@@ -263,19 +263,24 @@ class CaptureProjectionTests(unittest.TestCase):
         empty = {"message_id": "check", "role": "assistant", "content": [], "tool_calls": [
             {"tool_call_id": "status", "name": "status", "arguments": {}}]}
         spec = json.loads(service.store.require("research_runs", run)["spec"])
-        messages = [saved, dict(role="tool", tool_call_id="save", message_id="saved", content=[]),
-                    empty, dict(role="tool", tool_call_id="status", message_id="checked", content=[])]
+        result = dict(role="tool", tool_call_id="save", message_id="saved",
+                      content=[{"type": "text", "text": "α" * 10000}, {"type": "text", "text": "β" * 10000}])
+        messages = [saved, result, empty, dict(role="tool", tool_call_id="status", message_id="checked", content=[])]
         snapshot = dict(spec=spec, revision=3, status="completed", messages=messages)
         observe(service, snapshot)
         source = dict(id=run, session_id=sid, status="completed", spec={"tools": [READ_SOURCE_TOOL]}, snapshot=snapshot)
         branch = dict(id="reply", source_run_id="parent", snapshot_id="base", session_id=sid, owns_pause=False)
-        view, _ = observations(service, source, branch, [])
+        with patch.object(branch_context, "encode", wraps=branch_context.encode) as encoded:
+            view, _ = branch_context.observations(service, source, branch, [])
+        encoded_ids = {call.args[0].get("message_id") for call in encoded.call_args_list}
+        self.assertFalse({"record", "saved"} & encoded_ids)
         refs = [reference({**view, "message_id": m["message_id"]}) for m in messages]
-        quoted, _, check, _ = model_messages(view, read_refs=refs)
+        quoted, reply, check, _ = model_messages(view, read_refs=refs)
         self.assertNotIn("arguments", quoted["tool_calls"][0])
         self.assertEqual(check["tool_calls"][0]["arguments"], {})
-        ref = json.loads(quoted["content"][0]["text"].split(": ", 1)[1])["ref"]
-        self.assertEqual(json.loads(read_source(service, ref, caller=spec)["text"]), saved)
+        for message, original in ((quoted, saved), (reply, result)):
+            ref = json.loads(message["content"][0]["text"].split(": ", 1)[1])["ref"]
+            self.assertEqual(json.loads(read_source(service, ref, caller=spec)["text"]), original)
 
     def test_merged_observation_survives_parent_completion_but_is_not_added_twice(self):
         from aros_research.context.step_events import read_steps

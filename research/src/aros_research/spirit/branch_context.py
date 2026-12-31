@@ -71,6 +71,25 @@ def source_view(service, branch, observations, refs):
     return {**observations, "messages": messages}
 
 
+def _json_room(value, remaining):
+    """Subtract a lower bound before encoding a large observation under the merge lock."""
+    if isinstance(value, str):
+        return remaining - len(value)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            remaining -= len(key) + 3  # Quoted key and colon.
+            if remaining < 0:
+                break
+            remaining = _json_room(item, remaining)
+    elif isinstance(value, list):
+        remaining -= len(value)
+        for item in value:
+            if remaining < 0:
+                break
+            remaining = _json_room(item, remaining)
+    return remaining
+
+
 def _delivery(service, result, run, branch, refs):
     """Project only the return path. Native snapshots and the public answer stay complete."""
     for message in result["messages"]:
@@ -98,15 +117,17 @@ def _delivery(service, result, run, branch, refs):
 
     # Keep the answer and most recent observations in line. Oversized tool
     # bodies and arguments remain readable at the exact cut that produced them.
+    reader = reader_name(run["spec"])
     remaining = 16_384
     for message in reversed(messages):
-        size = len(encode(message))
-        if size <= remaining:
-            remaining -= size
-            continue
+        if _json_room(message, remaining) >= 0:
+            size = len(encode(message))
+            if size <= remaining:
+                remaining -= size
+                continue
         mid = message["message_id"]
         ref = refs.get(mid) or reference({**result["native_ref"], "message_id": mid})
-        message["content"] = [{"type": "text", "text": f"Full observation via {reader_name(run['spec'])}: " + encode({"ref": ref})}]
+        message["content"] = [{"type": "text", "text": f"Full observation via {reader}: " + encode({"ref": ref})}]
         for call in message.get("tool_calls", []):
             call.pop("arguments", None)
     return result
