@@ -152,6 +152,10 @@ def _runs(service, session_id, *, step_id=None, run_id=None, run_ids=None,
     spec = f"COALESCE(r.trace_spec,{json_text(dialect, 'r.control_data', 'spec')})"
     values = {"session": session_id}
     where = "r.session_id=:session"
+    if run_ids is not None and dialect == "sqlite":
+        # The page already names globally unique Runs. SQLite can otherwise
+        # scan the Session for each batch instead of looking up the IDs.
+        where = f"likely({where})"
     if step_id is not None:
         where += " AND r.step_id=:step"
         values["step"] = step_id

@@ -86,7 +86,7 @@ def run(app, args):
                 client.request("GET", f"/v1/research/sessions/{sid}{route}")
                 response = client.getresponse()
                 value = json.loads(response.read())
-                times.append(perf_counter() - start)
+                times.append(((i + j) % 4, perf_counter() - start))
                 if response.status != 200:
                     raise RuntimeError(response.status, value)
                 if route.startswith("/runs"):
@@ -126,7 +126,11 @@ def run(app, args):
     with app.service() as service:
         assert service.store.one("SELECT COUNT(*) AS n FROM research_events WHERE kind='history_benchmark'")["n"] == len(writes)
     print(f"{len(reads)} requests, {len(writes)} commits in {elapsed:.2f}s")
-    for label, times in [("read", reads), ("write", writes)]:
+    by_route = [[] for _ in range(4)]
+    for route, duration in reads:
+        by_route[route].append(duration)
+    groups = zip(("latest", "around", "before", "workspace"), by_route)
+    for label, times in [("read", [t for _, t in reads]), *groups, ("write", writes)]:
         if times:
             p95 = sorted(times)[ceil(len(times) * 0.95) - 1]
             print(f"{label} median {median(times) * 1000:.2f} ms, p95 {p95 * 1000:.2f} ms")
