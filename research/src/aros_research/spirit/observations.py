@@ -117,7 +117,7 @@ def model_messages(observations, *, read_refs, include_runtime=False, delivered=
         if original.get("tool_calls"):
             item["tool_calls"] = [
                 {"tool_call_id": call_label(call["tool_call_id"]), "name": call["name"],
-                 "arguments": deepcopy(call.get("arguments", {}))}
+                 **({"arguments": deepcopy(call["arguments"])} if "arguments" in call else {})}
                 for call in original["tool_calls"]]
         if original.get("tool_call_id"):
             item["tool_call_id"] = call_label(original["tool_call_id"])

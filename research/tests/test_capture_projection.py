@@ -250,6 +250,33 @@ class CaptureProjectionTests(unittest.TestCase):
             self.assertEqual(set(coverage.refs), {"source_3"})
             self.assertEqual([call.args[1]["job"] for call in query.call_args_list], ["memory_3", "memory_2"])
 
+    def test_quoted_branch_distinguishes_omitted_arguments_from_an_empty_call(self):
+        from aros_research.context.native_source import read_source, reference
+        from aros_research.core.dispatch import observe
+        from aros_research.source_tools import READ_SOURCE_TOOL
+        from aros_research.spirit.branch_context import observations
+        from aros_research.spirit.observations import model_messages
+
+        service, sid, run, _, _ = self.prepare_step()
+        saved = {"message_id": "record", "role": "assistant", "content": [], "tool_calls": [
+            {"tool_call_id": "save", "name": "write", "arguments": {"content": "Δ" * 20000}}]}
+        empty = {"message_id": "check", "role": "assistant", "content": [], "tool_calls": [
+            {"tool_call_id": "status", "name": "status", "arguments": {}}]}
+        spec = json.loads(service.store.require("research_runs", run)["spec"])
+        messages = [saved, dict(role="tool", tool_call_id="save", message_id="saved", content=[]),
+                    empty, dict(role="tool", tool_call_id="status", message_id="checked", content=[])]
+        snapshot = dict(spec=spec, revision=3, status="completed", messages=messages)
+        observe(service, snapshot)
+        source = dict(id=run, session_id=sid, status="completed", spec={"tools": [READ_SOURCE_TOOL]}, snapshot=snapshot)
+        branch = dict(id="reply", source_run_id="parent", snapshot_id="base", session_id=sid, owns_pause=False)
+        view, _ = observations(service, source, branch, [])
+        refs = [reference({**view, "message_id": m["message_id"]}) for m in messages]
+        quoted, _, check, _ = model_messages(view, read_refs=refs)
+        self.assertNotIn("arguments", quoted["tool_calls"][0])
+        self.assertEqual(check["tool_calls"][0]["arguments"], {})
+        ref = json.loads(quoted["content"][0]["text"].split(": ", 1)[1])["ref"]
+        self.assertEqual(json.loads(read_source(service, ref, caller=spec)["text"]), saved)
+
     def test_merged_observation_survives_parent_completion_but_is_not_added_twice(self):
         from aros_research.context.step_events import read_steps
         from aros_research.context.native_source import read_source
