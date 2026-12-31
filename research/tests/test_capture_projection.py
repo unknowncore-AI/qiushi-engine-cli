@@ -109,6 +109,46 @@ class CaptureProjectionTests(unittest.TestCase):
             self.assertEqual(decode.call_count, 3)
         self.assertEqual(list(iter_snapshots(service, latest, sid, through="before")), [])
 
+    def test_step_uses_only_the_same_native_input_and_keeps_later_corrections(self):
+        from aros_research.context.step_events import read_steps
+        from aros_research.core.dispatch import observe
+
+        service, sid, run, _, _ = self.prepare_step()
+        stored = service.store.require("research_runs", run)["spec"]
+        spec = json.loads(stored)
+        session = service.context_state(sid)
+        session["steps"] = [dict(session["steps"][0], status="committed")]
+
+        def read():
+            with patch.object(json, "loads", wraps=json.loads) as decode:
+                (head, events), = read_steps(service, session, visible_conversation_ids=set())
+            self.assertEqual(head["runs"][0]["working_directory"], spec["working_directory"])
+            return [event["content"][0]["text"] for event in events], any(
+                call.args[0] == stored for call in decode.call_args_list)
+
+        first = dict(message_id="first", role="user", content=[dict(type="text", text="Dry only.")])
+        later = dict(message_id="later", role="user", content=[dict(type="text", text="Below 7 K too.")])
+        snapshot = dict(spec=spec, status="running", revision=1, messages=spec["messages"] + [first])
+        observe(service, snapshot)
+        self.assertEqual(read(), (["Dry only."], False))
+
+        def set_control(control):
+            with service.store.transaction(sid):
+                service.db.execute("UPDATE research_runs SET control_data=:control WHERE id=:id",
+                                   {"id": run, "control": control})
+
+        control = service.store.require("research_runs", run)["control_data"]
+        incomplete = json.loads(control)
+        del incomplete["spec"]["scope"]
+        set_control(json.dumps(incomplete))
+        self.assertEqual(read(), (["Dry only."], True))
+        set_control(control)
+        with service.store.transaction(sid):
+            service.store.preserve_native_snapshot(sid, run, 1)
+        self.assertEqual(read(), (["Dry only."], False))
+        observe(service, dict(snapshot, revision=2, context_version=1, messages=[later]))
+        self.assertEqual(read(), (["Dry only.", "Below 7 K too."], True))
+
     def test_organized_branch_opens_sources_in_order_and_returns_each_observation_once(self):
         from aros_research.context import native_source
         from aros_research.continuation import ContinuationService

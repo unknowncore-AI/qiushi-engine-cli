@@ -4,6 +4,7 @@ Meta-Trace coverage remains independent of native evidence. This projection
 neither advances that coverage nor creates executable assistant/tool messages.
 """
 from copy import deepcopy
+from itertools import chain
 import hashlib
 import json
 from urllib.parse import quote
@@ -213,7 +214,7 @@ def _run_source(run):
             "working_directory": run["spec"].get("working_directory", ".")}
 
 
-CURRENT_INPUT = """r.spec, CASE WHEN NOT EXISTS (
+CURRENT_INPUT = """r.control_data, CASE WHEN NOT EXISTS (
     SELECT 1 FROM research_native_snapshots n
     WHERE n.run_id=r.id AND n.revision=r.revision AND n.session_id=r.session_id
 ) THEN r.snapshot END AS snapshot"""
@@ -242,6 +243,30 @@ def _frozen_snapshots(run, snapshots):
         yield origin, snapshot
     if last is not None:
         run.update(revision=last["revision"], status=last["status"])
+
+
+def _current_snapshots(service, session_id, run):
+    from aros_research.core.run_identity import same_owner
+
+    # The Harness keeps the original input in spec even when the working
+    # context changes. Only its message IDs are needed alongside the owner.
+    snapshots = iter_snapshots(service, run, session_id)
+    first = next(snapshots, None)
+    snapshot = first[1] if first else {}
+    native = snapshot.get("spec") or {}
+    owner = json.loads(run.pop("control_data")).get("spec") or {}
+    if (snapshot.get("revision") == run["revision"] and native.get("run_id") == run["id"]
+            and native.get("messages") and owner.get("working_directory")
+            and all(spec.get("scope") and spec.get("domain") for spec in (native, owner))
+            and same_owner(native, owner)):
+        run["spec"] = {**owner, "messages": native["messages"]}
+    else:
+        row = service.store.one("SELECT spec FROM research_runs WHERE id=:id AND session_id=:session",
+                                {"id": run["id"], "session": session_id})
+        if row is None:
+            raise KeyError(run["id"])
+        run["spec"] = json.loads(row["spec"])
+    return chain((first,), snapshots) if first else ()
 
 
 def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(), recent_limit=None):
@@ -278,13 +303,13 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
         selected[kind] += 1
         payload = CURRENT_INPUT if through is None else "NULL AS snapshot"
         if dialogue:
-            row = service.store.one(f"""SELECT r.id,r.actor,r.kind,r.step_id,r.revision,r.status,{payload}
+            run = service.store.one(f"""SELECT r.id,r.actor,r.kind,r.step_id,r.revision,r.status,{payload}
                 FROM research_runs r WHERE r.session_id=:session AND r.id=:run""",
                 {"session": session_id, "run": dialogue["id"]})
-            if row is None:
+            if run is None:
                 raise KeyError(dialogue["id"])
-            run = {**row, "spec": json.loads(row["spec"])}
-            events = _run_events(run, iter_snapshots(service, run, session_id), conversation,
+            snapshots = _current_snapshots(service, session_id, run)
+            events = _run_events(run, snapshots, conversation,
                                  visible_conversation_ids, coverage=coverage)
             yield {"kind": "dialogue_source", "session_id": session_id,
                    "run_id": run["id"], "runs": [_run_source(run)], "events_available": len(events)}, events
@@ -299,11 +324,10 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
         for run in rows:
             if run["id"] in excluded_run_ids or run["receipt_message_id"] in seen:
                 continue
-            snapshots = iter_snapshots(service, run, session_id, through=through)
             if through is None:
-                run["spec"] = json.loads(run["spec"])
+                snapshots = _current_snapshots(service, session_id, run)
             else:
-                snapshots = _frozen_snapshots(run, snapshots)
+                snapshots = _frozen_snapshots(run, iter_snapshots(service, run, session_id, through=through))
             events.extend(_run_events(run, snapshots, conversation, visible_conversation_ids, seen=seen,
                                       coverage=coverage if session_id == session["id"] else None))
             if "spec" in run:
