@@ -15,7 +15,7 @@ from .compiler import actor_label
 from .history_selection import history_step_is_complete
 from .measurement import history_size, measure
 from .meta_trace import output_object, result_source, result_text
-from .native_source import inherited_steps, iter_snapshots, reference, snapshots as native_snapshots
+from .native_source import inherited_steps, iter_snapshots, reference
 
 
 INTRO = (
@@ -81,10 +81,7 @@ def _goal_receipt(event, arguments):
 def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=None):
     from aros_research.spirit.native_coverage import message_digest
 
-    prefix = {message["message_id"] for message in run["spec"]["messages"]}
-    # Message IDs are local to a Run. Only an inherited prefix can repeat
-    # earlier observations from another Run belonging to this Step.
-    emitted = prefix.intersection(seen) if seen is not None else set()
+    prefix, emitted = None, set()
     events, calls = [], {}
     tracked = coverage is not None and coverage.tracks(run)
     captures, candidates_for_memory = {}, []
@@ -98,6 +95,11 @@ def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=No
         return mid not in prefix or message["role"] == "tool" or message.get("tool_calls")
 
     for origin, snapshot in snapshots:
+        if prefix is None:
+            # Only an inherited prefix can repeat another Run's observations.
+            prefix = {message["message_id"] for message in run["spec"]["messages"]}
+            if seen is not None:
+                emitted = prefix.intersection(seen)
         if tracked and "snapshot_id" in origin and "spec" in snapshot:
             # A later capture can vouch for a message first seen here.
             # Keep its owner, never the cumulative prompt or conversation.
@@ -230,6 +232,18 @@ STEP_RUNS = """SELECT r.id,r.actor,r.kind,r.step_id,r.revision,r.status,{payload
     ORDER BY r.created_at,b.id IS NOT NULL,r.id"""
 
 
+def _frozen_snapshots(run, snapshots):
+    # The initial messages belong to the Run and survive context replacement.
+    # Its header must describe the last allowed capture, never the live parent.
+    last = None
+    for origin, snapshot in snapshots:
+        run["spec"] = snapshot["spec"]
+        last = snapshot
+        yield origin, snapshot
+    if last is not None:
+        run.update(revision=last["revision"], status=last["status"])
+
+
 def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(), recent_limit=None):
     """Yield newest first; load native payloads only as selection consumes Steps.
 
@@ -285,18 +299,15 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
         for run in rows:
             if run["id"] in excluded_run_ids or run["receipt_message_id"] in seen:
                 continue
+            snapshots = iter_snapshots(service, run, session_id, through=through)
             if through is None:
                 run["spec"] = json.loads(run["spec"])
-                snapshots = iter_snapshots(service, run, session_id)
             else:
-                snapshots = native_snapshots(service, run, session_id, through=through)
-                if not snapshots:
-                    continue
-                frozen = snapshots[-1][1]
-                run.update(spec=frozen["spec"], revision=frozen["revision"], status=frozen["status"])
-            source["runs"].append(_run_source(run))
+                snapshots = _frozen_snapshots(run, snapshots)
             events.extend(_run_events(run, snapshots, conversation, visible_conversation_ids, seen=seen,
                                       coverage=coverage if session_id == session["id"] else None))
+            if "spec" in run:
+                source["runs"].append(_run_source(run))
         source["events_available"] = len(events)
         yield source, events
 

@@ -176,6 +176,28 @@ class CaptureProjectionTests(unittest.TestCase):
                          value["content"][1:])
         frozen = native_source.iter_snapshots(service, current, sid, through="m")
         self.assertEqual([snap["revision"] for _, snap in frozen], [0, 1, 2])
+        # Consume each inherited cut before opening the next one. A newer
+        # parent revision outside the fork must not replace the frozen header.
+        from aros_research.context import step_events
+
+        step = service.store.require("research_runs", run)["step_id"]
+        service.db.execute("UPDATE research_runs SET revision=4 WHERE id=:run", {"run": run})
+        child = dict(id="child", steps=[], conversation=[])
+        inherited = dict(id=step, ordinal=1, role="Agent1", phase="Explore")
+        original_open = native_source._saved_snapshot
+
+        def open_cut(db, run_id, job_id, **kwargs):
+            if job_id == "original":
+                self.assertTrue(projected.called)
+            return original_open(db, run_id, job_id, **kwargs)
+
+        with patch.object(step_events, "inherited_steps", return_value=[(sid, inherited, "m")]), \
+                patch.object(step_events, "project", wraps=step_events.project) as projected, \
+                patch.object(native_source, "_saved_snapshot", new=open_cut):
+            (header, events), = step_events.read_steps(service, child, visible_conversation_ids=set())
+        self.assertEqual([c.args[0]["revision"] for c in projected.call_args_list], [0, 1, 2])
+        self.assertEqual([(r["revision"], r["status"]) for r in header["runs"]], [(2, "waiting")])
+        self.assertEqual([e["source"]["message_id"] for e in events], ["question", "original-input", "open", "measured"])
         with transaction(path, write=True, owner=("continuation", run)) as db, service.store.transaction(sid):
             save("ambiguous", 5, [value, value])
         with self.assertRaises(KeyError):
