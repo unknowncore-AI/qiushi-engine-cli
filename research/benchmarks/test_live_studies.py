@@ -54,6 +54,35 @@ class StudyAccounting(unittest.TestCase):
                 command = stream.call_args.args[0]
                 self.assertEqual(command[command.index("--jsonl") + 1:], limits)
 
+    def test_lost_reply_retains_the_command_and_last_valid_event_including_private_work(self):
+        args = SimpleNamespace(cli="unused", connection=None, max_steps=None, max_total_tokens=None)
+        with patch.object(live_studies, "emit") as emit:
+            def stream(command, reader):
+                key = command[command.index("--command-id") + 1]
+                self.assertEqual(emit.call_args.args[0], "launch")
+                self.assertEqual(emit.call_args.kwargs["command_id"], key)
+                self.assertEqual(reader["command_id"], key)
+                yield json.dumps(dict(type="session", id="S", after=0))
+                for seq, kind in ((23, "step_committed"), (37, "run_consumed")):
+                    yield json.dumps(dict(type="event", event=dict(seq=seq, kind=kind, data={})))
+                reader["exit_code"] = 1
+            row = live_studies.study(0, args, stream, ())
+            self.assertEqual((row["id"], row["after"], row["committed"], row["outcome"]),
+                             ("S", 37, 1, "stream_lost"))
+            self.assertEqual(emit.call_args.kwargs["command_id"], row["command_id"])
+            self.assertNotIn("reader_error", row)
+
+    def test_invalid_event_does_not_move_the_recovery_cursor_past_the_gap(self):
+        args = SimpleNamespace(cli="unused", connection=None, max_steps=None, max_total_tokens=None)
+        with patch.object(live_studies, "emit"):
+            def stream(command, reader):
+                yield json.dumps(dict(type="session", id="S", after=0))
+                for seq in (9, 9, 17):
+                    yield json.dumps(dict(type="event", event=dict(seq=seq, kind="run_consumed", data={})))
+            row = live_studies.study(0, args, stream, ())
+            self.assertEqual(row["after"], 9)
+            self.assertIn("did not advance", row["reader_error"])
+
     def test_declarations_and_previous_files_are_not_closing_outputs(self):
         status, totals, rows = self.batch(
             dict(answer="  ", outputs={"artifacts": [{"path": "a"}], "file_errors": [{"code": "missing"}]}),

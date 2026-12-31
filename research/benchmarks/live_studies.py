@@ -6,7 +6,11 @@
 Each invocation starts new research loops, using the saved model and real quota.
 No step or token limits are added unless requested. Provider charges may vary.
 For an isolated run without quota, use scripted_studies.py instead.
-Ctrl+C detaches the readers and skips queued cases. Follow a study with qiushi status ID.
+Ctrl+C detaches readers and skips queued cases. Save stdout as JSONL. Each
+launch record gives the command ID before invoking the CLI. For an interrupted
+reader, follow its result record with qiushi session wait ID --jsonl --after N,
+using the Session ID and after cursor. If creation was never confirmed, check
+that command before retrying. Starting a new batch makes new identities.
 Per-study times start at launch. Batch time includes all waves of clients.
 Times measure when CLI events arrive. A gap between messages or committed steps
 can include useful work. Only last_step_queue_ms measures reported model queuing.
@@ -24,6 +28,7 @@ from statistics import median
 from subprocess import PIPE, Popen
 from threading import Lock
 from time import monotonic
+from uuid import uuid4
 
 
 def objective(index):
@@ -82,7 +87,8 @@ def study(index, args, stream, scripts):
     else:
         topic, goal = objective(index)
         connection = args.connection
-    command = [args.cli, "run", goal, "--jsonl"]
+    command_id = str(uuid4())
+    command = [args.cli, "run", goal, "--command-id", command_id, "--jsonl"]
     if args.max_steps is not None:
         command.extend(["--max-steps", str(args.max_steps)])
     if connection:
@@ -95,7 +101,8 @@ def study(index, args, stream, scripts):
     first = None
     steps = 0
     session = {"case": index + 1, "topic": topic}
-    reader = {"exit_code": None}
+    reader = {"exit_code": None, "command_id": command_id, "after": 0}
+    emit("launch", **session, command_id=command_id)
     result = None
     for line in stream(command, reader):
         try:
@@ -108,14 +115,20 @@ def study(index, args, stream, scripts):
                 emit("session", **session, created_s=round(now - start, 3))
             elif row["type"] == "event":
                 event = row["event"]
+                seq = event["seq"]
+                if type(seq) is not int or seq <= reader["after"]:
+                    raise ValueError("Event sequence did not advance")
                 data = event["data"]
-                if event["kind"] == "message":
-                    if data["actor"] == "human" or data["kind"] not in ("response", "communication"):
-                        continue
+                kind = event["kind"]
+                visible = (kind == "message" and data["actor"] != "human"
+                           and data["kind"] in ("response", "communication"))
+                if "reader_error" not in reader:
+                    reader["after"] = seq
+                if visible:
                     if first is None:
                         first = round(now - start, 3)
                         emit("first_message", **session, actor=data["actor"], elapsed_s=first)
-                elif event["kind"] == "step_committed":
+                elif kind == "step_committed":
                     steps += 1
                     emit("step", **session, committed=steps, elapsed_s=round(now - start, 3))
                 else:
