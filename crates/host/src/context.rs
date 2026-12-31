@@ -5,9 +5,33 @@ use crate::{
 };
 use aros_protocol::{ContextPolicyUpdateRequest, ContextUpdateRequest};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     response::Response,
 };
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputQuery {
+    event: Option<u64>,
+    offset: Option<u32>,
+    limit: Option<u32>,
+}
+
+pub async fn input(
+    State(host): State<Host>,
+    Path(id): Path<String>,
+    Query(query): Query<InputQuery>,
+) -> Result<Response, ApiError> {
+    blocking_json(move || {
+        host.harness.input_page(
+            &id,
+            query.event,
+            query.offset.unwrap_or(0),
+            query.limit.unwrap_or(8192),
+        )
+    })
+    .await
+}
 
 pub async fn update(
     State(host): State<Host>,

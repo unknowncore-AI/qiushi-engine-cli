@@ -135,7 +135,10 @@ def _readme(state):
         inputs = [f"- [Context {version}]({item['path']})"
                   for version, item in sorted(state.get("contexts", {}).items(), key=lambda item: int(item[0]))
                   if item.get("path")]
-        inputs.extend(f"- [{item['role'].title()} input]({item['path']})" for item in state.get("inputs", []) if item.get("path"))
+        for item in state.get("inputs", []):
+            if item.get("path"):
+                status = " · queued" if item.get("pending") else ""
+                inputs.append(f"- [{item['role'].title()} input]({item['path']}){status}")
         # Compact tools live in the Run ledger, without per-tool folders.
         # Only input links belong in this index. Status lives on the Turn.
         if state.get("layout") == "compact":
@@ -182,6 +185,20 @@ def _readme(state):
     return "\n".join(lines)
 
 
+def _input_link(state, path, event=None):
+    directory = state.get("directory", "")
+    if state.get("source_session"):
+        if state["source_session"] != state.get("target_session"):
+            return "Original input belongs to the source Session."
+        if state.get("actor") in {"Copilot", "Memory/Progress", "Progress"}:
+            return "Original input belongs to the observer conversation."
+        if "/trace/" in directory:
+            return f"Original input · `/input {directory.rsplit('/trace/', 1)[1]}/{path}`"
+    if event is None:
+        return f"[Initial messages]({state['run_ref']}/initial-messages)"
+    return f"[Original input]({state['run_ref']}/input-page?event={event})"
+
+
 def _context(state, files, version, messages):
     entry = state["contexts"].setdefault(str(version), {})
     entry["available"] = True
@@ -196,7 +213,7 @@ def _context(state, files, version, messages):
                                     f"- [Open Run]({state['run_ref']})\n"
                                     f"- [Open event stream]({state['events_ref']})\n")
             if version == 0:
-                files[entry["path"]] += f"- [Initial messages]({state['run_ref']}/initial-messages)\n"
+                files[entry["path"]] += f"- {_input_link(state, entry['path'])}\n"
             entry["inline"] = False
         else:
             files[entry["path"]] = body
@@ -242,7 +259,7 @@ def _turn_page(state, turn_id, fragments):
     # research input. Link once to the immutable initial messages.
     if (state.get("layout") == "compact" and state.get("created_event")
             and turn_id == state.get("initial_turn") and "0" not in state["contexts"]):
-        lines.extend([f"[Initial messages]({state['run_ref']}/initial-messages)", ""])
+        lines.extend([_input_link(state, turn["directory"] + ".md"), ""])
     for attempt in sorted(turn["attempts"].values(), key=lambda item: item["ordinal"]):
         prefix = attempt["directory"]
         output = fragments.get(prefix + "/Output.md")
@@ -403,6 +420,13 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                     stream = "stream_" + key
                     files[path] = attempt[stream] = attempt.get(stream, "") + text
                 attempt[field.lower() + "_available"] = True
+        elif kind == "input_received" and compact:
+            message = data.get("message") or {}
+            if message.get("role") == "user" and message.get("message_id"):
+                path = f"Inputs/{seq:08d}-user.md"
+                state.setdefault("queued_inputs", {})[message["message_id"]] = len(state["inputs"])
+                state["inputs"].append({"path": path, "role": "user", "event": seq, "pending": True})
+                files[path] = f"# User input\n\n{_input_link(state, path, seq)}\n"
         elif kind == "message_added":
             message = data.get("message") or {}
             if message.get("role") == "assistant":
@@ -424,15 +448,22 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                 # A user-role message can itself contain an assembled context.
                 # Compact traces still need a durable, discoverable copy of
                 # later inputs. Keep it separate from the one-page Turn file.
-                path = ("Input-" if state.get("layout") == "turns" else "Inputs/") + f"{seq:08d}-{name(message['role'])}.md"
+                pending = state.get("queued_inputs", {}).pop(message.get("message_id"), None)
+                if pending is not None:
+                    item = state["inputs"][pending]
+                    item.pop("pending")
+                    item["applied_event"] = seq
+                    path, original = item["path"], item["event"]
+                else:
+                    path = ("Input-" if state.get("layout") == "turns" else "Inputs/") + f"{seq:08d}-{name(message['role'])}.md"
+                    state["inputs"].append({"path": path, "role": message["role"], "event": seq})
+                    original = seq
                 body = _blocks(message.get("content"))
-                if compact and (len(body) > COMPACT_INLINE_BYTES or len(body.encode("utf-8")) > COMPACT_INLINE_BYTES):
-                    body = (f"# {message['role'].title()} input\n\n"
-                            "The full input remains in the owning Run and is opened on demand.\n\n"
-                            f"- [Open Run]({state['run_ref']})\n"
-                            f"- [Input event {seq}]({state['events_ref']}?after={seq-1}&follow=false)\n")
+                if compact and (not body or len(body) > COMPACT_INLINE_BYTES or len(body.encode()) > COMPACT_INLINE_BYTES):
+                    body = f"# {message['role'].title()} input\n\n{_input_link(state, path, original)}\n"
+                    if not state.get("source_session"):
+                        body += f"- [Input event {original}]({state['events_ref']}?after={original-1}&follow=false)\n"
                 files[path] = body
-                state["inputs"].append({"path": path, "role": message["role"], "event": seq})
         elif kind in {"tool_requested", "tool_started"}:
             call = data.get("tool_call") or data.get("call") or data
             tool = _tool(state, call, seq, files)
@@ -461,7 +492,14 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                             attempt["status"] = "interrupted"
         elif kind == "context_changed":
             state["context_event"] = seq
-            state["contexts"][str(data["context_version"])] = {"message_count": data["message_count"]}
+            version = data["context_version"]
+            entry = state["contexts"][str(version)] = {"message_count": data["message_count"]}
+            if data.get("command_id"):
+                entry["event"] = seq
+                if compact:
+                    path = f"Inputs/Context-{version:06d}.md"
+                    entry.update(path=path, available=True, inline=False)
+                    files[path] = f"# Context {version}\n\n{_input_link(state, path, seq)}\n"
         state["event_cursor"] = seq
         if compact or state.get("layout") == "turns":
             _compact_turn_files(state, files, changed_files, kind, dirty, previous_turn, tool and tool["turn"])
@@ -539,6 +577,8 @@ def project(gateway, directory, run_id, through_event=None, *, actor="Agent", ch
     batches = _event_batches(gateway, run_id, after, through_event)
     try:
         for events in batches:
+            if previous is None:
+                previous = {**_state(run_id, actor, layout), **(source or {}), "directory": directory}
             files, state = render(previous, events, run_id=run_id, actor=actor, layout=layout, in_place=changed)
             _context_inputs(gateway, state, files)
             state.update(source or {})

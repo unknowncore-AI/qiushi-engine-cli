@@ -391,6 +391,12 @@ class ResearchApplication:
                 if action == "usage" and method == "GET":
                     from .core.allowance import session_usage
                     return session_usage(service, session_id)
+                if action == "trace-input" and method == "GET":
+                    if project_access is not None and project_access.actor != project_access.owner:
+                        raise ApiError(403, "owner_required", "Only the project owner can open original Run inputs")
+                    from .trace_tools import read_input
+                    return read_input(service, session_id, query.get("path", [""])[0],
+                        offset=int(query.get("offset", ["0"])[0]), limit=int(query.get("limit", ["8192"])[0]))
                 if parts[2:3] == ["tool-history"] and method == "GET":
                     from . import trace_tools
                     if parts[3:] == ["turn"]:

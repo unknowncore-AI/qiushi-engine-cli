@@ -461,6 +461,12 @@ class HttpHarnessClient:
         query.update({key: value for key, value in (("name", name), ("before", before)) if value is not None})
         return self._json("/v1/runs/tool-history?" + urlencode(query))
 
+    def read_input_page(self, run_id, *, event=None, offset=0, limit=8192):
+        query = {"offset": offset, "limit": limit}
+        if event is not None:
+            query["event"] = event
+        return self._json(self._run_path(run_id) + "/input-page?" + urlencode(query))
+
     def read_tool_call(self, run_id, tool_call_id):
         return self._json(self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe=""))
 

@@ -51,6 +51,7 @@ const CHAT: &[Entry] = &[
     ("/jobs", "See commands and their execution IDs"),
     ("/trace", "Inspect saved tool calls (F6)"),
     ("/tool ", "Inspect by number or Turn file and call number"),
+    ("/input ", "Read original JSON from the first Turn or an Inputs file"),
     ("/new", "Start another study"),
     ("/switch", "Open another study"),
     ("/answer ", "Reply to a question by number"),

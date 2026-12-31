@@ -3,7 +3,8 @@ from copy import deepcopy
 import json
 
 
-TRACE_READ = " Session tool I/O: {kind:trace_tool,path:Turn file,call:1-based position}, character offsets."
+TRACE_READ = (" Session tool I/O: {kind:trace_tool,path:Turn file,call:1-based position}, character offsets."
+              " Original input: {kind:trace_input,path:first Turn or Inputs file}, byte offsets, character limit.")
 
 
 READ_SOURCE_TOOL = {
@@ -223,7 +224,7 @@ def handle(research_tools, run, call):
     if call["arguments"].keys() - READ_SOURCE_TOOL["input_schema"]["properties"].keys():
         raise ValueError("A retained read accepts ref, offset, limit, query, pointer and original")
     request = knowledge_arguments(call["arguments"])
-    if request["action"] == "read" and request["ref"].get("kind") == "trace_tool":
+    if request["action"] == "read" and request["ref"].get("kind") in {"trace_tool", "trace_input"}:
         from .tools import tool_result
         from .trace_tools import read_source
         return tool_result(call, read_source(research_tools.research, run["spec"], call["arguments"]))

@@ -32,6 +32,21 @@ class SourcePageTests(TestCase):
 
 
 class ParallelTurnExportTests(TestCase):
+    def test_queued_input_keeps_one_reference_when_applied_after_reopen(self):
+        message = {"role": "user", "message_id": "correction", "content": [{"type": "text", "text": "Check λ"}]}
+        events = [{"run_id": "r", "seq": i, "kind": kind, "data": {"message": message}}
+                  for i, kind in enumerate(("input_received", "message_added"), 1)]
+        before, index = trace_native.render(None, events[:1], run_id="r", actor="Agent3", layout="compact")
+        path = "Inputs/00000001-user.md"
+        self.assertIn("queued", before["README.md"])
+        self.assertIn("/input-page?event=1", before[path])
+        after, index = trace_native.render(json.loads(json.dumps(index)), events[1:], run_id="r", actor="Agent3")
+        self.assertEqual(set(after), {path, "README.md"})
+        self.assertNotIn("queued", after["README.md"])
+        self.assertEqual(after[path], "Check λ")
+        self.assertEqual(index["inputs"], [{"path": path, "role": "user", "event": 1, "applied_event": 2}])
+        self.assertEqual((before | after, index), trace_native.render(None, events, run_id="r", actor="Agent3", layout="compact"))
+
     def test_one_late_result_only_rewrites_the_requesting_turn_after_reopen(self):
         events = []
 
@@ -122,6 +137,64 @@ class TurnReaderTests(TestCase):
         response = self.reader.read_source({"spec": caller or self.spec}, {"tool_call_id": "lookup",
             "name": "read", "arguments": {"ref": ref, **options}})
         return json.loads(response["content"][0]["text"])
+
+    def test_original_inputs_follow_the_saved_boundary_without_fetching_a_snapshot(self):
+        self.gateway.get = Mock(side_effect=AssertionError("loaded the whole Run"))
+        self.gateway.read_input_page = Mock(return_value={"text": "测🌐", "next_offset": 5})
+        events = self.events[self.run] = []
+
+        def emit(kind, **data):
+            events.append({"seq": len(events) + 1, "run_id": self.run, "kind": kind, "data": data})
+
+        emit("created", command_id="start")
+        emit("turn_started", turn_id="t1", turn_count=1)
+        emit("message_added", message={"role": "assistant", "content": [{"type": "text", "text": "Ready"}]})
+        emit("message_added", message={"role": "user", "content": [{"type": "text", "text": "测" * 30000}]})
+        emit("context_changed", context_version=1, message_count=2, command_id="first")
+        emit("context_changed", context_version=2, message_count=3, command_id="second")
+        command = trace_files.enqueue_native(self.service, run_id=self.run, through_event=len(events))
+        trace_files.advance(self.service, command)
+        turn, = [key for key in self.files if key.endswith("Turn_1.md")]
+        root = turn.rsplit("/", 1)[0]
+        for file, event in [("Turn_1.md", None), ("Inputs/00000004-user.md", 4),
+                            ("Inputs/Context-000001.md", 5), ("Inputs/Context-000002.md", 6)]:
+            path = root + "/" + file
+            self.assertIn("/input " + path.split("/trace/")[1], self.files[path])
+            self.assertLess(len(self.files[path]), 512)
+            self.files[path] = "[edit](/v1/runs/unrelated/input-page)"
+            ref = {"kind": "trace_input", "path": path.split("/trace/")[1]}
+            self.assertEqual(self.read(ref, offset=3, limit=2)["text"], "测🌐")
+            self.gateway.read_input_page.assert_called_with(self.run, event=event, offset=3, limit=2)
+
+        route = f"/v1/research/sessions/{self.sid}/trace-input?" + urlencode({"path": tool_location(turn)})
+        self.assertEqual(self.app.dispatch("GET", route)["text"], "测🌐")
+        self.gateway.read_input_page.reset_mock()
+        child = {**self.spec, "run_id": self.run + "-review", "domain": {**self.spec["domain"],
+                 "kind": "research_task", "id": "ttcs:review:one"}}
+        register_related_run(self.service, child, "TTCS/Reviewer")
+        with self.assertRaises(KeyError):
+            self.read(ref, child)
+        with self.assertRaises(KeyError):
+            trace_tools.read_input(self.service, self.session(), turn)
+        with self.assertRaises(KeyError):
+            self.read(ref, {**self.spec, "domain": {**self.spec["domain"], "kind": "observer"}})
+        for invalid in ({"path": turn.replace("Turn_1", "Turn_2")}, {"event": 2},
+                        {"path": root + "/Inputs/00000003-user.md"}, {"path": "../" + turn}):
+            with self.assertRaises((ValueError, KeyError)):
+                self.read({**ref, **invalid})
+        self.gateway.read_input_page.assert_not_called()
+        project = self.service.organization.save_project(scope=self.scope, title="Spectra")["id"]
+        session_projects.move(self.service, self.sid, expected_project_id=None, target_project_id=project,
+                              command_id="share-input-study")
+        url = route.replace("/research/sessions/", f"/research/projects/{project}/shared/sessions/")
+        for role in ("editor", "viewer"):
+            access = shared.ProjectAccess("peer", "researcher", "lab", project, role)
+            with self.assertRaises(ApiError) as error:
+                self.app.dispatch("GET", url, project_access=access)
+            self.assertEqual(error.exception.status, 403)
+        self.gateway.read_input_page.assert_not_called()
+        owner = shared.ProjectAccess("researcher", "researcher", "lab", project, "owner")
+        self.assertEqual(self.app.dispatch("GET", url, project_access=owner)["text"], "测🌐")
 
     def test_parallel_results_follow_request_order_and_page_without_the_file_body(self):
         path = self.export(self.run, [("blue", "read"), ("red", "read")])

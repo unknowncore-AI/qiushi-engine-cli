@@ -289,12 +289,12 @@ def _knowledge_traces(service, session_id, run_id, call_id):
     return list(dict.fromkeys(path for row in rows if (path := _first_turn(row, session_id))))
 
 
-def read_turn(service, session_id, path, call, *, cwd=None, offset=None, links=True, source=None):
-    """Resolve a numbered call through the acknowledged turn, never through editable Markdown."""
+def _trace_page(service, session_id, path, cwd):
+    """Resolve a page through its acknowledged export, never through editable Markdown."""
     from .trace_files import trace_directory
 
-    if not isinstance(path, str) or type(call) is not int or call < 1:
-        raise ValueError("Choose a Turn file and a call number starting at 1")
+    if not isinstance(path, str):
+        raise ValueError("Choose a file in this Session's trace")
     root = trace_directory(service, session_id)
     if path.startswith("workspace:///"):
         path = unquote(path.removeprefix("workspace:///"))
@@ -309,6 +309,8 @@ def read_turn(service, session_id, path, call, *, cwd=None, offset=None, links=T
         if candidate.startswith(root + "/") and model_location(candidate, cwd) == path:
             relative = candidate[len(root) + 1:]
     directory, _, page = relative.rpartition("/")
+    if directory.endswith("/Inputs"):
+        directory, page = directory[:-7], "Inputs/" + page
     if not directory or any(part in {"", ".", ".."} for part in relative.split("/")):
         raise ValueError("Use the path below this Session's trace directory")
     # Only registered Research Runs in the current Session are readable. An
@@ -328,7 +330,7 @@ def read_turn(service, session_id, path, call, *, cwd=None, offset=None, links=T
           AND o.command_id='trace-native:' || r.session_id || ':' || r.id
         WHERE r.session_id=:session {step_filter}
           AND o.operation='trace_export' AND {saved}=:directory LIMIT 2""", parameters)
-    missing = KeyError("No saved tool call at this position in the Session trace")
+    missing = KeyError("No matching Run in this Session's trace")
     if len(rows) != 1:
         raise missing
     row, = rows
@@ -336,6 +338,39 @@ def read_turn(service, session_id, path, call, *, cwd=None, offset=None, links=T
     if (index.get("run_id") != row["id"] or index.get("source_session") != session_id
             or index.get("target_session") != session_id):
         raise missing
+    return index, page
+
+
+def read_input(service, session_id, path, *, cwd=None, offset=0, limit=8192, caller=None):
+    if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
+        raise ValueError("Use a nonnegative offset and positive character limit")
+    index, page = _trace_page(service, session_id, path, cwd)
+    if caller and caller["domain"].get("kind") == "research_task" and caller["run_id"] != index["run_id"]:
+        # A delegated task does not inherit the other agents' assembled inputs.
+        # The supplied assignment and task-specific readers govern those sources.
+        raise KeyError("Choose an input from this task's own Run")
+    # A compact Run can predate input links. Its first published Turn still
+    # identifies the original messages, even after a later context replacement.
+    first = index["turns"].get(index.get("initial_turn"))
+    if first is None:
+        first = min(index["turns"].values(), key=lambda turn: turn["ordinal"], default=None)
+    if ((first and first.get("page_available") and page == first["directory"] + ".md" and index.get("created_event"))
+            or index.get("contexts", {}).get("0", {}).get("path") == page):
+        event = None
+    else:
+        entries = [*index.get("inputs", []), *index.get("contexts", {}).values()]
+        matching = [entry["event"] for entry in entries if entry.get("path") == page and entry.get("event")]
+        if len(matching) != 1:
+            raise KeyError("Choose the first Turn or a saved input from this Session")
+        event, = matching
+    return service.gateway.read_input_page(index["run_id"], event=event, offset=offset, limit=min(limit, 32768))
+
+
+def read_turn(service, session_id, path, call, *, cwd=None, offset=None, links=True, source=None):
+    if type(call) is not int or call < 1:
+        raise ValueError("Choose a Turn file and a call number starting at 1")
+    index, page = _trace_page(service, session_id, path, cwd)
+    missing = KeyError("No saved tool call at this position in the Session trace")
     turns = [(key, turn) for key, turn in index["turns"].items()
              if turn.get("page_available") and turn["directory"] + ".md" == page]
     if len(turns) != 1 or call > len(turns[0][1].get("tool_ids", [])):
@@ -344,7 +379,7 @@ def read_turn(service, session_id, path, call, *, cwd=None, offset=None, links=T
     call_id = turn["tool_ids"][call - 1]
     if index["tools"][call_id]["turn"] != turn_id:
         raise missing
-    return read(service, session_id, row["id"], call_id, offset=offset, links=links, source=source)
+    return read(service, session_id, index["run_id"], call_id, offset=offset, links=links, source=source)
 
 
 def _display_fragments(record):
@@ -387,8 +422,6 @@ def read_source(service, caller, arguments):
     from .core.run_identity import registered
 
     ref = arguments["ref"]
-    if set(ref) != {"kind", "path", "call"} or arguments.keys() - {"ref", "offset", "limit", "query"}:
-        raise ValueError("A trace_tool ref needs path and call. Use offset, limit or query to read it.")
     offset, limit = arguments.get("offset", 0), arguments.get("limit", 8192)
     if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
         raise ValueError("Use a nonnegative offset and positive character limit")
@@ -397,6 +430,13 @@ def read_source(service, caller, arguments):
     if not session_id or domain.get("kind") == "observer" or not registered(service, session_id, caller):
         raise KeyError("No Session trace available to this Run")
     cwd = caller.get("working_directory", ".")
+    if ref["kind"] == "trace_input":
+        if set(ref) != {"kind", "path"} or arguments.keys() - {"ref", "offset", "limit"}:
+            raise ValueError("A trace_input ref needs a path. Use offset and limit to read it.")
+        return {"ref": ref, **read_input(service, session_id, ref["path"], cwd=cwd, offset=offset,
+                                        limit=limit, caller=caller)}
+    if set(ref) != {"kind", "path", "call"} or arguments.keys() - {"ref", "offset", "limit", "query"}:
+        raise ValueError("A trace_tool ref needs path and call. Use offset, limit or query to read it.")
     # A continuation already has the assignment links. A fresh search may
     # start at any character position and should still show the surrounding work.
     query = arguments.get("query")

@@ -59,6 +59,10 @@ pub(super) enum View {
     Jobs,
     Trace(Option<u64>),
     Tool(u64, Option<u64>),
+    Input {
+        path: String,
+        offset: u64,
+    },
     TurnTool {
         path: String,
         call: NonZeroUsize,
@@ -134,6 +138,22 @@ impl View {
             }),
             "/jobs" if arg.is_empty() => Self::Jobs,
             "/trace" if arg.is_empty() => Self::Trace(None),
+            "/input" => {
+                let usage = "Use /input <first Turn or Inputs file> [--offset N].";
+                let (path, offset) = match arg.rsplit_once(" --offset ") {
+                    Some((path, raw)) if !arg.ends_with(".md") => {
+                        (path.trim_end(), raw.trim().parse().map_err(|_| usage)?)
+                    }
+                    _ => (arg, 0),
+                };
+                if !path.ends_with(".md") {
+                    return Err(usage.into());
+                }
+                Self::Input {
+                    path: path.into(),
+                    offset,
+                }
+            }
             "/tool" if arg.contains(char::is_whitespace) => {
                 let usage = "Use /tool <number> --raw or /tool <Turn file> <call number>.";
                 if let Some(target) = arg.strip_suffix(" --raw") {
@@ -252,6 +272,21 @@ impl View {
             Self::Tool(number, offset) => {
                 return trace(api, id, Some(number + 1), Some((number, offset)))
             }
+            Self::Input { path, offset } => {
+                let page = api.request(
+                    &["sessions", id, "trace-input"],
+                    &[("path", path.clone()), ("offset", offset.to_string())],
+                    None,
+                )?;
+                let mut text = page["text"]
+                    .as_str()
+                    .ok_or("Missing saved input.")?
+                    .to_owned();
+                if let Some(next) = page["next_offset"].as_u64() {
+                    text.push_str(&format!("\n\nContinue  /input {path} --offset {next}"));
+                }
+                return Ok(text);
+            }
             Self::TurnTool { path, call, offset } => {
                 let page = api.request(
                     &["sessions", id, "tool-history", "turn"],
@@ -358,6 +393,7 @@ impl View {
             Self::History(_)
             | Self::Trace(_)
             | Self::Tool(..)
+            | Self::Input { .. }
             | Self::TurnTool { .. }
             | Self::Jobs
             | Self::Progress
@@ -1023,6 +1059,15 @@ mod tests {
         let listener = server.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
         let base = format!("http://{}/", listener.local_addr()?).parse()?;
         let app = Router::new()
+            .route("/v1/research/sessions/S/trace-input",
+                get(move |Query(query): Query<HashMap<String, String>>| async move {
+                    assert_eq!(query["path"], FILE);
+                    match query["offset"].as_str() {
+                        "0" => Json(json!({"text":"拟合 α🌐", "next_offset":"拟合 α🌐".len()})),
+                        n if n == "拟合 α🌐".len().to_string() => Json(json!({"text":"β", "next_offset":null})),
+                        _ => panic!("wrong input byte offset"),
+                    }
+                }))
             .route("/v1/research/sessions/S/tool-history/turn",
                 get(move |Query(query): Query<HashMap<String, String>>| async move {
                     assert_eq!(query["path"], FILE);
@@ -1058,6 +1103,10 @@ mod tests {
                 .unwrap()
                 .read(&api, "S", &Value::Null, &mut Default::default())
         };
+        let input = inspect(&format!("/input {FILE}"))?;
+        let (text, next) = input.split_once("\n\nContinue  ").unwrap();
+        assert_eq!(text, "拟合 α🌐");
+        assert_eq!(inspect(next)?, "β");
         let turn = inspect(&format!("/tool {FILE} 2"))?;
         assert!(turn.contains("write") && turn.contains("Sessions/S 光 #1/workspace"));
         assert!(turn.contains(RELATED));
@@ -1118,6 +1167,9 @@ mod tests {
             ));
         }
         for line in [
+            "/input",
+            "/input Turn_1.md --offset -1",
+            "/input Turn_1.md --offset",
             "/tool 0",
             "/tool 0 --raw",
             "/tool 1 --offset -1",
