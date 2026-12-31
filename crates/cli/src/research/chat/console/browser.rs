@@ -54,10 +54,11 @@ enum Mode {
     Table,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Anchor {
     Line(usize),
     Table { row: usize, column: usize },
+    Plot(super::plot::Selection),
 }
 
 enum Content {
@@ -287,10 +288,13 @@ impl Page {
     }
 
     fn reading_position(&self) -> Option<Anchor> {
-        if self.plotting || self.anchor.is_some() {
-            return self.anchor;
+        if self.anchor.is_some() {
+            return self.anchor.clone();
         }
         match &self.content {
+            Content::Text {
+                plot: Some(plot), ..
+            } if self.plotting => plot.selection().map(Anchor::Plot),
             Content::Text {
                 table: Some(table), ..
             } if self.tabling() => Some(Anchor::Table {
@@ -713,8 +717,6 @@ impl Browser {
         if width == 0 || height == 0 {
             return rows;
         }
-        let was_plotting = self.page.plotting;
-        self.page.plotting = false;
         let path = self.files.as_ref().map_or_else(
             || self.page.path.clone(),
             |files| files.path(&self.page.path),
@@ -733,8 +735,15 @@ impl Browser {
             rows.push(paint(Tone::Muted, clip("Loading…", width)));
             return rows;
         }
-        if let Content::Text { table, .. } = &mut self.page.content {
+        let was_plotting = std::mem::take(&mut self.page.plotting);
+        if let Content::Text { table, plot, .. } = &mut self.page.content {
             match self.page.anchor {
+                Some(Anchor::Plot(ref selected)) => {
+                    if let Some(plot) = plot {
+                        plot.restore(selected);
+                    }
+                    self.page.anchor = None;
+                }
                 Some(Anchor::Table { row, column }) => {
                     if let Some(table) = table {
                         self.page.mode = Mode::Table;
@@ -1310,6 +1319,54 @@ mod tests {
             assert!(browser.key(KeyCode::PageUp.into()));
             assert_eq!(browser.rows(38, 8), first);
         }
+    }
+
+    #[test]
+    fn switching_versions_tracks_manual_plot_selection_instead_of_the_new_peak() {
+        let csv = |text: &str| {
+            text_page(
+                "scan.csv",
+                &aros_protocol::FileChunk {
+                    data: text.as_bytes().to_vec(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let original = "x,A,B\n10,1,9\n20,2,4\n30,0,3";
+        let current = "x,B,A\n5,2,10\n10,1,0\n20,5,2\n30,4,3";
+        let mut view = Browser {
+            files: None,
+            parents: vec![],
+            page: Page::new("scan.csv".into(), Source::File),
+            pending: None,
+            height: 1,
+        };
+        let render = |view: &mut Browser, text: &str| {
+            let mut page = Page::new("scan.csv".into(), Source::File);
+            page.anchor = view.page.reading_position();
+            page.content = csv(text);
+            view.page = page;
+            view.rows(64, 14);
+            let Content::Text {
+                plot: Some(plot), ..
+            } = &view.page.content
+            else {
+                panic!()
+            };
+            let (label, x, value) = plot.point();
+            (label.to_owned(), x, value.unwrap())
+        };
+        assert_eq!(render(&mut view, original), ("B".into(), 10., 9.));
+        assert_eq!(render(&mut view, current), ("A".into(), 5., 10.));
+        render(&mut view, original);
+        assert!(view.key(KeyCode::Down.into()));
+        assert_eq!(render(&mut view, current), ("B".into(), 20., 5.));
+        assert_eq!(render(&mut view, original), ("B".into(), 20., 4.));
+        assert_eq!(
+            render(&mut view, "x,A,B\n5,1,1\n10,8,5"),
+            ("A".into(), 10., 8.)
+        );
     }
 
     #[test]

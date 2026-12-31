@@ -4,6 +4,13 @@ use super::{clip, paint, Tone};
 use crossterm::event::KeyCode;
 use unicode_width::UnicodeWidthStr;
 
+#[derive(Clone)]
+pub(super) struct Selection {
+    axis: String,
+    series: String,
+    coordinate: f64,
+}
+
 pub(super) struct Plot {
     x: String,
     labels: Vec<String>,
@@ -13,6 +20,7 @@ pub(super) struct Plot {
     max: f64,
     cursor: usize,
     column: usize,
+    manual: bool,
     header: bool,
     grid: bool,
     pub(super) plain: bool,
@@ -145,6 +153,7 @@ impl Plot {
             max,
             cursor,
             column,
+            manual: false,
             header,
             grid,
             plain: false,
@@ -181,6 +190,39 @@ impl Plot {
         self.labels.len() > 1
     }
 
+    fn series_index(&self, series: &str) -> Option<usize> {
+        let mut matched = self
+            .labels
+            .iter()
+            .enumerate()
+            .filter(|(_, label)| *label == series);
+        let (index, _) = matched.next()?;
+        matched.next().is_none().then_some(index)
+    }
+
+    pub(super) fn selection(&self) -> Option<Selection> {
+        let series = &self.labels[self.column];
+        (self.manual && self.series_index(series).is_some()).then(|| Selection {
+            axis: self.x.clone(),
+            series: series.clone(),
+            coordinate: self.coords[self.cursor],
+        })
+    }
+
+    pub(super) fn restore(&mut self, selected: &Selection) {
+        if self.x != selected.axis {
+            return;
+        }
+        let Some(column) = self.series_index(&selected.series) else {
+            return;
+        };
+        if let Some(row) = self.coords.iter().position(|&x| x == selected.coordinate) {
+            self.column = column;
+            self.cursor = row;
+            self.manual = true;
+        }
+    }
+
     pub(super) fn source_line(&self) -> usize {
         self.cursor + usize::from(self.header)
     }
@@ -190,7 +232,10 @@ impl Plot {
         let n = self.labels.len();
         let page = last.div_ceil(10);
         match key {
-            KeyCode::Char('b') => self.plain = !self.plain,
+            KeyCode::Char('b') => {
+                self.plain = !self.plain;
+                return true;
+            }
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = last,
             KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
@@ -201,6 +246,7 @@ impl Plot {
             KeyCode::Char(']') => self.column = (self.column + 1) % n,
             _ => return false,
         }
+        self.manual = true;
         true
     }
 
