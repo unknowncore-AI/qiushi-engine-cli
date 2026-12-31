@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 enum Read {
     Page(Calls),
-    Detail(String, Option<u64>),
+    Detail(String, Option<u64>, usize),
 }
 
 #[derive(Default)]
@@ -35,7 +35,17 @@ struct Detail {
     view: View,
     width: usize,
     top: usize,
+    anchor: usize,
     next: Option<u64>,
+}
+
+impl Detail {
+    fn position(&self) -> usize {
+        self.view
+            .rows
+            .get(self.top)
+            .map_or(self.anchor, |r| r.start)
+    }
 }
 
 fn tool_row(item: &Value, selected: bool, width: usize) -> String {
@@ -76,11 +86,11 @@ fn tool_row(item: &Value, selected: bool, width: usize) -> String {
 impl Trace {
     pub(super) fn open(api: &ResearchApi, id: &str) -> Self {
         let mut trace = Self::default();
-        trace.load(api, id);
+        trace.load(api, id, 0);
         trace
     }
 
-    fn load(&mut self, api: &ResearchApi, id: &str) {
+    fn load(&mut self, api: &ResearchApi, id: &str, anchor: usize) {
         let api = api.clone();
         let session = id.to_owned();
         let before = self.cursors.last().copied();
@@ -100,7 +110,7 @@ impl Trace {
         thread::spawn(move || {
             let result = match item {
                 Some(call) => views::call_detail(&api, &session, &call, offset)
-                    .map(|(text, next)| Read::Detail(text, next)),
+                    .map(|(text, next)| Read::Detail(text, next, anchor)),
                 None => views::calls(&api, &session, before, 32).map(Read::Page),
             };
             let _ = send.send(result.map_err(|e| e.to_string()));
@@ -128,8 +138,9 @@ impl Trace {
                     .unwrap_or(0);
                 self.page = page;
             }
-            Ok(Ok(Read::Detail(text, next))) => {
+            Ok(Ok(Read::Detail(text, next, anchor))) => {
                 self.detail = Some(Detail {
+                    anchor,
                     next,
                     text: display::plain(&text)
                         .replace('\t', "    ")
@@ -157,6 +168,28 @@ impl Trace {
         }
     }
 
+    // Cross a receipt boundary only after reaching the edge of the current page.
+    // On upward scroll, land on the preceding lines instead of the page header.
+    fn scroll_page(&mut self, key: KeyCode) -> Option<usize> {
+        use KeyCode::*;
+        let detail = self.detail.as_ref()?;
+        let offset = *self.offsets.last()?;
+        if detail.view.rows.is_empty() {
+            return None;
+        }
+        match key {
+            Down | PageDown if detail.top + self.height >= detail.view.rows.len() => {
+                self.offsets.push(detail.next.filter(|n| *n > offset)?);
+                Some(0)
+            }
+            Up | PageUp if detail.top == 0 && self.offsets.len() > 1 => {
+                self.offsets.pop();
+                Some(usize::MAX)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn key(&mut self, key: KeyCode, api: &ResearchApi, id: &str) -> bool {
         use KeyCode::*;
         if matches!(key, Esc | Backspace) {
@@ -169,16 +202,21 @@ impl Trace {
         if key == Char('r') {
             // Key repeat must not spawn a reader and discard the current response.
             if self.pending.is_none() {
-                self.load(api, id);
+                let anchor = self.detail.as_ref().map_or(0, Detail::position);
+                self.load(api, id, anchor);
             }
             return true;
         }
         if key == Left && self.offsets.pop().is_some() {
-            self.load(api, id);
+            self.load(api, id, 0);
             return true;
         }
         let can_go_back = key == Left && self.detail.is_none() && !self.cursors.is_empty();
         if !can_go_back && (self.pending.is_some() || self.error.is_some()) {
+            return true;
+        }
+        if let Some(anchor) = self.scroll_page(key) {
+            self.load(api, id, anchor);
             return true;
         }
         let stride = self.height.saturating_sub(1).max(1);
@@ -196,7 +234,7 @@ impl Trace {
             Char('i' | 'I') if !self.page.items.is_empty() => {
                 self.offsets = vec![0];
                 self.detail = Some(Detail::default());
-                self.load(api, id);
+                self.load(api, id, 0);
             }
             Right if self.detail.is_some() => {
                 let next = if self.offsets.is_empty() {
@@ -206,12 +244,12 @@ impl Trace {
                 };
                 if let Some(offset) = next {
                     self.offsets.push(offset);
-                    self.load(api, id);
+                    self.load(api, id, 0);
                 }
             }
             Enter if self.detail.is_none() && !self.page.items.is_empty() => {
                 self.detail = Some(Detail::default());
-                self.load(api, id);
+                self.load(api, id, 0);
             }
             Left | Right if self.detail.is_none() => {
                 if key == Left {
@@ -225,7 +263,7 @@ impl Trace {
                 }
                 self.page = Calls::default();
                 self.selected = 0;
-                self.load(api, id);
+                self.load(api, id, 0);
             }
             _ => {}
         }
@@ -243,7 +281,11 @@ impl Trace {
             return if self.detail.is_none() {
                 "Enter read  I original  ← →  Esc"
             } else if !self.offsets.is_empty() {
-                "← back   → next   Esc calls"
+                if self.detail.as_ref().is_some_and(|d| d.next.is_some()) {
+                    "← back   → next   Esc calls"
+                } else {
+                    "← back   ↑↓ read   Esc calls"
+                }
             } else {
                 "→ I/O   Esc calls   ↑↓ read"
             };
@@ -278,7 +320,7 @@ impl Trace {
         }
         if let Some(d) = &mut self.detail {
             if d.width != width {
-                let anchor = d.view.rows.get(d.top).map_or(0, |r| r.start);
+                let anchor = d.position();
                 d.view.layout(&d.text, anchor, width, self.height);
                 d.top = d.view.row;
                 d.width = width;
@@ -360,6 +402,46 @@ mod tests {
         assert!(tool_row(&entry, false, 100).contains("Orchestrator"));
         entry["title"] = json!("private?item=7");
         assert!(!tool_row(&entry, true, 100).contains("private"));
+    }
+
+    #[test]
+    fn scroll_raw_receipts_across_bytes_and_return_to_the_last_lines() {
+        use KeyCode::*;
+        let original = "first\nαβ\n中文\nlast line";
+        let mut trace = Trace {
+            detail: Some(Detail {
+                text: original.chars().collect(),
+                next: Some(32766),
+                ..Detail::default()
+            }),
+            offsets: vec![0],
+            ..Trace::default()
+        };
+        trace.rows(32, 3);
+        assert_eq!(trace.scroll_page(PageUp), None);
+        assert_eq!(trace.scroll_page(PageDown), None);
+        trace.detail.as_mut().unwrap().top = 2;
+        assert_eq!(trace.scroll_page(Down), Some(0));
+        assert_eq!(trace.offsets, [0, 32766]);
+        trace.detail = Some(Detail {
+            text: "tail".chars().collect(),
+            ..Detail::default()
+        });
+        trace.rows(32, 3);
+        assert_eq!(trace.scroll_page(Down), None);
+        assert!(!trace.hint(32).contains("next"));
+        let anchor = trace.scroll_page(PageUp).unwrap();
+        assert_eq!(trace.offsets, [0]);
+        let (send, recv) = mpsc::channel();
+        trace.pending = Some(recv);
+        assert!(send
+            .send(Ok(Read::Detail(original.into(), Some(32766), anchor)))
+            .is_ok());
+        assert!(trace.poll());
+        let rows = trace.rows(32, 3);
+        assert!(rows[1].contains("中文") && rows[2].contains("last line"));
+        trace.offsets.clear();
+        assert_eq!(trace.scroll_page(PageDown), None);
     }
 
     #[test]
