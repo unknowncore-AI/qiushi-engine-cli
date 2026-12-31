@@ -59,6 +59,7 @@ class ResearchWorker:
         self.active: set[tuple[str, str]] = set()
         self.retired_active: set[tuple[str, str]] = set()
         self.requested: set[tuple[str, str]] = set()
+        self.first_collection = {}
         self.refresh_discovery = False
         self.retry_at: dict[tuple[str, str], float] = {}
         self.failure_attempts: dict[tuple[str, str], int] = {}
@@ -236,6 +237,16 @@ class ResearchWorker:
                     needs_lookup = True
                 continue
             ready[lane].append(key)
+
+        # A new Run and its automatic Session poll compete for the same
+        # pool. Collect the Run first, once, without delaying explicit wakes
+        # or waiting for the Run to finish (it may need Session input).
+        if self.first_collection:
+            self.first_collection = {key: session for key, session in self.first_collection.items()
+                                     if key in self.requested and key not in self.retry_at}
+            waiting = {self.first_collection[key] for key in ready["interactive"]
+                       if key in self.first_collection} - self.requested
+            ready["interactive"] = [key for key in ready["interactive"] if key not in waiting]
 
         selected = []
         lookup = ("discover", "requests")
@@ -634,7 +645,17 @@ class ResearchWorker:
                 from .core.dispatch import pending_runs
                 runs = pending_runs(service, session_id)
                 with self.lock:
-                    self.requested.update(("main_tools", run["id"]) for run in runs)
+                    for run in runs:
+                        key = ("main_tools", run["id"])
+                        # Discovery owns subsequent polls, including slow model
+                        # turns. Re-requesting an active key bypasses poll_at.
+                        if key in self.active or key in self.poll_at or key in self.requested:
+                            continue
+                        session = ("session", session_id)
+                        self.first_collection[key] = session
+                        if session in self.work_at:
+                            self.work_at.setdefault(key, self.work_at[session])
+                        self.requested.add(key)
             except Exception:
                 if not session_selected(service, session_id):
                     raise
@@ -647,6 +668,8 @@ class ResearchWorker:
         with self.application.service() as service:
             row = service.store.one("SELECT session_id,actor,kind,consumed,revision FROM research_runs WHERE id=:run", {"run": run_id})
             if row is None:
+                return True
+            if row["consumed"] and row["kind"] in {"core", "spirit", "dialogue"}:
                 return True
             session_id = row["session_id"]
             try:
@@ -662,7 +685,7 @@ class ResearchWorker:
                     if observed["consumed"] or observed["revision"] != row["revision"]:
                         self.wake(session_id)
                     if observed["consumed"]:
-                        return
+                        return True
                 session = service.store.one("SELECT paused,cancelled FROM research_sessions WHERE id=:id", {"id": session_id})
                 if session is None:
                     return True

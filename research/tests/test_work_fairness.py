@@ -136,6 +136,44 @@ class WorkFairnessTests(unittest.TestCase):
                     self.assertEqual(counts, {("a", "knowledge"): 16, ("a", "ttcs"): 16,
                                               ("b", sibling_kind): 32})
 
+    def test_collect_new_runs_before_repolling_their_sessions(self):
+        app = Application()
+        app.universe_executable = None
+        app.advance = lambda *args, **kwargs: None
+        worker = ResearchWorker(app, workers=16)
+        self.addCleanup(worker.close)
+        sessions = {("session", str(i)) for i in range(30)}
+        runs = {("main_tools", sid) for _, sid in sessions}
+        worker.work_at = dict.fromkeys(sessions, 1)
+        with patch("aros_research.purge.session_selected", return_value=False), \
+                patch("aros_research.core.execution_control.dispatch_controls"), \
+                patch("aros_research.core.execution_control.interrupted", return_value=False), \
+                patch("aros_research.core.dispatch.pending_runs", side_effect=lambda _, sid: [{"id": sid}]):
+            for _, sid in sessions:
+                worker._advance_session(sid)
+            pending = sessions | runs
+            worker.requested.intersection_update(pending)
+            first = set(worker._select(pending, 2, resolve=False))
+            self.assertEqual(len(first), 16)
+            self.assertTrue(first <= runs)
+            worker.requested.difference_update(first)
+            worker.active.update(first)
+            # A busy model must not block an explicit message or cause a
+            # second Run poll while the original one is still in progress.
+            slow = next(iter(first))
+            worker._advance_session(slow[1])
+            self.assertNotIn(slow, worker.requested)
+            worker.active.clear()
+            for key in first:
+                worker.poll_at[key] = 60
+                worker._advance_session(key[1])
+                self.assertNotIn(key, worker.requested)
+            user = ("session", next(iter(runs - first))[1])
+            worker.requested.add(user)
+            second = set(worker._select(pending, 3, resolve=False))
+            self.assertIn(user, second)
+            self.assertEqual(second & runs, runs - first)
+
     def test_new_run_and_pause_do_not_wait_for_memory_storage_or_next_poll(self):
         app = Application()
         app.universe_executable = "configured"
