@@ -48,10 +48,10 @@ def _initial_dialogues(service, session_id, rows):
         return
     values = {"session": session_id}
     bounds = service.store.one("""SELECT
-        MIN(CASE WHEN kind='session_created' THEN seq END) AS created,
-        MIN(CASE WHEN kind='step_prepared' THEN seq END) AS started
-        FROM research_events WHERE session_id=:session
-        AND kind IN ('session_created','step_prepared')""", values)
+        (SELECT seq FROM research_events WHERE session_id=:session AND kind='session_created'
+         ORDER BY seq LIMIT 1) AS created,
+        (SELECT seq FROM research_events WHERE session_id=:session AND kind='step_prepared'
+         ORDER BY seq LIMIT 1) AS started""", values)
     if bounds["created"] is None:
         return
     if bounds["started"] is None and service.store.one("""SELECT id FROM research_steps
