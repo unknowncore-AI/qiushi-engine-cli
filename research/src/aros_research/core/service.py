@@ -830,7 +830,7 @@ class ResearchService:
 
     def _event_page(self, session_id, after, limit=200):
         from aros_research.loop_compat import EVENTS, metadata
-        if after < 0 or not 1 <= limit <= 1000:
+        if not 0 <= after < 2**63 or not 1 <= limit <= 1000:
             raise ValueError("Invalid cursor or page size")
         rows = self.store.all(
             "SELECT seq,kind,data,created_at FROM research_events WHERE session_id=:session AND seq>:after ORDER BY seq LIMIT :limit",

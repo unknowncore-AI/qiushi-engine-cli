@@ -224,7 +224,7 @@ class SessionRunPageTests(TestCase):
 
     def test_one_unknown_session_or_bad_cursor_does_not_fail_other_polls(self):
         for bad, error in ((("absent", 0), KeyError), ((self.sid, -1), ValueError),
-                           ((self.sid, 1 << 70), OverflowError)):
+                           ((self.sid, 1 << 70), ValueError)):
             with self.subTest(bad=bad):
                 missing, valid = self._queued_polls(bad, (self.sid, 0))
                 with self.assertRaises(error):
@@ -276,6 +276,17 @@ class SessionRunPageTests(TestCase):
             self.service.events("absent", after=cursor)
         with self.assertRaises(ValueError):
             progress(self.service, self.sid, events_after=-1)
+
+    def test_event_cursors_use_the_same_range_in_both_views(self):
+        url = f"/v1/research/sessions/{self.sid}"
+        last = 2**63 - 1
+        self.assertEqual(self.app.dispatch("GET", f"{url}/events?after={last}"), [])
+        page = self.app.dispatch("GET", f"{url}?view=progress&events_after={last}")
+        self.assertEqual(page["event_page"], [])
+        for path in ("/events?after=", "?view=progress&events_after="):
+            for after in (-1, 2**63):
+                with self.subTest(path=path, after=after), self.assertRaises(ValueError):
+                    self.app.dispatch("GET", f"{url}{path}{after}")
 
     def test_progress_can_follow_the_same_event_sequence_across_a_page_boundary(self):
         url = f"/v1/research/sessions/{self.sid}"

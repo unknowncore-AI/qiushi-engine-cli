@@ -44,7 +44,7 @@ class ProgressReaders:
 
         try:
             session = result.result()[index]
-        except (KeyError, ValueError, OverflowError):
+        except (KeyError, ValueError):
             if len(requests) == 1:
                 raise
             # Resolve invalid IDs or cursors independently of unrelated polls.
