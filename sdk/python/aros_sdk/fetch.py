@@ -18,7 +18,13 @@ def download(results, file, target):
             size = source.headers.get("Content-Length")
             if source.status != 200 or (size is not None and output.tell() != int(size)):
                 raise OSError("Incomplete download")
-        partial.replace(target)
+        try:
+            if os.name == "nt":
+                partial.rename(target)
+            else:
+                os.link(partial, target)
+        except FileExistsError:
+            raise FileExistsError(f"Download destination already exists: {target}") from None
 
 
 def fetch(results, session_id, message_id, destination, *, tree=False):

@@ -182,6 +182,26 @@ class ArosSdkTests(unittest.TestCase):
             self.assertFalse(failed.exists())
             self.assertEqual(read.call_count, 2)
 
+    def test_download_does_not_replace_a_file_created_during_the_transfer(self):
+        client = ArosClient(bearer_token="")
+        file = {"artifact_index": 2, "mode": "current", "path": "study/report.txt"}
+        step = {"outputs": {"files": [file]}}
+        with tempfile.TemporaryDirectory() as root, patch.object(client.results, "step", return_value=step):
+            for tree in (True, False):
+                dest = Path(root) / ("project" if tree else "indexed")
+                target = dest / ("study/report.txt" if tree else "2-report.txt")
+
+                def concurrent_write(_):
+                    target.write_bytes(b"new local file")
+                    response = BytesIO(b"download")
+                    response.status, response.headers = 200, {}
+                    return response
+
+                with patch.object(client.results, "open_file", side_effect=concurrent_write):
+                    self.assertEqual(client.download_step("S1", dest, tree=tree), 1)
+                self.assertEqual(target.read_bytes(), b"new local file")
+                self.assertEqual(list(target.parent.iterdir()), [target])
+
     def test_session_operations_sse_stream_and_tree_download(self):
         _MockHostHandler.recorded = []
         server = ThreadingHTTPServer(("127.0.0.1", 0), _MockHostHandler)
