@@ -6,11 +6,12 @@ use super::{
 };
 use aros_protocol::{ServiceProcess, ServiceReceipt};
 use reqwest::blocking::Client;
+use socket2::{Domain, Socket, Type};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -496,7 +497,10 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
             return Err(error);
         }
     };
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    socket.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())?;
+    socket.listen(4096)?;
+    let listener = TcpListener::from(socket);
     listener.set_nonblocking(true)?;
     let control = Control {
         instance_id: instance_id.into(),
