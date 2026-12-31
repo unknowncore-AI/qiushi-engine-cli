@@ -91,6 +91,29 @@ fn confirmation(call: &ToolCall) -> ToolResultRequest {
         },
     }
 }
+#[test]
+fn worker_ack_preserves_the_message_across_lost_response_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let h = open(root.path());
+    let call = seed(&h, "worker", "write_file", None);
+    let request = confirmation(&call);
+    let status = h.acknowledge_tool_command("worker", request.clone()).unwrap();
+    let before = h.get_run("worker").unwrap();
+    assert_eq!(before.status, status);
+    assert_eq!(before.messages.last().unwrap().tool_call_id.as_deref(), Some("call-worker"));
+    let receipt: String = h.inner.store.reader().unwrap()
+        .query_row(queries::COMMAND_RECEIPT, [request.command_id.as_str()], |row| row.get(1)).unwrap();
+    assert!(!receipt.contains("Confirmed from the original"));
+    drop(h);
+    let h = open(root.path());
+    assert_eq!(h.acknowledge_tool_command("worker", request.clone()).unwrap(), status);
+    assert_eq!(h.get_run("worker").unwrap().messages, before.messages);
+    assert!(matches!(h.complete_tool_command("worker", request.clone()), Err(HarnessError::Conflict(_))));
+    let mut changed = request;
+    changed.result.is_error = true;
+    assert!(matches!(h.acknowledge_tool_command("worker", changed), Err(HarnessError::Conflict(_))));
+}
+
 fn configure(h: &Harness, root: &Path) {
     h.save_mcp_server(McpServerConfig {
         server_id: "fixture".into(),

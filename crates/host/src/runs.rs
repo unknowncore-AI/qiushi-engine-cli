@@ -247,12 +247,20 @@ async fn pending_tools(
     blocking_json(move || host.harness.pending_tools(&id)).await
 }
 
+#[derive(Deserialize)]
+struct ToolReply {
+    #[serde(default)]
+    ack: bool,
+}
+
 async fn tool_result(
     State(host): State<Host>,
     Path(id): Path<String>,
+    Query(reply): Query<ToolReply>,
     RequestJson(request): RequestJson<ToolResultRequest>,
 ) -> Result<Response, ApiError> {
-    reconciliation::record_result(host, id, request, false).await
+    let mode = if reply.ack { reconciliation::Delivery::Acknowledge } else { reconciliation::Delivery::Complete };
+    reconciliation::record_result(host, id, request, mode).await
 }
 
 async fn update_model(
