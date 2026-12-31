@@ -3,6 +3,7 @@ use super::{
         mouse_capture,
         projects::{self, Item},
     },
+    chat::Opened,
     display, field,
     scope::ScopeArgs,
     terminal::{clip, paint, Tone},
@@ -69,7 +70,7 @@ impl Screen {
         out.flush()
     }
 
-    // Only list reads may outlive a visit. The receiver belongs to this screen,
+    // Only reads may outlive a visit. The receiver belongs to this screen,
     // so a late result cannot replace the next project's list.
     fn load<T: Send + 'static>(
         &mut self,
@@ -84,9 +85,7 @@ impl Screen {
         loop {
             match recv.recv_timeout(Duration::from_millis(40)) {
                 Ok(result) => return Ok(Some(result?)),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("List read interrupted".into())
-                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Read interrupted".into()),
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
             }
             if dirty {
@@ -406,10 +405,6 @@ fn render(
     Ok(count)
 }
 
-pub(super) fn select(api: &ResearchApi) -> Result<Option<String>> {
-    select_session(api, None)
-}
-
 pub(super) fn select_project(
     api: &ResearchApi,
     scope: &ScopeArgs,
@@ -448,7 +443,7 @@ pub(super) fn select_project(
             },
         })
         .collect();
-    match choose(screen, api, &[], rows, None, true)? {
+    match choose(&mut screen, api, &[], rows, None, true)? {
         Selection::Project(title) => Ok(Some(creation.prepare(&title).submit(api, scope)?)),
         Selection::Open(id) => Ok(items.into_iter().find(|item| item.id == id)),
         Selection::Back => Ok(None),
@@ -458,7 +453,8 @@ pub(super) fn select_project(
 pub(super) fn select_session(
     api: &ResearchApi,
     scope: Option<&ScopeArgs>,
-) -> Result<Option<String>> {
+    data_dir: Option<&std::path::Path>,
+) -> Result<Option<Box<Opened>>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(
             "The session picker needs a terminal. Use sessions --json and resume --session ID."
@@ -478,9 +474,13 @@ pub(super) fn select_session(
     else {
         return Ok(None);
     };
-    Ok(match choose(screen, api, &query, rows, more, false)? {
-        Selection::Open(id) => Some(id),
-        _ => None,
+    let Selection::Open(id) = choose(&mut screen, api, &query, rows, more, false)? else {
+        return Ok(None);
+    };
+    let client = api.clone();
+    let state = crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?;
+    screen.load(&format!("Opening {}", display::plain(&id)), move || {
+        Opened::selected(&client, &id, &state)
     })
 }
 
@@ -491,7 +491,7 @@ enum Selection {
 }
 
 fn choose(
-    mut screen: Screen,
+    screen: &mut Screen,
     api: &ResearchApi,
     scope: &[(&'static str, String)],
     mut studies: Vec<Study>,
@@ -514,7 +514,7 @@ fn choose(
             .collect();
         let last = matches.len().saturating_sub(1);
         let count = render(
-            &mut screen,
+            screen,
             &matches,
             studies.len(),
             more.is_some(),

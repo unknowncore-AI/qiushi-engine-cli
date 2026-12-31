@@ -1,4 +1,4 @@
-use super::super::{field, Navigation, ResearchApi, Value};
+use super::super::{field, Navigation, Opened, ResearchApi, Value};
 use super::{
     browser::Browser,
     clip,
@@ -17,7 +17,12 @@ use crossterm::{
     queue,
     terminal::{Clear, ClearType},
 };
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    sync::mpsc,
+    thread,
+};
 use unicode_width::UnicodeWidthStr;
 
 use super::super::views::FileRoot;
@@ -50,11 +55,13 @@ pub(super) struct Workspace {
     publications: Option<Publications>,
     previous: Vec<String>,
     pub resume: String,
-    pub(super) navigation: Option<Navigation>,
+    state: PathBuf,
+    opening: Option<mpsc::Receiver<Result<Box<Opened>, String>>>,
+    navigation: Option<Navigation>,
 }
 
 impl Workspace {
-    pub(super) fn new(api: &ResearchApi, session: &Value, resume: String) -> Self {
+    pub(super) fn new(api: &ResearchApi, session: &Value, resume: String, state: PathBuf) -> Self {
         let roots = serde_json::json!({"id":session["id"],"scope":session["scope"],"steps":committed(session),
             "working_directory":session["working_directory"],"session_directory":session["session_directory"]});
         Self {
@@ -83,6 +90,8 @@ impl Workspace {
             publications: None,
             previous: Vec::new(),
             resume,
+            state,
+            opening: None,
             navigation: None,
         }
     }
@@ -146,6 +155,7 @@ impl Workspace {
         }
     }
     pub(super) fn select(&mut self, place: Place) {
+        self.cancel_opening();
         self.tabs.clear();
         self.body_rows = 0..0;
         self.input_rows = 0..0;
@@ -259,6 +269,7 @@ impl Workspace {
     }
 
     pub(super) fn paste(&mut self, text: &str) -> bool {
+        self.cancel_opening();
         self.reading = false;
         if self.place.auxiliary() {
             self.desk.paste(self.place, text);
@@ -270,6 +281,7 @@ impl Workspace {
             .read_back(&self.api, field(&self.roots, "id"), older, lines);
     }
     pub(super) fn wheel(&mut self, _column: usize, older: bool) {
+        self.cancel_opening();
         let key = if older { KeyCode::Up } else { KeyCode::Down };
         match self.place {
             Chat => self.scroll_chat(older, Some(3)),
@@ -298,12 +310,62 @@ impl Workspace {
         self.show_preparation = false;
         self.offset = offset;
     }
+    fn switching(&self) -> bool {
+        self.opening.is_some() || matches!(self.navigation, Some(Navigation::Open(_)))
+    }
+    fn cancel_opening(&mut self) {
+        if self.switching() {
+            self.opening = None;
+            self.navigation = None;
+            self.desk.sessions_notice(String::new());
+        }
+    }
+    pub(super) fn take_navigation(
+        &mut self,
+        can_leave: bool,
+        dirty: &mut bool,
+    ) -> Option<Navigation> {
+        if let Some(rx) = &self.opening {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(_) => Err("Read interrupted".into()),
+            };
+            self.opening = None;
+            *dirty = true;
+            match result {
+                Ok(next) => {
+                    self.navigation = Some(Navigation::Open(next));
+                    if !can_leave {
+                        self.desk
+                            .sessions_notice("Finishing send…  Esc back".into());
+                    }
+                }
+                Err(error) => self.desk.sessions_notice(error),
+            }
+        }
+        if !can_leave && self.switching() {
+            return None;
+        }
+        self.navigation.take()
+    }
     fn navigate(&mut self, action: Action) {
         match action {
             Action::Show(place) => self.select(place),
             Action::Open(id) => {
                 if self.api.shared.as_ref().is_none_or(|r| r.session.is_none()) {
-                    self.navigation = Some(Navigation::Open(id));
+                    let (tx, rx) = mpsc::channel();
+                    self.opening = Some(rx);
+                    self.desk.sessions_notice(format!(
+                        "Opening {}…  Esc back",
+                        super::display::plain(&id)
+                    ));
+                    let api = self.api.clone();
+                    let state = self.state.clone();
+                    thread::spawn(move || {
+                        let _ =
+                            tx.send(Opened::selected(&api, &id, &state).map_err(|e| e.to_string()));
+                    });
                 }
             }
             Action::New(project) if self.api.shared.is_none() => {
@@ -321,6 +383,10 @@ impl Workspace {
     pub(super) fn key(&mut self, key: KeyEvent, editing: bool) -> bool {
         use KeyCode::*;
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.switching() && key.code == Enter {
+            return true;
+        }
+        self.cancel_opening();
         if self.reading {
             match key.code {
                 Up | Down => {
@@ -739,7 +805,7 @@ fn clicks_select_the_transcript_or_the_visible_editor_rows() {
         &reqwest::blocking::Client::new(),
         &"http://localhost/".parse().unwrap(),
     );
-    let mut w = Workspace::new(&api, &Value::Null, String::new());
+    let mut w = Workspace::new(&api, &Value::Null, String::new(), PathBuf::new());
     w.body_rows = 1..6;
     w.input_rows = 7..9;
     w.input_indent = 5;
@@ -773,7 +839,7 @@ fn preparation_follows_the_wrapped_trajectory_without_inventing_a_step_for_direc
             {"step_id":"s","actor":"SessionSpirit","content":[{"type":"text","text":"Review."}]}
         ]
     });
-    let mut w = Workspace::new(&api, &session, String::new());
+    let mut w = Workspace::new(&api, &session, String::new(), PathBuf::new());
     w.select(Study);
     assert!(w.body(50, 4).join("\n").contains("Revised calculation."));
     w.key(KeyCode::Char('0').into(), false);
@@ -800,7 +866,7 @@ fn only_visible_tabs_accept_clicks() {
         &reqwest::blocking::Client::new(),
         &"http://localhost/".parse().unwrap(),
     );
-    let mut w = Workspace::new(&api, &Value::Null, String::new());
+    let mut w = Workspace::new(&api, &Value::Null, String::new(), PathBuf::new());
     let tabs = w.tabs(77, 1, 1);
     assert!(tabs.contains("F2 Trajectory") && tabs.contains("F8 Progress"));
     w.click(1, 11);
@@ -836,6 +902,7 @@ fn views_leave_editing_and_the_main_route_alone() {
         &api,
         &serde_json::json!({"id":"A","goal":"光谱测量"}),
         String::new(),
+        PathBuf::new(),
     );
     assert!(!w.key(KeyCode::Right.into(), true));
     assert_eq!(w.place, Chat);
@@ -858,4 +925,41 @@ fn views_leave_editing_and_the_main_route_alone() {
         .status
         .footer(40, "Research in progress · Step 1 · Explore · Orchestrator");
     assert!(title.contains("Step 1") && title.contains("Orchestrator"));
+}
+
+#[test]
+fn changing_the_selected_study_abandons_only_its_read() {
+    let api = ResearchApi::new(
+        &reqwest::blocking::Client::new(),
+        &"http://localhost/".parse().unwrap(),
+    );
+    let mut w = Workspace::new(
+        &api,
+        &serde_json::json!({"id":"A"}),
+        String::new(),
+        PathBuf::new(),
+    );
+    w.place = Sessions;
+    w.desk.sessions_notice("Opening B".into());
+    let (old, receive) = mpsc::channel();
+    w.opening = Some(receive);
+    w.key(KeyCode::Enter.into(), false);
+    assert!(w.switching());
+    w.key(KeyCode::Down.into(), false);
+    assert!(old.send(Err("Late reply from B".into())).is_err());
+
+    let (next, receive) = mpsc::channel();
+    w.opening = Some(receive);
+    next.send(Err("C unavailable".into())).unwrap();
+    let mut dirty = false;
+    assert!(w.take_navigation(true, &mut dirty).is_none());
+    assert!(dirty && !w.switching());
+    assert!(w
+        .desk
+        .body(Sessions, 40, 4)
+        .join(" ")
+        .contains("C unavailable"));
+    w.key(KeyCode::Esc.into(), false);
+    assert_eq!(w.place, Chat);
+    assert_eq!(w.roots["id"], "A");
 }

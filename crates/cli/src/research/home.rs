@@ -1,6 +1,6 @@
 use super::{
     briefing,
-    chat::{console::projects, Drafts, Home},
+    chat::{console::projects, Drafts, Home, Opened},
     display, picker,
     scope::ScopeArgs,
     Entry, Goal, ResearchApi, Result,
@@ -20,7 +20,7 @@ Use /resume to reopen a study. Start with // for a literal slash.";
 
 pub(super) enum Choice {
     Start(String),
-    Resume(String),
+    Resume(Box<Opened>),
     Exit,
 }
 
@@ -188,13 +188,13 @@ pub(super) fn read(
             "/resume" if arg.is_empty() => {
                 let (draft, cursor) = home.take_draft();
                 drop(home);
-                let picked = picker::select_session(api, Some(&scope));
+                let picked = picker::select_session(api, Some(&scope), data_dir);
                 let result = match picked {
-                    Ok(Some(id)) if draft.is_empty() && materials.is_empty() => {
-                        return Ok(Choice::Resume(id))
+                    Ok(Some(next)) if draft.is_empty() && materials.is_empty() => {
+                        return Ok(Choice::Resume(next))
                     }
                     // A temporary visit must not turn a draft into a message to another study.
-                    Ok(Some(id)) => super::join(api.clone(), &id, data_dir, drafts),
+                    Ok(Some(next)) => next.join(api.clone(), data_dir, drafts),
                     Ok(None) => Ok(()),
                     Err(err) => Err(err),
                 };

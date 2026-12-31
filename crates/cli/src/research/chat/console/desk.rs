@@ -793,6 +793,9 @@ impl Desk {
     pub(super) fn restore_project(&mut self, draft: ProjectDraft) {
         self.pages.insert(Projects, *draft.0);
     }
+    pub(super) fn sessions_notice(&mut self, notice: String) {
+        self.pages.entry(Sessions).or_default().notice = notice;
+    }
     pub(super) fn enter(&mut self, place: Place, from: Place) {
         if place == Chooser {
             self.back = from;
@@ -1472,7 +1475,12 @@ mod tests {
             &"http://localhost/".parse().unwrap(),
         );
         let mut chat = Console::default();
-        chat.workspace = Some(Workspace::new(&api, &Value::Null, String::new()));
+        chat.workspace = Some(Workspace::new(
+            &api,
+            &Value::Null,
+            String::new(),
+            Default::default(),
+        ));
         let mut desk = Desk::new(&api, &Value::Null);
         let paste = "首行\r\n校准\te\u{301} 样品";
         chat.handle(Event::Paste(paste.into())).unwrap();

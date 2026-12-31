@@ -271,8 +271,64 @@ impl Pending {
 
 enum Navigation {
     New(super::Scope, Option<String>),
-    Open(String),
+    Open(Box<Opened>),
     Exit,
+}
+
+// A switch is ready only after both the workspace and the account's pending
+// commands have been read. Neither read should dismantle the current chat.
+pub(super) struct Opened {
+    snapshot: Value,
+    state: std::path::PathBuf,
+    outbox: Outbox,
+    pending: usize,
+}
+
+impl Opened {
+    fn read(
+        api: &ResearchApi,
+        id: &str,
+        state: &std::path::Path,
+        from_list: bool,
+    ) -> Result<Box<Self>> {
+        let snapshot = api.chat_workspace(id)?;
+        if snapshot["id"] != id {
+            return Err("The service returned a different session.".into());
+        }
+        if from_list && !snapshot["deleted_at"].is_null() {
+            return Err("This study has moved to the trash.".into());
+        }
+        number(&snapshot, "last_event_seq")?;
+        let outbox = Outbox::open(api, &snapshot, state)?;
+        let pending = outbox.pending()?.len();
+        Ok(Box::new(Self {
+            snapshot,
+            state: state.to_owned(),
+            outbox,
+            pending,
+        }))
+    }
+
+    pub(super) fn selected(
+        api: &ResearchApi,
+        id: &str,
+        state: &std::path::Path,
+    ) -> Result<Box<Self>> {
+        Self::read(api, id, state, true).map_err(|error| {
+            let (_, message) = reply::request_failure(error.as_ref());
+            format!("Could not open {}. {message}", display::plain(id)).into()
+        })
+    }
+
+    pub(super) fn join(
+        self: Box<Self>,
+        api: ResearchApi,
+        data_dir: Option<&std::path::Path>,
+        drafts: &mut Drafts,
+    ) -> Result<()> {
+        let args = super::chat_args(field(&self.snapshot, "id"));
+        run(api, args, data_dir, drafts, Some(self))
+    }
 }
 
 // Temporary visits from the objective editor share the same terminal and drafts.
@@ -286,12 +342,16 @@ pub(super) fn run(
     mut args: ChatArgs,
     data_dir: Option<&std::path::Path>,
     drafts: &mut Drafts,
+    initial: Option<Box<Opened>>,
 ) -> Result<()> {
     let data_dir = data_dir.map(std::path::absolute).transpose()?;
     let data_dir = data_dir.as_deref();
-    let state = crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?;
+    let state = match &initial {
+        Some(session) => session.state.clone(),
+        None => crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?,
+    };
     let open = |id: &str| {
-        api.chat_workspace(id).map_err(|error| {
+        Opened::read(&api, id, &state, false).map_err(|error| {
             let (_, message) = reply::request_failure(error.as_ref());
             let resume = api.resume_command(id, data_dir);
             format!(
@@ -300,20 +360,22 @@ pub(super) fn run(
             )
         })
     };
-    let mut snapshot = open(&args.session)?;
+    let mut current = match initial {
+        Some(session) => session,
+        None => open(&args.session)?,
+    };
     let mut notice = None;
     loop {
         let selected = match conversation(
             &api,
             &mut args,
             data_dir,
-            &state,
             &mut drafts.sessions,
-            snapshot,
+            *current,
             notice.take(),
         )? {
             Navigation::Exit => return Ok(()),
-            Navigation::Open(id) => Some(id),
+            Navigation::Open(next) => Some(next),
             Navigation::New(scope, project_label) => {
                 let mut task = super::Goal {
                     user: Some(scope.user_id),
@@ -333,31 +395,32 @@ pub(super) fn run(
                     super::home::Choice::Start(goal) => {
                         task.input.goal = Some(goal);
                         match super::prepare_study(&api, task) {
-                            Ok(id) => Some(id),
+                            Ok(id) => match open(&id) {
+                                Ok(next) => Some(next),
+                                Err(error) => {
+                                    notice = Some(error);
+                                    None
+                                }
+                            },
                             Err(error) => {
                                 notice = Some(format!("Could not start the new study. {error}"));
                                 None
                             }
                         }
                     }
-                    super::home::Choice::Resume(id) => Some(id),
+                    super::home::Choice::Resume(next) => Some(next),
                     super::home::Choice::Exit => None,
                 }
             }
         };
-        if let Some(id) = selected {
-            match open(&id) {
-                Ok(next) => {
-                    args.session = id;
-                    args.result = None;
-                    args.to = None;
-                    snapshot = next;
-                    continue;
-                }
-                Err(error) => notice = Some(error),
-            }
+        if let Some(next) = selected {
+            args.session = field(&next.snapshot, "id").to_owned();
+            args.result = None;
+            args.to = None;
+            current = next;
+        } else {
+            current = open(&args.session)?;
         }
-        snapshot = open(&args.session)?;
     }
 }
 
@@ -447,12 +510,16 @@ fn conversation(
     api: &ResearchApi,
     args: &mut ChatArgs,
     data_dir: Option<&std::path::Path>,
-    state: &std::path::Path,
     drafts: &mut std::collections::HashMap<String, console::SessionDraft>,
-    mut snapshot: Value,
+    opened: Opened,
     notice: Option<String>,
 ) -> Result<Navigation> {
-    let outbox = Outbox::open(api, &snapshot, state)?;
+    let Opened {
+        mut snapshot,
+        state,
+        outbox,
+        pending,
+    } = opened;
     let status = api.conversation_status(&snapshot);
     let mut cursor = Cursor {
         events: number(&snapshot, "last_event_seq")?,
@@ -473,8 +540,8 @@ fn conversation(
     if cfg!(windows) && super::routing::needs_powershell(&resume) {
         resume.insert_str(0, "PowerShell: ");
     }
-    let full =
-        !args.inline && console.workspace(api, &snapshot, &resume, args.result.as_deref())?;
+    let full = !args.inline
+        && console.workspace(api, &snapshot, &resume, args.result.as_deref(), state)?;
     if args.result.is_some() && !full {
         return Err(
             "Opening a result in the results view requires an interactive terminal.".into(),
@@ -585,7 +652,6 @@ fn conversation(
     };
     let recipient = &mut args.to;
     let mut actions = Actions::start(api.clone(), args.session.clone(), outbox.clone());
-    let pending = outbox.pending()?.len();
     if pending > 0 {
         console.write(&format!("{pending} unconfirmed commands retained on this device. /pending lists them; /retry-send repeats the original command identity."))?;
     }
@@ -687,7 +753,7 @@ fn conversation(
             format!(" {label} › ")
         };
         let input = console.read(&prompt)?;
-        if let Some(next) = console.navigation() {
+        if let Some(next) = console.navigation(actions.can_leave(full)) {
             closing = Some(next);
             continue;
         }

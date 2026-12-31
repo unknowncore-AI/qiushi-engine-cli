@@ -538,11 +538,12 @@ impl Console {
         session: &Value,
         resume: &str,
         result: Option<&str>,
+        state: std::path::PathBuf,
     ) -> Result<bool> {
         if !self.interactive || std::env::var("TERM").as_deref() == Ok("dumb") {
             return Ok(false);
         }
-        let mut workspace = Workspace::new(api, session, resume.to_owned());
+        let mut workspace = Workspace::new(api, session, resume.to_owned(), state);
         if let Some(path) = result {
             workspace.open_result(path);
         }
@@ -575,9 +576,9 @@ impl Console {
             self.dirty = true;
         }
     }
-    pub(super) fn navigation(&mut self) -> Option<super::Navigation> {
+    pub(super) fn navigation(&mut self, can_leave: bool) -> Option<super::Navigation> {
         let work = self.workspace.as_mut()?;
-        let next = work.navigation.take()?;
+        let next = work.take_navigation(can_leave, &mut self.dirty)?;
         if self.editing.is_some() || self.form.is_some() {
             work.select(desk::Place::Chat);
             work.transcript
@@ -1581,7 +1582,12 @@ mod tests {
             &"http://localhost/".parse().unwrap(),
         );
         let mut console = Console::default();
-        console.workspace = Some(Workspace::new(&api, &Value::Null, String::new()));
+        console.workspace = Some(Workspace::new(
+            &api,
+            &Value::Null,
+            String::new(),
+            Default::default(),
+        ));
         console
     }
 
@@ -1788,7 +1794,12 @@ mod tests {
             &"http://localhost/".parse().unwrap(),
         );
         let mut console = Console::default();
-        console.workspace = Some(Workspace::new(&api, &Value::Null, String::new()));
+        console.workspace = Some(Workspace::new(
+            &api,
+            &Value::Null,
+            String::new(),
+            Default::default(),
+        ));
         console.text = "研究 draft".chars().collect();
         console.cursor = 2;
         console.open_commands();
@@ -1821,7 +1832,12 @@ mod tests {
             &"http://localhost/".parse().unwrap(),
         );
         let mut console = Console::default();
-        console.workspace = Some(Workspace::new(&api, &Value::Null, String::new()));
+        console.workspace = Some(Workspace::new(
+            &api,
+            &Value::Null,
+            String::new(),
+            Default::default(),
+        ));
         console.open_commands();
         console.menu.index = 2;
         let choice = console.menu_options()[console.menu.index];

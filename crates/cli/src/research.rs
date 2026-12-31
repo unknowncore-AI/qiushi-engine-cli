@@ -1309,7 +1309,7 @@ pub fn launch(
         if interactive {
             match home::read(&api, &mut task, data_dir, None, &mut drafts, entry)? {
                 home::Choice::Start(goal) => task.input.goal = Some(goal),
-                home::Choice::Resume(id) => return join(api, &id, data_dir, &mut drafts),
+                home::Choice::Resume(next) => return next.join(api, data_dir, &mut drafts),
                 home::Choice::Exit => return Ok(()),
             }
         } else if !io::stdin().is_terminal() {
@@ -1345,8 +1345,8 @@ pub fn resume(
     data_dir: Option<&std::path::Path>,
 ) -> Result<()> {
     if pick {
-        return match picker::select(&api)? {
-            Some(id) => join(api, &id, data_dir, &mut chat::Drafts::default()),
+        return match picker::select_session(&api, None, data_dir)? {
+            Some(next) => next.join(api, data_dir, &mut chat::Drafts::default()),
             None => Ok(()),
         };
     }
@@ -1367,18 +1367,17 @@ fn join(
     data_dir: Option<&std::path::Path>,
     drafts: &mut chat::Drafts,
 ) -> Result<()> {
-    chat::run(
-        api,
-        ChatArgs {
-            result: None,
-            inline: false,
-            session: id.into(),
-            to: None,
-            poll_ms: 1000,
-        },
-        data_dir,
-        drafts,
-    )
+    chat::run(api, chat_args(id), data_dir, drafts, None)
+}
+
+fn chat_args(id: &str) -> ChatArgs {
+    ChatArgs {
+        result: None,
+        inline: false,
+        session: id.into(),
+        to: None,
+        poll_ms: 1000,
+    }
 }
 
 pub fn status(api: ResearchApi, session: Option<String>, json: bool) -> Result<()> {
@@ -1868,7 +1867,7 @@ pub fn chat_scoped(
     args: ChatArgs,
     data_dir: Option<&std::path::Path>,
 ) -> Result<()> {
-    chat::run(api, args, data_dir, &mut chat::Drafts::default())
+    chat::run(api, args, data_dir, &mut chat::Drafts::default(), None)
 }
 
 #[cfg(test)]
