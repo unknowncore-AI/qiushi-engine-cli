@@ -604,7 +604,18 @@ def _commit_delivery(service, command, payload, prepared):
     with service.store.transaction(command["session_id"]):
         if prepared is not None:
             _publish_observation(service, prepared)
-        service.db.execute("UPDATE research_outbox SET state='done',error=NULL WHERE command_id=:id", {"id": command["command_id"]})
+        if (operation == "create" and command["command_id"] == f"create:{command['run_id']}"
+                and payload.get("run_id") == command["run_id"] and "spec" not in payload):
+            # Only the standard Run creation command refers to the immutable original spec.
+            # Imported command IDs and envelopes retain their own replay payloads.
+            service.db.execute("""UPDATE research_outbox SET state='done',error=NULL,
+                payload=CASE WHEN operation='create' AND state='pending' AND payload=(
+                    SELECT spec FROM research_runs WHERE id=research_outbox.run_id
+                        AND session_id=research_outbox.session_id)
+                    THEN :reference ELSE payload END WHERE command_id=:id""",
+                {"reference": encode({"spec_ref": command["run_id"]}), "id": command["command_id"]})
+        else:
+            service.db.execute("UPDATE research_outbox SET state='done',error=NULL WHERE command_id=:id", {"id": command["command_id"]})
         if operation == "control" and payload.get("branch_id") and payload["operation"] == "resume":
             from aros_research.spirit.branch_pause import released
             released(service, command["run_id"], payload["control_epoch"])
