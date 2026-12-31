@@ -122,7 +122,7 @@ class CaptureProjectionTests(unittest.TestCase):
         ContinuationService(path, None, None)
         prefix = [dict(role="user", message_id="question", content=[])]
         call = dict(role="assistant", message_id="open", content=[],
-                    tool_calls=[dict(tool_call_id="probe", name="read", arguments={"path": "λ.csv"})])
+                    tool_calls=[dict(tool_call_id="probe", name="read", arguments={"path": "λ.csv", "message_id": "measured"})])
         value = dict(role="tool", message_id="measured", tool_call_id="probe",
                      content=[dict(type="text", text="12.4 V\0"), dict(type="image", source={"uri": "data:x"})])
         with transaction(path, write=True, owner=("continuation", run)) as db, service.store.transaction(sid):
@@ -153,6 +153,12 @@ class CaptureProjectionTests(unittest.TestCase):
         retry = dict(kind="native_observation", run_id=run, revision=2,
                      continuation_job_id="retry", message_id="measured")
         self.assertEqual(json.loads(native_source.read_source(service, retry, caller=spec)["text"])["content"], [])
+        # Nested tool arguments can contain the same key. Only the message itself is a source.
+        ref = dict(retry, continuation_job_id="original", content_index=0)
+        with patch.object(json, "loads", wraps=json.loads) as loads:
+            page = native_source.read_source(service, ref, caller=spec)
+        self.assertEqual(json.loads(page["text"])["content"], value["content"][:1])
+        self.assertFalse(any(json.dumps(call) in c.args[0] for c in loads.call_args_list))
         # A retained request without its summary still has its original source.
         with transaction(path, write=True, owner=("continuation", run)) as db, service.store.transaction(sid):
             save("legacy", 0, [dict(role="user", message_id="original-input", content=[])], legacy=True)
@@ -170,6 +176,10 @@ class CaptureProjectionTests(unittest.TestCase):
                          value["content"][1:])
         frozen = native_source.iter_snapshots(service, current, sid, through="m")
         self.assertEqual([snap["revision"] for _, snap in frozen], [0, 1, 2])
+        with transaction(path, write=True, owner=("continuation", run)) as db, service.store.transaction(sid):
+            save("ambiguous", 5, [value, value])
+        with self.assertRaises(KeyError):
+            native_source.read_source(service, dict(retry, continuation_job_id="ambiguous", revision=5), caller=spec)
 
     def test_memory_opens_only_needed_jobs_and_stops_at_a_changed_intermediate_cut(self):
         from aros_research.context.step_events import _run_events

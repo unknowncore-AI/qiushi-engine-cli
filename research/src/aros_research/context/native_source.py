@@ -82,7 +82,22 @@ def _observer_owner(service, session_id, caller, run_id):
     return {"scope": json.loads(source["scope"]), "domain": json.loads(source["domain"])}
 
 
-def _saved_snapshot(db, run_id, job_id):
+def _saved_snapshot(db, run_id, job_id, *, message_id=None):
+    if message_id is not None and db.dialect == "sqlite":
+        # Select a unique top-level message, not a similarly named field inside
+        # a tool payload. Keep the saved identity for the usual owner checks.
+        row = db.execute("""SELECT json_extract(record, '$.snapshot.revision', '$.snapshot.spec.run_id',
+                '$.snapshot.spec.scope', '$.snapshot.spec.domain', '$.snapshot.spec.working_directory',
+                (SELECT min(path) FROM json_tree(record, '$.snapshot.messages')
+                 WHERE key='message_id' AND value=:message AND instr(path, '].')=0
+                 HAVING count(*)=1)) AS selected
+            FROM continuation_jobs WHERE run_id=:run AND job_id=:job""",
+            {"run": run_id, "job": job_id, "message": message_id}).fetchone()
+        if not row or row["selected"] is None:
+            return None
+        revision, owner, scope, domain, cwd, message = json.loads(row["selected"])
+        return {"revision": revision, "messages": [message], "spec": {
+            "run_id": owner, "scope": scope, "domain": domain, "working_directory": cwd or "."}}
     row = db.execute("SELECT record FROM continuation_jobs WHERE run_id=:run AND job_id=:job",
                      {"run": run_id, "job": job_id}).fetchone()
     return json.loads(row["record"]).get("snapshot") if row else None
@@ -110,7 +125,7 @@ def _ordered_jobs(db, run_id, owners):
 
 
 def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_id=None, through=None, observer=None,
-                            max_revision=None):
+                            max_revision=None, message_id=None):
     if observer:
         owners = {job_id: None}
     else:
@@ -155,7 +170,7 @@ def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_i
                     break
                 if position == previous:
                     continue
-            snapshot = _saved_snapshot(db, run_id, key)
+            snapshot = _saved_snapshot(db, run_id, key, message_id=message_id)
             if not snapshot or (revision is not None and snapshot.get("revision") != revision):
                 continue
             spec = snapshot.get("spec", {})
@@ -422,7 +437,7 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
         saved = None
         origin, snapshot = next(iter(_continuation_snapshots(service, source_session, ref["run_id"],
             revision=ref["revision"], job_id=ref["continuation_job_id"], through=through,
-            observer=observer)), ({}, None))
+            observer=observer, message_id=ref.get("message_id"))), ({}, None))
     else:
         saved = service.store.one("""SELECT id,snapshot FROM research_native_snapshots
             WHERE run_id=:run AND revision=:revision AND session_id=:session
