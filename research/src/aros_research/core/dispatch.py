@@ -604,10 +604,11 @@ def _commit_delivery(service, command, payload, prepared):
     with service.store.transaction(command["session_id"]):
         if prepared is not None:
             _publish_observation(service, prepared)
-        if (operation == "create" and command["command_id"] == f"create:{command['run_id']}"
+        # SQLite rewrites the whole row. PostgreSQL can retain an out-of-line
+        # payload on a state change without fetching both full requests.
+        if (operation == "create" and service.db.dialect == "sqlite"
+                and command["command_id"] == f"create:{command['run_id']}"
                 and payload.get("run_id") == command["run_id"] and "spec" not in payload):
-            # Only the standard Run creation command refers to the immutable original spec.
-            # Imported command IDs and envelopes retain their own replay payloads.
             service.db.execute("""UPDATE research_outbox SET state='done',error=NULL,
                 payload=CASE WHEN operation='create' AND state='pending' AND payload=(
                     SELECT spec FROM research_runs WHERE id=research_outbox.run_id
