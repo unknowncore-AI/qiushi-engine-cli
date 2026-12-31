@@ -90,11 +90,24 @@ def summary(rows, steps):
             "preparation": list(preparation.values())}, places
 
 
-def activity(rows, places):
+def activity(service, session_id, rows, places):
     main = next((row["id"] for row in reversed(rows)
                  if row["kind"] in {"core", "spirit", "dialogue", "branch"}), None)
-    return [{**{key: value for key, value in row.items() if key != "usage"}, "location": places[row["id"]]} for row in rows
-            if not row["consumed"] or row["status"] not in TERMINAL or row["id"] == main]
+    selected = [row["id"] for row in rows
+                if not row["consumed"] or row["status"] not in TERMINAL or row["id"] == main]
+    return _details(service, session_id, selected, places)
+
+
+def _details(service, session_id, ids, places):
+    # Retain first-reference order for parents and bound the number of
+    # parameters when many background tasks are still active.
+    result = []
+    for start in range(0, len(ids), 500):
+        batch = ids[start:start + 500]
+        rows = trace_views.runs(service, session_id, run_ids=batch, include_usage=False, include_delegations=False)
+        by_id = {row["id"]: row for row in rows}
+        result.extend({**by_id[run], "location": places[run]} for run in batch)
+    return result
 
 
 def page(service, session_id, *, section=None, step_id=None, loop_id=None, run_id=None,
@@ -106,50 +119,48 @@ def page(service, session_id, *, section=None, step_id=None, loop_id=None, run_i
     if sum(value is not None for value in (before, after, around)) > 1:
         raise ValueError("Select one Run page cursor")
     with read_snapshot(service.db):
-        service.store.require("research_sessions", session_id)
-        directory = trace_views.runs(service, session_id, include_usage=False, include_delegations=False)
+        if not service.store.one("SELECT id FROM research_sessions WHERE id=:id", {"id": session_id}):
+            raise KeyError(session_id)
+        directory = trace_views.directory(service, session_id)
         places = locations(directory)
-        steps = service.store.all("SELECT id,loop_id FROM research_steps WHERE session_id=:session",
-                                  {"session": session_id}) if loop_id else []
-        loop_steps = {step["id"] for step in steps if step["loop_id"] == loop_id}
+        steps = service.store.history_rows({"id": "id"}, "research_steps WHERE session_id=:session AND loop_id=:loop",
+                                           "ordinal", {"session": session_id, "loop": loop_id}) if loop_id else []
+        loop_steps = {step["id"] for step in steps}
         matching = [row for row in directory
                     if (section is None or section in sections(row, places[row["id"]]))
                     and (step_id is None or places[row["id"]].get("step") == step_id)
                     and (loop_id is None or places[row["id"]].get("step") in loop_steps)
                     and (run_id is None or row["id"] == run_id)]
-        positions = {row["id"]: index for index, row in enumerate(matching)}
         cursor = before or after or around
-        if cursor is not None and cursor not in positions:
-            raise ValueError("The selected Run is not in this history section")
         end = len(matching)
-        if before:
-            end = positions[before]
-        elif around:
-            end = positions[around] + 1
-        start = max(0, end - limit)
+        if cursor is not None:
+            position = next((i for i, row in enumerate(matching) if row["id"] == cursor), None)
+            if position is None:
+                raise ValueError("The selected Run is not in this history section")
+            end = position if before else position + 1
         if after:
-            start = positions[after] + 1
+            start = end
             end = min(len(matching), start + limit)
+        else:
+            start = max(0, end - limit)
         selected = matching[start:end]
         identifiers = {row["id"] for row in selected}
-        by_id = {row["id"]: row for row in directory}
-        ancestors = {}
-        for row in selected:
-            parent = row.get("parent_run_id")
-            if parent in by_id and parent not in identifiers:
-                ancestors[parent] = {**by_id[parent], "location": places[parent]}
+        parents = dict.fromkeys(row["parent_run_id"] for row in selected
+                                if row["parent_run_id"] in places and row["parent_run_id"] not in identifiers)
+        ancestors = _details(service, session_id, list(parents), places)
         items = trace_views.runs(service, session_id, run_ids=identifiers)
         for item in items:
             item["location"] = places[item["id"]]
-        return {"items": items, "ancestors": list(ancestors.values()), "statistics": counts(matching),
+        return {"items": items, "ancestors": ancestors, "statistics": counts(matching),
                 "start": start, "has_before": start > 0, "has_after": end < len(matching),
                 "first_id": selected[0]["id"] if selected else None,
                 "last_id": selected[-1]["id"] if selected else None}
 
 
 def step_runs(service, session_id, step_id):
-    directory = trace_views.runs(service, session_id, include_usage=False, include_delegations=False)
-    places = locations(directory)
-    selected = [row["id"] for row in directory if places[row["id"]].get("step") == step_id]
-    return [{**row, "location": places[row["id"]]}
-            for row in trace_views.runs(service, session_id, run_ids=selected)]
+    with read_snapshot(service.db):
+        directory = trace_views.directory(service, session_id)
+        places = locations(directory)
+        selected = [row["id"] for row in directory if places[row["id"]].get("step") == step_id]
+        return [{**row, "location": places[row["id"]]}
+                for row in trace_views.runs(service, session_id, run_ids=selected)]
