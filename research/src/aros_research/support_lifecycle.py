@@ -1,5 +1,6 @@
 """Read delegated owners and recover result delivery without advancing their work."""
 from contextlib import ExitStack
+import json
 
 from .core.store import encode
 from .storage.sql import json_text
@@ -64,11 +65,37 @@ def knowledge_collector(application, research):
                             gateway=application.gateway, on_run_observed=observe)
 
 
+def _published_knowledge(research, work, binding):
+    """Reuse only the current native reply already consumed by this Session."""
+    from .knowledge._storage import normalize_scope
+
+    row = research.store.one("""SELECT r.status,r.control_data,p.id FROM research_runs r
+        JOIN research_support_results p ON p.work_id=:work AND p.source_version=:source
+        WHERE r.id=:run AND r.session_id=:session AND r.kind='auxiliary'
+          AND r.actor='Knowledge' AND r.consumed=1""",
+        {"run": binding["run_id"], "session": work["session_id"], "work": work["id"],
+         "source": encode(json.loads(binding["result_ref_json"]))})
+    if not row or row["status"] not in TERMINAL:
+        return None
+    spec = json.loads(row["control_data"])["spec"]
+    _belongs(work, spec["domain"])
+    if (work["session_id"] != binding["session_id"]
+            or normalize_scope(spec["scope"]) != json.loads(binding["scope_json"])):
+        raise KeyError(work["task_id"])
+    return row["status"], row["id"]
+
+
 def _knowledge(owner, research, work, blocked, publish_results, blockers):
     # Agent tasks retain their logical identity when a new native task succeeds
     # the old one. Legacy submissions have only their original task identity.
-    binding = owner.db.execute("SELECT current_task_id FROM knowledge_agent_tasks WHERE task_id=:task",
-                               {"task": work["task_id"]}).fetchone()
+    binding = owner.db.execute("""SELECT a.current_task_id,a.session_id,a.scope_json,n.run_id,
+        CASE WHEN a.result_json IS NOT NULL THEN n.result_ref_json END AS result_ref_json
+        FROM knowledge_agent_tasks a LEFT JOIN knowledge_tasks n ON n.task_id=a.current_task_id
+        WHERE a.task_id=:task""", {"task": work["task_id"]}).fetchone()
+    if binding and binding["result_ref_json"]:
+        published = _published_knowledge(research, work, binding)
+        if published:
+            return published
     task_id = binding["current_task_id"] if binding else work["task_id"]
     try:
         task = owner.get_task(task_id)
@@ -89,11 +116,13 @@ def _knowledge(owner, research, work, blocked, publish_results, blockers):
             WHERE work_id=:work AND source_version=:source""",
             {"work": work["id"], "source": encode(source)}) if state in TERMINAL and source else None
         return state, result["id"] if result else None
+    saved_terminal = False
     if not binding or cancelled_before_create(owner, task_id) is None:
         status = json_text(owner.db.dialect, "outcome_json", "status")
         saved = owner.db.execute(f"SELECT {status} AS status FROM knowledge_tasks WHERE task_id=:task",
                                  {"task": task_id}).fetchone()
-        if saved["status"] not in TERMINAL:
+        saved_terminal = saved["status"] in TERMINAL
+        if not saved_terminal:
             if not task["acknowledged"]:
                 return "pending", None
             state = owner.gateway.state(task["run_id"])
@@ -107,6 +136,14 @@ def _knowledge(owner, research, work, blocked, publish_results, blockers):
                if binding else owner.collect(task_id))
     if receipt["status"] not in TERMINAL or not receipt["result_ref"]:
         return receipt["status"], None
+    # Older collectors could persist a terminal outcome while Research still
+    # held the running snapshot. A saved receipt bypasses the live callback.
+    if saved_terminal and receipt["snapshot"] is not None:
+        pending = research.store.one("""SELECT 1 FROM research_runs
+            WHERE id=:run AND session_id=:session AND kind='auxiliary' AND consumed=0""",
+            {"run": receipt["run_id"], "session": work["session_id"]})
+        if pending:
+            research.observe_related_run(receipt["snapshot"], task["actor"])
     publish_knowledge(research, receipt)
     row = research.store.one("""SELECT id FROM research_support_results
         WHERE work_id=:work AND source_version=:version""",
@@ -124,7 +161,6 @@ def refresh(application, research, session_id, loop_id, *, task_ids=None, publis
     if research.db.in_transaction:
         raise RuntimeError("Read support owners outside a Research SQL transaction")
     if run_snapshots is not None:
-        import json
         from .knowledge import KnowledgeService
         from .knowledge.dependencies import model_blockers, pending_dependencies
         from .support_api import SupportAPI

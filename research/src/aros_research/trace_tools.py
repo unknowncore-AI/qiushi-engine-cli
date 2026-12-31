@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from urllib.parse import unquote
 
@@ -98,12 +99,15 @@ def read_turn(service, session_id, path, call, *, cwd=None):
     if path.startswith("workspace:///"):
         path = unquote(path.removeprefix("workspace:///"))
     path = path.replace("\\", "/")
-    prefixes = [root + "/", "trace/"]
-    if cwd:
-        prefixes.insert(0, model_location(root, cwd) + "/")
-    # Accept exactly the location given to this Run, including ../trace.
-    # Never resolve a free-form path against the host filesystem.
-    relative = next((path[len(prefix):] for prefix in prefixes if path.startswith(prefix)), path)
+    # Prefer the full registered location over a short alias. A custom cwd
+    # can be inside the Step itself, so a link to a sibling may start with ../.
+    relative = path.removeprefix("trace/")
+    if path.startswith(root + "/"):
+        relative = path[len(root) + 1:]
+    elif cwd and not path.startswith(("trace/", "Step_", "Step-", "Activity/", "Session/")):
+        candidate = posixpath.normpath(posixpath.join(model_location(cwd), path))
+        if candidate.startswith(root + "/") and model_location(candidate, cwd) == path:
+            relative = candidate[len(root) + 1:]
     directory, _, page = relative.rpartition("/")
     if not directory or any(part in {"", ".", ".."} for part in relative.split("/")):
         raise ValueError("Use the path below this Session's trace directory")

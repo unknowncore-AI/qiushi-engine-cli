@@ -36,9 +36,9 @@ class TurnReaderTests(TestCase):
             raise HarnessError(404, {"message": "File not found"})
         return self.files[path]
 
-    def session(self):
+    def session(self, **locations):
         return self.service.create_session("Compare spectra", scope=self.scope, workspace_root=str(self.root),
-            model={"model": "fixture"}, tools=[], sync_instruction_files=False)["id"]
+            model={"model": "fixture"}, tools=[], sync_instruction_files=False, **locations)["id"]
 
     def export(self, run, calls, *, step_id=None):
         before = set(self.files)
@@ -178,12 +178,26 @@ class TurnReaderTests(TestCase):
         support_results.publish(self.service, "knowledge", "task", {"run_id": child}, source_version="final")
         self.assertNotIn("related_traces", trace_tools.read_turn(self.service, self.sid, path, 1))
         child_path = self.export(child, [("paper", "read")])
-        for cwd in (self.spec["working_directory"], ".", "Optics/测量/run"):
+        folder = path.rsplit("/", 1)[0]
+        for cwd in (self.spec["working_directory"], ".", "Optics/测量/run",
+                    folder.rsplit("/", 1)[0], folder, tool_location(folder)):
             caller = {**self.spec, "working_directory": cwd}
             parent = {"kind": "trace_tool", "path": model_location(path, cwd), "call": 1}
             linked, = self.read(parent, caller)["related_traces"]
             self.assertEqual(linked, model_location(child_path, cwd))
             result = self.read({**parent, "path": linked}, caller)
             self.assertEqual(json.loads(result["text"])["result"], self.calls[child, "paper"]["result"])
+            short = child_path.split("/trace/")[1]
+            self.assertEqual(self.read({**parent, "path": short}, caller)["text"], result["text"])
         self.assertNotIn("related_traces", trace_tools.read_turn(self.service, self.sid, path, 2))
         self.assertEqual(trace_tools.read_turn(self.service, self.sid, child_path, 1), self.calls[child, "paper"])
+
+    def test_custom_root_named_trace_keeps_its_full_path(self):
+        sid = self.session(session_directory="trace", working_directory="trace")
+        self.service.start_loop(sid, include_snapshot=False)
+        run = admit_step(self.service, sid, execution_allowed=True)
+        path = self.export(run, [("green", "read")])
+        self.assertTrue(path.startswith("trace/trace/"))
+        for alias in (path, tool_location(path), model_location(path, "trace")):
+            self.assertEqual(trace_tools.read_turn(self.service, sid, alias, 1, cwd="trace"),
+                             self.calls[run, "green"])

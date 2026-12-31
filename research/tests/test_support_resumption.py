@@ -288,6 +288,38 @@ class ResumptionTests(TestCase):
         self.assertIn("cancelled", files["Turn_1.md"])
         self.assertNotIn("Response.md", files)
 
+    def test_wait_reconciles_a_saved_reply_once_after_reopening(self):
+        from aros_research import support_lifecycle
+
+        child = self.running_knowledge()
+        child.emit("message_added", message={"role": "assistant", "message_id": "reading",
+                                            "content": [{"type": "text", "text": "Calibration complete"}]})
+        child.emit("completed")
+        child.snapshot.update(status="completed", revision=2)
+        # The previous collector saved and published the reply before Research
+        # saw its final events. Reopening must not publish or run it again.
+        child.owner.on_run_observed = None
+        receipt = child.owner.tasks().current_receipt(child.task, scope=self.scope, session_id=self.sid)
+        support_results.publish_knowledge(self.service, receipt)
+        self.reopen()
+        self.service.gateway = self.app.gateway
+
+        def refresh(publish):
+            return support_lifecycle.refresh(self.app, self.service, self.sid, child.loop,
+                                             task_ids=[child.task], publish_results=publish)
+
+        with patch.object(self.app.gateway, "get", side_effect=AssertionError("reloaded a saved Run")):
+            previous = refresh(False)
+            self.assertEqual(len(previous["current_results"]), 1)
+            self.assertEqual(self.service.store.require("research_runs", child.run)["status"], "running")
+            self.assertEqual(refresh(True), previous)
+            files = self.projected_knowledge(child, "completed")
+            self.assertIn("Calibration complete", files["Turn_1.md"])
+            with patch.object(KnowledgeService, "collect", side_effect=AssertionError("decoded the outcome twice")):
+                self.assertEqual(refresh(True), previous)
+                self.assertEqual(refresh(False), previous)
+        child.universe.publish.assert_called_once()
+
     def test_knowledge_wait_acknowledges_both_notices_with_reader_links(self):
         service = KnowledgeService(None, state_path=self.app.db_target("knowledge"))
         self.addCleanup(service.close)
