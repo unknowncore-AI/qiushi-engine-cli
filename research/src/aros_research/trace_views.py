@@ -149,7 +149,6 @@ def _runs(service, session_id, *, step_id=None, run_id=None, run_ids=None,
     dialect = service.db.dialect
     checkpoint = "COALESCE(c.trace_checkpoint,c.checkpoint)"
     snapshot = f"COALESCE(r.trace_snapshot,{json_text(dialect, 'r.control_data', 'snapshot')})"
-    spec = f"COALESCE(r.trace_spec,{json_text(dialect, 'r.control_data', 'spec')})"
     values = {"session": session_id}
     where = "r.session_id=:session"
     if run_ids is not None and dialect == "sqlite":
@@ -179,7 +178,7 @@ def _runs(service, session_id, *, step_id=None, run_id=None, run_ids=None,
         {json_int(dialect, snapshot, 'stream_after_seq')} AS stream_after_seq,
         {json_int(dialect, snapshot, 'turn_count')} AS turn_count,
         stats.tool_count,
-        {json_text(dialect, spec, 'domain')} AS domain,
+        CASE WHEN r.trace_spec IS NULL THEN {json_text(dialect, 'r.control_data', 'spec', 'domain')} END AS domain,
         {json_text(dialect, checkpoint, 'purpose')} AS purpose,
         {json_text(dialect, checkpoint, 'after_step_id')} AS after_step_id,
         CASE WHEN {json_text(dialect, checkpoint, 'terminal_review')} IS NULL THEN 0 ELSE 1 END AS terminal_review
@@ -195,16 +194,19 @@ def _runs(service, session_id, *, step_id=None, run_id=None, run_ids=None,
         if row["error_code"] is None:
             row.pop("error_code")
         trace_spec = row.pop("trace_spec")
-        row["title"] = json.loads(trace_spec).get("title") if trace_spec is not None else None
-        if trace_spec is None and (row["actor"] in {"Knowledge", "Knowledge/Vision"}
-                or row["actor"].startswith("TTCS/")):
-            original = service.store.one("SELECT spec FROM research_runs WHERE id=:run", {"run": row["id"]})
-            row["title"] = spec_projection(json.loads(original["spec"]), row["actor"])["title"]
+        if trace_spec is not None:
+            saved = json.loads(trace_spec)
+            row["domain"], row["title"] = saved["domain"], saved.get("title")
+        else:
+            row["domain"], row["title"] = json.loads(row["domain"]), None
+            if row["actor"] in {"Knowledge", "Knowledge/Vision"} or row["actor"].startswith("TTCS/"):
+                original = service.store.one("SELECT spec FROM research_runs WHERE id=:run", {"run": row["id"]})
+                row["title"] = spec_projection(json.loads(original["spec"]), row["actor"])["title"]
         if include_usage:
             row["usage"] = usage_at(json.loads(row["usage"]), as_of) if row["usage"] is not None else None
         else:
             row.pop("usage")
-        row.update(domain=json.loads(row["domain"]), terminal_review=bool(row["terminal_review"]), delegations=[])
+        row.update(terminal_review=bool(row["terminal_review"]), delegations=[])
         row["owner_ref"] = _owner_ref(row)
         by_run[row["id"]] = row
     _initial_dialogues(service, session_id, rows)
