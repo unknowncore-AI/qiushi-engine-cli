@@ -18,19 +18,28 @@ def read(service, session_id, *, scope=None):
         raise RuntimeError("Execution-domain I/O must run outside a Research transaction")
     if scope is None:
         scope = json.loads(service.store.require("research_sessions", session_id)["scope"])
-    state = service.gateway.domain_state(scope, session_id)
+    return _state(service.gateway, scope, session_id)
+
+
+def _state(gateway, scope, session_id):
+    state = gateway.domain_state(scope, session_id)
     if not isinstance(state, dict) or not {"scope", "session_id", "state", "revision", "interruption"} <= state.keys():
         raise RuntimeError("The Harness did not return execution-domain state")
     return state
 
 
 def detail(service, session):
-    session["execution_control"] = None
-    if not service.db.in_transaction:
-        try:
-            session["execution_control"] = read(service, session["id"], scope=session["scope"])
-        except Exception:
-            pass
+    if service.db.in_transaction:
+        session["execution_control"] = None
+        return session
+    return attach_control(service.gateway, session)
+
+
+def attach_control(gateway, session):
+    try:
+        session["execution_control"] = _state(gateway, session["scope"], session["id"])
+    except Exception:
+        session["execution_control"] = None
     return session
 
 

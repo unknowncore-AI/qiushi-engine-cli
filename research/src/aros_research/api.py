@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from .client import HarnessError
 from .database import StorageConfig, connect
+from .storage.connection import SQLITE_POOL_SIZE
 from .knowledge import UniverseError
 from .http_body import BodyError, read_body
 from .ttcs import Conflict, NotReady
@@ -42,6 +43,9 @@ class ResearchApplication:
         self.personal_user_id = (os.environ.get("AROS_PERSONAL_USER_ID")
                                  if personal_user_id is None else personal_user_id)
         self.storage = storage or StorageConfig.from_environment()
+        # Bursts of watchers otherwise open and discard a copy of the SQLite schema per client.
+        self._progress_readers = (threading.BoundedSemaphore(SQLITE_POOL_SIZE)
+                                  if self.storage.kind == "sqlite" else nullcontext())
         from .storage.transfer import assert_import_complete
         assert_import_complete(self.data_dir, self.storage)
         from .core.store import ResearchStore
@@ -200,6 +204,13 @@ class ResearchApplication:
         if parts[0] in {"notifications", "notification-channels", "notification-deliveries"}:
             from .notifications.api import dispatch
             return dispatch(self, method, parts, query, payload)
+        if method == "GET" and len(parts) == 2 and parts[0] == "sessions" and query.get("view") == ["progress"]:
+            from .core.execution_control import attach_control
+            from .views import progress
+            after = int(query["events_after"][0]) if "events_after" in query else None
+            with self._progress_readers, self.service(sql_only=True) as service:
+                session = progress(service, parts[1], events_after=after)
+            return attach_control(self.gateway, session)
         with self.service() as service:
             if parts == ["model-defaults"]:
                 from .core.model_defaults import configure, read
@@ -377,10 +388,6 @@ class ResearchApplication:
                     return result
                 if len(parts) == 2 and method == "GET":
                     from .core.execution_control import detail
-                    if query.get("view") == ["progress"]:
-                        from .views import progress
-                        after = int(query["events_after"][0]) if "events_after" in query else None
-                        return detail(service, progress(service, session_id, events_after=after))
                     if query.get("view") == ["workspace"] and query.get("projection") == ["watch"]:
                         from .views import watch
                         return detail(service, watch(service, session_id))
