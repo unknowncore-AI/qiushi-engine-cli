@@ -336,6 +336,9 @@ def ask(service, session_id, text, *, refs=(), command_id, viewer=False):
                 AND COALESCE(human_user_id,'')=:user AND state='running' LIMIT 1""",
                 {"session": session_id, "user": current_user_id() or ""}):
             raise Conflict("Copilot is answering the current question")
+        if service.db.dialect == "postgresql" and (position := text.find("\0")) >= 0:
+            raise ValueError(f"PostgreSQL cannot store U+0000 at position {position + 1} in this question. "
+                             r"Remove it or type the literal text \u0000.")
         target = _main_target(service, session_id)
         # The worker may reopen this question without the original project request.
         # Pin the selected Main and the viewer restriction until it freezes the Run.

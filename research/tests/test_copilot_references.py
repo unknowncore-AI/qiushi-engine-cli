@@ -84,6 +84,12 @@ class CopilotReferenceTests(TestCase):
                 copilot.ask(service, self.sid, "Which sample?", command_id="other")
                 self.assertNotIn("confirmed_command_id", copilot.conversation(service, self.sid, confirm="asked"))
 
+    def test_sqlite_replays_a_question_with_a_literal_escape_and_an_embedded_null(self):
+        text = "温度\\u0000和温度\0分别读取"
+        saved = copilot.ask(self.service, self.sid, text, command_id="compare")
+        self.assertEqual(saved["question"]["content"], text)
+        self.assertEqual(copilot.ask(self.open(), self.sid, text, command_id="compare"), saved)
+
     def test_existing_capacity_wait_keeps_the_answer_and_explains_the_active_window(self):
         ask = copilot.ask(self.service, self.sid, "Compare the fits.", command_id="compare")
         answer_id = ask["answer"]["id"]
