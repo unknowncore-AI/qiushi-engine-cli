@@ -53,7 +53,6 @@ def read_source(data_dir, gateway, ref, *, scope, offset=0, limit=65536, storage
     """Expand a selected original through the ordinary Knowledge read action."""
     import base64
     from .long_memory import LongMemoryService
-    from .core.store import encode
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 1048576:
         raise ValueError("Use a nonnegative byte offset and a read size from 1 to 1048576")
     config = storage or StorageConfig.from_environment()
@@ -73,20 +72,14 @@ def read_source(data_dir, gateway, ref, *, scope, offset=0, limit=65536, storage
         if not (registered(research, session_id, caller) or (child and registered(research, child, caller)
                 and inherited_source(research, ref, scope=scope, session_id=child))):
             raise KeyError(ref["version_id"])
-    source = memory.read_source(session_id, ref)
-    record = source["record"]
-    if ref.get("view"):
-        from .long_memory.model_view import record as reading_record
-        record = reading_record(record, representation=ref["view"])
-    content = encode(record).encode("utf-8")
-    chunk = content[offset:offset + limit]
+    size, chunk = memory.read_source_bytes(session_id, ref, offset, limit)
     try:
         text = chunk.decode("utf-8")
     except UnicodeDecodeError:
         text = None
-    return {"ref": ref, "media_type": "application/json", "size_bytes": len(content), "offset": offset,
+    return {"ref": ref, "media_type": "application/json", "size_bytes": size, "offset": offset,
             "text": text, "data_base64": base64.b64encode(chunk).decode("ascii"),
-            "next_offset": offset + len(chunk) if offset + len(chunk) < len(content) else None}
+            "next_offset": offset + len(chunk) if offset + len(chunk) < size else None}
 
 
 def configure(application, research, session_id, *, expected_revision=None, **changes):

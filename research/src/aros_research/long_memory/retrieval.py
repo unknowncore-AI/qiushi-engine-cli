@@ -165,18 +165,31 @@ def _search_excerpt(record, hit, item, fits):
     snippet = hit["excerpt"]
     if snippet is not None:
         marked = {**item, "complete": False, "excerpt": snippet.translate(HIGHLIGHTS), "excerpt_kind": "fts_snippet"}
-        if fits(marked):
-            return marked
         # A word limit can include an entire unsegmented passage. Locate the
         # indexed fragment before shrinking it, even when the term repeats.
         fragment = snippet.strip(GAP)
         before, _, rest = fragment.partition(START)
         anchor = rest.partition(END)[0]
+        if GAP in snippet and fits(marked):
+            return marked
         text = encode(record)
         offset = text.find(fragment.replace(START, "").replace(END, ""))
-        if offset < 0 or not anchor:
-            return None
-        start = offset + len(before)
+        if not anchor:
+            return marked if fits(marked) else None
+        if offset < 0:
+            # ts_headline may omit long words and concatenate unrelated
+            # fragments. Never assign that rendering a range in the original.
+            start = text.find(anchor)
+            if start < 0 or text.find(anchor, start + 1) >= 0:
+                return marked if fits(marked) else None
+        else:
+            start = offset + len(before)
+            if not before and offset:
+                # A headline beginning at the match can hide its qualifier
+                # (sample label, sign or negation) immediately to the left.
+                marked["excerpt"] = text[max(0, offset - 48):offset] + marked["excerpt"]
+            if fits(marked):
+                return marked
     else:
         text = encode(record)
         anchor = hit["pair"]

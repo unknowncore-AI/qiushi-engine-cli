@@ -202,6 +202,16 @@ class Connection:
         driver = self.connection.connection.driver_connection
         return driver.in_transaction if self.dialect == "sqlite" else int(driver.info.transaction_status) in {2, 3}
 
+    def sqlite_cell_bytes(self, table, column, rowid, offset, limit):
+        """Use the current read transaction so the selected row and slice agree."""
+        driver = self.connection.connection.driver_connection
+        with driver.blobopen(table, column, rowid, readonly=True) as cell:
+            size = len(cell)
+            if offset >= size:
+                return size, b""
+            cell.seek(offset)
+            return size, cell.read(limit)
+
     @contextmanager
     def session(self):
         """Keep one driver session for a transaction, lock or raw SQL consumer."""

@@ -25,6 +25,31 @@ class MemoryPassages(TestCase):
                      "meta_trace": {"Deep-Reasoning": "Inspect the samples.",
                                     "Research-Relay": {"tx_task": "Measure", "rx_task": "Compare"}}}
 
+    def test_raw_ranges_do_not_materialize_the_record_or_change_utf8_offsets(self):
+        from base64 import b64decode
+        from unittest.mock import patch
+        from aros_research.long_memory.model_view import reference, reading_reference, record, READING_VIEW
+
+        self.step["meta_trace"]["Deep-Reasoning"] = '光🌐 "Δ"\n' * 12000
+        saved, = self.memory.record_steps("lab", [self.step])["sources"]
+        original = self.memory.read_source("lab", saved)["record"]
+        raw = encode(original).encode()
+        pos = raw.index("🌐".encode())
+        with patch.object(LongMemoryService, "read_source", side_effect=AssertionError("full record")):
+            for offset in (0, pos, pos + 1, len(raw) - 1, len(raw), 2**64):
+                result = read_source(self.root, self.gateway, reference(saved), scope=self.scope, offset=offset, limit=4)
+                self.assertEqual(result["size_bytes"], len(raw))
+                self.assertEqual(b64decode(result["data_base64"]), raw[offset:offset+4])
+                self.assertEqual(result["next_offset"], offset + 4 if offset + 4 < len(raw) else None)
+                if offset == pos + 1:
+                    self.assertIsNone(result["text"])
+            with self.assertRaises(ValueError):
+                read_source(self.root, self.gateway, {**saved, "wrong": True}, scope=self.scope)
+            with self.assertRaises(KeyError):
+                read_source(self.root, self.gateway, saved, scope={**self.scope, "user_id": "another"})
+        viewed = read_source(self.root, self.gateway, reading_reference(saved), scope=self.scope, limit=101)
+        self.assertEqual(b64decode(viewed["data_base64"]), encode(record(original, representation=READING_VIEW)).encode()[:101])
+
     def test_range_opens_the_quoted_version_through_the_byte_reader(self):
         original = "冷却后取 6.4 V"
         self.step["meta_trace"]["Deep-Reasoning"] = 'Δ "Ω"\n' * 600 + original + ". " * 1000
