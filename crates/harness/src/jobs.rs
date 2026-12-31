@@ -128,36 +128,35 @@ impl Harness {
                     |row| row.get::<_, String>(0),
                 )?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let mut query = snapshot.prepare(crate::store::queries::JOB_RUN_IDENTITIES)?;
-            let identities = query
-                .query_map(
-                    params![
-                        scope.user_id,
-                        scope.workspace_id,
-                        scope.project_id,
-                        session,
-                        agent_loop,
-                        domain,
-                        origin_run
-                    ],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )?
-                .collect::<std::result::Result<BTreeMap<_, _>, _>>()?;
-            let mut query = snapshot.prepare(crate::store::queries::ADMITTED_EXECUTIONS)?;
-            let admitted = query
-                .query_map(
-                    params![
-                        scope.user_id,
-                        scope.workspace_id,
-                        scope.project_id,
-                        session,
-                        agent_loop,
-                        domain,
-                        origin_run
-                    ],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )?
-                .collect::<std::result::Result<BTreeMap<_, _>, _>>()?;
+            let mut runs = Vec::new();
+            let mut owners = std::collections::BTreeSet::new();
+            let mut admitted = Vec::new();
+            for row in snapshot.query(
+                crate::store::queries::JOB_CANDIDATES,
+                params![scope.user_id, scope.workspace_id, session, origin_run],
+            )? {
+                let run = row.get::<_, String>(0)?;
+                if let Some(id) = row.get::<_, Option<String>>(1)? {
+                    admitted.push((id, run.clone()));
+                    owners.insert(run.clone());
+                }
+                runs.push(run);
+            }
+            // A finished Run without a watch can still own native work.
+            // Read only index keys until this snapshot has checked project,
+            // Loop and domain for every possible owner.
+            let registered = self.inner.executor.owned_execution_ids(&runs).map_err(execution)?;
+            owners.extend(registered.into_iter().map(|(_, run)| run));
+            let mut identities = BTreeMap::new();
+            if !owners.is_empty() {
+                for row in snapshot.query(
+                    crate::store::queries::JOB_RUN_IDENTITIES,
+                    params![serde_json::to_string(&owners)?, scope.project_id, agent_loop, domain],
+                )? {
+                    identities.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+                }
+            }
+            admitted.retain(|(_, run)| identities.contains_key(run));
             (rows, producers, identities, admitted)
         };
         let has_more = rows.len() > limit;

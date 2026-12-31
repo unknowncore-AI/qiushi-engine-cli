@@ -327,6 +327,13 @@ fn loop_jobs_keep_ownership_and_pending_consumption_until_applied() {
         .unwrap();
     assert_eq!(pending.items.len(), 1);
     assert!(pending.items[0].delivery_pending);
+    // Older SQLite results can have the original payload without a projection.
+    aros_storage::Connection::open_sqlite(&root.path().join("harness.sqlite"))
+        .unwrap()
+        .execute(Sql::new("legacy result", "UPDATE job_results SET index_data=NULL WHERE execution_id='finished'", ""), [])
+        .unwrap();
+    let legacy = harness.jobs_for_run(&scope, "session", None, "owner", true, None, 1).unwrap();
+    assert_eq!(legacy.items, pending.items);
     harness.cancel("next-step").unwrap();
     harness
         .submit_run(spec(&executor, "recovery", "agent_loop-one", "project"))
@@ -733,6 +740,12 @@ fn native_registration_precedes_launch_and_obeys_later_session_pause() {
     };
     let automatic = observer_work("automatic", Some(true));
     let manual = observer_work("manual", None);
+    let observer = harness.jobs_in_domain(&scope, "session", None, "manual", true, None, 1).unwrap();
+    assert_eq!(observer.active_executions.len(), 1);
+    assert_eq!(observer.active_executions[0].execution_id, "manual");
+    let other = Scope { project_id: Some("another-project".into()), ..scope.clone() };
+    let outside = harness.jobs_for_run(&other, "session", None, "manual", true, None, 1).unwrap();
+    assert!(outside.active_executions.is_empty());
     harness
         .control_domain(RunDomainControlRequest {
             command_id: "pause-after-native-admission".into(),
