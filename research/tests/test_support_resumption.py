@@ -184,6 +184,142 @@ class ResumptionTests(TestCase):
                     resume_reading(service, "first", "continue", lambda: None)
                 self.assertIs(error.exception, refusal)
 
+    def running_knowledge(self):
+        from aros_research import trace_files
+        from aros_research.core.dispatch import admit_step
+
+        service, sid = self.service, self.sid
+        loop = service.start_loop(sid, include_snapshot=False)["current_loop"]
+        main = admit_step(service, sid, execution_allowed=True)
+        step = service.store.require("research_runs", main)["step_id"]
+        task = main + ":find"
+        run = "knowledge:" + task
+        spec = {"run_id": run, "scope": self.scope, "model": {"model": "fixture"}, "messages": [],
+                "domain": {"kind": "research_task", "id": run, "session_id": sid, "loop_id": loop, "step_id": step}}
+        snapshot = {"spec": spec, "revision": 1, "status": "running", "messages": []}
+        files, events, parent_events = {}, [], []
+
+        def emit(kind, **data):
+            events.append({"run_id": run, "seq": len(events) + 1, "kind": kind, "data": data})
+            snapshot["last_event_seq"] = len(events)
+
+        emit("created")
+        emit("turn_started", turn_count=1, turn_id="read", attempt_id="reading")
+        histories = {main: parent_events, run: events}
+        self.app.gateway = service.gateway = SimpleNamespace(
+            create=lambda *_: snapshot, get=lambda _: snapshot, state=lambda _: snapshot,
+            usage=lambda _: {"known_input_tokens": 0, "known_output_tokens": 0, "known_total_tokens": 0},
+            events=lambda key, after: histories[key][after:], write_text=files.__setitem__, read_text=files.__getitem__)
+        universe = Mock(spec=["publish"])
+        universe.publish.return_value = {"ref": {"origin": "local", "object_id": "answer", "version_id": "1"}}
+        self.enterContext(patch("aros_research.support_api.SupportAPI.universe", return_value=universe))
+        owner = KnowledgeService(universe, state_path=self.app.db_target("knowledge"), gateway=service.gateway,
+                                 on_run_observed=service.observe_related_run)
+        self.addCleanup(owner.close)
+        owner.tasks().prepare(task, spec, operation_id=task)
+        support_results.register(service, "knowledge", task, session_id=sid, loop_id=loop,
+                                 origin_run_id=main, tool_call_id="find")
+        started = owner.tasks().advance(task, scope=self.scope, session_id=sid, include_receipt=True)
+        call = {"tool_call_id": "find", "name": "knowledge",
+                "arguments": {"request": "Check calibration", "background": True}}
+        result = tool_result(call, {key: started[key] for key in ("task_id", "run_id", "status", "result_ref")})
+        record = {"run_id": main, "turn_id": "delegate", "call": call, "result": result, "status": "completed"}
+        parent_events.extend([
+            {"run_id": main, "seq": 1, "kind": "turn_started", "data": {"turn_id": "delegate", "turn_count": 1}},
+            {"run_id": main, "seq": 2, "kind": "message_added",
+             "data": {"message": {"role": "assistant", "content": [], "tool_calls": [call]}}},
+            {"run_id": main, "seq": 3, "kind": "tool_completed", "data": {"result": result}},
+        ])
+        service.gateway.read_tool_call = lambda key, ident: {(main, "find"): record}[key, ident]
+        trace_files.enqueue_native(service, run_id=main, through_event=len(parent_events))
+        return SimpleNamespace(main=main, loop=loop, task=task, run=run, snapshot=snapshot, emit=emit, owner=owner,
+                               universe=universe, files=files)
+
+    def projected_knowledge(self, child, status):
+        from urllib.parse import urlencode
+        from aros_research import trace_files, trace_tools
+        from aros_research.api import ResearchApplication
+
+        child.universe.publish.assert_called_once()
+        self.assertEqual(self.service.store.require("research_runs", child.run)["status"], status)
+        before = trace_tools.read(self.service, self.sid, child.main, "find")
+        self.assertNotIn("related_traces", before)
+        for command in trace_files.pending(self.service):
+            trace_files.advance(self.service, command)
+        self.assertEqual(child.owner.trace().pending(), [])
+        folder = f"Sessions/{self.sid}/trace/Step_1/Knowledge_1/"
+        parent, = [path for path, text in child.files.items() if "1. knowledge · completed" in text]
+        app = ResearchApplication(self.app.db_target("research").parent, self.app.gateway)
+        target = f"/v1/research/sessions/{self.sid}/tool-history/turn?" + urlencode({"path": parent, "call": 1})
+        record = app.dispatch("GET", target)
+        self.assertEqual(record, {**before, "related_traces": [folder + "Turn_1.md"]})
+        self.assertEqual(app.dispatch("GET", target + "&offset=0")["related_traces"], record["related_traces"])
+        spec = json.loads(self.service.store.require("research_runs", child.main)["spec"])
+        page = trace_tools.read_source(self.service, spec, {"ref": {"kind": "trace_tool", "path": parent, "call": 1}})
+        self.assertEqual(page["related_traces"], ["../trace/Step_1/Knowledge_1/Turn_1.md"])
+        return {path[len(folder):]: text for path, text in child.files.items() if path.startswith(folder)}
+
+    def test_wait_collects_the_final_knowledge_turn_before_the_worker(self):
+        from aros_research import support_lifecycle
+
+        child = self.running_knowledge()
+        message = {"role": "assistant", "message_id": "reading", "content": [{"type": "text", "text": "6.3 V"}]}
+        child.emit("message_added", message=message)
+        child.emit("completed")
+        child.snapshot.update(status="completed", revision=2, messages=[message], result={"content": message["content"]})
+        result = support_lifecycle.refresh(self.app, self.service, self.sid, child.loop, task_ids=[child.task])
+        repeated = support_lifecycle.refresh(self.app, self.service, self.sid, child.loop, task_ids=[child.task])
+        self.assertEqual(repeated, result)
+        self.assertEqual(len(result["current_results"]), 1)
+        files = self.projected_knowledge(child, "completed")
+        self.assertIn("6.3 V", files["Turn_1.md"])
+        self.assertEqual(files["Response.md"], "6.3 V")
+
+    def test_session_cancel_collects_the_interrupted_knowledge_turn(self):
+        from aros_research.support_controls import control
+
+        child = self.running_knowledge()
+        child.emit("model_delta", text_delta="Partial reading")
+        child.emit("status_changed", status="cancelled")
+        child.snapshot.update(status="cancelled", revision=2)
+        control(self.app, self.service, self.sid, "cancel", "stop", loop_id=child.loop)
+        files = self.projected_knowledge(child, "cancelled")
+        self.assertIn("Partial reading", files["Turn_1.md"])
+        self.assertIn("cancelled", files["Turn_1.md"])
+        self.assertNotIn("Response.md", files)
+
+    def test_wait_reconciles_a_saved_reply_once_after_reopening(self):
+        from aros_research import support_lifecycle
+
+        child = self.running_knowledge()
+        child.emit("message_added", message={"role": "assistant", "message_id": "reading",
+                                            "content": [{"type": "text", "text": "Calibration complete"}]})
+        child.emit("completed")
+        child.snapshot.update(status="completed", revision=2)
+        # The previous collector saved and published the reply before Research
+        # saw its final events. Reopening must not publish or run it again.
+        child.owner.on_run_observed = None
+        receipt = child.owner.tasks().current_receipt(child.task, scope=self.scope, session_id=self.sid)
+        support_results.publish_knowledge(self.service, receipt)
+        self.reopen()
+        self.service.gateway = self.app.gateway
+
+        def refresh(publish):
+            return support_lifecycle.refresh(self.app, self.service, self.sid, child.loop,
+                                             task_ids=[child.task], publish_results=publish)
+
+        with patch.object(self.app.gateway, "get", side_effect=AssertionError("reloaded a saved Run")):
+            previous = refresh(False)
+            self.assertEqual(len(previous["current_results"]), 1)
+            self.assertEqual(self.service.store.require("research_runs", child.run)["status"], "running")
+            self.assertEqual(refresh(True), previous)
+            files = self.projected_knowledge(child, "completed")
+            self.assertIn("Calibration complete", files["Turn_1.md"])
+            with patch.object(KnowledgeService, "collect", side_effect=AssertionError("decoded the outcome twice")):
+                self.assertEqual(refresh(True), previous)
+                self.assertEqual(refresh(False), previous)
+        child.universe.publish.assert_called_once()
+
     def test_knowledge_wait_acknowledges_both_notices_with_reader_links(self):
         service = KnowledgeService(None, state_path=self.app.db_target("knowledge"))
         self.addCleanup(service.close)

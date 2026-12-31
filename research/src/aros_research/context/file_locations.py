@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from .compiler import digest, text_message
+from .compiler import digest, location_guidance, text_message
 from aros_research.workspace_layout import model_locations
 
 
@@ -56,12 +56,9 @@ def notice(messages, spec, session):
             continue
         break
     return text_message(f"file-locations:{spec['run_id']}:{digest(current)}", "user",
-        MARKER + json.dumps(current, ensure_ascii=False) + "\n"
-        "Use these ordinary cwd-relative paths with file tools, Shell and Python. "
-        "The research space has Sessions/, Knowledge/, Universe/ and System/; "
-        "extensions and environments use the System paths above. "
-        "This updates earlier location guidance only. Keep original resource references "
-        "and continue the current research task.")
+        MARKER + json.dumps(current, ensure_ascii=False, separators=(",", ":")) + "\n"
+        + location_guidance(locations) + "\n"
+        "Keep original resource references and continue the current research task.")
 
 
 def prepare_input(service, command, payload):

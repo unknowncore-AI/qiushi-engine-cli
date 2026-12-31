@@ -19,6 +19,12 @@ def _model_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def location_guidance(locations):
+    return ("Use file_locations paths as written with file tools and at the default cwd. "
+            "For local or container commands using top-level System/, Sessions/, Knowledge/ or Universe/, "
+            f'set `cwd="{locations["research_root"]}"`. SSH uses the remote workspace.')
+
+
 def actor_label(actor):
     return "Spirit" if actor == "SessionSpirit" else actor
 
@@ -89,12 +95,12 @@ class ContextCompiler:
             data = tool_location(posixpath.normpath(posixpath.join(cwd, "data.csv")))
             example = posixpath.normpath(posixpath.join(locations.get("deliverables", "."), "report.pdf"))
             uri = tool_location(posixpath.normpath(posixpath.join(cwd, example)))
-            parts.append(f'For `data.csv` here, use `{{"path":"data.csv"}}` in artifacts and `[Data]({data})`. '
-                         f'For `{example}`, use `{{"uri":"{uri}","title":"Report"}}` and `[Report]({uri})`.')
+            report = _model_json({"path": example})
+            parts.append(f'Artifact paths and links\n`{{"path":"data.csv"}}` → `[Data]({data})`\n'
+                         f'`{report}` → `[Report]({uri})`.')
         parts.append("# Current identity\n" + _model_json(identity))
         if session.get("working_directory"):
-            parts.append("Omit cwd or use '.' for this Run. Preserve original file references for artifacts. "
-                         "Use the configured backend root for remote and container executions.")
+            parts.append(location_guidance(locations))
         # Workspace files can also be written by tools. Only authored guidance
         # from the Session owner or Spirit enters the Core system prefix.
         if actor in ROLES and methods and source in {"human", "spirit", "legacy_shared"}:

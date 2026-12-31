@@ -46,10 +46,8 @@ def control(application, research, session_id, action, command_id, *, loop_id=_C
                     if kind == "ttcs":
                         owners[kind] = TTCSService(application.db_target(kind), application.gateway)
                     elif kind == "knowledge":
-                        from .knowledge import KnowledgeService
-                        from .support_api import SupportAPI
-                        owners[kind] = KnowledgeService(SupportAPI(application).universe(),
-                            state_path=application.db_target(kind), gateway=application.gateway)
+                        from .support_lifecycle import knowledge_collector
+                        owners[kind] = knowledge_collector(application, research)
                         stack.callback(owners[kind].close)
                     else:
                         raise ValueError("Unknown delegated task owner: " + kind)

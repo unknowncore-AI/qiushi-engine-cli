@@ -1298,6 +1298,18 @@ impl Console {
                 self.dirty = true;
                 let options = self.menu_options();
                 if let Some(w) = &mut self.workspace {
+                    if matches!(key.code, KeyCode::Char('t' | 'T'))
+                        && !control
+                        && !alt
+                        && self.saved.is_none()
+                    {
+                        if let Some(path) = w.turn_path() {
+                            let command = format!("/tool {path} ").chars().collect();
+                            w.select(desk::Place::Chat);
+                            self.save_draft(command);
+                            return Ok(Input::Waiting);
+                        }
+                    }
                     if w.key(
                         key,
                         !options.is_empty() || !self.text.is_empty() && key.code != KeyCode::Tab,

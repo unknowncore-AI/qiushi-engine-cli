@@ -37,7 +37,9 @@ def _identity(service, source_step):
 def trace_directory(service, session_id):
     """The existing Session support-area mapping; never infer a root from cwd."""
     from .workspace_layout import support_directory
-    target = service.store.require("research_sessions", session_id)
+    target = service.store.one("SELECT session_directory FROM research_sessions WHERE id=:id", {"id": session_id})
+    if target is None:
+        raise KeyError(session_id)
     return support_directory(session_id, "trace", session_root=target["session_directory"])
 
 

@@ -390,6 +390,12 @@ class ResearchApplication:
                     return session_usage(service, session_id)
                 if parts[2:3] == ["tool-history"] and method == "GET":
                     from . import trace_tools
+                    if parts[3:] == ["turn"]:
+                        record = trace_tools.read_turn(service, session_id, query.get("path", [""])[0],
+                                                       int(query.get("call", ["0"])[0]))
+                        if "offset" in query:
+                            return trace_tools.display_page(record, int(query["offset"][0]))
+                        return record
                     if parts[3:] == ["stats"]:
                         return trace_tools.statistics(service, session_id, name=query.get("name", [None])[0])
                     if len(parts) == 3:

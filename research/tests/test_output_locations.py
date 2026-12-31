@@ -7,11 +7,27 @@ from unittest.mock import patch
 
 from aros_research import outputs
 from aros_research.context.compiler import ContextCompiler
+from aros_research.context.file_locations import notice
 from aros_research.knowledge_access import source_path
 from aros_research.ttcs.materials import capture_file
 
 
 class OutputLocationTests(unittest.TestCase):
+    def test_shared_paths_in_a_new_and_relocated_run_use_the_right_command_directory(self):
+        session = dict(id="s", mode="discovery", tools=[], model={}, goal="Compute", original_goal="Compute",
+                       goal_revision=1, conversation=[], steps=[], session_directory="Sessions/s",
+                       working_directory="Sessions/s/workspace")
+        messages, _ = ContextCompiler().compile(session, actor="Agent3")
+        spec = {"run_id": "r", "working_directory": session["working_directory"]}
+        self.assertIsNone(notice(messages, spec, session))
+        system = messages[0]["content"][0]["text"]
+        self.assertIn('cwd="../../.."', system)
+        self.assertEqual(system.count("workspace:///Sessions/s/deliverables/report.pdf"), 1)
+        spec["working_directory"] = "Projects/Optics"
+        update = notice(messages, spec, session)
+        self.assertIn('cwd="../.."', update["content"][0]["text"])
+        self.assertIsNone(notice([*messages, update], spec, session))
+
     def test_next_main_gets_only_the_visible_publications_with_each_original_file_version(self):
         rows = [dict(id=mid, actor="Agent3", kind="response", recipient=recipient, content=[])
                 for mid, recipient in (("first", None), ("second", "Agent2"), ("other", "Agent4"))]
