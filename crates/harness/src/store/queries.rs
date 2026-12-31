@@ -326,17 +326,37 @@ pub const RUN_DOMAIN_STATE: Sql<'static> = Sql::new(
          AND (COALESCE(r.snapshot#>>'{spec,domain,kind}','')<>'observer' OR r.snapshot#>>'{spec,domain,follow_session_control}'='true')"#,
 );
 
-pub const RUN_CONTROL_VIEW: Sql<'static> = Sql::new(
-    "run_control_view",
-    r#"SELECT json_extract(r.snapshot,'$.status'),json_extract(r.snapshot,'$.revision'),
-              json_extract(r.snapshot,'$.waiting_reason'),d.state,
-              (SELECT CASE WHEN a.status='requesting' OR (a.status IN ('failed','cancelled','interrupted') AND EXISTS(
+// All four Run views bind the Run ID first. Test the most recent
+// TurnStarted even if it has no deltas. A new attempt supersedes old text.
+macro_rules! stream_cursor {
+    (sqlite) => {
+        r#"(SELECT CASE WHEN a.status='requesting' OR (a.status IN ('failed','cancelled','interrupted') AND EXISTS(
             SELECT 1 FROM events d WHERE d.run_id=e.run_id AND d.seq>e.seq
               AND json_extract(d.event,'$.kind')='model_delta'
               AND json_extract(d.event,'$.data.attempt_id')=a.attempt_id)) THEN e.seq-1 END
           FROM events e JOIN model_attempts a ON a.attempt_id=json_extract(e.event,'$.data.attempt_id')
           WHERE e.run_id=?1 AND json_extract(e.event,'$.kind')='turn_started'
-          ORDER BY e.seq DESC LIMIT 1),
+          ORDER BY e.seq DESC LIMIT 1)"#
+    };
+    (postgres) => {
+        r#"(SELECT CASE WHEN a.status='requesting' OR (a.status IN ('failed','cancelled','interrupted') AND EXISTS(
+            SELECT 1 FROM events d WHERE d.run_id=e.run_id AND d.seq>e.seq
+              AND d.index_data::jsonb->>'kind'='model_delta'
+              AND d.index_data::jsonb#>>'{data,attempt_id}'=a.attempt_id)) THEN e.seq-1 END
+          FROM events e JOIN model_attempts a ON a.attempt_id=e.index_data::jsonb#>>'{data,attempt_id}'
+          WHERE e.run_id=$1 AND e.index_data::jsonb->>'kind'='turn_started'
+          ORDER BY e.seq DESC LIMIT 1)"#
+    };
+}
+pub(crate) use stream_cursor;
+
+pub const RUN_CONTROL_VIEW: Sql<'static> = Sql::new(
+    "run_control_view",
+    concat!(
+        r#"SELECT json_extract(r.snapshot,'$.status'),json_extract(r.snapshot,'$.revision'),
+              json_extract(r.snapshot,'$.waiting_reason'),d.state,"#,
+        stream_cursor!(sqlite),
+        r#",
               (SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=r.run_id),
               json_extract(r.snapshot,'$.error'),json_extract(r.snapshot,'$.spec.domain'),d.revision,d.interruption,
               (SELECT a.attempt_id FROM model_attempts a JOIN turns t ON t.turn_id=a.turn_id
@@ -345,24 +365,22 @@ pub const RUN_CONTROL_VIEW: Sql<'static> = Sql::new(
            json_extract(r.snapshot,'$.spec.scope.user_id'),
            json_extract(r.snapshot,'$.spec.scope.workspace_id'),
            json_extract(r.snapshot,'$.spec.domain.session_id'))
-             AND (COALESCE(json_extract(r.snapshot,'$.spec.domain.kind'),'')!='observer' OR json_extract(r.snapshot,'$.spec.domain.follow_session_control')=1) WHERE r.run_id=?1"#,
-    r#"WITH selected_run AS MATERIALIZED (SELECT run_id,snapshot::jsonb AS snapshot FROM runs WHERE run_id=$1)
+             AND (COALESCE(json_extract(r.snapshot,'$.spec.domain.kind'),'')!='observer' OR json_extract(r.snapshot,'$.spec.domain.follow_session_control')=1) WHERE r.run_id=?1"#
+    ),
+    concat!(
+        r#"WITH selected_run AS MATERIALIZED (SELECT run_id,snapshot::jsonb AS snapshot FROM runs WHERE run_id=$1)
        SELECT r.snapshot->>'status',(r.snapshot->>'revision')::bigint,
-              r.snapshot->>'waiting_reason',d.state,
-              (SELECT CASE WHEN a.status='requesting' OR (a.status IN ('failed','cancelled','interrupted') AND EXISTS(
-            SELECT 1 FROM events d WHERE d.run_id=e.run_id AND d.seq>e.seq
-              AND d.index_data::jsonb->>'kind'='model_delta'
-              AND d.index_data::jsonb#>>'{data,attempt_id}'=a.attempt_id)) THEN e.seq-1 END
-          FROM events e JOIN model_attempts a ON a.attempt_id=e.index_data::jsonb#>>'{data,attempt_id}'
-          WHERE e.run_id=$1 AND e.index_data::jsonb->>'kind'='turn_started'
-          ORDER BY e.seq DESC LIMIT 1),
+              r.snapshot->>'waiting_reason',d.state,"#,
+        stream_cursor!(postgres),
+        r#",
               (SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=r.run_id),
               r.snapshot->>'error',(r.snapshot#>'{spec,domain}')::text,d.revision,d.interruption,
               (SELECT a.attempt_id FROM model_attempts a JOIN turns t ON t.turn_id=a.turn_id
                WHERE t.run_id=r.run_id AND a.status='requesting' ORDER BY a.started_at DESC LIMIT 1) FROM selected_run r
        LEFT JOIN run_domains d ON d.domain_key::jsonb=jsonb_build_array(
            r.snapshot#>>'{spec,scope,user_id}',r.snapshot#>>'{spec,scope,workspace_id}',
-           r.snapshot#>>'{spec,domain,session_id}') AND (COALESCE(r.snapshot#>>'{spec,domain,kind}','')<>'observer' OR r.snapshot#>>'{spec,domain,follow_session_control}'='true')"#,
+           r.snapshot#>>'{spec,domain,session_id}') AND (COALESCE(r.snapshot#>>'{spec,domain,kind}','')<>'observer' OR r.snapshot#>>'{spec,domain,follow_session_control}'='true')"#
+    ),
 );
 
 pub const DOMAIN_STATE: Sql<'static> = Sql::new(
@@ -1092,42 +1110,30 @@ pub const SCHEMA_VERSION: Sql<'static> = Sql::new(
 
 pub const SNAPSHOT: Sql<'static> = Sql::new(
     "snapshot",
-    r#"SELECT snapshot,(SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=?1),
-         (SELECT CASE WHEN a.status='requesting' OR (a.status IN ('failed','cancelled') AND EXISTS(
-            SELECT 1 FROM events d WHERE d.run_id=e.run_id AND d.seq>e.seq
-              AND json_extract(d.event,'$.kind')='model_delta'
-              AND json_extract(d.event,'$.data.attempt_id')=a.attempt_id)) THEN e.seq-1 END
-          FROM events e JOIN model_attempts a ON a.attempt_id=json_extract(e.event,'$.data.attempt_id')
-          WHERE e.run_id=?1 AND json_extract(e.event,'$.kind')='turn_started'
-          ORDER BY e.seq DESC LIMIT 1),initial_messages,messages,result FROM run_snapshot_parts WHERE run_id=?1"#,
-    r#"SELECT snapshot,(SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=$1),
-         (SELECT CASE WHEN a.status='requesting' OR (a.status IN ('failed','cancelled') AND EXISTS(
-            SELECT 1 FROM events d WHERE d.run_id=e.run_id AND d.seq>e.seq
-              AND d.index_data::jsonb->>'kind'='model_delta'
-              AND d.index_data::jsonb#>>'{data,attempt_id}'=a.attempt_id)) THEN e.seq-1 END
-          FROM events e JOIN model_attempts a ON a.attempt_id=e.index_data::jsonb#>>'{data,attempt_id}'
-          WHERE e.run_id=$1 AND e.index_data::jsonb->>'kind'='turn_started'
-          ORDER BY e.seq DESC LIMIT 1),initial_messages,messages,result FROM run_snapshot_parts WHERE run_id=$1"#,
+    concat!(
+        r#"SELECT snapshot,(SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=?1),"#,
+        stream_cursor!(sqlite),
+        r#",initial_messages,messages,result FROM run_snapshot_parts WHERE run_id=?1"#
+    ),
+    concat!(
+        r#"SELECT snapshot,(SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=$1),"#,
+        stream_cursor!(postgres),
+        r#",initial_messages,messages,result FROM run_snapshot_parts WHERE run_id=$1"#
+    ),
 );
 
 pub const STATE_SNAPSHOT: Sql<'static> = Sql::new(
     "state_snapshot",
-    r#"SELECT snapshot,(SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=?1),
-         (SELECT CASE WHEN a.status='requesting' OR (a.status IN ('failed','cancelled') AND EXISTS(
-            SELECT 1 FROM events d WHERE d.run_id=e.run_id AND d.seq>e.seq
-              AND json_extract(d.event,'$.kind')='model_delta'
-              AND json_extract(d.event,'$.data.attempt_id')=a.attempt_id)) THEN e.seq-1 END
-          FROM events e JOIN model_attempts a ON a.attempt_id=json_extract(e.event,'$.data.attempt_id')
-          WHERE e.run_id=?1 AND json_extract(e.event,'$.kind')='turn_started'
-          ORDER BY e.seq DESC LIMIT 1) FROM runs WHERE run_id=?1"#,
-    r#"SELECT snapshot,(SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=$1),
-         (SELECT CASE WHEN a.status='requesting' OR (a.status IN ('failed','cancelled') AND EXISTS(
-            SELECT 1 FROM events d WHERE d.run_id=e.run_id AND d.seq>e.seq
-              AND d.index_data::jsonb->>'kind'='model_delta'
-              AND d.index_data::jsonb#>>'{data,attempt_id}'=a.attempt_id)) THEN e.seq-1 END
-          FROM events e JOIN model_attempts a ON a.attempt_id=e.index_data::jsonb#>>'{data,attempt_id}'
-          WHERE e.run_id=$1 AND e.index_data::jsonb->>'kind'='turn_started'
-          ORDER BY e.seq DESC LIMIT 1) FROM runs WHERE run_id=$1"#,
+    concat!(
+        r#"SELECT snapshot,(SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=?1),"#,
+        stream_cursor!(sqlite),
+        r#" FROM runs WHERE run_id=?1"#
+    ),
+    concat!(
+        r#"SELECT snapshot,(SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=$1),"#,
+        stream_cursor!(postgres),
+        r#" FROM runs WHERE run_id=$1"#
+    ),
 );
 
 pub const UPDATE_SNAPSHOT: Sql<'static> = Sql::new(

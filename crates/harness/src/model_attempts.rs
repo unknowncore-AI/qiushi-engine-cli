@@ -233,10 +233,12 @@ mod tests {
             let settled = harness.read_model_attempt("run", &attempt).unwrap();
             assert_eq!(settled.status, outcome);
             assert_eq!(settled.request, request);
-            assert_eq!(
-                harness.run_control_state("run").unwrap().active_attempt_id,
-                None
-            );
+            let control = harness.run_control_state("run").unwrap();
+            assert_eq!(control.active_attempt_id, None);
+            let cursor = (outcome != "completed").then_some(before.last_event_seq);
+            assert_eq!(control.stream_after_seq, cursor);
+            assert_eq!(retained.stream_after_seq, cursor);
+            assert_eq!(harness.read_observation("run").unwrap().stream_after_seq, cursor);
             assert_eq!(
                 harness.run_usage_summary("run").unwrap().known_total_tokens,
                 5
