@@ -619,6 +619,26 @@ fn start_recovery(
     )
 }
 
+fn confirmed_launch(api: &ResearchApi, id: &str, start_id: &str) -> Option<Value> {
+    let saved = api
+        .request(
+            &["sessions", id],
+            &[
+                ("view", "loop_receipt".into()),
+                ("command_id", start_id.into()),
+            ],
+            None,
+        )
+        .ok()?;
+    // A session view from an older service cannot identify the accepted command.
+    (saved["id"] == id
+        && saved["command_id"] == start_id
+        && saved["current_loop"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()))
+    .then_some(saved)
+}
+
 pub(super) fn start(
     api: &ResearchApi,
     id: &str,
@@ -637,11 +657,20 @@ pub(super) fn start(
             if compact { &query } else { &[] },
             Some(&json!({"command_id": start_id})),
         )
-        .map_err(|error| {
+        .or_else(|error| {
+            let uncertain = error.is::<reqwest::Error>()
+                || error
+                    .downcast_ref::<crate::ApiFailure>()
+                    .is_some_and(|failure| failure.status.is_server_error());
+            if receipt && uncertain {
+                if let Some(saved) = confirmed_launch(api, id, &start_id) {
+                    return Ok(saved);
+                }
+            }
             let recovery = start_recovery(api, id, command_id, &start_id, jsonl);
-            format!(
+            Err(format!(
                 "Session {id} was created. Could not confirm research start. {error}\n{recovery}"
-            )
+            ))
         })?;
     announced?;
     Ok(session)
@@ -937,6 +966,92 @@ pub(super) fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_launch_replies_use_one_read_and_never_resend_or_follow_another_command() -> Result<()> {
+        use axum::{
+            extract::Query,
+            http::StatusCode,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::{
+            collections::HashMap,
+            sync::{Arc, Mutex},
+        };
+
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let listener = server.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let base = format!("http://{}/", listener.local_addr()?).parse()?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let writes = seen.clone();
+        let reads = seen.clone();
+        let app = Router::new()
+            .route(
+                "/v1/research/sessions/S/loops",
+                post(move |Json(body): Json<Value>| async move {
+                    let id = field(&body, "command_id");
+                    writes.lock().unwrap().push(format!("POST {id}"));
+                    match id {
+                        "ok:start" => (StatusCode::OK, Json(json!({"id":"S","current_loop":"A"}))),
+                        "deny:start" => (StatusCode::CONFLICT, Json(json!({"message":"Rejected"}))),
+                        _ => (
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({"message":"Reply lost"})),
+                        ),
+                    }
+                }),
+            )
+            .route(
+                "/v1/research/sessions/S",
+                get(move |Query(q): Query<HashMap<String, String>>| async move {
+                    assert_eq!(q["view"], "loop_receipt");
+                    let id = &q["command_id"];
+                    reads.lock().unwrap().push(format!("GET {id}"));
+                    Json(match id.as_str() {
+                        "wrong:start" => json!({"id":"another","command_id":id,"current_loop":"A"}),
+                        "legacy:start" => json!({"id":"S","current_loop":"A"}),
+                        "other:start" => {
+                            json!({"id":"S","command_id":"different","current_loop":"A"})
+                        }
+                        _ => json!({"id":"S","command_id":id,"current_loop":"A"}),
+                    })
+                }),
+            );
+        server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
+        for key in ["ok", "lost #1"] {
+            assert_eq!(start(&api, "S", key, false, true)?["current_loop"], "A");
+        }
+        for key in ["deny", "wrong", "legacy", "other"] {
+            let error = start(&api, "S", key, false, true).unwrap_err().to_string();
+            assert!(error.contains(if key == "deny" {
+                "Rejected"
+            } else {
+                "Reply lost"
+            }));
+            assert!(error.contains(&format!("--command-id {key}:start")));
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "POST ok:start",
+                "POST lost #1:start",
+                "GET lost #1:start",
+                "POST deny:start",
+                "POST wrong:start",
+                "GET wrong:start",
+                "POST legacy:start",
+                "GET legacy:start",
+                "POST other:start",
+                "GET other:start",
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn completion_does_not_publish_a_file_mentioned_in_a_progress_message() {

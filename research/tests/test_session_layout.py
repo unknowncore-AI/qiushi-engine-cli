@@ -142,6 +142,52 @@ class SessionLayoutTests(unittest.TestCase):
         self.assertEqual(len(full["loops"]), 1)
         self.assertEqual(full["goal"], "Inspect")
 
+    def test_launch_receipt_requires_the_same_default_start_and_current_loop(self):
+        from dataclasses import replace
+        from aros_research.api import ApiError
+        from aros_research.shared import ProjectAccess
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        wake = []
+        app = ResearchApplication(root, None, wake=wake.append)
+        scope = {"user_id": "u", "workspace_id": "w"}
+        with app.service() as service:
+            service.organization.save_project(scope=scope, project_id="lab", title="Lab")
+            for ident in ("first", "second", "private"):
+                service.create_session("Inspect", scope={**scope, "project_id": "lab" if ident == "first" else None},
+                    session_id=ident, command_id="create-" + ident, workspace_root=root,
+                    model={"model": "fixture"}, sync_instruction_files=False)
+        path = "/v1/research/sessions/first"
+        access = ProjectAccess("colleague", "u", "w", "lab", "editor")
+        shared = "/v1/research/projects/lab/shared/sessions/"
+        receipt = app.dispatch("POST", path + "/loops?view=receipt", {"command_id": "fit:start"})
+        query = "?view=loop_receipt&command_id=fit%3Astart"
+        expected = {**receipt, "command_id": "fit:start"}
+        with patch("aros_research.views.session_view", side_effect=AssertionError("unexpected full view")):
+            self.assertEqual(app.dispatch("GET", path + query), expected)
+            self.assertEqual(app.dispatch("GET", shared + "first" + query, project_access=access), expected)
+        self.assertEqual(wake, ["first"])
+        with app.service() as service:
+            service.start_loop("second", max_steps=2, command_id="custom")
+            service.start_loop("private", command_id="private-start")
+        for target in (path + query + "&command_id=another", path + "?view=loop_receipt",
+                       path + "?view=loop_receipt&command_id=create-first", path + query + "other",
+                       path.replace("first", "second") + query,
+                       path.replace("first", "second") + "?view=loop_receipt&command_id=custom"):
+            with self.subTest(target=target), self.assertRaises(ApiError):
+                app.dispatch("GET", target)
+        with self.assertRaises(ApiError):
+            app.dispatch("GET", shared + "private?view=loop_receipt&command_id=private-start", project_access=access)
+        with self.assertRaises(ApiError):
+            app.dispatch("GET", shared + "first" + query, project_access=replace(access, role="viewer"))
+        with app.service() as service, service.store.transaction("first"):
+            service.db.execute("UPDATE research_loops SET status='completed' WHERE id=:id",
+                               {"id": receipt["current_loop"]})
+        with app.service() as service:
+            service.start_loop("first", command_id="another")
+        with self.assertRaises(ApiError):
+            app.dispatch("GET", path + query)
+
     def test_explicit_root_is_not_a_retry_of_default_session_storage(self):
         from aros_research.core.store import CommandConflict
 

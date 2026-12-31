@@ -159,6 +159,28 @@ class ResearchApplication:
                 len(parts) == 3 and parts[0] == "sessions" and parts[2] in {"messages", "events", "usage", "runs"} or
                 len(parts) == 4 and parts[0] == "sessions" and parts[2] == "steps")
 
+    def _loop_receipt(self, session_id, query, project_access):
+        """Confirm a default start after a lost reply without issuing another command."""
+        from .core.store import CommandConflict
+        from .views import read_snapshot
+
+        if project_access and project_access.role == "viewer":
+            raise ApiError(403, "read_only", "This project membership is read-only")
+        keys = query.get("command_id", [])
+        if len(keys) != 1 or not keys[0]:
+            raise ApiError(400, "invalid_request", "Select one launch command")
+        command_id = keys[0]
+        with self.service(sql_only=True) as service, read_snapshot(service.db):
+            try:
+                saved = service.store.replay(command_id, "start_loop",
+                    {"session_id": session_id, "goal": None, "mode": None})
+            except CommandConflict:
+                saved = None
+            if saved and service.store.one("""SELECT id FROM research_sessions
+                    WHERE id=:session AND current_loop=:loop""", {"session": session_id, "loop": saved["id"]}):
+                return {"id": session_id, "command_id": command_id, "current_loop": saved["id"]}
+        raise ApiError(404, "not_found", "No matching current launch")
+
     def _create_session(self, payload, query, command_id, project_access):
         from .knowledge.human_sources import bind, validate
         from .views import session_view
@@ -233,6 +255,8 @@ class ResearchApplication:
         if parts[0] in {"notifications", "notification-channels", "notification-deliveries"}:
             from .notifications.api import dispatch
             return dispatch(self, method, parts, query, payload)
+        if method == "GET" and len(parts) == 2 and parts[0] == "sessions" and query.get("view") == ["loop_receipt"]:
+            return self._loop_receipt(parts[1], query, project_access)
         if method == "GET" and len(parts) == 2 and parts[0] == "sessions" and query.get("view") == ["progress"]:
             from .core.execution_control import attach_control
             from .views import progress
