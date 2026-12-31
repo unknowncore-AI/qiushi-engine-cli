@@ -33,10 +33,15 @@ pub(super) fn relocate(selected: &Path, requested_destination: &Path) -> Result<
         }
     }
     let service_roots = [source.join("service"), destination.join("service")];
-    let config_path = unique_file(&service_roots, "config.json")?
-        .ok_or("No saved service owner exists at the selected control-state directory")?;
-    let owner_root = config_path.parent().unwrap().parent().unwrap();
-    let store = Store::open(owner_root)?;
+    let service_root = |name: &str| -> Result<PathBuf> {
+        let mut path = unique_file(&service_roots, name)?
+            .ok_or_else(|| format!("Missing service/{name} at both control-state locations"))?;
+        path.pop();
+        path.pop();
+        Ok(path)
+    };
+    let owner_root = service_root("config.json")?;
+    let store = Store::open(&owner_root)?;
     let operation_path = service_lock_path(&service_roots, "operation.lock")?;
     let operation = open_service_lock(&operation_path)?;
     operation.lock_exclusive()?;
@@ -60,9 +65,12 @@ pub(super) fn relocate(selected: &Path, requested_destination: &Path) -> Result<
         .try_lock_exclusive()
         .map_err(|error| format!("Cannot hold the stopped service owner: {error}"))?;
     let config = store
-        .bound_config(owner_root, &binding)?
+        .bound_config(&owner_root, &binding)?
         .ok_or("The service has no saved configuration")?;
-    let receipt = super::observe(owner_root)?;
+    let receipt = super::observe(&service_root("receipt.json")?)?;
+    if receipt.instance_id.as_deref() != Some(config.instance_id.as_str()) {
+        return Err("The service receipt and configuration refer to different instances".into());
+    }
     if receipt.state != "stopped" || super::supervisor::owned_endpoint_alive(&receipt) {
         return Err("Stop the managed service before relocating control state".into());
     }
@@ -499,6 +507,12 @@ mod tests {
                         b"conflicting record"
                     );
                     fs::remove_file(destination.join("service/retained.json")).unwrap();
+                    let mut other: ServiceReceipt =
+                        serde_json::from_slice(&original_receipt).unwrap();
+                    other.instance_id = Some("different-instance".into());
+                    store.write("receipt.json", &other).unwrap();
+                    assert!(relocate(&source, &destination).is_err());
+                    fs::write(source.join("service/receipt.json"), &original_receipt).unwrap();
                 }
                 assert!(resolve_state_directory(&source).is_err());
                 assert!(resolve_state_directory(&destination).is_err());

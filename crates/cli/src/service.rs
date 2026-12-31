@@ -141,20 +141,47 @@ fn empty(data_dir: &Path) -> ServiceReceipt {
 }
 
 fn observe(data_dir: &Path) -> Result<ServiceReceipt> {
+    Ok(observe_control(data_dir)?.0)
+}
+
+fn observe_control(data_dir: &Path) -> Result<(ServiceReceipt, Option<Control>)> {
     let path = data_dir.join("service/receipt.json");
-    let Some(mut receipt): Option<ServiceReceipt> = store::read(&path)? else {
-        return Ok(empty(data_dir));
-    };
+    let saved = store::read::<ServiceReceipt>(&path)?;
     let control = store::read::<Control>(&data_dir.join("service/control.json"))?;
+    let mut receipt = match saved {
+        Some(receipt) => receipt,
+        None => match store::read::<config::Config>(&data_dir.join("service/config.json"))? {
+            Some(config) => supervisor::initial(&config),
+            None if control.is_none() => return Ok((empty(data_dir), None)),
+            None => {
+                return Err(
+                    "Missing service configuration and receipt for this control channel".into(),
+                )
+            }
+        },
+    };
     if let Some(control) = control.filter(|c| Some(&c.instance_id) == receipt.instance_id.as_ref())
     {
-        if let Ok(current) = store::contact(&control, "status", false) {
-            return Ok(current);
+        let status = store::contact(&control, "status", false);
+        let responded = status.is_ok();
+        if let Ok(current) = status {
+            let owner = Path::new(&current.data_dir);
+            if owner != data_dir
+                && !(owner.is_absolute() && same_file::is_same_file(owner, data_dir)?)
+            {
+                return Err("The running service belongs to a different data directory".into());
+            }
+            if store::owner_held(data_dir)? {
+                return Ok((current, Some(control)));
+            }
         }
-        if !matches!(receipt.state.as_str(), "stopped" | "failed") {
+        if responded || !matches!(receipt.state.as_str(), "stopped" | "failed") {
             receipt = store::read::<ServiceReceipt>(&path)?
                 .filter(|saved| saved.instance_id == receipt.instance_id)
                 .unwrap_or(receipt);
+        }
+        if responded && !matches!(receipt.state.as_str(), "stopped" | "failed") {
+            return Err("The supervisor is not holding this data directory's owner lock".into());
         }
     }
     if !matches!(receipt.state.as_str(), "stopped" | "failed") {
@@ -162,7 +189,7 @@ fn observe(data_dir: &Path) -> Result<ServiceReceipt> {
         receipt.error = Some(error("supervisor_unreachable", "The recorded supervisor is unavailable. No recorded PID was signalled; inspect the managed logs and any surviving instance before restarting."));
     }
     receipt.data_dir = data_dir.to_string_lossy().into_owned();
-    Ok(receipt)
+    Ok((receipt, None))
 }
 
 fn up(data_dir: &Path, mut binding: Binding, args: &UpArgs) -> Result<ServiceReceipt> {
@@ -171,7 +198,9 @@ fn up(data_dir: &Path, mut binding: Binding, args: &UpArgs) -> Result<ServiceRec
     let (operation, old, existing, owner) = loop {
         let operation = store.operation_lock()?;
         if aros_state_layout::resolve_state_directory(data_dir)? != data_dir {
-            return Err("Control state moved while this command was waiting; repeat service up".into());
+            return Err(
+                "Control state moved while this command was waiting; repeat service up".into(),
+            );
         }
         let old = store.bound_config(data_dir, &binding)?;
         let existing = observe(data_dir)?;
@@ -387,19 +416,16 @@ fn down(data_dir: &Path, binding: &Binding, timeout: u64, force: bool) -> Result
         );
     }
     binding.open(data_dir)?;
-    let current = observe(data_dir)?;
+    let (current, control) = observe_control(data_dir)?;
     if current.state == "stopped" {
         return Ok(current);
     }
     if let Some(stopped) = stopped_unowned(&store, &current)? {
         return Ok(stopped);
     }
-    let Some(control) = store.read::<Control>("control.json")? else {
+    let Some(control) = control else {
         return Ok(current);
     };
-    if control.instance_id != current.instance_id.as_deref().unwrap_or_default() {
-        return Err("Service control identity does not match its receipt".into());
-    }
     let mut deadline = Instant::now() + Duration::from_secs(timeout);
     let mut forced = false;
     let mut acknowledged = false;
@@ -563,5 +589,57 @@ pub fn run(data_dir: Option<PathBuf>, command: ServiceCommand) -> Result<()> {
             .unwrap_or_else(|| format!("Service is {}", receipt.state))
             .into());
     }
+    Ok(())
+}
+
+#[test]
+fn only_the_live_owner_can_replace_a_missing_receipt() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let store = Store::open(root)?;
+    let owner = store.owner_lock()?.unwrap();
+    let config = serde_json::json!({
+        "instance_id": "original", "data_dir": root, "workspace": root.join("work"),
+        "host_binary": "host", "python": "python", "python_paths": [],
+        "host_port": 0, "research_port": 0, "startup_timeout_secs": 60
+    });
+    store.write("config.json", &config)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let control = Control {
+        instance_id: "original".into(),
+        token: "test".into(),
+        address: listener.local_addr()?,
+    };
+    store.write("control.json", &control)?;
+    let mut live = supervisor::initial(&store.config()?.unwrap());
+    live.state = "ready".into();
+    let server = std::thread::spawn(move || loop {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        if BufReader::new(&stream).read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        let request: store::Command = serde_json::from_str(&line).unwrap();
+        assert_eq!(request.operation, "status");
+        store::write_frame(&mut stream, &live).unwrap();
+    });
+    let (active, channel) = observe_control(root)?;
+    assert_eq!(active.state, "ready");
+    assert!(channel.is_some());
+    assert!(!store.root.join("receipt.json").exists());
+
+    let copy = root.join("copy");
+    let backup = Store::open(&copy)?;
+    backup.write("receipt.json", &active)?;
+    backup.write("control.json", &control)?;
+    let _other = backup.owner_lock()?.unwrap();
+    assert!(observe(&copy).is_err());
+    drop(owner);
+    assert!(observe(root).is_err());
+    std::net::TcpStream::connect(control.address)?;
+    server.join().unwrap();
     Ok(())
 }

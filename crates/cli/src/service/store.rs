@@ -115,6 +115,19 @@ pub(super) fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T
     Ok(bytes.as_deref().map(serde_json::from_slice).transpose()?)
 }
 
+pub(super) fn owner_held(data_dir: &Path) -> Result<bool> {
+    let lock = match File::open(data_dir.join("service/owner.lock")) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    match FileExt::try_lock_shared(&lock) {
+        Ok(()) => Ok(false),
+        Err(error) if contended(&error) => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     match read_published_file(path) {
         Ok(bytes) => Ok(Some(bytes)),
