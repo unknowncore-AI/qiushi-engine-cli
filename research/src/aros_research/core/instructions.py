@@ -49,7 +49,7 @@ def read(service, session_id, *, target, revision=None):
     _target(target)
     if revision is not None:
         _revision(revision)
-    session = service.store.require("research_sessions", session_id)
+    session = service.store.require("research_sessions", session_id, columns="instructions,created_at")
     query = "SELECT * FROM research_instruction_versions WHERE session_id=:session AND target=:target"
     parameters = {"session": session_id, "target": target}
     if revision is not None:

@@ -77,8 +77,8 @@ class ResearchStore:
             rows.extend(dict(zip(columns, values[1:])) for values in batch)
         return rows
 
-    def require(self, table, identifier):
-        row = self.one(f"SELECT * FROM {table} WHERE id=:id", {"id": identifier})
+    def require(self, table, identifier, *, columns="*"):
+        row = self.one(f"SELECT {columns} FROM {table} WHERE id=:id", {"id": identifier})
         if row is None:
             raise KeyError(identifier)
         return row

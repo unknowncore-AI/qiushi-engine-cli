@@ -18,7 +18,7 @@ FILENAMES = {"core": "AGENTS.md", "spirit": "Spirit.md"}
 def path(service, session_id, target):
     if target not in FILENAMES:
         raise ValueError("Instruction target must be core or spirit")
-    session = service.store.require("research_sessions", session_id)
+    session = service.store.require("research_sessions", session_id, columns="session_directory")
     root = session["session_directory"] or "Sessions/" + session_id
     return root.rstrip("/") + "/trace/" + FILENAMES[target]
 
