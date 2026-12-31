@@ -16,6 +16,30 @@ class Application:
 
 
 class WorkFairnessTests(unittest.TestCase):
+    def test_knowledge_discovery_preserves_scope_rotation_across_large_batches(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from aros_research.knowledge import KnowledgeService
+        from aros_research.knowledge.work import KnowledgeDiscovery
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        service = KnowledgeService(None, state_path=root / "knowledge.sqlite", search_providers=[])
+        self.addCleanup(service.close)
+        owners = [f"reader-{i:03}" for i in range(512)]
+        records = [{"id": owner + suffix, "scope": json.dumps({"user_id": owner, "workspace_id": "lab"})}
+                   for owner in owners for suffix in ("-a", "-b")]
+        service.db.executemany("""INSERT INTO knowledge_searches(key,operation_id,scope_json,request_json)
+            VALUES(:id,:id,:scope,'{}')""", records[::-1])
+
+        for capacity in (256, 512):
+            with self.subTest(capacity=capacity):
+                discovery = KnowledgeDiscovery(capacity)
+                for suffix in ("-a", "-b", "-a"):
+                    observed = [json.loads(data)["operation_id"] for _ in range(len(owners) // capacity)
+                                for kind, data in discovery.pending(service) if kind == "knowledge_search"]
+                    self.assertEqual(observed, [owner + suffix for owner in owners])
+
     def run_work(self, scopes, count, *, arrive=None):
         worker = ResearchWorker(Application(), workers=1, interval=0)
         pending = dict(scopes)
