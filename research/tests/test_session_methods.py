@@ -41,6 +41,24 @@ class SessionMethodTests(unittest.TestCase):
         self.addCleanup(driver.set_authorizer, None)
         return columns
 
+    def test_start_checks_explicit_fields_before_acting_or_asking(self):
+        human = self.service.message(self.sid, "Start the measurement.")["id"]
+        for action in ("start_loop", "continue_research"):
+            for field, value in (("source_message_id", ""), ("decision_id", "  "),
+                                 ("decision_id", None), ("stage", None), ("mode", None)):
+                with self.subTest(action=action, field=field, value=value):
+                    args = {"source_message_id": human, field: value}
+                    with self.assertRaisesRegex(ValueError, field):
+                        self.invoke(f"{action}-{field}-{value}", action, **args)
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            self.invoke("bad-limit", "start_loop", source_message_id=human, loop_max_steps=True)
+        session = self.service.snapshot(self.sid)
+        self.assertEqual((session["loops"], session["decisions"]), ([], []))
+        args = dict(source_message_id=human, loop_max_steps=None)
+        first = self.invoke("accepted", "start_loop", **args)
+        self.assertEqual(self.invoke("accepted", "start_loop", **args), first)
+        self.assertEqual(len(self.service.snapshot(self.sid)["loops"]), 1)
+
     def test_inquiry_and_wait_keep_the_same_published_question_without_reading_run_history(self):
         from aros_research.views import conversation
 

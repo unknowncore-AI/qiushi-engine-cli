@@ -147,9 +147,17 @@ def _active_loop_arguments(arguments, active):
         raise ValueError("Use update_budget to change an existing Agent Loop limit")
 
 
-def _check_start(service, session_id, arguments):
+def _check_start(service, session_id, arguments, *, decision_command=None):
     from aros_research.instruction_access import check_action_fields
     check_action_fields(service, arguments)
+    # Only a new action needs validation. Preserve previously recorded starts
+    # and questions if the caller lost the original receipt.
+    for field in ("source_message_id", "decision_id", "agent", "phase", "mode", "stage"):
+        if field in arguments and arguments[field] in (None, ""):
+            if decision_command and service.store.one(
+                    "SELECT id FROM research_commands WHERE id=:id", {"id": decision_command}):
+                break
+            raise ValueError(f"Supply a nonempty {field} or omit the field")
     if arguments.get("action") != "start_loop" or arguments.get("stage") != "delivery":
         return
     if service.store.one("""SELECT id FROM research_loops
@@ -297,6 +305,10 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
                             max_steps=arguments.get("loop_max_steps"))
     source_message = arguments.get("source_message_id")
     decision_id = arguments.get("decision_id")
+    for field in ("source_message_id", "decision_id"):
+        ref = arguments.get(field)
+        if ref and not ref.strip():
+            raise ValueError(f"Supply a nonempty {field} or omit the field")
     if not source_message and not decision_id:
         source_message = _input_start_source(service, run, tool_call_id)
     message = decision = None
@@ -312,10 +324,10 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
     elif decision_id:
         authorization = f"human-decision:{decision_id}"
     else:
-        _check_start(service, session_id, arguments)
+        command = f"session-decision:{run_id}:{tool_call_id}"
+        _check_start(service, session_id, arguments, decision_command=command)
         active = service.store.one("SELECT id,stage FROM research_loops WHERE session_id=:session AND status='active'",
                                    {"session": session_id})
-        command = f"session-decision:{run_id}:{tool_call_id}"
         if active:
             if action == "continue_research":
                 _active_loop_arguments(arguments, active)
