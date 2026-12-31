@@ -1,5 +1,5 @@
 use crate::Result;
-use aros_protocol::{Message, RunEvent, ToolCall, ToolResult};
+use aros_protocol::{ContentBlock, Message, MessageRole, RunEvent, ToolCall, ToolResult};
 use aros_storage::{params, Connection, Sql};
 use serde_json::{json, Value};
 
@@ -36,6 +36,16 @@ pub(crate) fn message(value: &Message) -> Result<String> {
         }
     }));
     index["tool_call_count"] = json!(value.tool_calls.len());
+    // An observation omits tool text. An explicit empty content array means
+    // the index alone is a complete observation, including both original IDs.
+    if value.role == MessageRole::Tool
+        && value.tool_calls.is_empty()
+        && index["message_id"].is_string()
+        && index["tool_call_id"].is_string()
+        && value.content.iter().all(|part| matches!(part, ContentBlock::Text { .. }))
+    {
+        index["content"] = json!([]);
+    }
     if let Some(partial) = value.provider_extensions.get("_aros_output_continuation") {
         index["provider_extensions"]["_aros_output_continuation"] = json!({"progressed":partial["progressed"].as_bool()});
     }

@@ -114,6 +114,36 @@ fn worker_ack_preserves_the_message_across_lost_response_and_reopen() {
     assert!(matches!(h.acknowledge_tool_command("worker", changed), Err(HarnessError::Conflict(_))));
 }
 
+#[test]
+fn observing_a_tool_keeps_its_identity_and_files_while_omitting_text() {
+    let root = tempfile::tempdir().unwrap();
+    let h = open(root.path());
+    let file = ContentBlock::File {
+        source: AssetRef { asset_id: "report".into(), uri: "workspace:report.txt".into(),
+            media_type: "text/plain".into(), ..Default::default() },
+    };
+    for (id, visible) in [("text", vec![]), ("mixed", vec![file])] {
+        let call = seed(&h, id, "read", None);
+        let mut request = confirmation(&call);
+        request.result.content.extend(visible.clone());
+        h.acknowledge_tool_command(id, request.clone()).unwrap();
+        let raw = h.get_run(id).unwrap().messages.pop().unwrap();
+        assert!(raw.content.ends_with(&request.result.content));
+        assert_eq!(h.read_tool_call(id, &call.tool_call_id).unwrap().result, Some(request.result));
+        let observed = h.read_observation(id).unwrap();
+        let last = observed.messages.last().unwrap();
+        assert_eq!(last.message_id, raw.message_id);
+        assert_eq!(last.tool_call_id.as_ref(), Some(&call.tool_call_id));
+        assert_eq!(last.content, visible);
+        // A row saved before projections were available must remain readable.
+        h.inner.store.connection.lock().unwrap().execute(
+            Sql::new("legacy message", "UPDATE run_messages SET index_data=NULL WHERE run_id=?1", ""),
+            [id],
+        ).unwrap();
+        assert_eq!(h.read_observation(id).unwrap(), observed);
+    }
+}
+
 fn configure(h: &Harness, root: &Path) {
     h.save_mcp_server(McpServerConfig {
         server_id: "fixture".into(),

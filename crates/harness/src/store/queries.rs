@@ -963,7 +963,10 @@ pub const BASE_SCHEMA: Sql<'static> = Sql::new(
                run_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS run_contexts(run_id TEXT NOT NULL REFERENCES runs(run_id),kind TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(run_id,kind));
-CREATE TABLE IF NOT EXISTS run_messages(run_id TEXT NOT NULL REFERENCES runs(run_id),ordinal BIGINT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(run_id,ordinal));
+             CREATE TABLE IF NOT EXISTS run_messages (
+               run_id TEXT NOT NULL REFERENCES runs(run_id), ordinal BIGINT NOT NULL,
+               index_data TEXT, body TEXT NOT NULL, PRIMARY KEY(run_id,ordinal)
+             );
              CREATE INDEX IF NOT EXISTS runs_by_domain ON runs(json_extract(snapshot,'$.spec.scope.user_id'),json_extract(snapshot,'$.spec.scope.workspace_id'),json_extract(snapshot,'$.spec.domain.session_id'));
              CREATE INDEX IF NOT EXISTS runs_by_creation ON runs(json_extract(snapshot,'$.created_at') DESC,run_id DESC);
              CREATE INDEX IF NOT EXISTS runs_recovery_state ON runs(run_id) WHERE json_extract(snapshot,'$.status')='running' OR (json_extract(snapshot,'$.status')='waiting' AND json_extract(snapshot,'$.waiting_reason') IN ('budget','budget_group'));

@@ -15,8 +15,16 @@ const MESSAGES: Sql<'static> = Sql::new(
                 AND json_extract(m.body,'$.message_id') NOT IN (SELECT value FROM json_each(?2)))
             ORDER BY CAST(p.key AS INTEGER))),
         json_extract(m.body,'$.tool_calls'),json_extract(m.body,'$.tool_call_id')
-        FROM run_messages m WHERE m.run_id=?1 ORDER BY m.ordinal"#,
-    r#"SELECT ordinal,body FROM run_messages
+        FROM (SELECT ordinal,
+                -- On older tables the index follows the body. Probing the tail
+                -- first would traverse the same overflow pages twice.
+                CASE WHEN (SELECT name='index_data' FROM pragma_table_info('run_messages')
+                           WHERE name IN ('index_data','body') ORDER BY cid LIMIT 1)
+                      AND json_type(index_data,'$.content')='array'
+                    THEN index_data ELSE body END AS body
+              FROM run_messages WHERE run_id=?1) m ORDER BY m.ordinal"#,
+    r#"SELECT ordinal,CASE WHEN index_data::jsonb ? 'content' THEN index_data ELSE body END
+        FROM run_messages
         WHERE run_id=$1 AND ordinal>$2 ORDER BY ordinal LIMIT 64"#,
 );
 
