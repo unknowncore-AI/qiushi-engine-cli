@@ -137,19 +137,29 @@ pub(super) enum Action {
 struct Editor {
     chars: Vec<char>,
     cursor: usize,
-    unconfirmed: Option<Question>,
+    // The live draft and each edited question have independent retry identities.
+    unconfirmed: BTreeMap<Option<usize>, Question>,
     view: View,
     indent: usize,
     questions: Vec<String>,
     recall: Option<super::Recall>,
 }
 impl Editor {
+    fn has_draft(&self) -> bool {
+        !self.chars.is_empty() || self.recall.is_some() || !self.unconfirmed.is_empty()
+    }
+    fn position(&self) -> Option<usize> {
+        self.recall.as_ref().and_then(|r| r.index)
+    }
+    fn pending_history(&self) -> bool {
+        self.unconfirmed.keys().any(Option::is_some)
+    }
     fn text(&self) -> String {
         self.chars.iter().collect()
     }
     fn retry(&self) -> Option<&Question> {
         self.unconfirmed
-            .as_ref()
+            .get(&self.position())
             .filter(|question| question.text.chars().eq(self.chars.iter().copied()))
     }
     fn insert(&mut self, s: &str) {
@@ -186,7 +196,7 @@ impl Editor {
         }
         // Freeze this user's visible questions only during recall. Background
         // refreshes and switching studies must not move the draft underneath it.
-        if self.recall.is_none() && older {
+        if self.recall.is_none() && older && !self.pending_history() {
             self.questions = lines
                 .iter()
                 .filter(|(tone, _)| matches!(tone, Tone::Question))
@@ -202,7 +212,7 @@ impl Editor {
             false,
         );
         self.view.column = None;
-        if self.recall.is_none() {
+        if self.recall.is_none() && !self.pending_history() {
             self.questions.clear();
         }
     }
@@ -399,9 +409,37 @@ impl Page {
     fn swap_draft(&mut self) {
         let mut other = self.other.take().unwrap_or_default();
         std::mem::swap(&mut self.editor, &mut other);
-        self.other =
-            (!other.chars.is_empty() || other.recall.is_some() || other.unconfirmed.is_some())
-                .then_some(other);
+        self.other = other.has_draft().then_some(other);
+    }
+
+    fn confirm_question(&mut self) {
+        let Some(mut sent) = self.other.take() else {
+            return;
+        };
+        let position = sent.position();
+        sent.unconfirmed.remove(&position);
+        let (chars, cursor) = super::Recall::submitted(&mut sent.recall);
+        // Keep a stable question list while any original command is unresolved.
+        if !sent.pending_history() {
+            if sent.recall.is_some() {
+                sent.questions.push(sent.text());
+                super::Recall::limit(&mut sent.questions, &mut sent.recall);
+            } else {
+                sent.questions.clear();
+            }
+        }
+        sent.chars = chars;
+        sent.cursor = cursor;
+        if !sent.has_draft() {
+            return;
+        }
+        if !self.editor.has_draft() {
+            self.editor = sent;
+        } else {
+            // The user has already started another question. Ctrl+P still
+            // reaches the original draft without taking the new one's focus.
+            self.other = Some(sent);
+        }
     }
 
     fn question(&mut self) -> Question {
@@ -414,7 +452,8 @@ impl Page {
                 text: self.editor.text(),
                 command_id: crate::id(None),
             };
-            self.editor.unconfirmed = Some(question.clone());
+            let position = self.editor.position();
+            self.editor.unconfirmed.insert(position, question.clone());
             question
         };
         self.swap_draft();
@@ -763,12 +802,7 @@ impl Desk {
     }
     pub(super) fn take_observer(&mut self) -> Option<ObserverDraft> {
         let page = self.pages.remove(&Observer)?;
-        if page.editor.chars.is_empty()
-            && page.editor.unconfirmed.is_none()
-            && page.other.is_none()
-            && page.editor.recall.is_none()
-            && !page.submitting
-        {
+        if !page.editor.has_draft() && page.other.is_none() && !page.submitting {
             return None;
         }
         // Keep in-flight writes with this study. A read is refreshed on re-entry.
@@ -974,7 +1008,7 @@ impl Desk {
             }
             Ok(result @ (Data::Sent(_) | Data::Stopped)) => {
                 if let Data::Sent(running) = result {
-                    page.other = None;
+                    page.confirm_question();
                     page.running_id = running;
                 } else {
                     page.running_id = None;
@@ -1065,9 +1099,9 @@ impl Desk {
                     && page.editor.recall.is_none()
                     && page.other.as_ref().is_some_and(|other| {
                         if older {
-                            other.unconfirmed.is_some() && page.editor.unconfirmed.is_none()
+                            other.retry().is_some() && page.editor.retry().is_none()
                         } else {
-                            page.editor.unconfirmed.is_some()
+                            page.editor.retry().is_some()
                         }
                     });
                 if switch
@@ -1733,6 +1767,48 @@ mod tests {
         let _ = editor.render("Ask ", "", 40, 3);
         editor.recall_question(&history, true);
         assert_eq!(editor.text(), "原问题？");
+    }
+
+    #[test]
+    fn confirming_a_recalled_question_retains_edits_and_the_new_question() {
+        let mut page = Page::default();
+        let old = [
+            (Tone::Question, "时间".into()),
+            (Tone::Question, "温度".into()),
+        ];
+        page.editor.insert("原稿");
+        page.editor.recall_question(&old, true);
+        page.editor.insert("上限");
+        page.editor.recall_question(&old, true);
+        page.editor.insert("范围");
+        assert_eq!(page.question().text, "时间范围");
+        page.editor.insert("下一问");
+        page.confirm_question();
+        assert_eq!(page.editor.text(), "下一问");
+        page.swap_draft();
+        assert_eq!(page.editor.text(), "原稿");
+        page.editor.recall_question(&[], true);
+        assert_eq!(page.editor.text(), "时间范围");
+        page.editor.recall_question(&[], true);
+        assert_eq!(page.editor.text(), "温度上限");
+        page.swap_draft();
+        assert_eq!(page.editor.text(), "下一问");
+    }
+
+    #[test]
+    fn confirming_a_different_edit_preserves_the_original_retry_id() {
+        let mut page = Page::default();
+        page.editor.insert("观察");
+        let lost = page.question();
+        page.swap_draft();
+        page.editor
+            .recall_question(&[(Tone::Question, "此前".into())], true);
+        page.editor.insert("温度");
+        let other = page.question();
+        assert_ne!(other.command_id, lost.command_id);
+        page.confirm_question();
+        assert_eq!(page.editor.text(), "观察");
+        assert_eq!(page.question().command_id, lost.command_id);
     }
 
     #[test]

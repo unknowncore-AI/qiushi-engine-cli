@@ -458,6 +458,32 @@ impl Recall {
         }
     }
 
+    // Only the input in the composer was submitted. Other edited history
+    // entries still belong to the original, unsent draft.
+    fn submitted(position: &mut Option<Self>) -> (Vec<char>, usize) {
+        let Some(recall) = position else {
+            return Default::default();
+        };
+        recall.index = None;
+        let draft = recall.edits.remove(&None).unwrap_or_default();
+        if recall.edits.is_empty() {
+            *position = None;
+        }
+        draft
+    }
+
+    fn limit(history: &mut Vec<String>, position: &mut Option<Self>) {
+        if history.len() > 100 {
+            history.remove(0);
+            if let Some(recall) = position {
+                recall.evict_oldest();
+                if recall.index.is_none() && recall.edits.is_empty() {
+                    *position = None;
+                }
+            }
+        }
+    }
+
     fn evict_oldest(&mut self) {
         self.index = self.index.map(|i| i.saturating_sub(1));
         self.edits = std::mem::take(&mut self.edits)
@@ -1294,15 +1320,11 @@ impl Console {
     fn restore_draft(&mut self) {
         self.editing = None;
         let draft = self.saved.take().unwrap_or_else(|| {
-            // A recalled input borrows the editor until submission.
-            let (text, cursor) = self
-                .recall
-                .as_mut()
-                .and_then(|r| r.edits.remove(&None))
-                .unwrap_or_default();
+            let (text, cursor) = Recall::submitted(&mut self.recall);
             SavedDraft {
                 text,
                 cursor,
+                recall: self.recall.take(),
                 ..SavedDraft::default()
             }
         });
@@ -1335,12 +1357,7 @@ impl Console {
             self.history.push(line.clone());
         }
         self.restore_draft();
-        if self.history.len() > 100 {
-            self.history.remove(0);
-            if let Some(recall) = &mut self.recall {
-                recall.evict_oldest();
-            }
-        }
+        Recall::limit(&mut self.history, &mut self.recall);
         Some(line)
     }
 
@@ -1772,6 +1789,28 @@ mod tests {
         assert_eq!(c.text.iter().collect::<String>(), "原问题\n补充");
         assert_eq!(c.cursor, 5);
         assert_eq!(c.history[0], "原问题");
+    }
+
+    #[test]
+    fn sending_one_edit_preserves_the_other_history_edit_and_its_caret() {
+        let mut c = chat();
+        c.history = vec!["第一组".into(), "第二组".into()];
+        c.handle(Event::Paste("中文\n草稿".into())).unwrap();
+        c.history(true);
+        c.handle(Event::Paste("温度".into())).unwrap();
+        key(&mut c, KeyCode::Left);
+        c.history(true);
+        c.handle(Event::Paste("湿度".into())).unwrap();
+        assert_eq!(c.take_line().unwrap(), "第一组湿度");
+        assert_eq!(c.text.iter().collect::<String>(), "中文\n草稿");
+        c.history(true);
+        c.history(true);
+        assert_eq!(c.text.iter().collect::<String>(), "第二组温度");
+        assert_eq!(c.cursor, 4);
+        assert_eq!(c.history, ["第一组", "第二组", "第一组湿度"]);
+        assert_eq!(c.take_line().unwrap(), "第二组温度");
+        assert!(c.recall.is_none());
+        assert_eq!(c.text.iter().collect::<String>(), "中文\n草稿");
     }
 
     #[test]
