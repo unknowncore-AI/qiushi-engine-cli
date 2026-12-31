@@ -1109,6 +1109,27 @@ async fn lost_local_job_publishes_once_and_does_not_block_run_cancellation() {
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].control.state, JobControlState::Unknown);
         assert_eq!(page.items[0].delivery.as_ref().unwrap().delivery_id, saved.delivery_id);
+        let request = JobControlRequest {
+            command_id: "stop-lost-job".into(),
+            scope: scope.clone(),
+            session_id: "session".into(),
+            execution_ids: Some(vec![execution.into()]),
+            action: JobControlAction::Cancel,
+            ..Default::default()
+        };
+        let response = h.control_jobs(request.clone()).unwrap();
+        assert_eq!(response.active_executions.len(), 1);
+        let lost = &response.active_executions[0];
+        assert_eq!(lost.execution_id, execution);
+        assert_eq!(lost.control, response.items[0].control);
+        assert_eq!(lost.control.state, JobControlState::Unknown);
+        assert_eq!(lost.control.requested_action, Some(JobControlAction::Cancel));
+        assert!(lost.control.error.as_deref().unwrap().contains("no live supervisor"));
+        assert!(!lost.control.pause_supported);
+        drop(h);
+        let h = open();
+        assert_eq!(h.control_jobs(request).unwrap(), response);
+        assert!(h.jobs(&scope, "session", Some("loop"), true, None, 10).unwrap().active_executions.is_empty());
         assert_eq!(h.job_inbox(Some("session"), 0, 10).unwrap().items.len(), 1);
         assert_eq!(std::fs::read(executor.workspace().root().join("launches")).unwrap(), b"once\n");
     }

@@ -72,6 +72,18 @@ impl Harness {
         after: Option<&str>,
         limit: usize,
     ) -> Result<JobPage> {
+        let selection = selection::Selection { scope, session, agent_loop, domain, origin_run, outstanding };
+        self.job_page(selection, after, limit, &[])
+    }
+
+    fn job_page(
+        &self,
+        selection: selection::Selection<'_>,
+        after: Option<&str>,
+        limit: usize,
+        explicit: &[String],
+    ) -> Result<JobPage> {
+        let selection::Selection { scope, session, agent_loop, domain, origin_run, outstanding } = selection;
         validate_scope(scope, session, agent_loop)?;
         if let Some(domain) = domain { crate::validate_id(domain, "domain_id")?; }
         if let Some(origin_run) = origin_run { crate::validate_id(origin_run, "origin_run_id")?; }
@@ -80,7 +92,6 @@ impl Harness {
                 "job page limit must be 1..=1000".into(),
             ));
         }
-        let selection = selection::Selection { scope, session, agent_loop, domain, origin_run, outstanding };
         let cursor = selection.decode(after)?;
         let after = cursor.as_deref();
         let (rows, producers, runs, mut admitted) = {
@@ -163,6 +174,19 @@ impl Harness {
             }
         }
         admitted.retain(|(_, run)| identities.contains_key(run));
+        // A lost local owner no longer blocks a Run. An explicit control
+        // still needs its per-execution outcome, even after tool delivery.
+        let requested = |id: &str| explicit.binary_search_by(|key| key.as_str().cmp(id)).is_ok();
+        let control_for = |id: &str, receipt: Option<&ExecutionReceipt>| -> Result<ExecutionControl> {
+            let mut control = self.inner.executor.job_control(id, receipt).map_err(execution)?;
+            if receipt.is_some_and(Self::local_supervisor_lost) && requested(id) {
+                control.pause_supported = false;
+                control.error.get_or_insert_with(|| {
+                    aros_execution::ExecutionError::Unsupervised(id.to_owned()).to_string()
+                });
+            }
+            Ok(control)
+        };
         let has_more = rows.len() > limit;
         let mut items = Vec::new();
         for (
@@ -179,11 +203,7 @@ impl Harness {
                 .executor
                 .receipt_observed(&execution_id)
                 .map_err(execution)?;
-            let control = self
-                .inner
-                .executor
-                .job_control(&execution_id, receipt.as_ref())
-                .map_err(execution)?;
+            let control = control_for(&execution_id, receipt.as_ref())?;
             items.push(JobState {
                 execution_id,
                 origin_run_id,
@@ -229,11 +249,13 @@ impl Harness {
         let mut active_executions = Vec::with_capacity(native.len());
         for (execution_id, (origin_run_id, receipt)) in native {
             if let Some(current) = &receipt {
-                if self.lost_execution_owner(&origin_run_id, &execution_id, current)? {
+                if !requested(&execution_id)
+                    && self.lost_execution_owner(&origin_run_id, &execution_id, current)?
+                {
                     continue;
                 }
             }
-            let control = self.inner.executor.job_control(&execution_id, receipt.as_ref()).map_err(execution)?;
+            let control = control_for(&execution_id, receipt.as_ref())?;
             active_executions.push(OwnedExecution {
                 execution_id,
                 domain: serde_json::from_str(&identities[&origin_run_id])?,
@@ -349,16 +371,16 @@ impl Harness {
             return Err(error);
         }
         let request = &command.request;
-        let page = self.selected_jobs(
-            &request.scope,
-            &request.session_id,
-            request.loop_id.as_deref(),
-            None,
-            request.origin_run_id.as_deref(),
-            false,
-            None,
-            100,
-        )?;
+        let selection = selection::Selection {
+            scope: &request.scope,
+            session: &request.session_id,
+            agent_loop: request.loop_id.as_deref(),
+            domain: None,
+            origin_run: request.origin_run_id.as_deref(),
+            outstanding: false,
+        };
+        let explicit = if request.execution_ids.is_some() { command.execution_ids.as_slice() } else { &[] };
+        let page = self.job_page(selection, None, 100, explicit)?;
         let db = self
             .inner
             .store
