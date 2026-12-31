@@ -234,7 +234,7 @@ impl Publications {
         let files: Vec<_> = display::file_references(&self.record).collect();
         let mut errors: Vec<_> = display::chat_file_errors(&self.record).collect();
         let heading = if errors.is_empty() {
-            format!("Step {number} · Published files")
+            format!("Files from Step {number}")
         } else {
             format!(
                 "Step {number} · {} listed · {} unavailable",

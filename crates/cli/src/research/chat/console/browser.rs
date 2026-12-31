@@ -1559,7 +1559,14 @@ mod tests {
             height: 1,
         };
         let rows = browser.rows(28, 6).join("\n");
-        assert!(rows.contains("Empty folder") && rows.contains("/history for attachments"));
+        assert!(rows.contains("Empty folder"));
+        for entry in [
+            "/outputs   Step files",
+            "/files     Session files",
+            "/history   Attachments",
+        ] {
+            assert!(rows.contains(entry));
+        }
         assert!(browser.openable().is_none());
         browser.page.content = folder(&["notes.txt"]);
         assert!(!browser.rows(28, 6).join("").contains("/history"));

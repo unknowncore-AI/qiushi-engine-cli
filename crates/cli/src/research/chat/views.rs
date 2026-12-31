@@ -474,31 +474,27 @@ fn step_files(record: &Value, has_results_dir: bool) -> Result<String> {
             text.push_str(&format!("\nEarlier files: /outputs {previous}"));
         }
         if has_results_dir {
-            text.push_str(
-                "\nCurrent files: /results for the results folder or /files to browse the session.\nUse /history for attachments.",
-            );
-        } else {
-            text.push_str(
-                "\nCurrent files: /files to browse the session. Use /history for attachments.",
-            );
+            text.push_str("\n/results   Results folder");
         }
+        text.push_str("\n/files     Session files\n/history   Attachments");
         return Ok(text);
     }
-    let mut lines = vec![format!("Step {number} · Published files")];
+    let mut lines = vec![format!("Files from Step {number}")];
     let mut previous = None;
     for (index, file) in files.into_iter().enumerate() {
-        let snapshot = file.snapshot;
-        if previous != Some(snapshot) {
-            lines.push(match snapshot {
-                Some(id) => format!("Snapshot {id}"),
-                None => "Current files".into(),
-            });
-            previous = Some(snapshot);
+        let mode = if file.snapshot.is_some() {
+            "Snapshot"
+        } else {
+            "Current files"
+        };
+        if previous != Some(mode) {
+            lines.push(mode.into());
+            previous = Some(mode);
         }
         lines.push(format!("  {}  {file}", index + 1));
     }
     if previous.is_some() {
-        lines.push(format!("Preview file 1 with /outputs {number} 1"));
+        lines.push(format!("Preview: /outputs {number} 1"));
     }
     lines.extend(errors);
     if incomplete {
@@ -910,7 +906,7 @@ impl SessionFiles {
 
     pub fn empty_folder(&self, relative: &str) -> &'static str {
         if self.results_at == Some(relative) {
-            "Empty folder\nCurrent files: /files to browse the session\nPublished step files: /outputs\n/history for attachments"
+            "Empty folder\n/outputs   Step files\n/files     Session files\n/history   Attachments"
         } else {
             "Empty folder"
         }
@@ -1036,7 +1032,7 @@ impl SessionFiles {
             ("snapshot", link)
         } else {
             let link = if file.snapshot.is_some() {
-                format!("\nPublished snapshot: /outputs {number} {index}")
+                format!("\nStep snapshot: /outputs {number} {index}")
             } else {
                 String::new()
             };
@@ -1045,8 +1041,7 @@ impl SessionFiles {
         if offset != 0 {
             if !current && file.snapshot.is_none() {
                 return Err(
-                    "The published snapshot is unavailable. Open the current file explicitly."
-                        .into(),
+                    "The step snapshot is unavailable. Open the current file explicitly.".into(),
                 );
             }
             request = request.query(&[("offset", offset)]);
@@ -1375,7 +1370,7 @@ mod tests {
             {"mode": "current", "path": "live.csv"}
         ]}});
         assert_eq!(step_files(&record, false).unwrap(),
-            "Step 5 · Published files\nSnapshot v2\n  1  work/光.csv\n  2  work/figure.svg\nCurrent files\n  3  live.csv\nPreview file 1 with /outputs 5 1");
+            "Files from Step 5\nSnapshot\n  1  work/光.csv\n  2  work/figure.svg\nCurrent files\n  3  live.csv\nPreview: /outputs 5 1");
         record["outputs"]["files"][0]["snapshot_path"] = Value::Null;
         let partial = step_files(&record, false).unwrap();
         assert!(partial.contains("incomplete") && partial.contains("work/figure.svg"));
@@ -1469,7 +1464,7 @@ mod tests {
         );
         assert_eq!(
             files.preview_output(&record, index, true, 0)?,
-            "Step 2 · current · Sessions/S/current.csv\nnew\nPublished snapshot: /outputs 2 2"
+            "Step 2 · current · Sessions/S/current.csv\nnew\nStep snapshot: /outputs 2 2"
         );
         let unlinked = json!({"ordinal": 2, "outputs": {"files": [
             {"mode": "snapshot", "path": "Knowledge/outside.csv",
@@ -1480,7 +1475,7 @@ mod tests {
             .preview_output(&unlinked, first, false, 0)?
             .contains("Current file:"));
         assert!(files.preview_output(&unlinked, first, true, 0).is_err());
-        assert!(step_files(&json!({"ordinal": 3}), true)?.contains("Current files: /results"));
+        assert!(step_files(&json!({"ordinal": 3}), true)?.contains("/results   Results folder"));
         assert!(files
             .preview_output(&record, NonZeroUsize::MIN, false, 0)?
             .ends_with("\nnew"));
