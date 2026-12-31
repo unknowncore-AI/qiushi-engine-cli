@@ -871,9 +871,9 @@ def _consume(service, run_id, *, retry_step_id=None):
                 if run["status"] != "completed":
                     raise ValueError(f"Run {run['status']}: {snapshot.get('error', {})}")
                 from .closure import read_record
-                record = read_record(service, step, run, output, consume=True)
+                checkpoint = json.loads(step["checkpoint"])
+                record = read_record(service, step, run, output, commit_checkpoint=checkpoint)
                 session = service.store.require("research_sessions", run["session_id"])
-                checkpoint = json.loads(service.store.require("research_steps", step["id"])["checkpoint"])
                 goal_application = None
                 if checkpoint["goal_revision"] != session["goal_revision"]:
                     latest_goal_input = service.store.one("SELECT id FROM research_messages WHERE session_id=:session AND kind='goal_revision' ORDER BY seq DESC LIMIT 1", {"session": run["session_id"]})
