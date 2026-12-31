@@ -545,6 +545,46 @@ pub(super) fn call_row(item: &Value) -> String {
     row
 }
 
+pub(super) struct CallDetail {
+    pub text: String,
+    pub offset: u64,
+    pub next: Option<u64>,
+}
+
+pub(super) fn call_detail_page(
+    api: &ResearchApi,
+    id: &str,
+    item: &Value,
+    offset: u64,
+) -> Result<CallDetail> {
+    let seq = item["sequence"].as_u64().ok_or("Missing call number.")?;
+    let actor = display::actor(field(item, "actor"));
+    let record = api.request(
+        &[
+            "sessions",
+            id,
+            "tool-history",
+            item["run_id"].as_str().ok_or("Missing run ID.")?,
+            item["tool_call_id"].as_str().ok_or("Missing call ID.")?,
+        ],
+        &[("offset", offset.to_string())],
+        None,
+    )?;
+    let mut text = format!(
+        "#{seq}  {actor}  ·  {}",
+        super::streams::saved_tool(&record)
+    );
+    related_traces(&mut text, &record);
+    let body = record["text"].as_str().ok_or("Missing saved tool page.")?;
+    text.push_str("\n\n");
+    text.push_str(&display::plain(body));
+    Ok(CallDetail {
+        text,
+        offset,
+        next: record["next_offset"].as_u64(),
+    })
+}
+
 pub(super) fn call_detail(api: &ResearchApi, id: &str, item: &Value) -> Result<String> {
     let seq = item["sequence"].as_u64().ok_or("Missing call number.")?;
     let actor = display::actor(field(item, "actor"));
@@ -915,7 +955,20 @@ mod tests {
             .route("/v1/research/sessions/S/tool-history", get(|| async {
                 Json(json!({"items":[{"sequence":42, "actor":"Agent3", "run_id":"r", "tool_call_id":"c"}]}))
             }))
-            .route("/v1/research/sessions/S/tool-history/r/c", get(move || async move { Json(record()) }));
+            .route("/v1/research/sessions/S/tool-history/r/c", get(move |Query(query): Query<HashMap<String, String>>| async move {
+                if let Some(offset) = query.get("offset").and_then(|value| value.parse::<usize>().ok()) {
+                    let (text, next) = match offset {
+                        0 => (START, Some(START.len() as u64)),
+                        n if n == START.len() => (END, None),
+                        _ => panic!("wrong call detail offset"),
+                    };
+                    Json(json!({"name":"write", "status":"completed",
+                        "working_directory":"Sessions/S 光 #1/workspace", "related_traces":[RELATED],
+                        "text":text, "next_offset":next}))
+                } else {
+                    Json(record())
+                }
+            }));
         server.spawn(async move { axum::serve(listener, app).await.unwrap() });
         let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
         let inspect = |line: &str| {
@@ -937,6 +990,11 @@ mod tests {
         let sequence = inspect("/tool 42")?;
         assert!(sequence.starts_with("#42  Actuator") && sequence.contains(RELATED));
         assert!(!sequence.contains("fitted α"));
+        let item = json!({"sequence":42, "actor":"Agent3", "run_id":"r", "tool_call_id":"c"});
+        let first = call_detail_page(&api, "S", &item, 0)?;
+        assert!(first.text.ends_with(START) && first.text.contains(RELATED));
+        let last = call_detail_page(&api, "S", &item, first.next.unwrap())?;
+        assert!(last.text.ends_with(END) && last.next.is_none());
         Ok(())
     }
 
