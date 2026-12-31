@@ -142,6 +142,30 @@ class SessionLayoutTests(unittest.TestCase):
         self.assertEqual(len(full["loops"]), 1)
         self.assertEqual(full["goal"], "Inspect")
 
+    def test_first_loop_reads_the_session_once_in_its_write_transaction(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        scope = {"user_id": "researcher", "workspace_id": "lab"}
+        with ResearchApplication(root, None).service() as service:
+            sid = service.create_session("Measure", scope=scope, workspace_root=root, model={"model": "fixture"},
+                                         sync_instruction_files=False, include_snapshot=False)["id"]
+            load = service.store.require
+            selected = []
+
+            def read(table, key):
+                if service.db.in_transaction and table == "research_sessions":
+                    selected.append(key)
+                return load(table, key)
+
+            with patch.object(service.store, "require", side_effect=read):
+                receipt = service.start_loop(sid, command_id="start", include_snapshot=False)
+            self.assertEqual(selected, [sid])
+            self.assertEqual(service.start_loop(sid, command_id="start", include_snapshot=False), receipt)
+            self.assertEqual(service.store.all("SELECT id,ordinal FROM research_loops"),
+                             [{"id": receipt["current_loop"], "ordinal": 1}])
+            owner = service.store.one("SELECT session_id,owner_scope FROM research_budget_groups")
+            self.assertEqual(owner["session_id"], sid)
+            self.assertEqual(json.loads(owner["owner_scope"]), scope)
+
     def test_launch_receipt_requires_the_same_default_start_and_current_loop(self):
         from dataclasses import replace
         from aros_research.api import ApiError

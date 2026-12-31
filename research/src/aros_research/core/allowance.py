@@ -19,9 +19,11 @@ def register(service, session_id):
     if row:
         return row["group_id"]
     group_id = identity("budget")
-    session = service.store.require("research_sessions", session_id)
-    service.db.execute("INSERT INTO research_budget_groups(session_id,group_id,owner_scope) VALUES(:session,:group,:scope)",
-                       {"session": session_id, "group": group_id, "scope": session["scope"]})
+    inserted = service.db.execute("""INSERT INTO research_budget_groups(session_id,group_id,owner_scope)
+        SELECT id,:group,scope FROM research_sessions WHERE id=:session RETURNING group_id""",
+        {"session": session_id, "group": group_id}).fetchone()
+    if inserted is None:
+        raise KeyError(session_id)
     return group_id
 
 

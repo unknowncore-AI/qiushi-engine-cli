@@ -173,14 +173,13 @@ def create(service, session, *, mode, max_steps, stage, agent=None, phase=None, 
     from .allowance import register
     register(service, session["id"])
     ident = identity("loop")
-    ordinal = service.db.execute("SELECT COUNT(*)+1 FROM research_loops WHERE session_id=:session",
-                                 {"session": session["id"]}).fetchone()[0]
-    service.db.execute("""INSERT INTO research_loops
+    ordinal = service.db.execute("""INSERT INTO research_loops
         (id,session_id,ordinal,goal_revision,mode,max_steps,status,next_role,next_phase,stage,created_at)
-        VALUES(:id,:session,:ordinal,:goal,:mode,:steps,'active',:agent,:phase,:stage,:created)""",
-        {"id": ident, "session": session["id"], "ordinal": ordinal, "goal": session["goal_revision"],
+        SELECT :id,:session,COUNT(*)+1,:goal,:mode,:steps,'active',:agent,:phase,:stage,:created
+        FROM research_loops WHERE session_id=:session RETURNING ordinal""",
+        {"id": ident, "session": session["id"], "goal": session["goal_revision"],
          "mode": mode, "steps": max_steps, "stage": stage, "created": now(),
-         "agent": agent or ROLES[0], "phase": phase or PHASES[0]})
+         "agent": agent or ROLES[0], "phase": phase or PHASES[0]}).fetchone()[0]
     service.db.execute("UPDATE research_sessions SET current_loop=:loop,mode=:mode,cancelled=0 WHERE id=:session",
                        {"loop": ident, "mode": mode, "session": session["id"]})
     if session["cancelled"]:

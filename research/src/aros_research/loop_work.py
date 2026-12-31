@@ -249,6 +249,11 @@ def running_agents(service, session_id, loop_id, *, exclude_run_id=None):
 
 def view(service, session_id, *, exclude_run_id=None, execution=None):
     session = service.store.require("research_sessions", session_id)
+    return _view(service, session, exclude_run_id, execution)
+
+
+def _view(service, session, exclude_run_id=None, execution=None):
+    session_id = session["id"]
     loop_id = session["current_loop"]
     if execution is None:
         execution = getattr(service, "_loop_execution", {}).get(session_id)
@@ -260,7 +265,8 @@ def view(service, session_id, *, exclude_run_id=None, execution=None):
                  if run.get("run_id") != exclude_run_id]
     executions = (execution or {}).get("active_executions", [])
     support = _support(service, session_id, loop_id, execution)
-    pending_commits = service.store.all("""SELECT s.id AS step_id,s.run_id,s.ordinal,s.role,s.phase,s.error
+    pending_commits = [] if loop_id is None else service.store.all("""
+        SELECT s.id AS step_id,s.run_id,s.ordinal,s.role,s.phase,s.error
         FROM research_steps s JOIN research_runs r ON r.id=s.run_id
         WHERE s.session_id=:session AND s.loop_id=:loop
         AND s.status NOT IN ('committed','cancelled') AND r.kind='core'
@@ -305,6 +311,13 @@ def _support(service, session_id, loop_id, execution):
 
 
 def can_start(service, session_id, *, caller_run_id=None):
+    session = service.store.require("research_sessions", session_id)
+    return can_start_session(service, session, caller_run_id=caller_run_id)
+
+
+def can_start_session(service, session, *, caller_run_id=None):
+    """Use the Session selected inside the start transaction."""
+    session_id = session["id"]
     if caller_run_id is not None:
         from .spirit.communication import MAIN_ACTORS
         caller = service.store.require("research_runs", caller_run_id)
@@ -315,10 +328,9 @@ def can_start(service, session_id, *, caller_run_id=None):
             independent = parent is not None and parent["kind"] in {"spirit", "dialogue"}
         if caller["session_id"] != session_id or caller["actor"] not in MAIN_ACTORS or not independent:
             raise ValueError("Only this Session's initiating independent Main may be excluded")
-    state = view(service, session_id, exclude_run_id=caller_run_id)
+    state = _view(service, session, exclude_run_id=caller_run_id)
     if state["ready_to_finish"]:
         return True
-    session = service.store.require("research_sessions", session_id)
     if state["loop_id"] is None and not session["cancelled"]:
         allowed = {row["id"] for row in service.store.all("""SELECT id FROM research_runs
             WHERE session_id=:session AND kind IN ('auxiliary','spirit','dialogue','branch')""",

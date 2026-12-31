@@ -395,7 +395,7 @@ class ResearchService:
     def _start_loop(self, session_id, *, goal=None, mode=None, max_steps=UNSET, stage=None,
                     agent=None, phase=None, delivery=False, command_id=None, caller_run_id=None,
                     expected_domain_revision=None, observed_controls=None, launch_queue=None):
-        from aros_research.loop_work import can_start, cancelled_handoff, check
+        from aros_research.loop_work import can_start_session, cancelled_handoff, check
         from aros_research.client import HarnessError
         from .execution_control import command_cursor, dispatch_controls, read
         request = dict(session_id=session_id, goal=goal, mode=mode)
@@ -447,7 +447,7 @@ class ResearchService:
                     raise ValueError("A consequential human decision is still pending")
                 if self.store.one("SELECT id FROM research_loops WHERE session_id=:session AND status='active'", {"session": session_id}):
                     raise ValueError("This Session already has an active Loop")
-                if not can_start(self, session_id, caller_run_id=caller_run_id):
+                if not can_start_session(self, session, caller_run_id=caller_run_id):
                     source = "previous Loop" if session["current_loop"] else "initial discussion"
                     raise ValueError(f"The {source} still owns unfinished work or unobserved results; let it settle before starting another Loop")
                 previous_loop = session["current_loop"] is not None
