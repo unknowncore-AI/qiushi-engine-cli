@@ -63,14 +63,17 @@ def _postgres_engine(config):
 
 class Row(Mapping):
     """Mapping access for domain rows, with positional access for scalar queries."""
+    __slots__ = ("_row", "_mapping")
+
     def __init__(self, row):
         self._row = row
+        self._mapping = row._mapping
 
     def __getitem__(self, key):
-        return self._row[key] if isinstance(key, (int, slice)) else self._row._mapping[key]
+        return self._row[key] if isinstance(key, (int, slice)) else self._mapping[key]
 
     def __iter__(self):
-        return iter(self._row._mapping)
+        return iter(self._mapping)
 
     def __len__(self):
         return len(self._row)
@@ -267,14 +270,17 @@ class Connection:
     def execute(self, statement, parameters=None):
         try:
             with self.session():
-                if isinstance(statement, str):
-                    if parameters is not None and not isinstance(parameters, Mapping):
-                        if self.dialect != "sqlite":
-                            raise ValueError("PostgreSQL operations require named parameters or SQLAlchemy expressions")
-                        cursor = self.connection.exec_driver_sql(statement, tuple(parameters))
-                    else:
-                        cursor = self.connection.execute(sa.text(statement), parameters or {})
+                if isinstance(statement, str) and self.dialect == "sqlite":
+                    # SQLite accepts :name directly. Keep the driver statement
+                    # stable across repeated calls inside the single writer.
+                    if parameters is not None and not isinstance(parameters, dict):
+                        parameters = dict(parameters) if isinstance(parameters, Mapping) else tuple(parameters)
+                    cursor = self.connection.exec_driver_sql(statement, parameters)
                 else:
+                    if isinstance(statement, str):
+                        if parameters is not None and not isinstance(parameters, Mapping):
+                            raise ValueError("PostgreSQL operations require named parameters or SQLAlchemy expressions")
+                        statement = sa.text(statement)
                     cursor = self.connection.execute(statement, parameters or {})
                 return Result(cursor)
         except sa.exc.DBAPIError as error:
