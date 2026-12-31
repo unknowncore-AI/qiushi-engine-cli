@@ -130,9 +130,10 @@ class ResearchApplication:
         self._pending_session_areas[key] = tuple(retry)
 
     @contextmanager
-    def service(self, *, sql_only=False, launching=False):
+    def service(self, *, sql_only=False, launching=False, command_id=None):
         """Keep the schema check and a short query batch on one connection when no external calls are needed."""
         from .core import ResearchService
+        from .core.service import SessionFilesError
         # Avoid opening hundreds of cold SQLite handles at once. Only launches
         # share this lock, and release it before any queries or Host calls.
         with self._launch_open if launching and self._launches else nullcontext():
@@ -161,7 +162,13 @@ class ResearchApplication:
             if self.universe_executable:
                 from .observers.recovery import recover
                 service.observer_recovery = lambda snapshot, checkpoint: recover(self, service, snapshot, checkpoint)
-            yield service
+            try:
+                yield service
+            except SessionFilesError as error:
+                # Nested operations must resume with the caller's command, not their creation subcommand.
+                if command_id:
+                    error.error["details"]["command_id"] = command_id
+                raise
 
     @staticmethod
     def maintenance_read(method, target):
@@ -291,7 +298,7 @@ class ResearchApplication:
             payload["tools"] = self.default_tools()
             payload["tool_policy"] = "host"
 
-        with self.service(launching=True) as service:
+        with self.service(launching=True, command_id=command_id) as service:
             created = service.create_session(goal, command_id=command_id,
                 include_snapshot=False, launch_queue=self._launches, **payload,
                 source_validator=lambda session, sources: validate(self, session, sources, project_access=project_access))
@@ -364,7 +371,7 @@ class ResearchApplication:
             return self._create_session(payload, query, command_id, project_access)
         start = method == "POST" and len(parts) == 3 and parts[0] == "sessions" and parts[2] == "loops"
         pending = self._starting_loop(parts[1], command_id) if start else nullcontext()
-        with pending as opening, self.service(launching=start) as service:
+        with pending as opening, self.service(launching=start, command_id=command_id) as service:
             if parts == ["model-defaults"]:
                 from .core.model_defaults import configure, read
                 user_id = (query.get("user_id", [self.user_id])[0] if method == "GET"

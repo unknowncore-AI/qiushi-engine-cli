@@ -84,6 +84,22 @@ class _MockHostHandler(BaseHTTPRequestHandler):
 
 
 class ArosSdkTests(unittest.TestCase):
+    def test_a_lost_creation_reply_exposes_the_original_command_without_resending(self):
+        from http.client import RemoteDisconnected
+
+        client = ArosClient()
+        with patch.object(client, "capabilities", return_value={"workspace_mode": "single", "workspace_root": "/study"}), \
+                patch.object(client.host, "_json", side_effect=[RemoteDisconnected(), {"id": "S1"}]) as send:
+            with self.assertRaises(RemoteDisconnected) as lost:
+                client.create_session("Measure")
+            send.assert_called_once()
+            original = send.call_args
+            command = original.args[1]["command_id"]
+            self.assertEqual(lost.exception.command_id, command)
+            self.assertEqual(" ".join(lost.exception.__notes__).count(command), 1)
+            self.assertEqual(client.create_session("Measure", command_id=command), {"id": "S1"})
+            self.assertEqual(send.call_args, original)
+
     def test_from_local_discovers_research_home_and_service_config(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root) / "home"

@@ -123,6 +123,68 @@ class SessionLayoutTests(unittest.TestCase):
         host.ensure_directories.side_effect = None
         self.assertEqual(create(), first.result())
 
+    def test_failed_file_setup_reports_only_the_committed_session_and_public_command(self):
+        from aros_research.core.store import CommandConflict
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        host = Mock(spec=["ensure_directories", "read_text"])
+        body = {"command_id": "open", "goal": "Measure", "tools": [], "model": {"model": "fixture"},
+                "workspace_root": root, "scope": {"user_id": "u", "workspace_id": "w"}}
+        app = ResearchApplication(root, host)
+        host.ensure_directories.side_effect = HarnessError(400, {
+            "code": "invalid_request", "message": "Directory occupied", "retryable": False})
+        path = "/v1/research/sessions?view=receipt"
+        with self.assertRaisesRegex(HarnessError, "Directory occupied") as failed:
+            app.dispatch("POST", path, body)
+        saved = failed.exception
+        self.assertEqual((saved.status, saved.error["code"], saved.error["retryable"]),
+                         (400, "invalid_request", False))
+        sid = saved.error["details"]["session_id"]
+        self.assertIn(sid, str(saved))
+        self.assertEqual(saved.error["details"]["command_id"], "open")
+        with self.assertRaises(CommandConflict):
+            app.dispatch("POST", path, {**body, "goal": "Different"})
+        host.ensure_directories.assert_called_once()
+
+        host.ensure_directories.side_effect = None
+        host.read_text.side_effect = HarnessError(403, {"code": "permission_denied", "message": "Read denied",
+                                                       "details": {"path": "AGENTS.md"}})
+        with self.assertRaisesRegex(HarnessError, "Read denied") as failed:
+            app.dispatch("POST", "/v1/research/sessions", body)
+        self.assertEqual(failed.exception.status, 403)
+        self.assertEqual(failed.exception.error["details"],
+                         {"session_id": sid, "command_id": "open", "path": "AGENTS.md"})
+        host.read_text.side_effect = HarnessError(404, {"code": "not_found"})
+        self.assertEqual(app.dispatch("POST", path, body), {"id": sid, "command_id": "open"})
+        with app.service() as service:
+            self.assertEqual(service.store.all("SELECT id FROM research_sessions"), [{"id": sid}])
+
+    def test_scheduled_file_error_belongs_to_the_outer_request(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        host = Mock(spec=["ensure_directories"])
+        app = ResearchApplication(root, host)
+        app.default_tools = lambda: []
+        host.ensure_directories.side_effect = HarnessError(400, {"code": "invalid_request"})
+        with self.assertRaises(HarnessError) as failed:
+            app.dispatch("POST", "/v1/research/scheduled-tasks/execute", {
+                "text": "Inspect", "command_id": "scheduled", "template": {"model": {"model": "fixture"}},
+                "scope": {"user_id": "u", "workspace_id": "w"}, "workspace_root": root})
+        with app.service() as service:
+            session = service.store.one("SELECT id FROM research_sessions")
+        self.assertEqual(failed.exception.error["details"],
+                         {"session_id": session["id"], "command_id": "scheduled"})
+
+    def test_single_directory_failure_without_a_command_keeps_the_session_id(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        host = Mock(spec=["ensure_directory"])
+        app = ResearchApplication(root, host)
+        host.ensure_directory.side_effect = HarnessError(500, {"code": "execution_error"})
+        with self.assertRaises(HarnessError) as failed:
+            app.dispatch("POST", "/v1/research/sessions", {
+                "goal": "Inspect", "session_id": "lab", "model": {"model": "fixture"}, "tools": [],
+                "scope": {"user_id": "u", "workspace_id": "w"}, "workspace_root": root})
+        self.assertEqual(failed.exception.error["details"], {"session_id": "lab"})
+
     def test_waiting_creator_finishes_failed_setup_without_rejoining_fresh_launches(self):
         from concurrent.futures import ThreadPoolExecutor
         import sqlite3
@@ -304,10 +366,10 @@ class SessionLayoutTests(unittest.TestCase):
             load = service.store.require
             selected = []
 
-            def read(table, key):
+            def read(table, key, **kwargs):
                 if service.db.in_transaction and table == "research_sessions":
                     selected.append(key)
-                return load(table, key)
+                return load(table, key, **kwargs)
 
             with patch.object(service.store, "require", side_effect=read):
                 receipt = service.start_loop(sid, command_id="start", include_snapshot=False)

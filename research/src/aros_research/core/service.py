@@ -9,6 +9,7 @@ import json
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
+from aros_research.client import HarnessError
 from aros_research.context import ContextCompiler, MODES, ROLES
 from aros_research.context.compiler import text_message
 from aros_research.database import Connection
@@ -46,6 +47,17 @@ def nonempty(value, label):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be nonempty text")
     return value
+
+
+class SessionFilesError(HarnessError):
+    """The Session is committed even though its files are not ready."""
+
+    def __init__(self, session_id, cause):
+        super().__init__(cause.status, {
+            **cause.error,
+            "message": f"Session {session_id} was saved. File setup failed. {cause}",
+            "details": {**(cause.error.get("details") or {}), "session_id": session_id},
+        })
 
 
 class ResearchService:
@@ -362,18 +374,21 @@ class ResearchService:
                         saved["directories"].append(briefing)
                 self.store.remember(command_id, "create_session", request, saved)
         # Replay the committed layout in order, with all Host I/O outside SQL.
-        directories = saved.get("directories")
-        ensure_directories = getattr(self.gateway, "ensure_directories", None)
-        if directories and ensure_directories:
-            ensure_directories(directories)
-        elif ensure_directory := getattr(self.gateway, "ensure_directory", None):
-            if directories is None:
-                directories = [self.store.require("research_sessions", ident)["working_directory"]]
-            for directory in directories:
-                ensure_directory(directory)
-        if sync_instruction_files:
-            from aros_research.instruction_files import sync_at_creation
-            sync_at_creation(self, ident, goal_queued=goal_queued)
+        try:
+            directories = saved.get("directories")
+            ensure_directories = getattr(self.gateway, "ensure_directories", None)
+            if directories and ensure_directories:
+                ensure_directories(directories)
+            elif ensure_directory := getattr(self.gateway, "ensure_directory", None):
+                if directories is None:
+                    directories = [self.store.require("research_sessions", ident)["working_directory"]]
+                for directory in directories:
+                    ensure_directory(directory)
+            if sync_instruction_files:
+                from aros_research.instruction_files import sync_at_creation
+                sync_at_creation(self, ident, goal_queued=goal_queued)
+        except HarnessError as error:
+            raise SessionFilesError(ident, error) from error
         if include_snapshot:
             return self.snapshot(ident)
         return {"id": ident, "command_id": command_id}
