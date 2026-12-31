@@ -332,7 +332,7 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
     } else if let Some(note) = record["trace"].get("last_communication") {
         result["last_communication"] = note.clone();
     }
-    if result["answer"].is_null() && !has_outputs(&result["outputs"]) {
+    if result["answer"].is_null() && !has_files(result) {
         if let Some(previous) = display::previous_files_step(record) {
             result["previous_files_step"] = json!(previous);
         }
@@ -647,6 +647,44 @@ pub(super) fn start(
     Ok(session)
 }
 
+fn has_files(data: &Value) -> bool {
+    data["outputs"]["files"]
+        .as_array()
+        .is_some_and(|files| !files.is_empty())
+}
+
+fn missing_answer(data: &Value, command: &str, id: &str) -> String {
+    if data["unresolved_publication"].is_string() {
+        return format!(
+            "The closing message could not be resolved. Inspect {command} session history {id}."
+        );
+    }
+    let mut hint = String::from("No closing text was recorded.");
+    if let Some(seq) = data["last_communication"]["seq"]
+        .as_u64()
+        .filter(|n| *n > 0)
+    {
+        hint.push_str(&format!(
+            "\nRead the last step update with {command} session history {id} --after {} --limit 1",
+            seq - 1
+        ));
+    } else {
+        hint.push_str(&format!(" Inspect {command} session history {id}."));
+    }
+    if has_outputs(&data["outputs"]) {
+        hint.push_str(&format!(
+            "\nInspect file details with {command} session wait {id} --json"
+        ));
+    }
+    if !has_files(data) {
+        append_previous_files(&mut hint, data, command, id);
+        if let Some(path) = data["working_directory"].as_str() {
+            hint.push_str(&format!("\nWorking files: {}", display::plain(path)));
+        }
+    }
+    hint
+}
+
 fn append_previous_files(text: &mut String, data: &Value, command: &str, id: &str) {
     if let Some(step) = data["previous_files_step"].as_u64() {
         text.push_str(&format!(
@@ -697,25 +735,9 @@ pub(super) fn finish(
     } else if output.print {
         if result == "completed" {
             let data = summary(api, &session).map_err(resume)?;
-            let text = data["answer"].as_str().ok_or_else(|| {
-                if data["unresolved_publication"].is_string() {
-                    format!("The closing message could not be resolved. Inspect {command} session history {id}.")
-                } else if has_outputs(&data["outputs"]) {
-                    format!(
-                        "No closing text was recorded. Inspect the published outputs with {command} session wait {id} --json \
-                         or read the conversation with {command} session history {id}."
-                    )
-                } else {
-                    let mut hint = format!(
-                        "No closing text was recorded. Inspect {command} session history {id}."
-                    );
-                    append_previous_files(&mut hint, &data, &command, &id);
-                    if let Some(path) = data["working_directory"].as_str() {
-                        hint.push_str(&format!("\nWorking files: {}", display::plain(path)));
-                    }
-                    hint
-                }
-            })?;
+            let text = data["answer"]
+                .as_str()
+                .ok_or_else(|| missing_answer(&data, &command, &id))?;
             writeln!(io::stdout().lock(), "{}", display::plain(text))?;
         }
     } else {
@@ -873,14 +895,18 @@ pub(super) fn report(
                 if data["unresolved_publication"].is_string() {
                     text.push_str("\n\nThe closing message could not be resolved.");
                 } else if data["answer"].is_null() {
-                    text.push_str(if has_outputs(&data["outputs"]) {
+                    text.push_str(if has_files(&data) {
                         "\n\nOutputs recorded without a closing answer."
+                    } else if display::file_errors(&data).next().is_some() {
+                        "\n\nNo closing answer. None of the declared files were available in the snapshot."
+                    } else if has_outputs(&data["outputs"]) {
+                        "\n\nNo closing answer. This step listed no downloadable files."
                     } else {
                         "\n\nNo closing answer or outputs recorded for this step."
                     });
                 }
                 append_previous_files(&mut text, &data, &command, &id);
-                if !has_outputs(&data["outputs"]) {
+                if !has_files(&data) {
                     text.push_str("\nBrowse current files in chat with /files");
                     if display::results_directory(s).is_some() || api.shared.is_some() {
                         text.push_str(" or /results");
@@ -1289,6 +1315,35 @@ mod tests {
     }
 
     #[test]
+    fn step_update_is_labeled_once_and_stays_separate_from_later_replies() {
+        let result = json!({"step": 3,"answer":null,"last_communication":{
+            "id":"original","seq":17,"text":"Read at 5 K","actor":"SessionSpirit"},
+            "outputs":{"files":[],"file_errors":[{"artifact_index":1,"path":"lost.csv","code":"missing"}]}});
+        let later = json!({"id":"later","actor":"SessionSpirit","kind":"response",
+                          "content":[{"type":"text","text":"Later reply"}]});
+        let original = json!({"id":"original","actor":"SessionSpirit","kind":"communication",
+                             "content":[{"type":"text","text":"Read at 5 K"}]});
+        for messages in [json!([later]), json!([original, later])] {
+            let text = display::session_text(
+                &json!({"conversation":messages}),
+                "Complete",
+                false,
+                "cli",
+                Some(&result),
+            );
+            assert_eq!(text.matches("Read at 5 K").count(), 1);
+            assert!(text.contains("Step 3 update · Message 17"));
+            assert!(!text.contains("Closing publication"));
+            assert!(text.contains("\n\nFiles from Step 3\n"));
+            assert!(text.contains("Missing from snapshot: lost.csv"));
+        }
+        let help = missing_answer(&result, "cli", "study");
+        assert!(help.contains("session history study --after 16 --limit 1"));
+        assert!(!help.contains("Read at 5 K"));
+        assert!(!has_files(&result));
+    }
+
+    #[test]
     fn closing_file_errors_survive_history_and_wait_without_repeating_the_message() {
         let step = json!({"id":"s","role":"Agent1","run_id":"core"});
         let messages = json!([{"id":"m","step_id":"s","actor":"Agent1","source_run_id":"core",
@@ -1297,11 +1352,16 @@ mod tests {
                 "snapshot_id":"saved","snapshot_path":"fit.csv","code":"missing"}]}}]);
         let mut result = json!({});
         assert!(closing_message(&messages, &step, &mut result));
+        result["step"] = json!(1);
         assert_eq!(result["answer"], "Fit complete");
         assert_eq!(result["outputs"], messages[0]["outputs"]);
         assert!(display::message(&messages[0]).contains("Missing from snapshot: study/fit.csv"));
         for session in [json!({"conversation":messages}), json!({})] {
             let text = display::session_text(&session, "Complete", false, "cli", Some(&result));
+            assert!(!text.contains("Files from Step 1"));
+            if session.get("conversation").is_none() {
+                assert!(text.contains("Closing publication files"));
+            }
             assert_eq!(
                 text.matches("Missing from snapshot: study/fit.csv").count(),
                 1

@@ -328,9 +328,12 @@ def _step_record(service, session_id, *, step_id=None, before=None, files_only=F
             ORDER BY ordinal DESC LIMIT 1""", {"session": session_id, "before": before})
 
     path = ("outputs", "files") if files_only or before is not None else ("outputs",)
+    fields = f"""{json_text(dialect, 'checkpoint', 'workspace_capture', 'command_id')} AS capture_command,
+        {json_text(dialect, source, *path)} AS outputs"""
+    if files_only:
+        fields += f", {json_text(dialect, source, 'outputs', 'file_errors')} AS file_errors"
     try:
-        row = select(f"""{json_text(dialect, 'checkpoint', 'workspace_capture', 'command_id')} AS capture_command,
-            {json_text(dialect, source, *path)} AS outputs""", source)
+        row = select(fields, source)
     except DataError as error:
         if getattr(error.orig, "sqlstate", None) != "22P05" or service.db.in_transaction:
             raise
@@ -343,7 +346,10 @@ def _step_record(service, session_id, *, step_id=None, before=None, files_only=F
         record = row.pop("trace_record")
         saved = (json.loads(record) if record is not None else checkpoint).get("outputs")
         if files_only:
+            issues = (saved or {}).get("file_errors")
             saved = {"files": (saved or {}).get("files", [])}
+            if issues:
+                saved["file_errors"] = issues
         command = (checkpoint.get("workspace_capture") or {}).get("command_id")
     else:
         if not row:
@@ -351,6 +357,8 @@ def _step_record(service, session_id, *, step_id=None, before=None, files_only=F
         saved = json.loads(row["outputs"]) if row["outputs"] is not None else None
         if before is not None or files_only:
             saved = {"files": saved or []}
+            if files_only and (errors := row.pop("file_errors")):
+                saved["file_errors"] = json.loads(errors)
         command = row.pop("capture_command")
     row["outputs"] = outputs.visible_files(saved, command, row["run_id"])
     return row
@@ -410,16 +418,18 @@ def step_view(service, session_id, step_id, *, view="full", previous_files=False
     if previous_files and view == "record" and result["status"] == "committed" and not delivery.get("files"):
         if previous := _previous_files_step(service, session_id, result["ordinal"]):
             trace["previous_files_step"] = previous
-    if (result["status"] == "committed" and result["run_id"] and delivery.get("artifacts")
-            and delivery.get("source_run_id") == result["run_id"]
+    if (result["status"] == "committed" and result["run_id"] and "reused_publication" not in trace
             and not record.get("message") and not record.get("published_message_id")):
-        # An unreferenced update provides context for a files-only Step.
-        # It is never evidence of a closing answer.
+        from .spirit.boundary import latest_review_sql
+
+        # A public update can help readers even without a closing publication.
+        # Do not reach into another Step, a superseded review or a later conversation.
         note = service.store.one(f"""SELECT m.id,m.seq,m.actor,m.step_id,m.source_run_id,
                 {_conversation_text(service.db.dialect)} AS text
             FROM research_messages m WHERE m.session_id=:session AND m.step_id=:step
-            AND m.actor=:actor AND m.source_run_id=:run AND m.kind='communication'
-            AND m.recipient IS NULL AND m.source_tool_call_id IS NOT NULL
+            AND m.kind='communication' AND m.recipient IS NULL AND m.source_tool_call_id IS NOT NULL
+            AND ((m.actor=:actor AND m.source_run_id=:run) OR
+                 (m.actor='SessionSpirit' AND m.source_run_id=({latest_review_sql(':step')})))
             ORDER BY m.seq DESC LIMIT 1""",
             {"session": session_id, "step": step_id, "actor": result["role"], "run": result["run_id"]})
         if note and note["text"]:

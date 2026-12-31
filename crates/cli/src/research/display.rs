@@ -1083,6 +1083,16 @@ pub(super) fn session_text(
         0
     };
     let publication = result.and_then(|r| r["publication_message_id"].as_str());
+    let update = result.and_then(|data| {
+        let note = &data["last_communication"];
+        let label = format!(
+            "Step {} update · Message {}",
+            data["step"].as_u64()?,
+            note["seq"].as_u64()?
+        );
+        Some((note["id"].as_str()?, label, note))
+    });
+    let mut update_shown = false;
     let mut shown = false;
     for item in &messages[start..] {
         if (recent && item["kind"] == "original_goal") || pending_message(session, item) {
@@ -1099,6 +1109,12 @@ pub(super) fn session_text(
             if publication.is_some_and(|id| item["id"] == id) {
                 text.push_str("Closing publication · ");
                 shown = true;
+            } else if let Some((_, label, _)) =
+                update.as_ref().filter(|(id, _, _)| item["id"] == *id)
+            {
+                text.push_str(label);
+                text.push_str(" · ");
+                update_shown = true;
             }
             text.push_str(&rendered);
         }
@@ -1107,8 +1123,23 @@ pub(super) fn session_text(
         if let Some(answer) = data["answer"].as_str() {
             text.push_str(&format!("\n\nClosing answer\n{}", plain(answer)));
         }
-        for file in published_files(data, false) {
-            text.push_str(&format!("\n{file}"));
+        if let Some((_, label, note)) = update.filter(|_| !update_shown) {
+            text.push_str(&format!(
+                "\n\n{label} · {}\n{}",
+                plain(actor(field(note, "actor"))),
+                plain(field(note, "text"))
+            ));
+        }
+        let mut files = published_files(data, false).peekable();
+        if files.peek().is_some() {
+            if publication.is_some() {
+                text.push_str("\n\nClosing publication files");
+            } else if let Some(step) = data["step"].as_u64() {
+                text.push_str(&format!("\n\nFiles from Step {step}"));
+            }
+            for file in files {
+                text.push_str(&format!("\n{file}"));
+            }
         }
     }
     if recent

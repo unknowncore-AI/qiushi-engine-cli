@@ -125,6 +125,28 @@ class StepResponseTests(unittest.TestCase):
         self.assertEqual(conversation(self.service, self.sid, response_step_id=self.step)["items"], [])
         self.assertEqual(conversation(self.service, self.sid)["items"], before)
 
+    def test_public_updates_are_available_without_files_or_a_closing_answer(self):
+        service, sid, step = self.service, self.sid, self.step
+        review = self._closing_run()
+
+        def send(actor, run, text, **kwargs):
+            with service.store.transaction(sid):
+                return service.store.message(sid, actor, [{"type": "text", "text": text}],
+                    source_run_id=run, source_tool_call_id="active-" + text, **kwargs)
+
+        def update():
+            return step_view(service, sid, step, view="record")["trace"]["last_communication"]
+
+        first = send("Agent1", self.run, "Measured", step_id=step)
+        self.assertEqual(update()["id"], first)
+        last = send("SessionSpirit", review["id"], "Comparison", step_id=step)
+        self._finish(review)
+        send("SessionSpirit", "parallel", "Other task", step_id=step)
+        send("SessionSpirit", review["id"], "Private", step_id=step, recipient="Agent2")
+        send("SessionSpirit", review["id"], "Later question")
+        self.assertEqual((update()["id"], update()["text"]), (last, "Comparison"))
+        self.assertEqual(conversation(service, sid, response_step_id=step)["items"], [])
+
     def test_files_and_an_uncited_update_are_distinct_until_a_handoff_attaches_them(self):
         service, sid, run, step = self.service, self.sid, self.run, self.step
         files = {"source_run_id": run, "artifacts": [{"path": "curve.csv"}], "files": []}

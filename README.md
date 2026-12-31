@@ -284,7 +284,7 @@ In JSON, `outputs.files` and `outputs.file_errors` refer to the original `artifa
 
 If `session wait --json` reports `needs_attention` with `error.code=handoff_error`, inspect `error.message`, `error.details.step_id` and `run_id`. Open the same session with the supplied `chat_command` and enter `/retry-step` to retry the handoff. The committed step stays in place. A new handoff can call the model and use tools again.
 
-If the final step delivers files without an answer, `session wait --json` keeps `answer` null. When available, `last_communication` gives the latest public update from that same run, including its text and conversation sequence number. It may describe work in progress. Only a published answer goes to `--print`. A handoff that explicitly attaches files to a prior message returns that message as the answer with its own files.
+If the final step has no published answer, `session wait --json` keeps `answer` null. When available, `last_communication` gives the latest public update from that step’s Core or latest Spirit review, with its original message number. This can describe work in progress. Only a published answer goes to `--print`. If there is only an update, the error includes a command to read it from history. A handoff that explicitly attaches files to a prior message returns that message as the answer with its own files.
 
 If the latest public message shares files outside a research step, `session wait --json` includes its `latest_publication.message_id` and `latest_publication.outputs`. Use that message ID to retrieve the files. This leaves the last completed answer and its own outputs together. A discussion can share files before research starts.
 
