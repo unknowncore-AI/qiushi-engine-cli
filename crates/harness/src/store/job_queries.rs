@@ -48,7 +48,19 @@ pub const JOB_RUN_IDENTITIES: Sql<'static> = Sql::new(
 pub const JOB_PRODUCERS: Sql<'static> = Sql::new(
     "job_producers",
     r#"SELECT n.run_id FROM runs n WHERE json_extract(n.snapshot,'$.spec.scope.user_id')=?1 AND json_extract(n.snapshot,'$.spec.scope.workspace_id')=?2 AND json_extract(n.snapshot,'$.spec.scope.project_id') IS ?3 AND json_extract(n.snapshot,'$.spec.domain.session_id')=?4 AND (?5 IS NULL OR COALESCE(json_extract(n.snapshot,'$.spec.domain.loop_id'),json_extract(n.snapshot,'$.spec.domain.cycle_id'))=?5) AND json_extract(n.snapshot,'$.status') NOT IN ('completed','failed','cancelled') AND (?6 IS NULL OR json_extract(n.snapshot,'$.spec.domain.id')=?6) AND (?7 IS NULL OR n.run_id=?7) ORDER BY n.run_id"#,
-    r#"SELECT n.run_id FROM runs n WHERE n.snapshot::jsonb#>>'{spec,scope,user_id}'=$1 AND n.snapshot::jsonb#>>'{spec,scope,workspace_id}'=$2 AND n.snapshot::jsonb#>>'{spec,scope,project_id}' IS NOT DISTINCT FROM $3::text AND n.snapshot::jsonb#>>'{spec,domain,session_id}'=$4 AND ($5::text IS NULL OR COALESCE(n.snapshot::jsonb#>>'{spec,domain,loop_id}',n.snapshot::jsonb#>>'{spec,domain,cycle_id}')=$5) AND n.snapshot::jsonb->>'status' NOT IN ('completed','failed','cancelled') AND ($6::text IS NULL OR n.snapshot::jsonb#>>'{spec,domain,id}'=$6) AND ($7::text IS NULL OR n.run_id=$7) ORDER BY n.run_id"#,
+    // Keep both project cases indexable by job_producers_by_domain. A
+    // null-safe comparison alone can make PostgreSQL decode every snapshot.
+    r#"SELECT n.run_id FROM runs n
+       WHERE n.snapshot::jsonb#>>'{spec,scope,user_id}'=$1
+         AND n.snapshot::jsonb#>>'{spec,scope,workspace_id}'=$2
+         AND n.snapshot::jsonb#>>'{spec,domain,session_id}'=$4
+         AND (n.snapshot::jsonb#>>'{spec,scope,project_id}'=$3
+              OR ($3::text IS NULL AND n.snapshot::jsonb#>>'{spec,scope,project_id}' IS NULL))
+         AND ($5::text IS NULL OR COALESCE(n.snapshot::jsonb#>>'{spec,domain,loop_id}',n.snapshot::jsonb#>>'{spec,domain,cycle_id}')=$5)
+         AND n.snapshot::jsonb->>'status' NOT IN ('completed','failed','cancelled')
+         AND ($6::text IS NULL OR n.snapshot::jsonb#>>'{spec,domain,id}'=$6)
+         AND ($7::text IS NULL OR n.run_id=$7)
+       ORDER BY n.run_id"#,
 );
 
 // Identify visible watches before reading the owning Run. A Session can

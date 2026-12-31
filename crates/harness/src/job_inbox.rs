@@ -503,6 +503,28 @@ mod tests {
         assert_eq!(h.job_result("delivery-d").unwrap().receipt.execution_id, "d");
         assert_eq!(db.query_row(Sql::new("original job", "",
             "SELECT tool_call_id FROM job_watches WHERE execution_id='d'"), [], |row| row.get::<_, String>(0)).unwrap(), "c4");
+        // A projectless Session can share its local ID with project Sessions.
+        let owners = [("personal", None), ("first", Some("a")), ("second", Some("b"))];
+        let scope = |project: Option<&str>| Scope {
+            user_id: "user".into(), workspace_id: "workspace".into(),
+            project_id: project.map(str::to_owned),
+        };
+        for (run, project) in owners {
+            h.submit_run(RunSpec {
+                run_id: run.into(), scope: scope(project),
+                domain: DomainRef { kind: DomainKind::ResearchStep, id: run.into(),
+                    session_id: Some("shared-id".into()), ..Default::default() },
+                workspace_root: executor.workspace().root().to_string_lossy().into(),
+                model: ModelConfig { model: "local".into(), base_url: "http://127.0.0.1:9".into(), ..Default::default() },
+                messages: vec![Message::text(run, MessageRole::User, "Keep the original owner.")],
+                ..Default::default()
+            }).unwrap();
+        }
+        for (run, project) in owners {
+            let page = h.jobs(&scope(project), "shared-id", None, true, None, 1).unwrap();
+            assert_eq!(page.producer_runs.len(), 1);
+            assert_eq!(page.producer_runs[0].run_id, run);
+        }
         std::env::remove_var(key);
     }
 
