@@ -44,6 +44,7 @@ struct Page {
     notice_rows: usize,
     content: Content,
     offsets: Vec<u64>,
+    table_pages: table::Continuation,
     read_error: Option<String>,
 }
 
@@ -266,6 +267,7 @@ impl Page {
             notice_rows: 0,
             content: Content::Notice(String::new()),
             offsets: vec![0],
+            table_pages: table::Continuation::default(),
             read_error: None,
         }
     }
@@ -534,17 +536,19 @@ impl Browser {
         if matches!(read, Read::Refresh) && self.page.source != Source::Folder {
             self.page.anchor = self.page.reading_position();
         }
-        if let (
-            Content::Text {
-                table: Some(previous),
-                ..
-            },
-            Content::Text {
-                table: Some(table), ..
-            },
-        ) = (&self.page.content, &mut content)
-        {
-            table.continue_from(previous, self.page.offsets.len() == 1);
+        if let Content::Text { table, next, .. } = &mut content {
+            let offset = *self.page.offsets.last().unwrap();
+            self.page.table_pages.apply(offset, *next, table);
+            if let (
+                Some(table),
+                Content::Text {
+                    table: Some(previous),
+                    ..
+                },
+            ) = (table, &self.page.content)
+            {
+                table.col_offset = previous.col_offset.min(table.cols() - 1);
+            }
         }
         self.page.content = content;
         true
@@ -1093,7 +1097,7 @@ mod tests {
         for cut in head.len()..head.len() + item.len() {
             let Content::Text {
                 next,
-                table: Some(first),
+                table: mut first,
                 ..
             } = page_of(source.as_bytes(), 0, cut)
             else {
@@ -1101,18 +1105,36 @@ mod tests {
             };
             assert_eq!(next, Some(head.len() as u64), "byte {cut}");
             let Content::Text {
-                table: Some(mut rest),
-                ..
+                table: mut rest, ..
             } = page_of(source.as_bytes(), head.len(), source.len())
             else {
                 panic!("lost continuation");
             };
-            rest.continue_from(&first, false);
-            let (rows, _, _) = rest.rows(40, 3, 0);
+            let mut pages = table::Continuation::default();
+            pages.apply(0, next, &mut first);
+            pages.apply(next.unwrap(), None, &mut rest);
+            let (rows, _, _) = rest.unwrap().rows(40, 3, 0);
             assert!(rows[0].contains("note"));
             assert!(rows[1].contains("甲,\"乙\" 丙"));
             assert!(rows[2].contains("last"));
         }
+    }
+
+    #[test]
+    fn csv_lines_inside_an_oversized_quoted_field_are_not_measurements() {
+        let mut pages = table::Continuation::default();
+        let mut first = Table::parse("a.csv", "x,y\n1,ok\n", true);
+        pages.apply(0, Some(9), &mut first);
+        let mut field = Table::parse("a.csv", "2,\"text\n", true);
+        pages.apply(9, Some(17), &mut field);
+        assert!(field.is_none());
+        let mut fragment = Table::parse("a.csv", "3,40\n4,50\n", true);
+        assert!(fragment.is_some());
+        pages.apply(17, Some(27), &mut fragment);
+        assert!(fragment.is_none());
+        let mut back = Table::parse("a.csv", "x,y\n1,ok\n", true);
+        pages.apply(0, Some(9), &mut back);
+        assert!(back.is_some());
     }
 
     #[test]

@@ -7,6 +7,38 @@ const MAX_COL_WIDTH: usize = 28;
 
 type Records = Vec<(usize, Vec<String>)>;
 
+#[derive(Default)]
+pub(super) struct Continuation {
+    through: u64,
+    header: Vec<String>,
+}
+
+impl Continuation {
+    pub(super) fn apply(&mut self, offset: u64, next: Option<u64>, table: &mut Option<Table>) {
+        if offset > self.through {
+            *table = None;
+            return;
+        }
+        self.through = offset;
+        let Some(table) = table else { return };
+        if offset == 0 {
+            self.header.clear();
+            if table.has_header && next.is_some() {
+                self.header.clone_from(&table.records[0].1);
+            }
+        } else {
+            table.has_header = self.header.len() == table.cols();
+            if table.has_header {
+                for (width, label) in table.widths.iter_mut().zip(&self.header) {
+                    *width = (*width).max(label.width());
+                }
+                table.records.insert(0, (0, self.header.clone()));
+            }
+        }
+        self.through = next.unwrap_or(offset);
+    }
+}
+
 pub(super) struct Table {
     records: Records,
     pub(super) consumed: usize,
@@ -237,20 +269,6 @@ impl Table {
 
     pub(super) fn cols(&self) -> usize {
         self.widths.len()
-    }
-
-    pub(super) fn continue_from(&mut self, previous: &Self, first_page: bool) {
-        self.col_offset = previous.col_offset.min(self.cols() - 1);
-        if !first_page {
-            self.has_header = previous.has_header && previous.cols() == self.cols();
-            if self.has_header {
-                let header = &previous.records[0].1;
-                for (width, label) in self.widths.iter_mut().zip(header) {
-                    *width = (*width).max(label.width());
-                }
-                self.records.insert(0, (0, header.clone()));
-            }
-        }
     }
 
     fn data_start(&self, height: usize) -> usize {
