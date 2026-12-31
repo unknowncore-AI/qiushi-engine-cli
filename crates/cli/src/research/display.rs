@@ -1130,25 +1130,39 @@ pub(super) fn session_text(
                 plain(field(note, "text"))
             ));
         }
-        let mut files = file_references(data)
+        let files: Vec<_> = file_references(data)
             .map(|file| {
                 let source = if file.snapshot.is_some() {
                     "Snapshot"
                 } else {
                     "Current"
                 };
-                plain(&format!("{source} · {file}"))
+                (
+                    file.artifact_index,
+                    plain(&format!("{source} · {}", file.path)),
+                )
             })
-            .chain(file_errors(data))
-            .peekable();
-        if files.peek().is_some() {
+            .chain(
+                errors(data)
+                    .iter()
+                    .map(|e| (e["artifact_index"].as_u64(), file_error(e))),
+            )
+            .collect();
+        if !files.is_empty() {
             if publication.is_some() {
                 text.push_str("\n\nClosing publication files");
             } else if let Some(step) = data["step"].as_u64() {
                 text.push_str(&format!("\n\nFiles from Step {step}"));
             }
-            for file in files {
-                text.push_str(&format!("\n{file}"));
+            if files.iter().any(|(index, _)| index.is_some()) {
+                text.push_str(" · artifacts[n]");
+            }
+            for (index, file) in files {
+                text.push('\n');
+                if let Some(n) = index {
+                    text.push_str(&format!("[{n}] "));
+                }
+                text.push_str(&file);
             }
         }
     }
@@ -1376,6 +1390,16 @@ mod status_tests {
             "Files from Step 3\nSnapshot · figures/plot.pdf\nCurrent · draft/figure #2.pdf"
         ));
         assert!(!summary.contains("original"));
+        let mixed = json!({"step":3, "outputs":{
+            "files":[{"mode":"current","path":"data.csv","artifact_index":2}],
+            "file_errors":[{"code":"missing","path":"gone.csv","artifact_index":0},
+                           {"code":"missing","path":"other.csv"}]
+        }});
+        let text = session_text(&json!({}), "Complete", false, "cli", Some(&mixed));
+        assert!(text.contains(concat!(
+            "Files from Step 3 · artifacts[n]\n[2] Current · data.csv\n",
+            "[0] Missing from snapshot: gone.csv\nMissing from snapshot: other.csv"
+        )));
     }
 
     #[test]

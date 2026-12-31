@@ -947,7 +947,7 @@ pub(super) fn report(
                     text.push_str("\n\nThe closing message could not be resolved.");
                 } else if data["answer"].is_null() {
                     text.push_str(if has_files(&data) {
-                        "\n\nOutputs recorded without a closing answer."
+                        "\n\nNo closing answer."
                     } else if display::file_errors(&data).next().is_some() {
                         "\n\nNo closing answer. None of the declared files were available in the snapshot."
                     } else if has_outputs(&data["outputs"]) {
@@ -1519,8 +1519,9 @@ mod tests {
             assert_eq!(text.matches("Read at 5 K").count(), 1);
             assert!(text.contains("Step 3 update · Message 17"));
             assert!(!text.contains("Closing publication"));
-            assert!(text.contains("\n\nFiles from Step 3\n"));
-            assert!(text.contains("Missing from snapshot: lost.csv"));
+            assert!(text.contains(
+                "\n\nFiles from Step 3 · artifacts[n]\n[1] Missing from snapshot: lost.csv"
+            ));
         }
         let help = missing_answer(&result, "cli", "study");
         assert!(help.contains("session history study --after 16 --limit 1"));
