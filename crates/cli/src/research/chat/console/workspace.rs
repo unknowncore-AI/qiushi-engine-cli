@@ -17,6 +17,7 @@ use crossterm::{
     terminal::{Clear, ClearType},
 };
 use std::io::{self, Write};
+use unicode_width::UnicodeWidthStr;
 
 use super::super::views::FileRoot;
 use Place::*;
@@ -34,6 +35,7 @@ pub(super) struct Workspace {
     place: Place,
     reading: bool,
     body_rows: std::ops::Range<usize>,
+    tabs: Vec<(usize, std::ops::Range<usize>, Place)>,
     input_rows: std::ops::Range<usize>,
     input_indent: usize,
     pub(super) desk: Desk,
@@ -62,6 +64,7 @@ impl Workspace {
             place: Chat,
             reading: false,
             body_rows: 0..0,
+            tabs: Vec::new(),
             input_rows: 0..0,
             input_indent: 0,
             desk: Desk::new(api, session),
@@ -113,6 +116,8 @@ impl Workspace {
         }
     }
     pub(super) fn select(&mut self, place: Place) {
+        self.tabs.clear();
+        self.body_rows = 0..0;
         self.reading = false;
         let old = std::mem::replace(&mut self.place, place);
         match place {
@@ -158,6 +163,9 @@ impl Workspace {
         true
     }
     pub(super) fn resize(&mut self) {
+        self.tabs.clear();
+        self.body_rows = 0..0;
+        self.input_rows = 0..0;
         self.previous.clear();
     }
     pub(super) fn reading(&self) -> bool {
@@ -167,6 +175,28 @@ impl Workspace {
     // Hit-test the rendered rows. The command list, footer and blank separator
     // do not belong to either the transcript or the editor.
     pub(super) fn click(&mut self, row: usize, column: usize) -> Option<(usize, usize)> {
+        if let Some((_, _, place)) = self
+            .tabs
+            .iter()
+            .find(|(y, span, _)| row == *y && span.contains(&column))
+        {
+            if self.place != *place {
+                self.select(*place);
+            }
+            return None;
+        }
+        if self.body_rows.contains(&row) {
+            let browser = match self.place {
+                Files if self.show_personal => self.personal.as_mut(),
+                Files => self.files.as_mut(),
+                Results => self.results.as_mut(),
+                _ => None,
+            };
+            if let Some(browser) = browser {
+                browser.click(row - self.body_rows.start);
+                return None;
+            }
+        }
         if matches!(self.place, Chat | Observer) {
             if self.body_rows.contains(&row) {
                 self.reading = true;
@@ -365,15 +395,18 @@ impl Workspace {
             "F1 views"
         }
     }
-    fn tabs(&self, width: usize) -> String {
+    fn tabs(&mut self, width: usize, row: usize, pad: usize) -> String {
         let mut text = String::new();
         let mut used = 0;
         for place in MAIN {
             let label = place.label();
-            if used + label.len() + 2 > width || !MAIN.contains(&self.place) {
+            if used + label.width() + 2 > width || !MAIN.contains(&self.place) {
+                self.tabs.clear();
                 return paint(Tone::Brand, clip(self.place.label(), width));
             }
-            used += label.len() + 2;
+            let start = pad + used;
+            used += label.width() + 2;
+            self.tabs.push((row, start..pad + used, *place));
             if *place == self.place {
                 text.push_str(&paint(Tone::Brand, format!("›{label} ")));
             } else {
@@ -381,6 +414,8 @@ impl Workspace {
             }
         }
         if used + 10 <= width {
+            self.tabs
+                .push((row, pad + used + 3..pad + used + 9, Chooser));
             text.push_str(&paint(Tone::Muted, "   F1 All"));
         }
         text
@@ -451,8 +486,9 @@ impl Workspace {
             format!("{margin}{}", paint(Tone::Muted, clip(&label, inner)))
         });
         let body_end = h - usize::from(scope.is_some());
+        self.tabs.clear();
         if self.focused() && h >= 4 {
-            frame.push(format!("{margin}{}", self.tabs(inner)));
+            frame.push(format!("{margin}{}", self.tabs(inner, frame.len(), pad)));
         }
         if h >= 13 {
             frame.push(String::new());
@@ -523,6 +559,29 @@ fn clicks_select_the_transcript_or_the_visible_editor_rows() {
     w.click(4, 12);
     assert!(!w.key(KeyCode::Char('z').into(), true));
     assert!(!w.reading());
+}
+
+#[test]
+fn only_visible_tabs_accept_clicks() {
+    let api = ResearchApi::new(
+        &reqwest::blocking::Client::new(),
+        &"http://localhost/".parse().unwrap(),
+    );
+    let mut w = Workspace::new(&api, &Value::Null, String::new());
+    w.select(Study);
+    w.tabs(80, 1, 1);
+    w.click(0, 3);
+    assert_eq!(w.place, Study);
+    w.click(1, 3);
+    assert_eq!(w.place, Chat);
+    w.select(Study);
+    w.tabs(26, 1, 1);
+    w.click(1, 3);
+    assert_eq!(w.place, Study);
+    w.tabs(80, 1, 1);
+    w.resize();
+    w.click(1, 3);
+    assert_eq!(w.place, Study);
 }
 
 #[test]

@@ -26,6 +26,7 @@ struct Page {
     path: String,
     file: bool,
     position: usize,
+    visible_entries: Option<(std::ops::Range<usize>, usize)>,
     raw: bool,
     plotting: bool,
     content: Content,
@@ -148,6 +149,7 @@ impl Page {
             path,
             file,
             position: 0,
+            visible_entries: None,
             raw: false,
             plotting: false,
             content: Content::Notice(String::new()),
@@ -217,14 +219,21 @@ impl Browser {
         // Session tool history only resolves Runs registered to this study.
         // Inherited Steps and observer conversations have distinct owners.
         let (folder, file) = path.rsplit_once('/')?;
-        let actor = folder.rsplit('/').next()?;
         if folder.starts_with("trace/Inherited/")
-            || actor.starts_with("Copilot_")
-            || actor.starts_with("Progress_")
+            || folder.split('/').any(|part| {
+                let actor = part
+                    .rsplit_once(['_', '-'])
+                    .filter(|(_, number)| number.parse::<u64>().is_ok())
+                    .map_or(part, |(label, _)| label);
+                matches!(actor, "Copilot" | "Progress" | "Memory-Progress")
+            })
         {
             return None;
         }
-        let ordinal = file.strip_prefix("Turn_")?.strip_suffix(".md")?;
+        let ordinal = file
+            .strip_prefix("Turn_")
+            .or_else(|| file.strip_prefix("Turn-"))?
+            .strip_suffix(".md")?;
         ordinal.parse::<u64>().ok().map(|_| path.as_str())
     }
 
@@ -263,6 +272,7 @@ impl Browser {
             Err(mpsc::TryRecvError::Disconnected) => Content::ReadError("Read interrupted".into()),
         };
         self.pending = None;
+        self.page.visible_entries = None;
         if let Content::ReadError(error) = &content {
             if matches!(self.page.content, Content::Text { .. }) {
                 self.page.read_error = Some(error.clone());
@@ -316,6 +326,17 @@ impl Browser {
         self.page = parent;
         self.refresh();
         true
+    }
+
+    pub(super) fn click(&mut self, row: usize) {
+        let Some((rows, first)) = &self.page.visible_entries else {
+            return;
+        };
+        if self.pending.is_some() || !rows.contains(&row) {
+            return;
+        }
+        self.page.position = first + (row - rows.start);
+        self.key(KeyCode::Enter.into());
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> bool {
@@ -394,6 +415,7 @@ impl Browser {
     }
 
     pub(super) fn rows(&mut self, width: usize, height: usize) -> Vec<String> {
+        self.page.visible_entries = None;
         let mut rows = Vec::new();
         if width == 0 || height == 0 {
             return rows;
@@ -476,6 +498,7 @@ impl Browser {
                 let first = at
                     .saturating_sub(self.height / 2)
                     .min(count.saturating_sub(self.height));
+                let start = rows.len();
                 for (i, entry) in listing
                     .entries
                     .iter()
@@ -485,6 +508,7 @@ impl Browser {
                 {
                     rows.push(entry_row(entry, width, i == at));
                 }
+                self.page.visible_entries = Some((start..rows.len(), first));
                 if count == 0 {
                     if let Some(files) = &self.files {
                         for line in files
@@ -541,7 +565,11 @@ impl Browser {
                 "⌫ back  "
             };
             let open = if self.openable().is_some() {
-                "Enter open  "
+                if width >= 46 {
+                    "Click or Enter  "
+                } else {
+                    "Enter open  "
+                }
             } else {
                 ""
             };
@@ -628,11 +656,20 @@ mod tests {
         );
         browser.page.file = false;
         assert_eq!(browser.turn_path(), None);
+        let legacy = "trace/Step-000002/SessionSpirit-01/Turn-000010.md";
+        browser.page = Page::new(legacy.into(), true);
+        assert_eq!(browser.turn_path(), Some(legacy));
+        browser.page.file = false;
+        assert_eq!(browser.turn_path(), None);
         for path in [
             "workspace/Turn_1.md",
             "trace/Inherited/S1/Step_1/Agent1_1/Turn_1.md",
             "trace/Activity/Copilot_3/Turn_1.md",
             "trace/Activity/Progress_2/Turn_1.md",
+            "trace/Session/Memory-Progress-02/Turn-000001.md",
+            "trace/Session/Copilot-03/Turn-000001.md",
+            "trace/Session/Copilot/Run-000003/Turn-000001.md",
+            "trace/Inherited/S1/Step-000001/Agent1-01/Turn-000001.md",
             "trace/Step_2/Summary.md",
             "trace/Turn_notes.md",
         ] {
@@ -800,6 +837,30 @@ mod tests {
     }
 
     #[test]
+    fn clicks_use_rendered_entries_after_scrolling_and_ignore_the_title_and_footer() {
+        let mut browser = Browser {
+            files: None,
+            parents: Vec::new(),
+            page: Page {
+                content: folder(&["a", "b", "c", "d", "测量结果.csv", "f"]),
+                position: 3,
+                ..Page::new("deliverables".into(), false)
+            },
+            pending: None,
+            height: 1,
+        };
+        let rows = browser.rows(52, 5);
+        assert!(rows[3].contains("测量结果.csv"));
+        browser.click(0);
+        browser.click(4);
+        assert!(browser.parents.is_empty());
+        browser.click(3);
+        assert_eq!(browser.page.path, "deliverables/测量结果.csv");
+        assert!(browser.up());
+        assert_eq!(browser.page.position, 4);
+    }
+
+    #[test]
     fn refreshing_a_directory_keeps_the_selection_but_cannot_open_a_stale_row() {
         let (send, receive) = mpsc::channel();
         let mut browser = Browser {
@@ -816,10 +877,18 @@ mod tests {
         assert!(browser.parents.is_empty());
         assert!(browser.openable().is_none());
 
+        browser.rows(50, 6);
+        browser.click(0);
+        assert!(browser.parents.is_empty());
         send.send(folder(&["new.txt", "report.txt"])).unwrap();
         assert!(browser.poll());
         assert_eq!(browser.page.position, 1);
         assert_eq!(browser.openable().unwrap().path, "report.txt");
+        browser.click(0);
+        assert!(browser.parents.is_empty());
+        browser.rows(50, 6);
+        browser.click(0);
+        assert_eq!(browser.page.path, "new.txt");
     }
 }
 

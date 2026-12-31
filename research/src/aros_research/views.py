@@ -193,10 +193,12 @@ def session_view(service, session_id, *, view="full"):
         session["context_policy"] = configuration(service, session_id)["context_policy"]
         goals = service.store.all("SELECT * FROM research_goals WHERE session_id=:session ORDER BY revision", {"session": session_id})
         loops = service.store.all("SELECT * FROM research_loops WHERE session_id=:session ORDER BY ordinal", {"session": session_id})
-        steps = service.store.all("""SELECT id,session_id,loop_id,ordinal,role,phase,status,run_id,error,created_at,committed_at
-            FROM research_steps WHERE session_id=:session ORDER BY ordinal""", {"session": session_id})
-        from .trace_views import runs as trace_runs
-        runs = trace_runs(service, session_id, include_delegations=view == "full")
+        columns = "id session_id loop_id ordinal role phase status run_id error created_at committed_at".split()
+        steps = service.store.history_rows({key: key for key in columns}, "research_steps WHERE session_id=:session",
+                                           "ordinal", {"session": session_id})
+        from . import trace_views
+        runs = (trace_views.directory(service, session_id, workspace=True) if view == "workspace"
+                else trace_views.runs(service, session_id))
         from .run_statistics import step_counts
         step_counts(steps, runs)
         from .core.decisions import records as decision_records
@@ -207,7 +209,7 @@ def session_view(service, session_id, *, view="full"):
         if view == "workspace":
             from .trace_history import activity as active_runs, summary
             session["run_history"], places = summary(runs, steps)
-            runs = active_runs(runs, places)
+            runs = active_runs(service, session_id, runs, places)
         watermark = service.db.execute("SELECT COALESCE(MAX(seq),0) FROM research_events WHERE session_id=:session", {"session": session_id}).fetchone()[0]
         session.update(goal=goals[-1]["goal"], goal_versions=goals, loops=loops, steps=steps, runs=runs,
                        conversation=page["items"], conversation_has_more=page["has_more"],
