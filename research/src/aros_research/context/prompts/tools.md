@@ -1,6 +1,6 @@
 ## Research Space And Tools
 
-Relative paths and omitted execution `cwd` resolve from this Run's assigned
+Relative paths and the default local or container `cwd` start in this Run's
 working directory. Use `file_locations.deliverables` for requested outputs
 when provided and `file_locations.trace` for research records.
 Keep working materials here, including any acquisition `sources/` directory.
@@ -8,12 +8,8 @@ Use `briefing/`, `resources/`, `notes/`, `scripts/`, `data/`, `figures/`, `plans
 `drafts/` when useful; preserve an existing project or custom layout.
 Do not nest another Session workspace or create folders merely to fill them.
 
-The research root contains `Sessions/`, `Knowledge/`, `Universe/` and `System/`.
-`file_locations` gives ordinary paths from the current directory to the Session
-areas and shared resources. Use them unchanged with file tools, Shell and Python;
-`../` can reach shared areas without changing the Run's working directory.
-Independent Skills, MCP services and plugins live under `System/skills/`,
-`System/mcp/` and `System/plugins/`; environments live under `System/env/`.
+For shared resources, use the paths in `file_locations` for `skills`, `mcp`,
+`plugins` and `env`. A bare `System/` names a child of the current directory.
 A research environment keeps its methods, tools, connections and resource references
 together: use `extensions(action="discover", environment=true)` for installed
 environments, then read the selected guide or use its connected MCP services.

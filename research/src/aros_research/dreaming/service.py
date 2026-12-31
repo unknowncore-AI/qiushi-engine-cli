@@ -118,6 +118,14 @@ class DreamingService(AutomaticDreaming):
             raise ValueError("Universe publication is not text")
         return publication
 
+    def _source_text(self, ref, scope):
+        material = self.publisher.read({**ref, "scope": ref.get("scope", scope)})
+        if any(material["ref"].get(field) != ref[field] for field in ("object_id", "version_id")):
+            raise Conflict("source read did not return the requested immutable version")
+        if not isinstance(material.get("text"), str):
+            raise ValueError("Dreaming requires a readable text representation of each source")
+        return material["text"]
+
     def submit(self, job_id: str, *, topic: str, scope: Scope, source_cuts: Sequence[SourceCut],
                question: str, model: ModelConfig, tools: Sequence[ToolSpec], budget: RunBudget,
                workspace_root: str, external_tools: Sequence[str] = (),
@@ -167,12 +175,7 @@ class DreamingService(AutomaticDreaming):
                 key = encode(ref)
                 if key in source_materials:
                     continue
-                material = self.publisher.read({**ref, "scope": ref.get("scope", scope)})
-                if any(material["ref"].get(field) != ref[field] for field in ("object_id", "version_id")):
-                    raise Conflict("source read did not return the requested immutable version")
-                if not isinstance(material.get("text"), str):
-                    raise ValueError("Dreaming requires a readable text representation of each source")
-                source_materials[key] = {"ref": ref, "text": material["text"]}
+                source_materials[key] = {"ref": ref, "text": self._source_text(ref, scope)}
         current = self._current(object_id, scope)
         mature = []
         if _automatic is not None:
@@ -363,6 +366,15 @@ class DreamingService(AutomaticDreaming):
         original_spec = json.loads(bindings[0]["spec"])
         frozen = next(item for item in original_spec["messages"] if item["message_id"] == bindings[0]["run_id"] + ":sources")
         original = json.loads(frozen["content"][0]["text"])
+        # A changed plan may no longer have the original Run's source reader.
+        from .materials import SCHEMA as VIEW, can_expand
+        from ..knowledge.delegation import worker_tools
+        views = [item for item in original["source_materials"] if item.get("view") == VIEW]
+        if views and not can_expand(worker_tools(request["tools"])):
+            for item in views:
+                item["text"] = self._source_text(item["ref"], item.get("scope", scope))
+                item.pop("view")
+                item.pop("source_bytes", None)
         current = self._current(state["object_id"], scope)
         if current is None:
             raise NotReady("the published Dreaming text is unavailable")
