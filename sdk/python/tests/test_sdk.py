@@ -182,6 +182,27 @@ class ArosSdkTests(unittest.TestCase):
             self.assertFalse(failed.exists())
             self.assertEqual(read.call_count, 2)
 
+
+    def test_tree_download_normalizes_windows_paths_and_rejects_external_roots(self):
+        client = ArosClient(bearer_token="")
+        file = {"artifact_index": 0, "mode": "current", "path": r"study\deliverables\报告.csv"}
+        content = b"wavelength,signal\n"
+        response = BytesIO(content)
+        response.status, response.headers = 200, {"Content-Length": str(len(content))}
+        with tempfile.TemporaryDirectory() as root, patch.object(client.results, "step", return_value={"outputs": {"files": [file]}}), \
+                patch.object(client.results, "open_file", return_value=response):
+            destination = Path(root) / "tree"
+            self.assertEqual(client.download_step("S1", destination, tree=True), 0)
+            self.assertEqual((destination / "study/deliverables/报告.csv").read_bytes(), content)
+
+        for invalid in (r"C:\temp\bad.csv", r"\rooted\bad.csv", r"..\outside.csv", "workspace:///outside.csv"):
+            bad = {"artifact_index": 0, "mode": "current", "path": invalid}
+            with tempfile.TemporaryDirectory() as root, patch.object(
+                    client.results, "step", return_value={"outputs": {"files": [bad]}}):
+                destination = Path(root) / "tree"
+                self.assertEqual(client.download_step("S1", destination, tree=True), 1)
+                self.assertFalse((destination / "outside.csv").exists())
+
     def test_download_does_not_replace_a_file_created_during_the_transfer(self):
         client = ArosClient(bearer_token="")
         file = {"artifact_index": 2, "mode": "current", "path": "study/report.txt"}
