@@ -577,16 +577,31 @@ pub const RUNNABLE_RUNS: Sql<'static> = Sql::new(
     r#"SELECT snapshot,(SELECT COALESCE(MAX(seq),0) FROM events WHERE events.run_id=run_snapshot_parts.run_id),NULL,initial_messages,messages,result FROM run_snapshot_parts WHERE snapshot::jsonb->>'status' IN ('ready','running','cancelling') OR (snapshot::jsonb->>'status'='waiting' AND snapshot::jsonb->>'waiting_reason' IN ('tools','recovery','host_shutdown')) ORDER BY row_order"#,
 );
 
+// Separate SQLite's search from row order so job_producers_by_domain can skip
+// terminal Runs even on a database without ANALYZE statistics.
 pub const ACTIVE_RUN_IDS: Sql<'static> = Sql::new(
     "active_run_ids",
-    r#"SELECT run_id FROM runs WHERE json_extract(snapshot,'$.status') IN ('ready','running')"#,
+    r#"SELECT run_id FROM runs WHERE rowid IN (
+           SELECT rowid FROM runs WHERE json_extract(snapshot,'$.status') NOT IN ('completed','failed','cancelled')
+             AND json_extract(snapshot,'$.status') IN ('ready','running')
+       ) ORDER BY rowid"#,
     r#"SELECT run_id FROM runs WHERE snapshot::jsonb->>'status' IN ('ready','running')"#,
 );
 
 pub const RUNNABLE_RUN_IDS: Sql<'static> = Sql::new(
     "runnable_run_ids",
-    r#"SELECT run_id FROM runs WHERE json_extract(snapshot,'$.status') IN ('ready','running','cancelling') OR (json_extract(snapshot,'$.status')='waiting' AND json_extract(snapshot,'$.waiting_reason') IN ('tools','recovery','host_shutdown')) ORDER BY rowid"#,
-    r#"SELECT run_id FROM runs WHERE snapshot::jsonb->>'status' IN ('ready','running','cancelling') OR (snapshot::jsonb->>'status'='waiting' AND snapshot::jsonb->>'waiting_reason' IN ('tools','recovery','host_shutdown')) ORDER BY row_order"#,
+    r#"SELECT run_id FROM runs WHERE rowid IN (
+           SELECT rowid FROM runs WHERE json_extract(snapshot,'$.status') NOT IN ('completed','failed','cancelled')
+             AND (json_extract(snapshot,'$.status') IN ('ready','running','cancelling')
+               OR (json_extract(snapshot,'$.status')='waiting' AND json_extract(snapshot,'$.waiting_reason') IN ('tools','recovery','host_shutdown')))
+       ) ORDER BY rowid"#,
+    r#"SELECT run_id FROM runs WHERE CASE snapshot::jsonb->>'status'
+           WHEN 'ready' THEN TRUE
+           WHEN 'running' THEN TRUE
+           WHEN 'cancelling' THEN TRUE
+           WHEN 'waiting' THEN snapshot::jsonb->>'waiting_reason' IN ('tools','recovery','host_shutdown')
+           ELSE FALSE
+       END ORDER BY row_order"#,
 );
 
 pub const EVENTS: Sql<'static> = Sql::new(
