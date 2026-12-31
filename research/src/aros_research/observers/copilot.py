@@ -34,7 +34,11 @@ REFERENCE_KINDS = {"step", "file", "output", "message", "run"}
 SIDE_TOOLS = {*runs.READ_TOOLS, "write", "edit"}
 MAIN_UPDATE_MESSAGES = 6
 MAIN_UPDATE_TEXT = 1500
-MESSAGE_QUERY = """SELECT m.*,r.usage AS run_usage,r.status AS native_status FROM research_observer_copilot_messages m
+ANSWER_RESULT = r"""CASE WHEN m.actor='copilot' AND m.state<>'running'
+    AND r.role='copilot' AND r.owner_id=m.id AND m.content LIKE '"%\u0000%"' ESCAPE '!'
+    THEN r.snapshot END AS answer_result"""
+MESSAGE_QUERY = f"""SELECT m.*,r.usage AS run_usage,r.status AS native_status,{ANSWER_RESULT}
+    FROM research_observer_copilot_messages m
     LEFT JOIN research_observer_runs r ON r.run_id=m.run_id AND r.session_id=m.session_id"""
 
 
@@ -43,6 +47,16 @@ def _message(service, message_id):
     if row is None:
         raise KeyError(message_id)
     return row
+
+
+def _answer_text(content, snapshot):
+    if snapshot:
+        saved = json.loads(snapshot)
+        if saved and saved.get("status") in TERMINAL:
+            original = result_text(saved)
+            if "\0" in original and encode(original) == content:
+                return original
+    return content
 
 
 def _view(row):
@@ -56,7 +70,8 @@ def _view(row):
             # Each answer owns its Run; inherited Main and earlier side-chat
             # messages are not new attempts in these native work boundaries.
             work = message_segment(row["run_id"], native, native["messages"][-1], None)
-    return {"seq": row["seq"], "id": row["id"], "actor": row["actor"], "content": row["content"],
+    return {"seq": row["seq"], "id": row["id"], "actor": row["actor"],
+            "content": _answer_text(row["content"], row.get("answer_result")),
             "refs": json.loads(row["refs"]), "question_id": row["question_id"],
             # A reserved identity is not yet a readable native Run. Keep it in
             # the owner for submission/replay; expose it after observation.
@@ -153,7 +168,7 @@ def _selected_run(service, session_id, run_id, human_user_id):
 
     params = {"session": session_id, "run": run_id, "human": human_user_id or ""}
     with read_snapshot(service.db):
-        row = service.store.one("""SELECT r.role,r.status,m.state AS answer_state,m.content AS answer,
+        row = service.store.one(f"""SELECT r.role,r.status,m.state AS answer_state,m.content AS answer,{ANSWER_RESULT},
                 q.content AS question,p.id AS job,p.state AS progress_state,p.landscape
             FROM research_observer_runs r
             LEFT JOIN research_observer_copilot_messages m
@@ -174,7 +189,8 @@ def _selected_run(service, session_id, run_id, human_user_id):
             raise MissingReference(f"Run {run_id} is not available in this Session.")
         record = {"kind": row["role"], "status": row["status"]}
         if row["role"] == "copilot":
-            record.update(question=row["question"], answer=row["answer"], state=row["answer_state"])
+            record.update(question=row["question"], answer=_answer_text(row["answer"], row["answer_result"]),
+                          state=row["answer_state"])
         elif row["job"]:
             record["state"] = row["progress_state"]
             if row["landscape"]:
@@ -573,6 +589,9 @@ def advance(service, message_id):
 
 def _finish(service, message, state, text, error):
     message_id = message["id"]
+    if service.db.dialect == "postgresql" and "\0" in text:
+        # Keep the answer lossless for older readers. The original belongs to this Run's saved outcome.
+        text = encode(text)
     unsubmitted = " AND run_id IS NULL" if message["run_id"] is None else ""
     with service.store.transaction(message["session_id"]):
         changed = service.db.execute(f"""UPDATE research_observer_copilot_messages SET content=:content,state=:state,error=:error
