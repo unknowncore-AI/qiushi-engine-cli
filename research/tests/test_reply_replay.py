@@ -9,6 +9,37 @@ from aros_research.database import connect
 
 
 class ReplyReplayTests(unittest.TestCase):
+    def test_first_receipt_keeps_the_full_request_without_fetching_it_again(self):
+        from aros_research.core.store import CommandConflict
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        db = connect(Path(root) / "research.sqlite")
+        self.addCleanup(db.close)
+        store = ResearchService(db, None).store
+        request = {"text": "原话 " * 4096 + "use Δ ≤ 0.1"}
+        result = {"id": "message"}
+        with store.transaction(command_id="send"):
+            statements = []
+            driver = db.connection.connection.driver_connection
+            driver.set_trace_callback(statements.append)
+            try:
+                store.remember("send", "message", request, result)
+            finally:
+                driver.set_trace_callback(None)
+            self.assertFalse(any(sql.startswith("SELECT") and "research_commands" in sql for sql in statements))
+            self.assertEqual(store.replay("send", "message", request), result)
+            store.remember("send", "message", request, result)
+            with self.assertRaises(CommandConflict):
+                store.remember("send", "message", {"text": request["text"] + "!"}, result)
+            with self.assertRaisesRegex(ValueError, "different result"):
+                store.remember("send", "message", request, {"id": "later"})
+
+        with store.transaction(command_id="legacy"):
+            db.execute("""INSERT INTO research_commands(id,operation,request,result)
+                VALUES('legacy','start_cycle','{"delivery_task":"report"}','{"cycle_id":"first"}')""")
+            store.remember("legacy", "start_loop", {"delivery": True}, {"loop_id": "first"})
+            with self.assertRaises(CommandConflict):
+                store.remember("legacy", "start_loop", {"delivery": False}, {"loop_id": "first"})
+
     def test_human_reply_branch_waiting_on_knowledge_gets_its_own_turn(self):
         import json
         from types import SimpleNamespace
