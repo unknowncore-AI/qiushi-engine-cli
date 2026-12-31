@@ -620,13 +620,21 @@ fn start_recovery(
     )
 }
 
-pub(super) fn superseded(error: &(dyn std::error::Error + 'static)) -> bool {
-    error
-        .downcast_ref::<crate::ApiFailure>()
-        .is_some_and(|failure| {
-            failure.status == reqwest::StatusCode::CONFLICT
-                && failure.code.as_deref() == Some("loop_superseded")
-        })
+pub(super) enum StartConflict {
+    Superseded,
+    ControlChanged,
+}
+
+pub(super) fn start_conflict(error: &(dyn std::error::Error + 'static)) -> Option<StartConflict> {
+    let failure = error.downcast_ref::<crate::ApiFailure>()?;
+    if failure.status != reqwest::StatusCode::CONFLICT {
+        return None;
+    }
+    match failure.code.as_deref()? {
+        "loop_superseded" => Some(StartConflict::Superseded),
+        "execution_control_conflict" => Some(StartConflict::ControlChanged),
+        _ => None,
+    }
 }
 
 // Continue only when Research is still processing this exact operation.
@@ -704,12 +712,17 @@ pub(super) fn start(
                     return Ok(saved);
                 }
             }
-            if superseded(error.as_ref()) {
-                return Err(format!(
-                    "Session {id} has moved on since this command started research. See {} session history {}.",
-                    api.command_prefix(),
-                    super::routing::shell_arg(id)
-                ));
+            if let Some(conflict) = start_conflict(error.as_ref()) {
+                let prefix = api.command_prefix();
+                let session = super::routing::shell_arg(id);
+                return Err(match conflict {
+                    StartConflict::Superseded => format!(
+                        "Session {id} has moved on since this command started research. See {prefix} session history {session}."
+                    ),
+                    StartConflict::ControlChanged => format!(
+                        "Session {id} was created. Start rejected because session control changed. Check {prefix} status {session}."
+                    ),
+                });
             }
             let recovery = start_recovery(api, id, command_id, &start_id, jsonl);
             let (_, error) = reply::request_failure(error.as_ref());
@@ -1066,6 +1079,10 @@ mod tests {
                             StatusCode::CONFLICT,
                             Json(json!({"code":"loop_superseded","message":"An earlier Loop."})),
                         ),
+                        "changed:start" => (
+                            StatusCode::CONFLICT,
+                            Json(json!({"code":"execution_control_conflict","message":"Control changed."})),
+                        ),
                         "deny:start" => (StatusCode::CONFLICT, Json(json!({"message":"Rejected"}))),
                         _ => (
                             StatusCode::BAD_GATEWAY,
@@ -1141,7 +1158,27 @@ mod tests {
                 Some("earlier:start".into()),
             )
             .unwrap_err();
-        assert!(superseded(direct.as_ref()));
+        assert!(matches!(
+            start_conflict(direct.as_ref()),
+            Some(StartConflict::Superseded)
+        ));
+        assert!(!direct.to_string().contains("retrying"));
+        let changed = start(&api, "S", "changed", false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(changed.contains("status S"));
+        assert!(!changed.contains("--command-id") && !changed.contains("Retry"));
+        let direct = api
+            .command(
+                &["sessions", "S", "loops"],
+                json!({}),
+                Some("changed:start".into()),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            start_conflict(direct.as_ref()),
+            Some(StartConflict::ControlChanged)
+        ));
         assert!(!direct.to_string().contains("retrying"));
         for key in ["deny", "wrong", "legacy", "other", "busy"] {
             let error = start(&api, "S", key, false, true).unwrap_err().to_string();
@@ -1170,6 +1207,8 @@ mod tests {
                 "GET session",
                 "POST earlier:start",
                 "POST earlier:start",
+                "POST changed:start",
+                "POST changed:start",
                 "POST deny:start",
                 "POST wrong:start",
                 "GET wrong:start",

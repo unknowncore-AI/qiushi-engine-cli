@@ -714,7 +714,7 @@ impl ResearchApi {
 
     fn command_result(result: Result<Value>, command_id: &str) -> Result<Value> {
         result.map_err(|error| {
-            if wait::superseded(error.as_ref()) {
+            if wait::start_conflict(error.as_ref()).is_some() {
                 return error;
             }
             format!(

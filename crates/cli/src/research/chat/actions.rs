@@ -1,4 +1,4 @@
-use super::super::{field, reply};
+use super::super::{field, reply, wait};
 use super::{views::View, Outbox, Pending, ResearchApi, Value};
 use std::{
     collections::VecDeque,
@@ -225,11 +225,16 @@ fn send(api: &ResearchApi, outbox: &Outbox, request: Pending) -> Completion {
                 _ if request.body["action"] == "resume" && super::super::resume_conflict(failure) => {
                     format!("{failure}\nResume rejected. Check /status before using /resume again.")
                 }
-                reqwest::StatusCode::CONFLICT
-                    if request.path.last().is_some_and(|area| area == "loops")
-                        && failure.code.as_deref() == Some("execution_control_conflict") =>
-                {
-                    format!("{failure}\nStart rejected. Check /status before using /start again.")
+                _ if request.path.last().is_some_and(|area| area == "loops") => {
+                    match wait::start_conflict(error.as_ref()) {
+                        Some(wait::StartConflict::ControlChanged) => {
+                            format!("{failure}\nStart rejected. Check /status before using /start again.")
+                        }
+                        Some(wait::StartConflict::Superseded) => {
+                            format!("{failure}\nSee /history for the earlier study.")
+                        }
+                        None => return Completion::Failed(request, error.to_string()),
+                    }
                 }
                 _ => return Completion::Failed(request, error.to_string()),
             };
