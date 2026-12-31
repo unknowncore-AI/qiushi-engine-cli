@@ -42,6 +42,7 @@ class ResearchLifecycle:
             project = json.loads(session["scope"]).get("project_id")
             if project and self._record("project", project)["deleted_at"]:
                 raise Conflict("Restore the deleted project before continuing this Session")
+            return session
 
     def _members(self, project_id):
         project = self._object("project", project_id)

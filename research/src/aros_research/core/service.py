@@ -442,8 +442,7 @@ class ResearchService:
             check(self, session_id)
             if not self.store.replay(command_id, "start_loop", request):
                 check_controls()
-                self.lifecycle.ensure_active("session", session_id)
-                session = self.store.require("research_sessions", session_id)
+                session = self.lifecycle.ensure_active("session", session_id)
                 if self._pending_decisions(session_id):
                     raise ValueError("A consequential human decision is still pending")
                 if self.store.one("SELECT id FROM research_loops WHERE session_id=:session AND status='active'", {"session": session_id}):
@@ -451,7 +450,8 @@ class ResearchService:
                 if not can_start(self, session_id, caller_run_id=caller_run_id):
                     source = "previous Loop" if session["current_loop"] else "initial discussion"
                     raise ValueError(f"The {source} still owns unfinished work or unobserved results; let it settle before starting another Loop")
-                handoff = cancelled_handoff(self, session_id)
+                previous_loop = session["current_loop"] is not None
+                handoff = cancelled_handoff(self, session_id) if previous_loop or session["cancelled"] else None
                 if session["paused"]:
                     raise ValueError("Resume the explicitly paused Session before starting a Loop")
                 mode = mode or session["mode"]
@@ -465,19 +465,22 @@ class ResearchService:
                 current_goal = self.store.one("SELECT goal FROM research_goals WHERE session_id=:session AND revision=:revision",
                     {"session":session_id,"revision":session["goal_revision"]})["goal"]
                 nonempty(current_goal, "goal")
-                count = self._step_count(session_id)
-                available = None if session["max_steps"] is None else session["max_steps"] - count
                 from .loops import create, completed_handoff
                 next_stage = stage
                 if next_stage is None:
-                    prior_research = completed_handoff(self, session_id, research_only=True)
+                    prior_research = previous_loop and completed_handoff(self, session_id, research_only=True)
                     next_stage = "delivery" if prior_research else "research"
                     check_start_stage(next_stage, delivery)
-                limit = available if max_steps in (UNSET, None) else max_steps
-                if available is not None and (available <= 0 or limit > available):
-                    raise ValueError("Loop exceeds the remaining cumulative Step budget. "
-                                     f"This Session has used {count} of {session['max_steps']} Steps.")
-                handoff = completed_handoff(self, session_id) or handoff
+                limit = None if max_steps is UNSET else max_steps
+                if session["max_steps"] is not None:
+                    count = self._step_count(session_id)
+                    available = session["max_steps"] - count
+                    limit = available if limit is None else limit
+                    if available <= 0 or limit > available:
+                        raise ValueError("Loop exceeds the remaining cumulative Step budget. "
+                                         f"This Session has used {count} of {session['max_steps']} Steps.")
+                if previous_loop:
+                    handoff = completed_handoff(self, session_id) or handoff
                 ident = create(self, session, mode=mode, max_steps=limit, stage=next_stage,
                                agent=agent, phase=phase, delivery=delivery, handoff=handoff,
                                initiator_run_id=caller_run_id, expected_domain_revision=domain_revision)
@@ -486,8 +489,10 @@ class ResearchService:
                     transition["expected_domain_revision"] = domain_revision
                     transition["domain_command_id"] = f"loop-domain-resume:{ident}"
                 self.store.remember(command_id, "start_loop", request, {"id": ident, **transition})
+                current_loop = ident
+            else:
+                current_loop = self.store.require("research_sessions", session_id)["current_loop"]
             check(self, session_id)
-            current_loop = self.store.require("research_sessions", session_id)["current_loop"]
         return {"id": session_id, "current_loop": current_loop}
 
     def _revise_goal(self, session, goal, reason, source_message_id, *, actor="human", source_actor=None):
