@@ -190,3 +190,46 @@ fn inspection_follows_only_links_within_the_capture() {
         assert_eq!(view.open_read(path).unwrap().metadata().unwrap().len(), 0);
     }
 }
+
+#[tokio::test]
+async fn only_a_new_restore_prepares_workspace_parents() {
+    let root = tempfile::tempdir().unwrap();
+    let executor = Arc::new(
+        LocalExecutor::open(root.path().join("files"), root.path().join("state")).unwrap(),
+    );
+    let workspace = executor.workspace().root();
+    fs::write(workspace.join("note"), "original").unwrap();
+    let saved = executor.snapshot(&WorkspaceSnapshotRequest::default()).unwrap();
+    let app = Host::new(
+        Harness::open(root.path().join("harness.sqlite"), executor.clone()).unwrap(),
+        executor.clone(),
+    ).router();
+    let restore = |snapshot: &str, command: &str, target: &str| {
+        let request = json!({"snapshot_id": snapshot, "command_id": command, "target_root": target});
+        app.clone().oneshot(Request::post(format!("/v1/workspace/snapshots/{snapshot}/restore"))
+            .header("content-type", "application/json")
+            .body(Body::from(request.to_string())).unwrap())
+    };
+    let id = saved.snapshot_id.as_str();
+    let original = restore(id, "fork", "new/group/session").await.unwrap();
+    assert_eq!(original.status(), StatusCode::OK);
+    let receipt = to_bytes(original.into_body(), 4096).await.unwrap();
+    let note = workspace.join("new/group/session/note");
+    assert_eq!(fs::read_to_string(&note).unwrap(), "original");
+    fs::write(&note, "updated").unwrap();
+
+    for command in ["fork", ""] {
+        let rejected = restore(id, command, "other/group/session").await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert!(!workspace.join("other").exists());
+    }
+    let missing = restore(&"0".repeat(64), "gone", "other/session").await.unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert!(!workspace.join("other").exists());
+
+    fs::rename(workspace.join("new"), workspace.join("moved")).unwrap();
+    let replay = restore(id, "fork", "new/group/session").await.unwrap();
+    assert_eq!(to_bytes(replay.into_body(), 4096).await.unwrap(), receipt);
+    assert!(!workspace.join("new").exists());
+    assert_eq!(fs::read_to_string(workspace.join("moved/group/session/note")).unwrap(), "updated");
+}

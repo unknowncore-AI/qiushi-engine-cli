@@ -269,7 +269,7 @@ pub async fn restore_snapshot(
         };
         let relative=target.strip_prefix(root).map_err(|_|ExecutionError::InvalidPath("restore target must belong to this workspace".into()))?;
         if relative.components().any(|c|!matches!(c,std::path::Component::Normal(_))) {return Err(ExecutionError::InvalidPath("restore target must be a workspace-relative new directory".into()));}
-        let parent = host.executor.workspace().ensure_directory(
+        let parent = host.executor.workspace().planned_directory(
             &relative.parent().unwrap_or(std::path::Path::new("")).to_string_lossy(),
         )?;
         let name = target.file_name().ok_or_else(|| {

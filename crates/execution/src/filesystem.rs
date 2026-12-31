@@ -288,12 +288,30 @@ impl Workspace {
     /// workspace before the first tool writes a file. Existing directories are
     /// idempotent; files and links leaving the workspace are rejected.
     pub fn ensure_directory(&self, path: &str) -> Result<PathBuf> {
+        self.directory_path(path, true)
+    }
+
+    /// Resolve the same destination as ensure_directory without creating any
+    /// missing components. A command can check its binding before doing a write.
+    pub fn planned_directory(&self, path: &str) -> Result<PathBuf> {
+        self.directory_path(path, false)
+    }
+
+    fn directory_path(&self, path: &str, create: bool) -> Result<PathBuf> {
         let relative = self.research_relative_path(path)?;
         self.check_write_path(&self.root.join(&relative))?;
         let mut directory = self.root.clone();
-        for component in relative.components() {
+        let mut parts = relative.components();
+        while let Some(component) = parts.next() {
             directory.push(component.as_os_str());
-            self.create_directory(&directory)?;
+            if create {
+                self.create_directory(&directory)?;
+            } else if fs::symlink_metadata(&directory)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                directory.push(parts.as_path());
+                return Ok(directory);
+            }
             directory = self.check_contained(fs::canonicalize(&directory)?, path)?;
             if !directory.is_dir() {
                 return Err(std::io::Error::new(
