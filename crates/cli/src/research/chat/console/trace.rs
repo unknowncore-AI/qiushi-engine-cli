@@ -10,7 +10,7 @@ use std::{sync::mpsc, thread};
 
 enum Read {
     Page(Calls),
-    Detail(String),
+    Detail(views::CallDetail),
 }
 
 #[derive(Default)]
@@ -31,6 +31,9 @@ struct Detail {
     view: View,
     width: usize,
     top: usize,
+    offset: u64,
+    next: Option<u64>,
+    previous: Vec<u64>,
 }
 
 impl Trace {
@@ -48,6 +51,7 @@ impl Trace {
             .detail
             .as_ref()
             .and_then(|_| self.page.items.get(self.selected).cloned());
+        let offset = self.detail.as_ref().map_or(0, |detail| detail.offset);
         if self.detail.is_some() && item.is_none() {
             self.detail = None;
         }
@@ -56,7 +60,9 @@ impl Trace {
         self.pending = Some(receive);
         thread::spawn(move || {
             let result = match item {
-                Some(call) => views::call_detail(&api, &session, &call).map(Read::Detail),
+                Some(call) => {
+                    views::call_detail_page(&api, &session, &call, offset).map(Read::Detail)
+                }
                 None => views::calls(&api, &session, before, 32).map(Read::Page),
             };
             let _ = send.send(result.map_err(|e| e.to_string()));
@@ -84,14 +90,17 @@ impl Trace {
                     .unwrap_or(0);
                 self.page = page;
             }
-            Ok(Ok(Read::Detail(text))) => {
-                self.detail = Some(Detail {
-                    text: display::plain(&text)
+            Ok(Ok(Read::Detail(page))) => {
+                let detail = self.detail.get_or_insert_with(Detail::default);
+                detail.text = display::plain(&page.text)
                         .replace('\t', "    ")
                         .chars()
-                        .collect(),
-                    ..Default::default()
-                });
+                        .collect();
+                detail.offset = page.offset;
+                detail.next = page.next;
+                detail.view = View::default();
+                detail.width = 0;
+                detail.top = 0;
             }
         }
         self.pending = None;
@@ -115,6 +124,33 @@ impl Trace {
             return true;
         }
         let stride = self.height.saturating_sub(1).max(1);
+        let page_turn = if let Some(detail) = &mut self.detail {
+            let last = detail.view.rows.len().saturating_sub(self.height);
+            if matches!(key, PageDown | Down)
+                && detail.top >= last
+                && detail.next.is_some()
+            {
+                let offset = detail.next.expect("checked above");
+                detail.previous.push(detail.offset);
+                detail.offset = offset;
+                Some(())
+            } else if matches!(key, PageUp | Up)
+                && detail.top == 0
+                && detail.previous.last().is_some()
+            {
+                let offset = detail.previous.pop().expect("checked above");
+                detail.offset = offset;
+                Some(())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if page_turn.is_some() {
+            self.load(api, id);
+            return true;
+        }
         let (pos, last) = match &mut self.detail {
             Some(d) => (&mut d.top, d.view.rows.len().saturating_sub(self.height)),
             None => (&mut self.selected, self.page.items.len().saturating_sub(1)),
