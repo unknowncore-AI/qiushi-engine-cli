@@ -840,7 +840,7 @@ pub const HAS_INPUTS: Sql<'static> = Sql::new(
 
 pub const TOOL_ASSETS: Sql<'static> = Sql::new(
     "tool_assets",
-    r#"SELECT COALESCE(json_extract(result,'$.assets'),'[]') FROM tool_calls WHERE run_id=?1 AND result IS NOT NULL ORDER BY rowid"#,
+    r#"SELECT COALESCE(json_extract(index_data,'$.assets_json'),json_extract(result,'$.assets'),'[]') FROM tool_calls WHERE run_id=?1 AND result IS NOT NULL ORDER BY rowid"#,
     r#"SELECT COALESCE(index_data::jsonb->>'assets_json','[]') FROM tool_calls WHERE run_id=$1 AND result IS NOT NULL ORDER BY row_order"#,
 );
 

@@ -14,16 +14,24 @@ fn text_field(postgres: bool, field: &str) -> String {
 }
 
 fn projection(postgres: bool, sequence: &str) -> String {
-    let name = if postgres { "t.index_data::jsonb->>'name_json'" } else { "json_extract(t.call,'$.name')" };
+    // SQLite keeps old rows without an index. Only those rows need the
+    // original call and result. A missing title is normal on indexed calls.
+    let name = if postgres { "t.index_data::jsonb->>'name_json'" } else {
+        "COALESCE(json_extract(t.index_data,'$.name'),json_extract(t.call,'$.name'))"
+    };
     let title = if postgres { "t.index_data::jsonb->>'title_json'".into() } else {
         let fields = ["query", "queries[0]", "question", "request", "title", "path", "url", "sources[0]", "sources[0].url", "sources[0].path"]
             .iter().map(|key| text_field(false, &format!("arguments.{key}"))).collect::<Vec<_>>().join(",");
-        format!("COALESCE({fields})")
+        format!("CASE WHEN json_type(t.index_data,'$.title_json') IS NULL THEN COALESCE({fields}) \
+            ELSE json_extract(json_extract(t.index_data,'$.title_json'),'$') END")
     };
     let error = if postgres { "(t.index_data::jsonb->>'is_error')::boolean" }
-        else { "json_extract(t.result,'$.is_error')" };
-    format!("{sequence},t.run_id,t.turn_id,t.tool_call_id,{name},{},{title},t.status,{error}",
-        text_field(postgres, "arguments.action"))
+        else { "COALESCE(json_extract(t.index_data,'$.is_error'),json_extract(t.result,'$.is_error'))" };
+    let action = if postgres { text_field(true, "arguments.action") } else {
+        format!("CASE WHEN json_type(t.index_data,'$.arguments.action') IS NULL THEN {} \
+            ELSE SUBSTR(json_extract(t.index_data,'$.arguments.action'),1,240) END", text_field(false, "arguments.action"))
+    };
+    format!("{sequence},t.run_id,t.turn_id,t.tool_call_id,{name},{action},{title},t.status,{error}")
 }
 
 fn entries(rows: Vec<Row>, postgres: bool) -> Result<Vec<RunToolHistoryEntry>> {
