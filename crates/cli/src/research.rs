@@ -613,11 +613,19 @@ impl ResearchApi {
     }
 
     fn workspace(&self, session: &str) -> Result<Value> {
-        let mut snapshot = self.request(
-            &["sessions", session],
-            &[("view", "workspace".into())],
-            None,
-        )?;
+        self.workspace_snapshot(session, &[("view", "workspace".into())])
+    }
+
+    fn watch_snapshot(&self, session: &str) -> Result<Value> {
+        // Older services ignore the projection and return the full workspace.
+        self.workspace_snapshot(
+            session,
+            &[("view", "workspace".into()), ("projection", "watch".into())],
+        )
+    }
+
+    fn workspace_snapshot(&self, session: &str, query: &[(&str, String)]) -> Result<Value> {
+        let mut snapshot = self.request(&["sessions", session], query, None)?;
         if snapshot.get("loop_status").is_none() {
             if let Some(active) = snapshot["loops"].as_array().and_then(|loops| {
                 loops
@@ -806,7 +814,11 @@ impl ResearchApi {
             if unread || through.is_none() || cursor.more_messages {
                 update.messages = self.message_page(session, cursor, through.unwrap_or(u64::MAX))?;
             }
-            let snapshot = self.workspace(session)?;
+            let snapshot = if cursor.panel {
+                self.workspace(session)?
+            } else {
+                self.watch_snapshot(session)?
+            };
             update.messages.retain(|item| !display::pending_message(&snapshot, item));
             update.lines = self.status_changes(&snapshot, cursor);
             update.snapshot = Some(snapshot);
@@ -931,6 +943,9 @@ fn decision_id<'a>(decisions: &'a Value, reference: &str) -> Result<&'a str> {
 }
 
 fn last_message_seq(snapshot: &Value) -> u64 {
+    if let Some(seq) = snapshot["last_message_seq"].as_u64() {
+        return seq;
+    }
     snapshot["conversation"]
         .as_array()
         .into_iter()
@@ -1650,7 +1665,7 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
                 ..Default::default()
             };
             let snapshot = (once && !json)
-                .then(|| api.workspace(&session_id))
+                .then(|| api.watch_snapshot(&session_id))
                 .transpose()?;
             let event_end = if once && json {
                 api.event_end(&session_id)?
@@ -1761,19 +1776,33 @@ mod startup_tests {
                 let items: Vec<_> = (after + 1..=201.min(after + 200)).map(|seq| json!({"seq":seq})).collect();
                 Json(json!({"items":items, "has_more":after == 0}))
             }))
-            .route("/v1/research/sessions/S", get(|| async { Json(json!({"id":"S","status":"running"})) }));
+            .route("/v1/research/sessions/S", get(|Query(query): Query<HashMap<String, String>>| async move {
+                assert_eq!(query["view"], "workspace");
+                if query.get("projection").is_some_and(|v| v == "watch") {
+                    Json(json!({"id":"S","status":"running","last_message_seq":201}))
+                } else {
+                    Json(json!({"id":"S","status":"running","conversation":[{"seq":201}]}))
+                }
+            }));
         server.spawn(async move { axum::serve(listener, app).await.unwrap() });
         let api = ResearchApi::new(&Client::new(), &base);
         let mut cursor = Cursor::default();
         let page = api.poll_update("S", &mut cursor, false)?;
+        let first = page.snapshot.as_ref().unwrap();
+        assert_eq!(last_message_seq(first), 201);
+        assert!(first.get("conversation").is_none());
         assert_eq!((page.messages.len(), cursor.events, cursor.messages), (200, 700, 200));
         assert!(cursor.more_messages && !cursor.more_events);
         let tail = api.poll_update("S", &mut cursor, false)?;
         assert_eq!(tail.messages, [json!({"seq":201})]);
         assert!(!cursor.more_messages);
         cursor.events = 700;
+        cursor.panel = true;
         let status = api.poll_update("S", &mut cursor, false)?;
         assert!(status.snapshot.is_some() && status.messages.is_empty());
+        let full = status.snapshot.unwrap();
+        assert!(full["conversation"].is_array());
+        assert_eq!(last_message_seq(&full), 201);
         Ok(())
     }
 

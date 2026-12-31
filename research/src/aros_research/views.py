@@ -181,6 +181,58 @@ def progress(service, session_id):
         return session
 
 
+def positions(service, session_id):
+    row = service.store.one("""SELECT
+        (SELECT COALESCE(MAX(seq),0) FROM research_events WHERE session_id=:session) AS last_event_seq,
+        (SELECT COALESCE(MAX(seq),0) FROM research_messages WHERE session_id=:session) AS last_message_seq
+        FROM research_sessions WHERE id=:session""", {"session": session_id})
+    if row is None:
+        raise KeyError(session_id)
+    return row
+
+
+def _decisions(service, session_id):
+    from .core.decisions import records
+    return records(service, service.store.all(
+        "SELECT * FROM research_decisions WHERE session_id=:session ORDER BY created_at,id", {"session": session_id}))
+
+
+def watch(service, session_id):
+    """Inline clients page publications separately and follow concurrent replies."""
+    from . import trace_history, trace_views
+    with read_snapshot(service.db):
+        session = progress(service, session_id)
+        session.update(positions(service, session_id))
+        session["decisions"] = _decisions(service, session_id)
+        session["deleted_at"] = service.lifecycle.get("session", session_id)["deleted_at"]
+        values = {"session": session_id}
+        snapshot = f"COALESCE(trace_snapshot,{json_text(service.db.dialect, 'control_data', 'snapshot')})"
+        replies = service.store.all(f"""SELECT id,actor,kind,status,consumed,
+            {json_text(service.db.dialect, snapshot, 'waiting_reason')} AS waiting_reason
+            FROM research_runs WHERE session_id=:session AND kind IN ('core','spirit','dialogue','branch')
+            AND (consumed=0 OR status NOT IN ('completed','failed','cancelled')) ORDER BY created_at,id""", values)
+        main = session["main_run"]
+        if main and main["step_number"] is None:
+            # Step 0 can be inherited from a parent, including in old Sessions.
+            directory = trace_views.directory(service, session_id, lineage=[main["id"]])
+            places = trace_history.locations(directory)
+            for run in replies:
+                if run["id"] == main["id"]:
+                    run["location"] = places[run["id"]]
+                    run["purpose"] = next(row["purpose"] for row in directory if row["id"] == run["id"])
+        session["runs"] = replies
+        if session["status"] == "budget_exhausted":
+            # Distinguish a session or loop step limit from a token stop.
+            session["steps"] = service.store.all(
+                "SELECT status,loop_id FROM research_steps WHERE session_id=:session", values)
+            session["loops"] = service.store.all(
+                "SELECT id,status,max_steps FROM research_loops WHERE session_id=:session AND id=:loop",
+                {**values, "loop": session["current_loop"]})
+            limit = service.store.one("SELECT max_total_tokens FROM research_sessions WHERE id=:session", values)
+            session["budget"] = service._budget({**session, **limit, "usage": service._usage(session_id)})
+        return session
+
+
 def session_view(service, session_id, *, view="full"):
     if view not in {"full", "workspace"}:
         raise ValueError("Session view must be full or workspace")
@@ -201,9 +253,7 @@ def session_view(service, session_id, *, view="full"):
                 else trace_views.runs(service, session_id))
         from .run_statistics import step_counts
         step_counts(steps, runs)
-        from .core.decisions import records as decision_records
-        decisions = decision_records(service, service.store.all(
-            "SELECT * FROM research_decisions WHERE session_id=:session ORDER BY created_at,id", {"session": session_id}))
+        decisions = _decisions(service, session_id)
         page = conversation(service, session_id, include_work=False)
         usage = service._usage(session_id, runs=runs)
         if view == "workspace":

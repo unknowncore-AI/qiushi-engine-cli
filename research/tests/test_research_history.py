@@ -101,6 +101,48 @@ class SessionRunPageTests(TestCase):
         self.assertEqual(final["last_message_seq"], self.service.store.one(
             "SELECT MAX(seq) AS n FROM research_messages WHERE session_id=:sid", {"sid": self.sid})["n"])
 
+    def test_watch_follows_replies_and_decisions_without_rereading_the_conversation(self):
+        from unittest.mock import patch
+        from aros_research import views
+
+        service, sid = self.service, self.sid
+        url = f"/v1/research/sessions/{sid}?view=workspace"
+        question = service.request_decision(sid, "Which grid?", ["1°", "2°"], actor="Agent1", step_id=self.step)
+        for answered in (False, True):
+            if answered:
+                service.resolve_decision(question["id"], "1°")
+            workspace = self.app.dispatch("GET", url)
+            with patch.object(views, "conversation", side_effect=AssertionError("messages have their own cursor")):
+                watch = self.app.dispatch("GET", url + "&projection=watch")
+            for key in ("status", "goal_revision", "main_run", "decisions", "last_event_seq", "execution_control"):
+                self.assertEqual(watch[key], workspace[key])
+            self.assertEqual(watch["last_message_seq"], workspace["conversation"][-1]["seq"])
+            self.assertEqual([row["id"] for row in watch["runs"]], [self.main])
+            for key in ("steps", "conversation", "goal_versions", "run_history", "usage"):
+                self.assertNotIn(key, watch)
+
+    def test_watch_retains_preparation_and_parallel_reply_streams(self):
+        from aros_research.spirit.dialogue import spirit
+
+        service = self.service
+        root = service.store.require("research_sessions", self.sid)["workspace_root"]
+        sid = service.create_session("Find the first minimum", workspace_root=root, model={"model": "fixture"},
+            scope={"user_id": "u", "workspace_id": "w"}, tools=[], sync_instruction_files=False)["id"]
+        spirit(service, sid)
+        url = f"/v1/research/sessions/{sid}?view=workspace"
+        watch = self.app.dispatch("GET", url + "&projection=watch")
+        opening, = watch["runs"]
+        self.assertTrue(opening["location"]["initial"])
+        with service.store.transaction(sid):
+            service.db.execute("""INSERT INTO research_runs
+                (id,session_id,kind,actor,parent_run_id,spec,control_data,status,created_at)
+                SELECT 'parallel',session_id,'branch','Agent2',id,spec,control_data,'running','2099-01-01T00:00:00Z'
+                FROM research_runs WHERE id=:id""", {"id": opening["id"]})
+        watch = self.app.dispatch("GET", url + "&projection=watch")
+        self.assertEqual(watch["main_run"]["id"], "parallel")
+        self.assertEqual([row["id"] for row in watch["runs"]], [opening["id"], "parallel"])
+        self.assertTrue(watch["runs"][-1]["location"]["initial"])
+
     def test_page_and_activity_read_only_visible_legacy_titles(self):
         from unittest.mock import patch
         from aros_research import trace_history, trace_views, views

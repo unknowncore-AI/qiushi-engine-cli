@@ -380,6 +380,9 @@ class ResearchApplication:
                     if query.get("view") == ["progress"]:
                         from .views import progress
                         return detail(service, progress(service, session_id))
+                    if query.get("view") == ["workspace"] and query.get("projection") == ["watch"]:
+                        from .views import watch
+                        return detail(service, watch(service, session_id))
                     if not read_only:
                         self.prepare_session_areas(service, session_id)
                     return detail(service, session_view(service, session_id, view=query.get("view", ["full"])[0]))
@@ -510,13 +513,8 @@ class ResearchApplication:
                     return view(service, session_id)
                 if action == "events" and method == "GET":
                     if query.get("view") == ["cursor"]:
-                        position = service.store.one("""SELECT
-                            (SELECT COALESCE(MAX(seq),0) FROM research_events WHERE session_id=:session) AS last_event_seq,
-                            (SELECT COALESCE(MAX(seq),0) FROM research_messages WHERE session_id=:session) AS last_message_seq
-                            FROM research_sessions WHERE id=:session""", {"session": session_id})
-                        if position is None:
-                            raise KeyError(session_id)
-                        return position
+                        from .views import positions
+                        return positions(service, session_id)
                     return service.events(session_id, after=int(query.get("after", ["0"])[0]),
                                           limit=int(query.get("limit", ["200"])[0]))
                 if action == "memory-sources" and method == "GET":
