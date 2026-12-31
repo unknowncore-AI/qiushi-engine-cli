@@ -435,7 +435,9 @@ class ResearchService:
             if restarting:
                 domain_revision = actual_revision
         # Network observations and the per-Session lock must not hold up other launches.
-        opening = launch_queue.turn() if launch_queue is not None else nullcontext()
+        # Keep a revision-sensitive restart adjacent to its Host observation.
+        queued = launch_queue is not None and not restarting and expected_domain_revision is None
+        opening = launch_queue.turn() if queued else nullcontext()
         with opening, self.store.transaction(session_id, command_id=command_id):
             check(self, session_id)
             if not self.store.replay(command_id, "start_loop", request):
