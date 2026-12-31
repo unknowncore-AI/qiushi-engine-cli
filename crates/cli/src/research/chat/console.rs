@@ -30,7 +30,8 @@ use std::{
     thread,
     time::Duration,
 };
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub(in crate::research) use welcome::Home;
 
 use super::super::terminal::{clip, paint, Tone};
@@ -48,12 +49,31 @@ fn cells(ch: char) -> usize {
     }
 }
 
-fn width_of(chars: &[char]) -> usize {
-    chars.iter().copied().map(cells).sum()
+// The buffers and saved drafts use char offsets. Measure whole graphemes,
+// keeping their original ranges for wrapping and cursor placement.
+fn for_each_cell(text: &[char], mut visit: impl FnMut(std::ops::Range<usize>, usize)) {
+    if text.iter().all(char::is_ascii) {
+        for (i, &ch) in text.iter().enumerate() {
+            visit(i..i + 1, cells(ch));
+        }
+        return;
+    }
+    let line: String = text.iter().collect();
+    let mut start = 0;
+    for g in line.graphemes(true) {
+        let end = start + g.chars().count();
+        visit(start..end, g.width());
+        start = end;
+    }
 }
 
-fn advance(column: &mut usize, ch: char, cols: usize) -> bool {
-    let size = cells(ch);
+fn width_of(chars: &[char]) -> usize {
+    let mut width = 0;
+    for_each_cell(chars, |_, size| width += size);
+    width
+}
+
+fn advance(column: &mut usize, size: usize, cols: usize) -> bool {
     let wraps = *column > 0 && *column + size > cols;
     *column = if wraps { size } else { *column + size };
     wraps
@@ -77,35 +97,37 @@ impl View {
     fn layout(&mut self, text: &[char], cursor: usize, cols: usize, height: usize) {
         self.rows.clear();
         let (mut start, mut used) = (0, 0);
-        let mut boundary = 0;
-        for (i, &ch) in text.iter().enumerate() {
+        let (mut boundary, mut word_width) = (0, 0);
+        for_each_cell(text, |range, size| {
+            let i = range.start;
+            let ch = text[i];
             if ch == '\n' {
                 self.rows.push(start..i);
-                start = i + 1;
+                start = range.end;
                 used = 0;
             } else {
-                if advance(&mut used, ch, cols) {
+                word_width += size;
+                if advance(&mut used, size, cols) {
                     // Keep short words intact. Long paths and text without spaces still wrap by cell.
-                    let split =
-                        if boundary > start && !ch.is_whitespace() && i - boundary < cols / 2 {
-                            let word_width = width_of(&text[boundary..=i]);
-                            if word_width <= cols {
-                                used = word_width;
-                                boundary
-                            } else {
-                                i
-                            }
-                        } else {
-                            i
-                        };
+                    let split = if boundary > start
+                        && !ch.is_whitespace()
+                        && i - boundary < cols / 2
+                        && word_width <= cols
+                    {
+                        used = word_width;
+                        boundary
+                    } else {
+                        i
+                    };
                     self.rows.push(start..split);
                     start = split;
                 }
-                if ch.is_whitespace() {
-                    boundary = i + 1;
-                }
             }
-        }
+            if ch.is_whitespace() {
+                boundary = range.end;
+                word_width = 0;
+            }
+        });
         self.rows.push(start..text.len());
         self.row = self.rows.partition_point(|r| r.start <= cursor) - 1;
         self.top = self
@@ -133,12 +155,16 @@ impl View {
         let row = self.rows.get(target)?;
         let mut used = 0;
         let mut next = row.start;
-        while next < row.end && used + cells(text[next]) <= goal {
-            used += cells(text[next]);
-            next += 1;
-        }
+        let mut last = next;
+        for_each_cell(&text[row.clone()], |range, size| {
+            used += size;
+            if used <= goal {
+                last = next;
+                next = row.start + range.end;
+            }
+        });
         if self.rows.get(target + 1).is_some_and(|r| r.start == next) {
-            next = previous(text, next);
+            next = last;
         }
         Some(next)
     }
@@ -153,9 +179,11 @@ impl View {
             let wraps = frame.indent.saturating_sub(1) / cols;
             let mut column = frame.indent - wraps * cols;
             frame.above += wraps;
-            for &ch in &text[row.start..row.end.min(cursor + 1)] {
-                frame.above += usize::from(advance(&mut column, ch, cols));
-            }
+            for_each_cell(&text[row.clone()], |range, size| {
+                if row.start + range.start <= cursor {
+                    frame.above += usize::from(advance(&mut column, size, cols));
+                }
+            });
         }
     }
 
@@ -171,20 +199,39 @@ impl View {
     }
 }
 
-fn previous(text: &[char], cursor: usize) -> usize {
-    let mut i = cursor.saturating_sub(1);
-    while i > 0 && cells(text[i]) == 0 {
-        i -= 1;
+fn grapheme_at(text: &[char], at: usize) -> std::ops::Range<usize> {
+    if at == text.len() {
+        return at..at;
     }
-    i
+    if text[at].is_ascii()
+        && (at == 0 || text[at - 1].is_ascii())
+        && text.get(at + 1).is_none_or(char::is_ascii)
+    {
+        return at..at + 1;
+    }
+    let start = text[..at]
+        .iter()
+        .rposition(|&c| c == '\n')
+        .map_or(0, |i| i + 1);
+    let line = text[start..]
+        .split_inclusive(|&c| c == '\n')
+        .next()
+        .unwrap();
+    let mut found = at..at + 1;
+    for_each_cell(line, |range, _| {
+        if range.contains(&(at - start)) {
+            found = start + range.start..start + range.end;
+        }
+    });
+    found
 }
 
-fn following(text: &[char], cursor: usize) -> usize {
-    let mut i = (cursor + 1).min(text.len());
-    while i < text.len() && cells(text[i]) == 0 {
-        i += 1;
+// Inserting a joiner or removing a separator can merge the two sides.
+fn align_cursor(text: &[char], cursor: &mut usize) {
+    let at = *cursor;
+    if at > 0 && at < text.len() && !(text[at - 1].is_ascii() && text[at].is_ascii()) {
+        *cursor = grapheme_at(text, at - 1).end;
     }
-    i
 }
 
 fn word(text: &[char], cursor: usize, backwards: bool) -> usize {
@@ -217,6 +264,7 @@ fn paste_text(text: &mut Vec<char>, cursor: &mut usize, value: &str) {
     let count = chars.len();
     text.splice(*cursor..*cursor, chars);
     *cursor += count;
+    align_cursor(text, cursor);
 }
 
 fn line_break(key: KeyEvent) -> bool {
@@ -251,8 +299,8 @@ fn edit_text(text: &mut Vec<char>, cursor: &mut usize, key: KeyEvent) -> bool {
     match key.code {
         Left if by_word => *cursor = word(text, at, true),
         Right if by_word => *cursor = word(text, at, false),
-        Left => *cursor = previous(text, at),
-        Right => *cursor = following(text, at),
+        Left => *cursor = grapheme_at(text, at.saturating_sub(1)).start,
+        Right => *cursor = grapheme_at(text, at).end,
         Home if ctrl => *cursor = 0,
         End if ctrl => *cursor = text.len(),
         Home => *cursor = line_start(),
@@ -276,7 +324,7 @@ fn edit_text(text: &mut Vec<char>, cursor: &mut usize, key: KeyEvent) -> bool {
             let start = if by_word {
                 word(text, at, true)
             } else {
-                previous(text, at)
+                grapheme_at(text, at - 1).start
             };
             text.drain(start..at);
             *cursor = start;
@@ -285,7 +333,7 @@ fn edit_text(text: &mut Vec<char>, cursor: &mut usize, key: KeyEvent) -> bool {
             let end = if by_word {
                 word(text, at, false)
             } else {
-                following(text, at)
+                grapheme_at(text, at).end
             };
             text.drain(at..end);
         }
@@ -295,6 +343,7 @@ fn edit_text(text: &mut Vec<char>, cursor: &mut usize, key: KeyEvent) -> bool {
         }
         _ => return false,
     }
+    align_cursor(text, cursor);
     true
 }
 
@@ -322,7 +371,7 @@ fn write_chunk(
             '\n' => column = 0,
             '\t' => column = (column + 8 - column % 8).min(cols - 1),
             _ => {
-                advance(&mut column, ch, cols);
+                advance(&mut column, cells(ch), cols);
             }
         }
     }
@@ -875,7 +924,6 @@ impl Console {
                 let label = if i == 0 { prompt } else { &indent };
                 let empty = self.text.is_empty();
                 let input = if empty && regular {
-                    use unicode_width::UnicodeWidthStr;
                     let room = width.saturating_sub(prefix);
                     let prompt = if reading {
                         "↑↓ scroll   Esc edit   End latest"
@@ -1298,6 +1346,13 @@ impl Console {
                 self.dirty = true;
                 let options = self.menu_options();
                 if let Some(w) = &mut self.workspace {
+                    if matches!(key.code, KeyCode::Char('i' | 'I')) && !control && !alt {
+                        if let Some(path) = w.input_path() {
+                            let command = format!("/input {path}");
+                            w.select(desk::Place::Chat);
+                            return Ok(Input::Line(command));
+                        }
+                    }
                     if matches!(key.code, KeyCode::Char('t' | 'T'))
                         && !control
                         && !alt
@@ -1546,6 +1601,43 @@ mod tests {
         assert!(!c.workspace.as_ref().unwrap().transcript.scrolled());
         key(&mut c, KeyCode::Up);
         assert_eq!(c.text.iter().collect::<String>(), "//trial2");
+    }
+
+    #[test]
+    fn pasted_graphemes_stay_whole_when_editing_a_restored_draft() {
+        let mut first = chat();
+        first
+            .handle(Event::Paste("稿\r\n\t👩🏽‍🔬🇨🇳e\u{301}".into()))
+            .unwrap();
+        key(&mut first, KeyCode::Left);
+        key(&mut first, KeyCode::Left);
+        let mut restored = chat();
+        restored.restore_session(first.session_draft(None), &mut None);
+        key(&mut restored, KeyCode::Backspace);
+        assert_eq!(restored.text.iter().collect::<String>(), "稿\n\t🇨🇳e\u{301}");
+        key(&mut restored, KeyCode::Delete);
+        key(&mut restored, KeyCode::Right);
+        key(&mut restored, KeyCode::Char('!'));
+        assert!(
+            matches!(key(&mut restored, KeyCode::Enter), Input::Line(s) if s == "稿\n\te\u{301}!")
+        );
+    }
+
+    #[test]
+    fn composer_wrap_and_caret_use_the_same_grapheme_widths() {
+        let text: Vec<_> = "甲👩‍🔬x\n1234".chars().collect();
+        let mut view = View::default();
+        view.layout(&text, text.len(), 5, 3);
+        assert_eq!(view.rows, [0..5, 6..10]);
+        assert_eq!(view.vertical(&text, text.len(), true), Some(4));
+        assert_eq!(view.at_column(&text, 0, 3), Some(1));
+        assert_eq!(width_of(&text[..4]), 4);
+    }
+
+    #[test]
+    fn composer_clips_emoji_presentation_at_the_right_margin() {
+        let row = crate::research::terminal::composer("› ", "❤️", 3, false);
+        assert!(row.contains('…'));
     }
 
     #[test]

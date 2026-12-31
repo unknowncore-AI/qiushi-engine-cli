@@ -211,7 +211,7 @@ impl Browser {
         self.request(Read::Refresh);
     }
 
-    pub(super) fn turn_path(&self) -> Option<&str> {
+    fn trace_file(&self) -> Option<(&str, &str)> {
         let path = &self.page.path;
         if !self.page.file || !path.starts_with("trace/") || path.chars().any(char::is_control) {
             return None;
@@ -230,11 +230,25 @@ impl Browser {
         {
             return None;
         }
+        Some((folder, file))
+    }
+
+    pub(super) fn input_path(&self) -> Option<&str> {
+        let (folder, file) = self.trace_file()?;
+        let first = matches!(file, "Turn_1.md" | "Turn-000001.md");
+        let input = folder.ends_with("/Inputs")
+            || file.starts_with("Input-")
+            || file.starts_with("Context-");
+        (first || input && file.ends_with(".md")).then_some(self.page.path.as_str())
+    }
+
+    pub(super) fn turn_path(&self) -> Option<&str> {
+        let (_, file) = self.trace_file()?;
         let ordinal = file
             .strip_prefix("Turn_")
             .or_else(|| file.strip_prefix("Turn-"))?
             .strip_suffix(".md")?;
-        ordinal.parse::<u64>().ok().map(|_| path.as_str())
+        ordinal.parse::<u64>().ok().map(|_| self.page.path.as_str())
     }
 
     fn request(&mut self, read: Read) {
@@ -654,7 +668,17 @@ mod tests {
             browser.turn_path(),
             Some("trace/Step_2/Knowledge_1/Turn_10.md")
         );
+        assert_eq!(browser.input_path(), None);
+        for path in [
+            "trace/Step_2/Knowledge_1/Turn_1.md",
+            "trace/Step_2/Knowledge_1/Inputs/00000043-user.md",
+            "trace/Step-000002/SessionSpirit-01/Context-000000.md",
+        ] {
+            browser.page = Page::new(path.into(), true);
+            assert_eq!(browser.input_path(), Some(path));
+        }
         browser.page.file = false;
+        assert_eq!(browser.input_path(), None);
         assert_eq!(browser.turn_path(), None);
         let legacy = "trace/Step-000002/SessionSpirit-01/Turn-000010.md";
         browser.page = Page::new(legacy.into(), true);
@@ -675,6 +699,7 @@ mod tests {
         ] {
             browser.page = Page::new(path.into(), true);
             assert_eq!(browser.turn_path(), None);
+            assert_eq!(browser.input_path(), None);
         }
     }
 

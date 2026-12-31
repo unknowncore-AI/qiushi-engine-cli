@@ -90,6 +90,12 @@ impl Workspace {
         }
         self.files.as_ref()?.turn_path()
     }
+    pub(super) fn input_path(&self) -> Option<&str> {
+        if self.place != Files || self.show_personal {
+            return None;
+        }
+        self.files.as_ref()?.input_path()
+    }
     pub(super) fn update(&mut self, session: &Value) {
         if self.roots["working_directory"] != session["working_directory"]
             || self.roots["session_directory"] != session["session_directory"]
@@ -499,6 +505,10 @@ impl Workspace {
                     }
                     Study if w < 49 => "Enter tools   ↑↓ scroll   Esc chat",
                     Study => "Enter tools   ↑↓ scroll   ← → views   Esc chat",
+                    Files if self.input_path().is_some() && self.turn_path().is_some() => {
+                        "I original input   T tool call   Esc back"
+                    }
+                    Files if self.input_path().is_some() => "I original input   Esc back",
                     Files if self.turn_path().is_some() => "T /tool   type call number   Esc back",
                     Files if self.show_personal && w < 49 => "Workspace   W session   Esc back",
                     Files if self.show_personal => "Workspace   W session   Esc back   ← → views",
