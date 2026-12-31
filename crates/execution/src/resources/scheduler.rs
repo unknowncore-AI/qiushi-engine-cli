@@ -58,7 +58,7 @@ pub(super) fn plan(
             })
         });
         let projected: Vec<_> = active.iter().copied().chain(&planned).collect();
-        let (index, binding) = next_grant(settings, &projected, &pending, &backend_usage)?;
+        let (index, binding) = next_grant(settings, &projected, active.len(), &pending, &backend_usage)?;
         if target.is_none_or(|id| id == binding.lease_id) {
             return Some(binding);
         }
@@ -86,6 +86,7 @@ pub(super) fn plan(
 fn next_grant(
     settings: &Settings,
     active: &[&ExecutionResourceBinding],
+    running: usize,
     pending: &[Pending<'_>],
     backend_usage: &HashMap<(&std::path::Path, &str), usize>,
 ) -> Option<(usize, ExecutionResourceBinding)> {
@@ -99,23 +100,37 @@ fn next_grant(
         .peekable();
     let first = available.peek()?.1;
     let head = first.record;
+    // Any single allocation that rules out the head must have left by its
+    // first opportunity. Keep all other allocations and all planned grants.
+    let survivors = std::cell::LazyCell::new(|| {
+        let (held, planned) = active.split_at(running);
+        let cpu = settings.capacity.cpu_millis.saturating_sub(head.need.cpu_millis);
+        let memory = settings.capacity.memory_bytes.saturating_sub(head.need.memory_bytes);
+        held.iter().filter(|b| b.cpu_millis <= cpu && b.memory_bytes <= memory)
+            .chain(planned).copied().collect::<Vec<_>>()
+    });
     for (index, candidate) in available {
         let record = candidate.record;
         let reserve = first.aged && record.id != head.id;
-        if reserve
-            && head.need.gpu_count > 0
-            && record.need.gpu_count > 0
+        let last_slot = reserve
             && backend_key(record) == backend_key(head)
             && backend_usage.get(&backend_key(head)).copied().unwrap_or(0) + 1
-                >= head.backend.max_concurrent()
-        {
+                >= head.backend.max_concurrent();
+        if last_slot && head.need.gpu_count > 0 && record.need.gpu_count > 0 {
             continue;
         }
         let waiting = reserve.then_some(&head.need);
         if let Some(mut binding) =
             allocate_around(settings, &record.need, active, &record.user_id, waiting)
         {
-            if reserve && !preserves_head(settings, &head.need, &head.user_id, active, &binding) {
+            let remaining = if reserve && !last_slot && settings.user_environment.is_none()
+                && !head.need.flexible_cpu && head.need.gpu_count == 0 && record.need.gpu_count == 0
+            {
+                survivors.as_slice()
+            } else {
+                active
+            };
+            if reserve && !preserves_head(settings, &head.need, &head.user_id, remaining, &binding) {
                 continue;
             }
             binding.lease_id = record.id.clone();
@@ -383,6 +398,59 @@ mod tests {
             allocation: None,
             uncertain: false,
         }
+    }
+
+    #[test]
+    fn backfill_preserves_the_first_opportunity_for_an_aged_head() {
+        const GIB: u64 = 1 << 30;
+        let mut settings = settings();
+        settings.user_environment = None;
+        settings.capacity.cpu_millis = 2000;
+        settings.capacity.memory_bytes = 8 * GIB;
+        let row = |seq, cpu, memory, running| {
+            let mut job = request(&format!("job-{seq}"), "a", seq);
+            job.backend = BackendConfig::Local { max_concurrent: 8 };
+            job.need.cpu_millis = cpu;
+            job.need.memory_bytes = memory;
+            if running {
+                job.allocation = allocate(&settings, &job.need, &[], &job.user_id);
+            }
+            job
+        };
+        let grant = |rows: &[Record], target| {
+            plan(&settings, rows, &HashMap::new(), i64::MAX, Some(target)).is_some()
+        };
+        // The 1000 must leave. The other 200 may stay, as may newly planned work.
+        let mut rows = [
+            row(1, 1000, GIB, true), row(2, 200, GIB, true),
+            row(3, 1600, GIB, false), row(4, 200, GIB, false), row(5, 1, GIB, false),
+        ];
+        assert!(grant(&rows, "job-4"));
+        assert!(!grant(&rows, "job-5"));
+        rows[3].need.cpu_millis += 1;
+        assert!(!grant(&rows, "job-4"));
+        rows[3].need.cpu_millis -= 1;
+        rows[0].allocation = None;
+        assert!(!grant(&rows, "job-4"));
+        rows[0] = row(1, 1000, GIB, true);
+        for record in &mut rows {
+            record.backend = BackendConfig::Local { max_concurrent: 3 };
+        }
+        assert!(!grant(&rows, "job-4"));
+
+        // Either 800 could leave first. An extra 400 would delay the 1200 in both cases.
+        let pair = [
+            row(1, 800, GIB, true), row(2, 800, GIB, true),
+            row(3, 1200, GIB, false), row(4, 400, GIB, false),
+        ];
+        assert!(!grant(&pair, "job-4"));
+        let mut memory = [
+            row(1, 300, 3 * GIB, true), row(2, 1000, 6 * GIB, false),
+            row(3, 300, 2 * GIB, false),
+        ];
+        assert!(grant(&memory, "job-3"));
+        memory[2].need.memory_bytes += 1;
+        assert!(!grant(&memory, "job-3"));
     }
 
     #[test]
