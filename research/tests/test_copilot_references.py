@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from aros_research import trace_files
 from aros_research.context.native_source import read_source
 from aros_research.continuation import ContinuationService
 from aros_research.core.models import configure
@@ -63,6 +64,36 @@ class CopilotReferenceTests(TestCase):
             paused = copilot.advance(self.open(), answer_id)
             self.assertEqual(paused["run_id"], answer["run_id"])
             self.assertNotIn("6144", paused["error"]["message"])
+
+    def test_personal_copilot_stays_out_of_session_files_after_restart_and_rebuild(self):
+        self.gateway.create.side_effect = lambda spec, command: {
+            "spec": spec, "status": "completed", "revision": 1, "last_event_seq": 3,
+            "messages": spec["messages"], "result": {"content": [{"type": "text", "text": "Private note"}]}}
+        with human_request("operator"):
+            asked = copilot.ask(self.service, self.sid, "Check the calibration.", command_id="personal")
+        # A worker advances the answer outside the human's request.
+        answer = copilot.advance(self.service, asked["answer"]["id"])
+        self.assertEqual(answer["state"], "complete")
+        service = self.open()
+        run = answer["run_id"]
+        command = f"trace-native:{self.sid}:{run}"
+        self.assertIsNone(trace_files.advance(service, command))
+        history = trace_files.enqueue_session_history(service, self.sid, "rebuild")
+        self.assertEqual(trace_files.advance(service, history)["state"], "done")
+        self.assertIsNone(trace_files.advance(service, command))
+
+        # A previous installation may already have queued the file.
+        with service.store.transaction(self.sid):
+            service.store.enqueue(self.sid, None, "trace_export", {
+                "native_run_id": run, "source_session_id": self.sid, "target_session_id": self.sid,
+                "actor": "Copilot", "through_event": 3, "run_ordinal": 1}, command)
+        self.assertEqual(trace_files.advance(service, command)["state"], "done")
+        self.gateway.events.assert_not_called()
+        self.gateway.write_text.assert_not_called()
+        with human_request("visitor"):
+            self.assertEqual(copilot.conversation(service, self.sid)["items"], [])
+        with human_request("operator"):
+            self.assertEqual(copilot.conversation(service, self.sid)["items"][-1]["content"], "Private note")
 
     def test_selected_answer_uses_stored_question_owner_after_reopen(self):
         def reply(spec, command):

@@ -207,6 +207,16 @@ def enqueue_run(service, run):
                   directory=directory, compact=source.get("layout") == "compact")
 
 
+def _personal_copilot(service, run_id):
+    # Export workers have no requesting human. Use the same durable answer
+    # binding as the observer reader, including after a restart or rebuild.
+    return service.store.one("""SELECT 1 FROM research_observer_runs r
+        JOIN research_observer_copilot_messages m
+          ON m.id=r.owner_id AND m.session_id=r.session_id AND m.run_id=r.run_id
+        WHERE r.run_id=:run AND r.role='copilot' AND COALESCE(m.human_user_id,'')<>''""",
+        {"run": run_id}) is not None
+
+
 def enqueue_native(service, snapshot=None, *, run_id=None, through_event=None, actor=None,
                    step_id=None, target_session_id=None, rebuild_id=None):
     """Coalesce native output in one existing export command per source/target Run.
@@ -222,6 +232,8 @@ def enqueue_native(service, snapshot=None, *, run_id=None, through_event=None, a
     if snapshot and spec.get("run_id") != run_id:
         raise ValueError("Native trace snapshot belongs to another Run")
     row = service.store.one("SELECT session_id,step_id,actor,status FROM research_runs WHERE id=:id", {"id": run_id})
+    if not row and _personal_copilot(service, run_id):
+        return None
     domain = spec.get("domain") or {}
     session_id = target_session_id or (row["session_id"] if row else domain.get("session_id"))
     if not session_id:
@@ -688,7 +700,11 @@ def _advance(service, command_id, check):
     legacy = dict((payload.get("projection") or {}).get("legacy_sources") or {})
     path = None
     try:
-        if "native_run_id" in payload:
+        if "native_run_id" in payload and _personal_copilot(service, payload["native_run_id"]):
+            # Consume pre-existing queued exports without reading or writing files.
+            files = ()
+            legacy = {}
+        elif "native_run_id" in payload:
             result = _native_files(service, payload, command["seq"], check)
             state = _ack_native(service, command, result, check)
             if result.get("legacy_source"):
