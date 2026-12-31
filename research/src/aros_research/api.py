@@ -391,11 +391,8 @@ class ResearchApplication:
                 if parts[2:3] == ["tool-history"] and method == "GET":
                     from . import trace_tools
                     if parts[3:] == ["turn"]:
-                        record = trace_tools.read_turn(service, session_id, query.get("path", [""])[0],
-                                                       int(query.get("call", ["0"])[0]))
-                        if "offset" in query:
-                            return trace_tools.display_page(record, int(query["offset"][0]))
-                        return record
+                        return trace_tools.read_turn(service, session_id, query.get("path", [""])[0],
+                            int(query.get("call", ["0"])[0]), offset=int(query["offset"][0]) if "offset" in query else None)
                     if parts[3:] == ["stats"]:
                         return trace_tools.statistics(service, session_id, name=query.get("name", [None])[0])
                     if len(parts) == 3:
@@ -403,7 +400,8 @@ class ResearchApplication:
                             before=int(query["before"][0]) if "before" in query else None,
                             limit=int(query.get("limit", ["20"])[0]))
                     if len(parts) == 5:
-                        return trace_tools.read(service, session_id, parts[3], parts[4])
+                        return trace_tools.read(service, session_id, parts[3], parts[4],
+                            offset=int(query["offset"][0]) if "offset" in query else None)
                 if action == "origin" and method == "GET":
                     from .history import inherited, origin_summary
                     service.store.require("research_sessions", session_id)

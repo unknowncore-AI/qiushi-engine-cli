@@ -10,7 +10,7 @@ use std::{sync::mpsc, thread};
 
 enum Read {
     Page(Calls),
-    Detail(String),
+    Detail(String, Option<u64>),
 }
 
 #[derive(Default)]
@@ -21,6 +21,8 @@ pub(super) struct Trace {
     selected: usize,
     height: usize,
     detail: Option<Detail>,
+    // Empty means the summary. Only keep offsets for the open call.
+    offsets: Vec<u64>,
     pending: Option<mpsc::Receiver<Result<Read, String>>>,
     error: Option<String>,
 }
@@ -31,6 +33,7 @@ struct Detail {
     view: View,
     width: usize,
     top: usize,
+    next: Option<u64>,
 }
 
 impl Trace {
@@ -44,19 +47,22 @@ impl Trace {
         let api = api.clone();
         let session = id.to_owned();
         let before = self.cursors.last().copied();
+        let offset = self.offsets.last().copied();
         let item = self
             .detail
             .as_ref()
             .and_then(|_| self.page.items.get(self.selected).cloned());
         if self.detail.is_some() && item.is_none() {
             self.detail = None;
+            self.offsets.clear();
         }
         let (send, receive) = mpsc::channel();
         self.error = None;
         self.pending = Some(receive);
         thread::spawn(move || {
             let result = match item {
-                Some(call) => views::call_detail(&api, &session, &call).map(Read::Detail),
+                Some(call) => views::call_detail(&api, &session, &call, offset)
+                    .map(|(text, next)| Read::Detail(text, next)),
                 None => views::calls(&api, &session, before, 32).map(Read::Page),
             };
             let _ = send.send(result.map_err(|e| e.to_string()));
@@ -84,8 +90,9 @@ impl Trace {
                     .unwrap_or(0);
                 self.page = page;
             }
-            Ok(Ok(Read::Detail(text))) => {
+            Ok(Ok(Read::Detail(text, next))) => {
                 self.detail = Some(Detail {
+                    next,
                     text: display::plain(&text)
                         .replace('\t', "    ")
                         .chars()
@@ -104,9 +111,14 @@ impl Trace {
             // Dropping the receiver also discards any late response.
             self.pending = None;
             self.error = None;
+            self.offsets.clear();
             return self.detail.take().is_some();
         }
         if key == Char('r') {
+            self.load(api, id);
+            return true;
+        }
+        if key == Left && self.offsets.pop().is_some() {
             self.load(api, id);
             return true;
         }
@@ -126,6 +138,22 @@ impl Trace {
             PageDown => *pos = (*pos + stride).min(last),
             Home => *pos = 0,
             End => *pos = last,
+            Char('i' | 'I') if !self.page.items.is_empty() => {
+                self.offsets = vec![0];
+                self.detail = Some(Detail::default());
+                self.load(api, id);
+            }
+            Right if self.detail.is_some() => {
+                let next = if self.offsets.is_empty() {
+                    Some(0)
+                } else {
+                    self.detail.as_ref().and_then(|d| d.next)
+                };
+                if let Some(offset) = next {
+                    self.offsets.push(offset);
+                    self.load(api, id);
+                }
+            }
             Enter if self.detail.is_none() && !self.page.items.is_empty() => {
                 self.detail = Some(Detail::default());
                 self.load(api, id);
@@ -150,13 +178,22 @@ impl Trace {
     }
 
     pub(super) fn hint(&self, width: usize) -> &'static str {
+        if !self.offsets.is_empty() {
+            return if self.detail.as_ref().is_some_and(|d| d.next.is_some()) {
+                "← back   → next   Esc calls   ↑↓ scroll   r refresh"
+            } else {
+                "← back   Esc calls   ↑↓ scroll   r refresh"
+            };
+        }
         match (self.detail.is_some(), width >= 66) {
-            (true, true) => "↑↓ scroll   PgUp PgDn jump   r refresh   Esc calls   F6 close",
-            (true, false) => "Esc calls   ↑↓ scroll   r refresh",
-            (false, true) => {
-                "↑↓ select   Enter inspect   ← newer   → older   r refresh   Esc close"
+            (true, true) => {
+                "→ arguments and result   ↑↓ scroll   PgUp PgDn   r refresh   Esc calls"
             }
-            (false, false) => "Enter read   Esc back   ← → pages   r refresh",
+            (true, false) => "→ I/O   Esc calls   ↑↓ scroll",
+            (false, true) => {
+                "↑↓ select   Enter summary   I original I/O   ← → pages   r refresh   Esc close"
+            }
+            (false, false) => "Enter summary   I I/O   Esc back   ← → pages",
         }
     }
 
@@ -180,7 +217,12 @@ impl Trace {
                 Tone::Muted,
                 clip(
                     &format!(
-                        "Call details   {}–{} / {}",
+                        "{}   {}–{} / {}",
+                        if self.offsets.is_empty() {
+                            "Call summary".to_owned()
+                        } else {
+                            format!("I/O   Page {}", self.offsets.len())
+                        },
                         d.top + 1,
                         (d.top + self.height).min(d.view.rows.len()),
                         d.view.rows.len()

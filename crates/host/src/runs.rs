@@ -59,10 +59,26 @@ async fn tool_statistics(
     blocking_json(move || host.harness.tool_statistics(&query)).await
 }
 
+mod tool_page;
+
+#[derive(Deserialize)]
+struct ToolRead {
+    display_offset: Option<usize>,
+}
+
 async fn read_tool_call(
     State(host): State<Host>, Path((run_id, tool_call_id)): Path<(String, String)>,
+    Query(query): Query<ToolRead>,
 ) -> Result<Response, ApiError> {
-    blocking_json(move || host.harness.read_tool_call(&run_id, &tool_call_id)).await
+    blocking(move || {
+        let record = host.harness.read_tool_call(&run_id, &tool_call_id)?;
+        if let Some(offset) = query.display_offset {
+            if let Some(page) = tool_page::read(&record, offset)? {
+                return Ok(Json(page).into_response());
+            }
+        }
+        Ok(Json(record).into_response())
+    }).await
 }
 
 async fn model_attempt(

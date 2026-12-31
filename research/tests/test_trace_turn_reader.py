@@ -183,6 +183,29 @@ class TurnReaderTests(TestCase):
             with self.assertRaises(ValueError):
                 trace_tools.display_page(record, invalid)
 
+    def test_numbered_and_turn_pages_use_the_same_saved_call_after_session_authorization(self):
+        path = self.export(self.run, [("blue", "read")])
+        record = self.calls[self.run, "blue"]
+        record["result"]["content"][0]["text"] = "λ🔬" * 23000
+        first = trace_tools.display_page(record, 0)
+        expected = trace_tools.display_page(record, first["next_offset"])
+        # A new Host serves only the page. Older Hosts ignore display_offset.
+        native = {k: v for k, v in expected.items() if k != "related_traces"}
+        self.gateway.read_tool_page = Mock(side_effect=[native, record])
+        url = f"/v1/research/sessions/{self.sid}/tool-history/"
+        by_number = f"{self.run}/blue?offset={first['next_offset']}"
+        by_turn = "turn?" + urlencode({"path": path, "call": 1, "offset": first["next_offset"]})
+        other = self.session()
+        with self.assertRaises(KeyError):
+            trace_tools.read(self.service, other, self.run, "blue", offset=0)
+        self.gateway.read_tool_page.assert_not_called()
+        for target in (by_number, by_turn):
+            self.assertEqual(self.app.dispatch("GET", url + target), expected)
+            self.gateway.read_tool_page.assert_called_with(self.run, "blue", first["next_offset"])
+        self.assertEqual(self.gateway.read_tool_page.call_count, 2)
+        self.gateway.read_tool_call.assert_not_called()
+        self.assertEqual(self.app.dispatch("GET", url + by_number.split("?")[0]), record)
+
     def test_a_single_long_field_is_escaped_lazily_without_changing_page_offsets(self):
         class Observed(str):
             def __getitem__(self, key):

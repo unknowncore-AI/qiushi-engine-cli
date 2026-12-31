@@ -51,12 +51,29 @@ def page(service, session_id, *, name=None, before=None, limit=20):
         for key in ("actor", "kind", "step_id")}) for item in value["items"] if item["run_id"] in owners]}
 
 
-def read(service, session_id, run_id, tool_call_id):
+def read(service, session_id, run_id, tool_call_id, *, offset=None):
     owner = service.store.one("SELECT session_id,actor,kind FROM research_runs WHERE id=:run", {"run": run_id})
     if owner is None or owner["session_id"] != session_id:
         raise KeyError(run_id)
-    record = service.gateway.read_tool_call(run_id, tool_call_id)
-    if record["call"]["name"] == "knowledge":
+    if offset is None:
+        record = service.gateway.read_tool_call(run_id, tool_call_id)
+        name = record["call"]["name"]
+    else:
+        if not 0 <= offset < 2**63:
+            raise ValueError("Use the offset from the previous /tool page")
+        reader = getattr(service.gateway, "read_tool_page", None)
+        if reader:
+            record = reader(run_id, tool_call_id, offset)
+        else:
+            record = service.gateway.read_tool_call(run_id, tool_call_id)
+        # Hosts without display paging ignore the query. Native floating
+        # point values also use this path to keep old byte offsets exact.
+        if "call" in record:
+            record = display_page(record, offset)
+        else:
+            record = {**record, "related_traces": []}
+        name = record["name"]
+    if name == "knowledge":
         traces = _knowledge_traces(service, session_id, run_id, tool_call_id)
         if traces:
             record = {**record, "related_traces": traces}
@@ -126,7 +143,7 @@ def _knowledge_traces(service, session_id, run_id, call_id):
     return list(dict.fromkeys(paths))
 
 
-def read_turn(service, session_id, path, call, *, cwd=None):
+def read_turn(service, session_id, path, call, *, cwd=None, offset=None):
     """Resolve a numbered call through the acknowledged turn, never through editable Markdown."""
     from .trace_files import trace_directory
 
@@ -181,7 +198,7 @@ def read_turn(service, session_id, path, call, *, cwd=None):
     call_id = turn["tool_ids"][call - 1]
     if index["tools"][call_id]["turn"] != turn_id:
         raise missing
-    return read(service, session_id, row["id"], call_id)
+    return read(service, session_id, row["id"], call_id, offset=offset)
 
 
 def _display_fragments(record):
