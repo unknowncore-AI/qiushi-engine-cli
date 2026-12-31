@@ -77,6 +77,14 @@ async fn directory_batch_keeps_the_single_path_scope_order_and_first_error() {
         post(&app, &scope, batch, json!([blocked, last])).await,
         (status, error)
     );
+    let project = workspace.scope_directory("project").unwrap();
+    let blocked = json!({"path":"./work/材料 #1/saved/child"});
+    let (status, error) = post(&app, &project, batch, json!([blocked, last])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error["message"],
+        r#"An existing file at "work/材料 #1/saved" blocks directory creation."#
+    );
     assert_eq!(fs::read(&note).unwrap(), b"original");
     assert!(!scope.root().join("work/notes").exists());
 

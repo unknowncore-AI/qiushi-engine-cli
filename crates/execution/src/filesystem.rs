@@ -314,9 +314,12 @@ impl Workspace {
             }
             directory = self.check_contained(fs::canonicalize(&directory)?, path)?;
             if !directory.is_dir() {
+                // Use the logical prefix, not the resolved path of a link or the host root.
+                let blocked = relative.ancestors().nth(parts.count()).expect("walked prefix");
+                let name = blocked.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotADirectory,
-                    "workspace directory path is an existing file",
+                    format!("An existing file at {name:?} blocks directory creation."),
                 )
                 .into());
             }
