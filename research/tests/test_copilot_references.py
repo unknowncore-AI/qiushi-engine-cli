@@ -11,7 +11,8 @@ from aros_research.core.models import configure
 from aros_research.core.service import ResearchService
 from aros_research.database import connect, transaction
 from aros_research.human_identity import human_request
-from aros_research.observers import copilot
+from aros_research.observers import copilot, runs
+from aros_research.observers.models import recover_selection
 from aros_research.observers.tools import messages
 
 
@@ -48,6 +49,28 @@ class CopilotReferenceTests(TestCase):
         db = connect(self.path)
         self.addCleanup(db.close)
         return ResearchService(db, self.gateway)
+
+    def test_only_a_missing_copilot_model_command_needs_a_writer(self):
+        service = self.service
+        model = {"base_url": "http://localhost", "model": "updated"}
+        configure(service, self.sid, model=model, apply_to_waiting=False, command_id="choice")
+        with service.store.transaction(self.sid):
+            current = runs.create(service, self.sid, role="copilot", owner_id="current", messages=[])
+            legacy = runs.create(service, self.sid, role="copilot", owner_id="legacy",
+                                 messages=[], model={"model": "local"})
+        with patch.object(service.store, "transaction", wraps=service.store.transaction) as writer:
+            recover_selection(service, current)
+            writer.assert_not_called()
+            recover_selection(service, legacy)
+            recover_selection(service, legacy)
+            writer.assert_called_once_with(self.sid)
+        command, = service.store.all("SELECT command_id FROM research_outbox WHERE operation='model'")
+        self.assertEqual(command["command_id"], "choice:" + legacy)
+        configure(service, self.sid, model={**model, "model": "next"},
+                  apply_to_waiting=False, command_id="future")
+        with patch.object(service.store, "transaction", wraps=service.store.transaction) as writer:
+            recover_selection(service, current)
+            writer.assert_not_called()
 
     def test_copilot_confirms_only_a_requested_command_in_the_viewers_page(self):
         service = self.service
