@@ -369,14 +369,16 @@ class CaptureProjectionTests(unittest.TestCase):
         delivered, = observations()
         self.assertEqual(delivered["kind"], "input_observation")
 
-    def test_fork_reads_only_the_tools_returned_by_the_branch_before_commit(self):
+    def test_fork_reads_returned_tools_and_only_explicitly_delivered_branch_links(self):
         from aros_research.context.native_source import read_source
         from aros_research.context.step_events import read_steps
         from aros_research.core.dispatch import consume, observe
         from aros_research.source_tools import READ_SOURCE_TOOL
 
-        for received, corrected in ((True, False), (False, False), (True, True), (False, True)):
-            with self.subTest(received=received, corrected=corrected):
+        for delivery, corrected in (("direct", False), ("retained", False), ("direct", True),
+                                    ("organized", True), ("retained", True)):
+            received = delivery != "retained"
+            with self.subTest(delivery=delivery, corrected=corrected):
                 service, sid, run, step, _ = self.prepare_step(tools=[READ_SOURCE_TOOL])
                 spec = json.loads(service.store.require("research_runs", run)["spec"])
                 parent = dict(spec=spec, status="running", revision=1, messages=spec["messages"], turn_count=0, last_event_seq=1)
@@ -406,7 +408,8 @@ class CaptureProjectionTests(unittest.TestCase):
                             service.store.preserve_native_snapshot(sid, sub["run_id"], 1)
                     source.update(context_version=1, messages=[])
                 if corrected:
-                    invalid = {"content": [{"type": "text", "text": '{"Method":"Main-Response","message":'}]}
+                    invalid = {"content": [{"type": "text", "text": '{"Method":"Main-Response","message":"'
+                                + "1,2,3\n" * 3000 + 'Exclude "wet air" at 8 K.'}]}
                     observe(service, dict(source, revision=2, status="completed", result=invalid,
                         messages=source["messages"] + [dict(invalid, role="assistant", message_id="invalid")]))
                     consume(service, sub["run_id"])
@@ -423,14 +426,36 @@ class CaptureProjectionTests(unittest.TestCase):
                 wire = json.loads(receipt["payload"])
                 answer = {"content": [{"type": "text", "text": json.dumps({"Deep-Reasoning": "Check limits.",
                     "Research-Relay": {"state": "Continue", "tx_task": "Measure", "rx_task": "Verify"}})}]}
-                observe(service, dict(parent, status="completed", revision=2, result=answer,
-                                      messages=parent["messages"] + ([wire] if received else [])))
+                delivered = parent["messages"] + ([wire] if received else [])
+                if delivery == "organized":
+                    from aros_research.context.file_locations import MARKER
+                    wire["content"].append({"type": "text", "text": MARKER + "{}"})
+                    with service.store.transaction(sid):
+                        service.db.execute("UPDATE research_outbox SET payload=:payload WHERE command_id=:id",
+                            {"payload": json.dumps(wire), "id": "branch-result:" + branch["id"]})
+                    self._save_cut(service, sid, "parent", dict(parent, revision=2, messages=delivered), when=created)
+                    delivered = []
+                observe(service, dict(parent, status="completed", revision=3, result=answer, messages=delivered))
                 consume(service, run)
                 child = fork(service, sid, step, command_id="child")
                 caller = {"domain": {"session_id": child["id"]}, "scope": spec["scope"]}
                 state = service.context_state(child["id"])
                 events = [event for _, group in read_steps(service, state, visible_conversation_ids=set()) for event in group]
                 result, = [event for event in events if event["kind"] in ("tool_result", "input_observation")]
+                if corrected:
+                    returned = json.loads(wire["content"][0]["text"].split("\n", 1)[1])
+                    earlier = next(m for m in returned["messages"] if m["message_id"] == "invalid")
+                    previous = json.loads(earlier["content"][0]["text"].split(": ", 1)[1])["ref"]
+                    self.assertEqual(previous["run_id"], sub["run_id"])
+                    if received:
+                        self.assertEqual(result["content"], wire["content"])
+                        page = read_source(service, previous, caller=caller, query="wet air", limit=80)
+                        self.assertIn("at 8 K", page["text"])
+                    else:
+                        with self.assertRaises(KeyError):
+                            read_source(service, previous, caller=caller)
+                    with self.assertRaises(KeyError):
+                        read_source(service, dict(previous, run_id=final_id, message_id="answer"), caller=caller)
                 if received:
                     self.assertEqual(result["kind"], "input_observation")
                     returned = json.loads(result["content"][0]["text"].split("\n", 1)[1])

@@ -53,9 +53,10 @@ def inherited_steps(service, context):
     return [(session_id, step, cuts[session_id]) for session_id, step in records if session_id in cuts]
 
 
-def returned_branch_tools(service, context, session_id, step_id, run_id, scope):
-    """Resolve only tools in the frozen handoff, including original response attempts."""
+def returned_branch_messages(service, context, session_id, step_id, run_id, scope, *, requested=None):
+    """Select returned tools for history, or one exact message for an explicit read."""
     from aros_research.spirit.response_recovery import correction_sources
+    from .file_locations import MARKER
 
     cut = None
     if context is not None:
@@ -70,7 +71,7 @@ def returned_branch_tools(service, context, session_id, step_id, run_id, scope):
             UNION SELECT r.id FROM candidates c JOIN research_runs r ON r.parent_run_id=c.id
                 WHERE r.kind='branch' AND r.session_id=:session AND r.step_id=:step
         )
-        SELECT b.id AS branch_id,b.receipt_message_id,b.snapshot_id,b.source_run_id,o.payload,
+        SELECT b.id AS branch_id,b.receipt_message_id,b.snapshot_id,b.source_run_id,p.revision AS parent_revision,o.payload,
                r.id,r.session_id,r.step_id,r.kind,r.actor,r.parent_run_id,r.control_data
         FROM research_branches b JOIN research_runs p ON p.id=b.source_run_id AND p.session_id=b.session_id
         JOIN research_runs r ON r.id=b.run_id AND r.step_id=p.step_id AND r.session_id=b.session_id
@@ -101,7 +102,10 @@ def returned_branch_tools(service, context, session_id, step_id, run_id, scope):
     if wire.get("message_id") != row["receipt_message_id"] or wire.get("role") != "user":
         return {}
     try:
-        receipt = json.loads(wire["content"][-1]["text"].partition("\n")[2])
+        # Input delivery can append a file location notice after the handoff.
+        blocks = wire["content"]
+        block = blocks[-2] if blocks[-1].get("text", "").startswith(MARKER) else blocks[-1]
+        receipt = json.loads(block["text"].partition("\n")[2])
     except (KeyError, IndexError, ValueError):
         return {}
     if (not isinstance(receipt, dict) or receipt.get("schema") != OBSERVATIONS_SCHEMA
@@ -109,9 +113,20 @@ def returned_branch_tools(service, context, session_id, step_id, run_id, scope):
             or receipt.get("source_snapshot") != row["snapshot_id"] or receipt.get("run_id") != row["id"]
             or type(receipt.get("revision")) is not int or not isinstance(receipt.get("messages"), list)):
         return {}
-    tools = {m["message_id"]: m for m in receipt["messages"] if m.get("role") == "tool"
-             or (m.get("role") == "assistant" and m.get("tool_calls"))}
-    if not tools:
+    messages = {}
+    for item in receipt["messages"]:
+        if not isinstance(item, dict) or not isinstance(item.get("message_id"), str):
+            return {}
+        mid = item["message_id"]
+        if requested is not None and requested != mid:
+            continue
+        if mid in messages:
+            return {}
+        if item.get("role") == "tool" or (item.get("role") == "assistant" and (requested or item.get("tool_calls"))):
+            messages[mid] = item
+        elif requested:
+            return {}
+    if not messages:
         return {}
     row["revision"] = receipt["revision"]
     result = {}
@@ -123,11 +138,34 @@ def returned_branch_tools(service, context, session_id, step_id, run_id, scope):
                 or any(registered_scope.get(k) != scope.get(k) for k in ("user_id", "workspace_id"))):
             return {}
         result[source["id"]] = {"revision": source["revision"], "run_id": source["id"],
-                                "owner": owner, "messages": tools}
+                                "owner": owner, "messages": messages}
+    if requested and messages[requested]["role"] == "assistant" and not messages[requested].get("tool_calls"):
+        result[run_id]["handoff"] = ({"id": row["source_run_id"], "revision": row["parent_revision"]}, wire)
     return result
 
 
-def returned_tool(receipt, snapshot, origin, message):
+def _received_handoff(service, session_id, through, parent, wire):
+    """A retained outbox item alone does not show that the parent saw a prose link."""
+    def captures():
+        # The committed parent normally contains the reply. An earlier
+        # archive matters when its context changed before the Step ended.
+        latest = _capture(service, session_id, parent["id"], parent["revision"], through)
+        if latest:
+            yield json.loads(latest["snapshot"])
+        earlier = dict(parent, revision=parent["revision"] - 1) if latest else parent
+        for _, snapshot in iter_snapshots(service, earlier, session_id, through=through):
+            yield snapshot
+
+    for snapshot in captures():
+        received = [m for m in snapshot.get("messages", []) if m["message_id"] == wire["message_id"]]
+        if received:
+            return ((snapshot.get("spec") or {}).get("run_id") == parent["id"]
+                    and len(received) == 1 and received[0].get("role") == "user"
+                    and received[0].get("content") == wire["content"])
+    return False
+
+
+def returned_message(receipt, snapshot, origin, message, *, requested=None):
     """Match a saved observation to its full or compact delivery, including its original location."""
     from aros_research.source_tools import name
     from aros_research.spirit.branch_context import compact_observation
@@ -139,6 +177,11 @@ def returned_tool(receipt, snapshot, origin, message):
         return False
     ref = reference({"run_id": spec["run_id"], "revision": snapshot["revision"],
                      "message_id": message["message_id"]})
+    if "handoff" in receipt:
+        # Plain answers have their own publication. Only honor the exact link
+        # supplied when a long answer or a correction attempt was compacted.
+        link = {key: value for key, value in (requested or {}).items() if key != "content_index"}
+        return bool(link and sent != message and compact_observation(message, name(spec), link) == sent)
     # A direct return can predate a second, pinned locator for the same revision.
     if origin and snapshot["revision"] == receipt["revision"]:
         if message == sent or compact_observation(message, name(spec), ref) == sent:
@@ -287,6 +330,13 @@ def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_i
 
 def snapshots(service, run, session_id, *, through=None):
     return list(iter_snapshots(service, run, session_id, through=through))
+
+
+def _capture(service, session_id, run_id, revision, through):
+    return service.store.one("""SELECT id,snapshot FROM research_native_snapshots
+        WHERE run_id=:run AND revision=:revision AND session_id=:session
+            AND (CAST(:cut AS TEXT) IS NULL OR created_at<=:cut)""",
+        {"run": run_id, "revision": revision, "session": session_id, "cut": through})
 
 
 def _run_snapshot(service, session_id, run_id, revision):
@@ -542,7 +592,8 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
         if through is None:
             raise missing
         if run["kind"] == "branch":
-            sources = returned_branch_tools(service, context, run["session_id"], run["step_id"], ref["run_id"], current)
+            sources = returned_branch_messages(service, context, run["session_id"], run["step_id"], ref["run_id"],
+                                               current, requested=ref.get("message_id"))
             returned = sources.get(ref["run_id"])
             if (not returned or ref["revision"] > returned["revision"]
                     or ref.get("message_id") not in returned["messages"]):
@@ -561,9 +612,7 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
             revision=ref["revision"], job_id=ref["continuation_job_id"], through=through,
             observer=observer, message_id=ref.get("message_id"), returned_branch=bool(returned))), ({}, None))
     else:
-        saved = service.store.one("""SELECT id,snapshot FROM research_native_snapshots
-            WHERE run_id=:run AND revision=:revision AND session_id=:session
-                AND (CAST(:cut AS TEXT) IS NULL OR created_at<=:cut)""", values)
+        saved = _capture(service, source_session, ref["run_id"], ref["revision"], through)
         if saved is None:
             origin, snapshot = next(iter(_continuation_snapshots(service, source_session, ref["run_id"],
                 revision=ref["revision"], through=through)), ({}, None))
@@ -595,7 +644,9 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
         if any(m["message_id"] == ref["message_id"] for m in spec.get("messages", [])):
             raise missing
         observed = project({"run_id": ref["run_id"], "revision": ref["revision"], "messages": messages})["messages"]
-        if not observed or not returned_tool(returned, snapshot, origin, observed[0]):
+        if not observed or not returned_message(returned, snapshot, origin, observed[0], requested=ref):
+            raise missing
+        if "handoff" in returned and not _received_handoff(service, source_session, through, *returned["handoff"]):
             raise missing
     resolved = reference({**ref, **origin})
     if original:

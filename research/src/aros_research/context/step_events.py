@@ -16,7 +16,7 @@ from .compiler import actor_label
 from .history_selection import history_step_is_complete
 from .measurement import history_exceeds, history_size, measure
 from .meta_trace import output_object, result_source, result_text
-from .native_source import inherited_steps, iter_snapshots, reference, returned_branch_tools, returned_tool
+from .native_source import inherited_steps, iter_snapshots, reference, returned_branch_messages, returned_message
 
 
 INTRO = (
@@ -118,7 +118,7 @@ def _run_events(run, snapshots, conversation, visible, *, seen=None, coverage=No
         projected = {message["message_id"]: message for message in projected}
         for index, original in originals:
             message = projected.get(original["message_id"])
-            if message is None or (returned and not returned_tool(returned, snapshot, origin, message)):
+            if message is None or (returned and not returned_message(returned, snapshot, origin, message)):
                 continue
             source = _ref(run, snapshot, message, index, origin)
             for call in message.get("tool_calls", []):
@@ -243,7 +243,7 @@ def _step_runs(service, rows, seen, excluded, session, session_id):
         if run["kind"] == "branch" and (inherited is not None or run["corrected"]):
             # A syntax correction keeps earlier observations in the new prefix.
             # Use their original Runs and omit that prefix in the final Run.
-            sources = returned_branch_tools(service, inherited, session_id, run["step_id"], run["id"], session["scope"])
+            sources = returned_branch_messages(service, inherited, session_id, run["step_id"], run["id"], session["scope"])
             for ident, returned in sources.items():
                 if ident not in excluded and (ident != run["id"] or inherited is not None):
                     yield dict(run, id=ident, revision=returned["revision"], snapshot=None), returned
