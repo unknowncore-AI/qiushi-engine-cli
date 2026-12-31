@@ -1130,7 +1130,17 @@ pub(super) fn session_text(
                 plain(field(note, "text"))
             ));
         }
-        let mut files = published_files(data, false).peekable();
+        let mut files = file_references(data)
+            .map(|file| {
+                let source = if file.snapshot.is_some() {
+                    "Snapshot"
+                } else {
+                    "Current"
+                };
+                plain(&format!("{source} · {file}"))
+            })
+            .chain(file_errors(data))
+            .peekable();
         if files.peek().is_some() {
             if publication.is_some() {
                 text.push_str("\n\nClosing publication files");
@@ -1360,6 +1370,12 @@ mod status_tests {
             "Spirit\nSnapshot · figures/plot.pdf  /outputs 3\nFile (current): draft/figure #2.pdf"
         );
         assert_eq!(message(&numbered), message(&publication));
+        let result = json!({"step":3, "outputs":publication["outputs"]});
+        let summary = session_text(&json!({}), "Complete", false, "cli", Some(&result));
+        assert!(summary.contains(
+            "Files from Step 3\nSnapshot · figures/plot.pdf\nCurrent · draft/figure #2.pdf"
+        ));
+        assert!(!summary.contains("original"));
     }
 
     #[test]
