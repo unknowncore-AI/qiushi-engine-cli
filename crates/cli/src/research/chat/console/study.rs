@@ -54,10 +54,13 @@ impl Study {
             [only] => Some(display::question_ref(only)).filter(|id| !id.is_empty()),
             _ => None,
         };
-        for (status, title) in [
-            ("pending", "Awaiting your answer"),
-            ("open", "Optional feedback"),
-        ] {
+        let mut notice = display::decision_notice(snapshot);
+        let title = if notice.is_some() {
+            "Unanswered questions"
+        } else {
+            "Awaiting your answer"
+        };
+        for (status, title) in [("pending", title), ("open", "Optional feedback")] {
             let mut questions = pending
                 .iter()
                 .copied()
@@ -67,6 +70,9 @@ impl Study {
                 continue;
             }
             self.section(title);
+            if let Some(note) = notice.take() {
+                self.lines.push((Tone::Muted, note.into(), usize::MAX));
+            }
             for decision in questions {
                 let mut question = display::decision_prompt(decision);
                 if let Some(number) = decision["active_number"].as_u64() {
@@ -668,4 +674,32 @@ fn panel_joins_excerpts_by_publication_and_refreshes_file_ownership() {
         assert!(study.lines.iter().any(|line| line.1.contains(text)));
     }
     assert!(!Panel::new(&snapshot).fill(&mut json!({"conversation":[{"id":"other"}]}), &[]));
+}
+
+#[test]
+fn stopping_preserves_questions_and_explains_what_an_answer_does() {
+    use serde_json::json;
+    let mut session = json!({"status":"cancelled","decisions":[
+        {"id":"a","active_number":1,"status":"pending","question":"Which band?"},
+        {"id":"b","active_number":2,"status":"open","question":"Any notes?"}
+    ]});
+    let mut study = Study::new(&session);
+    for (state, action) in [
+        ("cancelled", "Start a new loop"),
+        ("paused", "Resume research"),
+    ] {
+        session["execution_control"] = json!({"state":state});
+        study.update(&session);
+        for text in [
+            study.rows(80, 20, 0).join("\n"),
+            display::decisions(&session, "cli"),
+        ] {
+            assert_eq!(text.matches(action).count(), 1, "{text}");
+            assert!(!text.contains("Awaiting your answer"));
+            assert!(text.contains("Which band?") && text.contains("Any notes?"));
+            assert!(text.contains("/answer") || text.contains("/decisions"));
+        }
+    }
+    session["decisions"] = json!([]);
+    assert!(display::decisions(&session, "cli").is_empty());
 }

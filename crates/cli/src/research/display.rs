@@ -886,11 +886,26 @@ fn prompt(item: &Value, session: &Value, command: &str) -> String {
     )
 }
 
+pub(super) fn decision_notice(session: &Value) -> Option<&'static str> {
+    if session.get("execution_control").is_some_and(Value::is_null) {
+        return None;
+    }
+    match super::wait::outcome(session)? {
+        "cancelled" => Some("Your answer will be saved. Start a new loop to continue."),
+        "paused" => Some("Your answer will be saved. Resume research separately to continue."),
+        _ => None,
+    }
+}
+
 pub(super) fn decisions(session: &Value, command: &str) -> String {
-    pending_decisions(session)
+    let prompts = pending_decisions(session)
         .map(|item| prompt(item, session, command))
         .collect::<Vec<_>>()
-        .join("\n\n")
+        .join("\n\n");
+    match decision_notice(session) {
+        Some(note) if !prompts.is_empty() => format!("{note}\n{prompts}"),
+        _ => prompts,
+    }
 }
 
 fn choice_hint(item: &Value) -> String {
