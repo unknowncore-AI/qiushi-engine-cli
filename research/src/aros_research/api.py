@@ -33,6 +33,12 @@ class ApiError(ValueError):
         super().__init__(message)
 
 
+class _LoopStart:
+    def __init__(self):
+        self.finished = Future()
+        self.controls = None
+
+
 class ResearchApplication:
     def __init__(self, data_dir: str | Path, gateway, *, wake=None, universe_executable=None, user_id=None,
                  personal_user_id=None, storage: StorageConfig | None = None):
@@ -43,6 +49,7 @@ class ResearchApplication:
         self._loop_starts = {}
         self._creating = {}
         self._launch_lock = threading.Lock()
+        self._launch_open = threading.Lock()
         from .trace_tools import ScalingReceipts
         self.scaling_receipts = ScalingReceipts()
         self.wake = wake or (lambda _: None)
@@ -123,10 +130,14 @@ class ResearchApplication:
         self._pending_session_areas[key] = tuple(retry)
 
     @contextmanager
-    def service(self, *, sql_only=False):
+    def service(self, *, sql_only=False, launching=False):
         """Keep the schema check and a short query batch on one connection when no external calls are needed."""
         from .core import ResearchService
-        with closing(connect(self.db_target("research"))) as db, (db.session() if sql_only else nullcontext()):
+        # Avoid opening hundreds of cold SQLite handles at once. Only launches
+        # share this lock, and release it before any queries or Host calls.
+        with self._launch_open if launching and self._launches else nullcontext():
+            db = connect(self.db_target("research"))
+        with closing(db), (db.session() if sql_only else nullcontext()):
             shared_context = (lambda scope, *, task=None: self.memory().shared_context(scope, task=task)) if self.universe_executable else None
             from .long_memory_access import selected
             from .knowledge_access import context_map
@@ -135,6 +146,7 @@ class ResearchApplication:
             from .knowledge.model_binding import bind_pending
             service = ResearchService(db, self.gateway,
                                   scaling_receipts=self.scaling_receipts,
+                                  before_control=self._observe_starts,
                                   shared_context=shared_context,
                                   history_context=(lambda session_id, **kwargs: selected(self, session_id, **kwargs)) if self.universe_executable else None,
                                   knowledge_context=(lambda scope, session_id, **kwargs: context_map(self, scope, session_id, **kwargs)) if self.universe_executable else None,
@@ -168,22 +180,38 @@ class ResearchApplication:
 
     @contextmanager
     def _starting_loop(self, session_id, command_id):
-        if not command_id or not isinstance(command_id, str):
-            yield
-            return
-        key = session_id, command_id
-        finished = Future()
+        key = session_id, command_id if isinstance(command_id, str) else None
+        start = _LoopStart()
         with self._launch_lock:
-            self._loop_starts.setdefault(key, set()).add(finished)
+            self._loop_starts.setdefault(key, set()).add(start)
         try:
-            yield
+            yield start
         finally:
             with self._launch_lock:
                 starts = self._loop_starts[key]
-                starts.remove(finished)
+                starts.remove(start)
                 if not starts:
                     del self._loop_starts[key]
-            finished.set_result(None)
+            start.finished.set_result(None)
+
+    def _observe_starts(self, service, session_id, start=None):
+        # A cancellation can be committed before an earlier POST even gets a
+        # database handle. Capture the cursor before that write for those POSTs.
+        from .core.execution_control import command_cursor
+
+        if start is None:
+            with self._launch_lock:
+                waiting = [item for (sid, _), items in self._loop_starts.items()
+                           if sid == session_id for item in items if item.controls is None]
+            if not waiting:
+                return
+        else:
+            waiting = [start]
+        position = command_cursor(service, session_id)
+        with self._launch_lock:
+            for item in waiting:
+                if item.controls is None:
+                    item.controls = position
 
     @staticmethod
     def _await_launch(operations):
@@ -204,7 +232,7 @@ class ResearchApplication:
         # Wait only for this command, outside SQL. A finished POST is not
         # confirmation: check the committed command and the current Loop.
         with self._launch_lock:
-            starts = tuple(self._loop_starts.get((session_id, command_id), ()))
+            starts = tuple(item.finished for item in self._loop_starts.get((session_id, command_id), ()))
         self._await_launch(starts)
         with self.service(sql_only=True) as service, read_snapshot(service.db):
             try:
@@ -263,7 +291,7 @@ class ResearchApplication:
             payload["tools"] = self.default_tools()
             payload["tool_policy"] = "host"
 
-        with self.service() as service:
+        with self.service(launching=True) as service:
             created = service.create_session(goal, command_id=command_id,
                 include_snapshot=False, launch_queue=self._launches, **payload,
                 source_validator=lambda session, sources: validate(self, session, sources, project_access=project_access))
@@ -336,7 +364,7 @@ class ResearchApplication:
             return self._create_session(payload, query, command_id, project_access)
         start = method == "POST" and len(parts) == 3 and parts[0] == "sessions" and parts[2] == "loops"
         pending = self._starting_loop(parts[1], command_id) if start else nullcontext()
-        with pending, self.service() as service:
+        with pending as opening, self.service(launching=start) as service:
             if parts == ["model-defaults"]:
                 from .core.model_defaults import configure, read
                 user_id = (query.get("user_id", [self.user_id])[0] if method == "GET"
@@ -713,7 +741,9 @@ class ResearchApplication:
                                                     command_id="reply:" + result["id"])
                     elif action == "loops":
                         from .loop_compat import start_fields
+                        self._observe_starts(service, session_id, opening)
                         result = service.start_loop(session_id, command_id=command_id,
+                                                    observed_controls=opening.controls,
                                                     include_snapshot=False, launch_queue=self._launches,
                                                     **start_fields(payload))
                     elif action == "control":

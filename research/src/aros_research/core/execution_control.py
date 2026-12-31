@@ -102,6 +102,8 @@ def interrupt_continuation(service, session_id, *, code, message, work):
         service.store.event(session_id, "execution_interrupted", {"code": code, "message": message, "work": work})
         source = {"kind": "session", "session_id": session_id,
                   "event_seq": service.store.event_cursor(session_id)}
+        if service.before_control:
+            service.before_control(service, session_id)
         service.store.enqueue(session_id, None, "domain_interruption", {
             "scope": state["scope"], "expected_revision": state["revision"],
             "interruption": {"code": code, "message": message, "detected_at": detected_at, "source": source}},

@@ -19,6 +19,17 @@ class SQLiteWriterTests(unittest.TestCase):
         self.pool = SQLiteConnections(self.path.parent)
         self.addCleanup(self.pool.close)
 
+    def test_launch_inside_an_owner_transaction_keeps_its_connection(self):
+        from contextlib import closing
+        from aros_research.storage.sqlite_pool import SQLiteQueue
+
+        with self.pool.use(), closing(connect(self.path)) as db, db.transaction(write=True):
+            db.execute("INSERT INTO samples VALUES (7)")
+            with db.wait_for_turn(SQLiteQueue(1)):
+                self.assertTrue(db.in_transaction)
+                self.assertEqual(db.execute("SELECT value FROM samples").fetchone()[0], 7)
+        self.assertEqual(self.owner.execute("SELECT value FROM samples").fetchone()[0], 7)
+
     def test_timeout_leaves_queue_and_connection_usable(self):
         with self.pool.use():
             other = connect(self.path)

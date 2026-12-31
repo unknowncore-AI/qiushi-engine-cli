@@ -338,6 +338,19 @@ class Connection:
                     self._source_lease.__exit__(None, None, None)
                     self._source_lease = None
 
+    @contextmanager
+    def wait_for_turn(self, queue):
+        """Leave the SQLite pool free while waiting outside a transaction."""
+        if self._shared_engine is None or self.in_transaction or self._depth:
+            with queue.turn():
+                yield
+            return
+        self.connection.close()
+        self.connection = None
+        with queue.turn():
+            self.connection = self.engine.connect()
+            yield
+
     def _begin_queued_write(self, turn):
         # Share the configured busy timeout with SQLite if another process also writes.
         raw = self.connection.connection.driver_connection

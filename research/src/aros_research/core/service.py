@@ -53,7 +53,7 @@ class ResearchService:
 
     def __init__(self, database: Connection, gateway: RunGateway, *, shared_context=None, history_context=None,
                  knowledge_context=None, tool_catalog=None, support_work=None, support_control=None,
-                 bind_deferred_models=None, scaling_receipts=None):
+                 bind_deferred_models=None, scaling_receipts=None, before_control=None):
         self.store = ResearchStore(database)
         self.db = database
         self.gateway = gateway
@@ -65,6 +65,7 @@ class ResearchService:
         self.support_control = support_control
         self.bind_deferred_models = bind_deferred_models
         self.scaling_receipts = scaling_receipts
+        self.before_control = before_control
         from aros_research.lifecycle import ResearchLifecycle
         self.lifecycle = ResearchLifecycle(self)
         from aros_research.organization import ResearchOrganization
@@ -294,7 +295,7 @@ class ResearchService:
             verified = source_validator({"scope": encode(scope)}, sources)
         # An existing receipt must not wait behind fresh launches to finish
         # directory work. Recheck identity and input inside the transaction.
-        opening = launch_queue.turn() if launch_queue and not previous else nullcontext()
+        opening = self.db.wait_for_turn(launch_queue) if launch_queue and not previous else nullcontext()
         with opening, self.store.transaction(ident, command_id=command_id,
                 owner=("session_create", identity("create")) if ident is None and not command_id else None,
                 owners=[("project", project)] if project else ()):
@@ -379,11 +380,13 @@ class ResearchService:
 
     def start_loop(self, session_id, *, goal=None, mode=None, max_steps=UNSET, stage=None,
                     agent=None, phase=None, delivery=False, command_id=None, caller_run_id=None,
-                    expected_domain_revision=None, include_snapshot=True, launch_queue=None):
+                    expected_domain_revision=None, include_snapshot=True, launch_queue=None,
+                    observed_controls=None):
         from aros_research.loop_work import coordinate, refresh
         from .execution_control import command_cursor
         # A later cancellation must not turn an outstanding start into a restart.
-        observed_controls = command_cursor(self, session_id)
+        if observed_controls is None:
+            observed_controls = command_cursor(self, session_id)
         with coordinate(self, session_id):
             if not self.db.in_transaction:
                 refresh(self, session_id)
@@ -439,7 +442,7 @@ class ResearchService:
         # Network observations and the per-Session lock must not hold up other launches.
         # Keep a revision-sensitive restart adjacent to its Host observation.
         queued = launch_queue is not None and not restarting and expected_domain_revision is None
-        opening = launch_queue.turn() if queued else nullcontext()
+        opening = self.db.wait_for_turn(launch_queue) if queued else nullcontext()
         with opening, self.store.transaction(session_id, command_id=command_id):
             check(self, session_id)
             saved = self.store.replay(command_id, "start_loop", request)
@@ -1157,6 +1160,8 @@ class ResearchService:
         payload = {"scope": json.loads(session["scope"]), "action": action, "loop_id": session["current_loop"]}
         if expected_revision is not None:
             payload["expected_revision"] = expected_revision
+        if self.before_control:
+            self.before_control(self, session["id"])
         self.store.enqueue(session["id"], None, "domain_control",
                            payload, command_id)
 

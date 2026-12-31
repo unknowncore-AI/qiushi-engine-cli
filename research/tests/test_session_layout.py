@@ -200,6 +200,59 @@ class SessionLayoutTests(unittest.TestCase):
             second.result()
         self.assertEqual(entered, [1, 2])
 
+    def test_an_earlier_start_waiting_to_open_sqlite_cannot_undo_cancellation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from aros_research import api
+        from aros_research.core.execution_control import dispatch_controls
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        host = Mock(spec=["control_domain", "domain_state"])
+        host.control_domain.return_value = {"revision": 1}
+        host.domain_state.side_effect = lambda scope, sid: {
+            "scope": scope, "session_id": sid, "revision": 1, "state": "cancelled", "interruption": None}
+        app = ResearchApplication(root, host)
+        with app.service() as service:
+            sid = service.create_session("Inspect", scope={"user_id": "u", "workspace_id": "w"},
+                workspace_root=root, model={"model": "fixture"}, sync_instruction_files=False,
+                include_snapshot=False)["id"]
+
+        entered, release = Event(), Event()
+        connect = api.connect
+
+        def slow_open(target):
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(10))
+            return connect(target)
+
+        url = f"/v1/research/sessions/{sid}/loops?view=receipt"
+        with patch.object(api, "connect", slow_open), ThreadPoolExecutor(1) as pool:
+            before = pool.submit(app.dispatch, "POST", url, {"command_id": "before"})
+            try:
+                self.assertTrue(entered.wait(5))
+                with app.service() as service:
+                    service.cancel(sid, command_id="stop", include_snapshot=False)
+                    dispatch_controls(service, sid)
+                    host.control_domain.assert_called_once()
+            finally:
+                release.set()
+            with self.assertRaises(HarnessError) as conflict:
+                before.result(5)
+            self.assertEqual(conflict.exception.error["code"], "execution_control_conflict")
+        self.assertFalse(app._loop_starts)
+        with app.service() as service:
+            self.assertTrue(service.store.require("research_sessions", sid)["cancelled"])
+            self.assertFalse(service.store.all("SELECT id FROM research_loops"))
+            self.assertIsNone(service.store.one("SELECT id FROM research_commands WHERE id='before'"))
+
+        restart = app.dispatch("POST", url, {"command_id": "after"})
+        self.assertEqual(app.dispatch("POST", url, {"command_id": "after"}), restart)
+        with app.service() as service:
+            self.assertEqual(service.store.require("research_sessions", sid)["current_loop"], restart["current_loop"])
+            self.assertEqual(service.store.all("SELECT id FROM research_loops"), [{"id": restart["current_loop"]}])
+
+
     def test_cancel_during_job_lookup_does_not_restart_the_session(self):
         root = self.enterContext(tempfile.TemporaryDirectory())
         host = Mock(spec=["jobs"])
@@ -265,6 +318,36 @@ class SessionLayoutTests(unittest.TestCase):
             owner = service.store.one("SELECT session_id,owner_scope FROM research_budget_groups")
             self.assertEqual(owner["session_id"], sid)
             self.assertEqual(json.loads(owner["owner_scope"]), scope)
+
+    def test_launch_waiters_return_their_handles_before_waiting_for_a_writer(self):
+        from contextlib import closing, contextmanager
+        from aros_research.storage.sqlite_pool import SQLiteConnections
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        app = ResearchApplication(root, None)
+        connections = self.enterContext(closing(SQLiteConnections(root)))
+        self.enterContext(connections.use())
+        with app.service() as service:
+            pool = service.db.engine.pool
+        waiting = []
+
+        @contextmanager
+        def queued():
+            waiting.append(pool.checkedout())
+            with app.service(sql_only=True) as reader:
+                reader.db.execute("SELECT 1").fetchone()
+                self.assertEqual(pool.checkedout(), 1)
+            yield
+
+        with patch.object(app._launches, "turn", queued):
+            receipt = app.dispatch("POST", "/v1/research/sessions?view=receipt", {
+                "command_id": "first", "scope": {"user_id": "u", "workspace_id": "w"},
+                "workspace_root": root, "goal": "Measure", "tools": [],
+                "model": {"model": "fixture"}, "sync_instruction_files": False})
+            app.dispatch("POST", f"/v1/research/sessions/{receipt['id']}/loops?view=receipt",
+                         {"command_id": "first:start"})
+        self.assertEqual(waiting, [0, 0])
+        self.assertEqual(pool.checkedout(), 0)
 
     def test_receipt_arriving_while_its_start_is_queued_waits_for_the_commit(self):
         from concurrent.futures import ThreadPoolExecutor
