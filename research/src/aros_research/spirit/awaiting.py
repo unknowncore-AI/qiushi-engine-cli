@@ -249,8 +249,7 @@ def _observe(service, session_id, condition, run, budget_waits, scope):
     return bool(satisfied), observed
 
 
-def _human_inputs(service, run, tool_call_id, after, native):
-    from aros_research.storage.sql import json_text
+def _human_input_ids(service, run, tool_call_id, after, native):
     call_index = next((i for i, message in enumerate(native)
         if any(call["tool_call_id"] == tool_call_id for call in message.get("tool_calls", []))), len(native))
     # Inputs can arrive after the model issued wait_for but before its durable
@@ -265,8 +264,7 @@ def _human_inputs(service, run, tool_call_id, after, native):
               "run": run["id"], "prefix": "input:" + run["id"] + ":"}
     params.update({f"input{index}": identifier for index, identifier in enumerate(sorted(identifiers))})
     unread = " OR m.id IN (" + ",".join(":" + key for key in params if key.startswith("input")) + ")" if identifiers else ""
-    input_id = json_text(service.db.dialect, "o.payload", "message_id")
-    humans = service.store.all(f"""SELECT m.id,m.seq,{input_id} AS input_id FROM research_messages m
+    humans = service.store.all(f"""SELECT m.id,m.seq FROM research_messages m
         LEFT JOIN research_outbox o ON o.run_id=:run AND o.operation='input' AND o.command_id=:prefix || m.id
         WHERE m.session_id=:session AND m.actor='human' AND m.kind!='mode_revision'
         AND (m.recipient IS NULL OR m.recipient=:actor)
@@ -280,8 +278,29 @@ def _human_inputs(service, run, tool_call_id, after, native):
     # An accepted input receipt alone cannot establish that this model read it.
     # Only input routed to this Main interrupts its wait; Session history is
     # inherited separately at the next research/context boundary.
-    selected = [human["id"] for human in humans if human["seq"] > after or human["id"] in identifiers
-                or (human["input_id"] and human["input_id"] not in visible and human["id"] not in visible)]
+    selected, unresolved = [], {}
+    for human in humans:
+        mid = human["id"]
+        if human["seq"] > after or mid in identifiers:
+            selected.append(mid)
+        elif mid not in visible and mid + suffix not in visible:
+            unresolved[params["prefix"] + mid] = mid
+    if unresolved:
+        # A reassigned reply can retain its original input ID. Decode only
+        # unmatched deliveries. PostgreSQL jsonb rejects NUL in unrelated text.
+        keys = ("SELECT jsonb_array_elements_text(CAST(:commands AS jsonb))" if service.db.dialect == "postgresql"
+                else "SELECT value FROM json_each(:commands)")
+        for row in service.db.execute(f"""SELECT command_id,payload FROM research_outbox
+                WHERE run_id=:run AND operation='input' AND command_id IN ({keys})""",
+                {"run": run["id"], "commands": encode(list(unresolved))}):
+            alias = json.loads(row["payload"]).get("message_id")
+            if alias and alias not in visible:
+                selected.append(unresolved[row["command_id"]])
+    return selected
+
+
+def _human_inputs(service, run, tool_call_id, after, native):
+    selected = _human_input_ids(service, run, tool_call_id, after, native)
     if not selected:
         return []
     params = {f"message{index}": identifier for index, identifier in enumerate(selected)}
@@ -348,7 +367,7 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, 
     native = snapshot.get("messages", [])
     budget_waits = set()
     owner = None
-    if _human_inputs(service, run, tool_call_id, after, native):
+    if _human_input_ids(service, run, tool_call_id, after, native):
         satisfied = False
         observed = {"time": time.time(), "loop_status": _loop(service, session_id)}
     else:

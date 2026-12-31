@@ -169,6 +169,45 @@ class WaitDependencies(TestCase):
                                  include_snapshot=False)
         self.assertEqual(self.wait(peer, not_before=until), result)
 
+    def test_wait_recognizes_original_and_reassigned_input_ids_without_rereading_seen_bodies(self):
+        from unittest.mock import patch
+
+        session = self.session()
+        run = self.observe(session)
+        text = "Reference\0Exclude the upper face."
+        first, reassigned, unread = [self.service.message(session, text, recipient=run["actor"]) for _ in range(3)]
+        self.service.message(session, text, recipient="Agent3")
+        prefix = f"input:{run['id']}:"
+        alias = "earlier-reply"
+        with self.service.store.transaction(session):
+            key = {"command": prefix + reassigned["id"]}
+            query = "SELECT payload FROM research_outbox WHERE command_id=:command"
+            payload = json.loads(self.service.store.one(query, key)["payload"])
+            payload["message_id"] = alias
+            self.service.db.execute("UPDATE research_outbox SET payload=:payload WHERE command_id=:command",
+                                    {**key, "payload": json.dumps(payload)})
+        messages = [{"role": "user", "message_id": mid} for mid in
+                    (first["id"] + ":" + run["id"], alias, unread["id"] + ":another-run")]
+        messages.append({"role": "assistant", "tool_calls": [{"tool_call_id": "watch"}]})
+        snapshot = {**self.runs[run["id"]], "revision": run["revision"], "messages": messages}
+        kwargs = dict(actor=run["actor"], run_id=run["id"], tool_call_id="watch", snapshot=snapshot)
+        arguments = {"action": "wait_for", "condition": {"not_before": 4000000000}}
+        reads = []
+        select = self.service.store.all
+
+        def record(sql, params=None):
+            rows = select(sql, params)
+            reads.extend(row["id"] for row in rows if "content" in row and "id" in row)
+            return rows
+
+        with patch.object(self.service.store, "all", record):
+            reply = self.service.handle_session(session, arguments, **kwargs)
+        body = json.loads(reply["result"]["content"][0]["text"])
+        self.assertEqual([item["id"] for item in body["human_messages"]], [unread["id"]])
+        self.assertEqual(body["human_message"]["content"], [{"type": "text", "text": text}])
+        self.assertEqual(reads, [unread["id"]])
+        self.assertEqual(self.service.handle_session(session, arguments, **kwargs), reply)
+
     def test_wait_links_only_the_latest_message_and_replays_the_original_shape(self):
         session = self.session()
         run = self.observe(session)
