@@ -235,7 +235,7 @@ def enqueue_native(service, snapshot=None, *, run_id=None, through_event=None, a
         raise ValueError("Native trace admission requires its actual Run")
     if snapshot and spec.get("run_id") != run_id:
         raise ValueError("Native trace snapshot belongs to another Run")
-    row = service.store.one("SELECT session_id,step_id,actor,status FROM research_runs WHERE id=:id", {"id": run_id})
+    row = service.store.one("SELECT session_id,step_id,actor FROM research_runs WHERE id=:id", {"id": run_id})
     if not row and _personal_copilot(service, run_id):
         return None
     domain = spec.get("domain") or {}
@@ -245,12 +245,6 @@ def enqueue_native(service, snapshot=None, *, run_id=None, through_event=None, a
     source_session_id = row["session_id"] if row else domain.get("session_id") or session_id
     if domain.get("session_id") not in (None, source_session_id):
         raise ValueError("Native trace snapshot belongs to another Session")
-    if not service.store.one("SELECT id FROM research_sessions WHERE id=:id", {"id": session_id}):
-        raise KeyError(session_id)
-    if through_event is None and snapshot is not None:
-        through_event = snapshot.get("last_event_seq")
-    if through_event is not None and (type(through_event) is not int or through_event < 0):
-        raise ValueError("Native trace event cursor must be nonnegative")
     if step_id is None:
         step_id = (row["step_id"] if row else None) or domain.get("step_id")
     checkpoint = "COALESCE(trace_checkpoint,checkpoint)"
@@ -260,31 +254,38 @@ def enqueue_native(service, snapshot=None, *, run_id=None, through_event=None, a
         FROM research_run_contexts WHERE run_id=:run""", {"run": run_id}) if row and step_id is None else None
     if step_id is None and context:
         step_id = context["after_step_id"]
-    if step_id is not None:
-        step = _stage(service, step_id)
-        if step["session_id"] != source_session_id:
-            raise ValueError("Native trace Step belongs to another Session")
-    if source_session_id != session_id:
-        # A fork's existing immutable Step export establishes this exact
-        # source/target relationship. A caller cannot retarget arbitrary Runs.
-        inherited = step_id and service.store.one("""SELECT command_id FROM research_outbox
-            WHERE command_id=:command AND operation='trace_export'""",
-            {"command": f"trace-export:{session_id}:{step_id}"})
-        if not inherited:
-            raise ValueError("Native trace belongs to another Session")
-    payload = {"native_run_id": run_id, "target_session_id": session_id,
-               "source_session_id": source_session_id,
-               "actor": actor or (row["actor"] if row else None) or domain.get("kind") or "Agent",
-               "step_id": step_id, "through_event": through_event,
-               "initial": bool(context and context["purpose"] == "initial_dialogue")}
     command_id = f"trace-native:{session_id}:{run_id}"
     with service.store.transaction(None if service.db.in_transaction else session_id):
-        from .purge import session_selected
-        if session_selected(service, session_id):
+        # Read the target, Step owner and existing export under the same Session lock.
+        owner = service.store.one("""SELECT t.session_id AS step_session, p.session_id AS purging, o.payload
+            FROM research_sessions s
+            LEFT JOIN research_steps t ON t.id=:step
+            LEFT JOIN research_purge_sessions p ON p.session_id=s.id
+            LEFT JOIN research_outbox o ON o.command_id=:command AND p.session_id IS NULL
+            WHERE s.id=:session""", {"session": session_id, "step": step_id, "command": command_id})
+        if owner is None:
+            raise KeyError(session_id)
+        if through_event is None and snapshot is not None:
+            through_event = snapshot.get("last_event_seq")
+        if through_event is not None and (type(through_event) is not int or through_event < 0):
+            raise ValueError("Native trace event cursor must be nonnegative")
+        if step_id is not None:
+            if owner["step_session"] is None:
+                raise KeyError(step_id)
+            if owner["step_session"] != source_session_id:
+                raise ValueError("Native trace Step belongs to another Session")
+        if source_session_id != session_id:
+            # A fork's existing immutable Step export establishes this exact
+            # source/target relationship. A caller cannot retarget arbitrary Runs.
+            inherited = step_id and service.store.one("""SELECT command_id FROM research_outbox
+                WHERE command_id=:command AND operation='trace_export'""",
+                {"command": f"trace-export:{session_id}:{step_id}"})
+            if not inherited:
+                raise ValueError("Native trace belongs to another Session")
+        if owner["purging"] is not None:
             return None
-        previous = service.store.one("SELECT payload FROM research_outbox WHERE command_id=:id", {"id": command_id})
-        if previous:
-            saved = json.loads(previous["payload"])
+        if owner["payload"] is not None:
+            saved = json.loads(owner["payload"])
             # First observation fixes the directory's ownership and small Run
             # ordinal. A late completion cannot silently move existing files.
             payload = dict(saved)
@@ -299,6 +300,11 @@ def enqueue_native(service, snapshot=None, *, run_id=None, through_event=None, a
                 service.db.execute("""UPDATE research_outbox SET payload=:payload,state='pending',error=NULL
                     WHERE command_id=:id""", {"payload": encode(payload), "id": command_id})
         else:
+            payload = {"native_run_id": run_id, "target_session_id": session_id,
+                       "source_session_id": source_session_id,
+                       "actor": actor or (row["actor"] if row else None) or domain.get("kind") or "Agent",
+                       "step_id": step_id, "through_event": through_event,
+                       "initial": bool(context and context["purpose"] == "initial_dialogue")}
             if row and step_id is None and not payload["initial"]:
                 # Resolve implicit ownership once, before fixing the first path.
                 # Inherited exports above still require a recorded source Step.

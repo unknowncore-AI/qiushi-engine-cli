@@ -138,6 +138,31 @@ class TurnReaderTests(TestCase):
             "name": "read", "arguments": {"ref": ref, **options}})
         return json.loads(response["content"][0]["text"])
 
+    def test_native_trace_replay_rechecks_the_owner_and_pending_deletion(self):
+        service = self.service
+        command = trace_files.enqueue_native(service, run_id=self.run, through_event=5)
+        other = self.session()
+        service.start_loop(other, include_snapshot=False)
+        another = admit_step(service, other, execution_allowed=True)
+        foreign_step = service.store.require("research_runs", another)["step_id"]
+        with self.assertRaises(KeyError):
+            trace_files.enqueue_native(service, run_id=self.run, step_id="missing", through_event=9)
+        with self.assertRaisesRegex(ValueError, "Step belongs to another Session"):
+            trace_files.enqueue_native(service, run_id=self.run, step_id=foreign_step, through_event=9)
+        with self.assertRaisesRegex(ValueError, "trace belongs to another Session"):
+            trace_files.enqueue_native(service, run_id=self.run, target_session_id=other, through_event=9)
+        with service.store.transaction(self.sid):
+            with patch.object(service.store, "one", wraps=service.store.one) as reads:
+                self.assertEqual(trace_files.enqueue_native(service, run_id=self.run, through_event=4), command)
+            self.assertLessEqual(reads.call_count, 2)
+            service.db.execute("""INSERT INTO research_purges(command_id,kind,id,revision,scope,created_at)
+                SELECT 'purge','session',id,1,scope,created_at FROM research_sessions WHERE id=:id""", {"id": self.sid})
+            service.db.execute("INSERT INTO research_purge_sessions(session_id,command_id) VALUES(:id,'purge')",
+                               {"id": self.sid})
+            self.assertIsNone(trace_files.enqueue_native(service, run_id=self.run, through_event=10))
+        saved = service.store.one("SELECT payload FROM research_outbox WHERE command_id=:id", {"id": command})
+        self.assertEqual(json.loads(saved["payload"])["through_event"], 5)
+
     def test_owner_can_open_a_registered_runs_first_input_before_file_export(self):
         self.gateway.get = Mock(side_effect=AssertionError("loaded the whole Run"))
         self.gateway.read_input_page = Mock(return_value={"text": "波🌐"})
