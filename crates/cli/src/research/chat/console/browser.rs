@@ -368,15 +368,27 @@ impl Browser {
             .filter(|v| !v.paged())
             .and_then(|v| v.page.reading_position());
         page.publication = Some(request);
+        Ok(Self::preview(page, None))
+    }
+
+    pub(super) fn current_file(files: SessionFiles, path: &str) -> Result<Self> {
+        let relative = files
+            .session_relative(path)
+            .ok_or("The current file path is outside this session.")?;
+        let page = Page::new(relative.into(), Source::File);
+        Ok(Self::preview(page, Some(files)))
+    }
+
+    fn preview(page: Page, files: Option<SessionFiles>) -> Self {
         let mut browser = Self {
-            files: None,
+            files,
             parents: Vec::new(),
             page,
             pending: None,
             height: 1,
         };
         browser.refresh();
-        Ok(browser)
+        browser
     }
 
     pub(super) fn refresh(&mut self) {

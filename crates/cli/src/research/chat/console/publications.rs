@@ -84,14 +84,28 @@ impl Publications {
             self.current = current;
             return;
         }
-        let Some(file) = display::file_references(&self.record).nth(self.selected) else {
-            return;
-        };
-        match SessionFiles::new(api.clone(), session, FileRoot::Session)
-            .and_then(|files| Browser::publication(files, &file, current, self.preview.as_ref()))
-        {
+        let files = || SessionFiles::new(api.clone(), session, FileRoot::Session);
+        let (result, current) =
+            if let Some(file) = display::file_references(&self.record).nth(self.selected) {
+                let preview = files().and_then(|files| {
+                    Browser::publication(files, &file, current, self.preview.as_ref())
+                });
+                (preview, current || file.snapshot.is_none())
+            } else if let Some(path) = self
+                .missing_path(display::file_references(&self.record).count())
+                .filter(|_| current)
+            {
+                (
+                    files().and_then(|files| Browser::current_file(files, path)),
+                    true,
+                )
+            } else {
+                return;
+            };
+        match result {
             Ok(preview) => {
-                self.current = current || file.snapshot.is_none();
+                self.notice.clear();
+                self.current = current;
                 self.alternate = self.preview.replace(preview).filter(Browser::paged);
             }
             Err(error) => self.notice = display::plain(&error.to_string()),
@@ -102,6 +116,14 @@ impl Publications {
         display::file_references(&self.record)
             .nth(self.selected)
             .is_some_and(|f| f.snapshot.is_some())
+    }
+
+    fn missing_path(&self, listed: usize) -> Option<&str> {
+        let error = &self.record["outputs"]["file_errors"][self.selected.checked_sub(listed)?];
+        if error["code"] != "missing" {
+            return None;
+        }
+        error["path"].as_str().filter(|p| !p.is_empty())
     }
 
     pub(super) fn key(&mut self, key: KeyEvent, api: &ResearchApi, session: &Value) -> bool {
@@ -144,6 +166,7 @@ impl Publications {
             End => self.selected = end,
             PageUp => self.selected = self.selected.saturating_sub(self.page_size.max(1)),
             PageDown => self.selected = (self.selected + self.page_size.max(1)).min(end),
+            Char('c') if self.selected >= count => self.open_file(api, session, true),
             Enter if self.selected < count => self.open_file(api, session, false),
             Enter if count == 0 && !incomplete => {
                 if let Some(previous) = display::previous_files_step(&self.record) {
@@ -173,13 +196,15 @@ impl Publications {
             } else {
                 "↑↓ scroll   Esc list"
             }
-        } else if display::file_references(&self.record)
-            .nth(self.selected)
-            .is_some()
-        {
-            "Enter open   [ ] step   Esc folder"
         } else {
-            "[ ] step   r reload   Esc folder"
+            let listed = display::file_references(&self.record).count();
+            if self.selected < listed {
+                "Enter open   [ ] step   Esc folder"
+            } else if self.missing_path(listed).is_some() {
+                "c current   [ ] step   Esc folder"
+            } else {
+                "[ ] step   r reload   Esc folder"
+            }
         }
     }
 
@@ -189,10 +214,15 @@ impl Publications {
         }
         let number = &self.record["ordinal"];
         if let Some(preview) = &mut self.preview {
-            let version = if self.current {
-                "Current file"
-            } else {
+            let version = if !self.current {
                 "Snapshot"
+            } else if display::file_references(&self.record)
+                .nth(self.selected)
+                .is_none()
+            {
+                "Current file · no snapshot"
+            } else {
+                "Current file"
             };
             let mut rows = vec![paint(
                 Tone::Title,
@@ -355,6 +385,43 @@ fn a_mixed_list_pages_by_visible_files_and_shows_the_full_last_error() {
         last.len() <= 8 && last.join("").contains("缺失记录.csv"),
         "{last:?}"
     );
+}
+
+#[test]
+fn a_missing_snapshot_opens_only_its_declared_working_file_on_request() {
+    let api = ResearchApi::new(
+        &reqwest::blocking::Client::new(),
+        &"http://127.0.0.1:0/".parse().unwrap(),
+    );
+    let session = serde_json::json!({"id":"S1", "session_directory":r"Sessions\S1"});
+    let mut list = Publications {
+        record: serde_json::json!({
+            "ordinal":1,
+            "outputs":{"file_errors":[
+                {"code":"missing", "path":"Sessions/S1/workspace/实测.csv"},
+                {"code":"not_file", "path":"Sessions/S1/workspace"},
+                {"code":"missing", "path":"Sessions/S10/workspace/实测.csv"}
+            ]}
+        }),
+        ..Default::default()
+    };
+    assert!(list.hint().contains("c current"));
+    list.key(KeyCode::Enter.into(), &api, &session);
+    assert!(list.preview.is_none());
+    list.key(KeyCode::Char('c').into(), &api, &session);
+    assert!(list
+        .rows(38, 7)
+        .join("")
+        .contains("Current file · no snapshot"));
+    list.key(KeyCode::Esc.into(), &api, &session);
+    assert!(list.rows(38, 7).join("").contains("Missing from snapshot"));
+    list.key(KeyCode::Down.into(), &api, &session);
+    assert!(!list.hint().contains("c current"));
+    list.key(KeyCode::Char('c').into(), &api, &session);
+    assert!(list.preview.is_none());
+    list.key(KeyCode::Down.into(), &api, &session);
+    list.key(KeyCode::Char('c').into(), &api, &session);
+    assert!(list.preview.is_none() && list.notice.contains("outside this session"));
 }
 
 #[test]
