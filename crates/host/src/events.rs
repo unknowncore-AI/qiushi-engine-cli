@@ -59,15 +59,15 @@ pub async fn stream(
     };
     let h = host.harness.clone();
     let check_id = id.clone();
-    let last_seq = blocking(move || h.event_cursor(&check_id)).await?;
-    if cursor > last_seq {
+    let initial_last_seq = blocking(move || h.event_cursor(&check_id)).await?;
+    if cursor > initial_last_seq {
         return Err(ApiError::invalid("event cursor is ahead of this Run"));
     }
     let notify = host.harness.event_notify_for(&id)?;
     let mut shutdown = host.shutdown.subscribe();
     let stream = async_stream::stream! {
         loop {
-            if !query.follow && cursor >= last_seq { break; }
+            if !query.follow && cursor >= initial_last_seq { break; }
             if *shutdown.borrow() {
                 if projected {
                     yield Ok(stream_error(aros_harness::HarnessError::Draining.into()));
@@ -79,16 +79,25 @@ pub async fn stream(
             let changed = notify.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            let end_seq = if query.follow {
+                let harness = host.harness.clone(); let run_id = id.clone();
+                match blocking(move || harness.event_cursor(&run_id)).await {
+                    Ok(end_seq) => end_seq,
+                    Err(error) => { yield Ok(stream_error(error)); break; }
+                }
+            } else {
+                initial_last_seq
+            };
             let harness = host.harness.clone(); let run_id = id.clone();
             // A history request has a fixed end even while this Run keeps
             // producing events. The next request resumes from that same cursor.
-            let count = if query.follow { 128 } else { (last_seq - cursor).min(128) as usize };
+            let count = if query.follow { 128 } else { (end_seq - cursor).min(128) as usize };
             let batch = blocking(move || {
                 // Created/message/tool events may contain large native data.
                 // Encode alongside the bounded read, off the HTTP workers.
                 let events = match view {
-                    EventView::Work => harness.read_work_events(&run_id, cursor, last_seq, count, 1024 * 1024),
-                    EventView::Receipts => harness.read_receipt_events(&run_id, cursor, last_seq, count, 1024 * 1024),
+                    EventView::Work => harness.read_work_events(&run_id, cursor, end_seq, count, 1024 * 1024),
+                    EventView::Receipts => harness.read_receipt_events(&run_id, cursor, end_seq, count, 1024 * 1024),
                     EventView::Full => harness.read_events_bounded(&run_id, cursor, count, 1024 * 1024),
                 }?;
                 // Axum scans for line breaks on every JSON write. Frame each
