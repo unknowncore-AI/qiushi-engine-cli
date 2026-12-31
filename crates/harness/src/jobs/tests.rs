@@ -395,10 +395,13 @@ fn preparation_results_reach_explicit_loop_recipients_without_moving_execution()
     assert!(harness.submit_command(foreign).is_err());
     let core = harness.submit_command(request.clone()).unwrap();
     assert_eq!(core.messages.iter().filter(|message| message.message_id == results[0].delivery_id).count(), 1);
-    assert_eq!(harness.submit_command(request).unwrap().spec, core.spec);
+    assert_eq!(harness.submit_command(request).unwrap(), core);
     harness.pause("first-core").unwrap();
     drop(harness);
     let reopened = Harness::open(&path, executor.clone()).unwrap();
+    let retained = reopened.get_run("first-core").unwrap();
+    assert_eq!(retained.spec.messages, core.spec.messages);
+    assert_eq!(retained.messages, core.messages);
     let delivery = JobDeliveryRequest { command_id: "late-preparation".into(), target_run_id: "first-core".into() };
     let received = reopened.deliver_job(&results[1].delivery_id, delivery.clone()).unwrap();
     assert_eq!(reopened.deliver_job(&results[1].delivery_id, delivery).unwrap(), received);

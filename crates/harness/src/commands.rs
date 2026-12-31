@@ -1,5 +1,5 @@
 //! Public Run commands, durable input and their transaction receipts.
-use crate::store::{self, emit, now, save_snapshot, terminal};
+use crate::store::{self, emit, now, terminal};
 use crate::{budgets, domain_control, job_inbox, scope_paths, Harness, HarnessError, Result};
 use aros_protocol::*;
 use aros_storage::{params, OptionalExtension, Transaction};
@@ -112,8 +112,12 @@ impl Harness {
             domain_control::admit(&transaction, &mut snapshot)?;
             #[cfg(feature = "licensing")]
             self.license_admission(&transaction, &mut snapshot)?;
+            // The initial context is already stored. Only the inbox can add
+            // messages during admission, and those follow the submitted ones.
+            let submitted = snapshot.messages.len();
             job_inbox::initial(&transaction, &mut snapshot, &request.initial_job_deliveries, &self.inner.executor)?;
-            save_snapshot(&transaction, &snapshot)?;
+            store::context::append(&transaction, &snapshot.spec.run_id, &snapshot.messages[submitted..])?;
+            store::save_state(&transaction, &snapshot)?;
             snapshot
         };
         // The receipt and request share one row. For an unchanged admission

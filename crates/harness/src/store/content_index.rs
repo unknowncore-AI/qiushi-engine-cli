@@ -36,12 +36,12 @@ pub(crate) fn message(value: &Message) -> Result<String> {
         }
     }));
     index["tool_call_count"] = json!(value.tool_calls.len());
-    // An observation omits tool text. An explicit empty content array means
-    // the index alone is a complete observation, including both original IDs.
-    if value.role == MessageRole::Tool
+    // Only assistant text can appear in an observation. Mark the index
+    // complete when it retains every visible field, including both IDs.
+    if value.role != MessageRole::Assistant
         && value.tool_calls.is_empty()
         && index["message_id"].is_string()
-        && index["tool_call_id"].is_string()
+        && (value.tool_call_id.is_none() || index["tool_call_id"].is_string())
         && value.content.iter().all(|part| matches!(part, ContentBlock::Text { .. }))
     {
         index["content"] = json!([]);
