@@ -228,12 +228,12 @@ def refresh_usage(service, run_id, *, confirmed_group=None, publish_events=None)
         usage = usage_projection(summary)
         as_of = (usage.get("work") or {}).get("as_of")
         previous = json.loads(run["usage"]) if run["usage"] else None
-        changed = usage_at(previous, as_of) != usage
-        if changed or confirmed_group or publish_events is not None:
+        encoded = encode(usage) if usage_at(previous, as_of) != usage else None
+        if encoded is not None or confirmed_group or publish_events is not None:
             with service.store.transaction(run["session_id"]):
                 check()
-                if changed:
-                    service.db.execute("UPDATE research_runs SET usage=:usage WHERE id=:id", {"usage": encode(usage), "id": run_id})
+                if encoded is not None:
+                    service.db.execute("UPDATE research_runs SET usage=:usage WHERE id=:id", {"usage": encoded, "id": run_id})
                 if confirmed_group:
                     service.db.execute("""INSERT INTO research_budget_members(run_id,group_id,migrated)
                         VALUES(:run,:group,1) ON CONFLICT(run_id) DO NOTHING""",

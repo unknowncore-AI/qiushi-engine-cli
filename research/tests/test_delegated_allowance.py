@@ -103,6 +103,30 @@ class DelegatedAllowanceTests(unittest.TestCase):
         self.assertEqual(group, reserved["group_id"])
         self.assertEqual(attempts, [(group, 8000, 0), (group, 5000, 1)])
 
+    def test_usage_is_serialized_before_taking_the_session_writer(self):
+        from unittest.mock import Mock, patch
+        from aros_research.core import allowance
+
+        service, _, run, child, _ = self.session()
+        gateway = service.gateway = Mock(spec=["usage"])
+        attempts = ["unreported-" + str(i) for i in range(256)]
+        gateway.usage.return_value = {"known_input_tokens": 33, "known_output_tokens": 7,
+            "known_total_tokens": 40, "unknown_attempt_ids": attempts, "costs": {"unpriced_attempt_ids": attempts}}
+        encode = allowance.encode
+
+        def serialize(value):
+            self.assertFalse(service.db.in_transaction)
+            return encode(value)
+
+        with patch.object(allowance, "encode", side_effect=serialize) as calls:
+            allowance.refresh_usage(service, run)
+            allowance.refresh_usage(service, run)
+            calls.assert_called_once()
+        saved = json.loads(service.store.require("research_runs", run)["usage"])
+        self.assertEqual(saved["unknown_attempt_ids"], attempts)
+        self.assertEqual(saved["costs"], gateway.usage.return_value["costs"])
+        self.assertEqual(service._known_tokens(child["domain"]["session_id"]), 40)
+
     def test_final_accounting_and_events_confirm_only_matching_membership(self):
         from unittest.mock import Mock, patch
         from aros_research.core.allowance import sync
