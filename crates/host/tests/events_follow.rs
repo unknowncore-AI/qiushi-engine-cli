@@ -46,6 +46,7 @@ async fn following_events_reads_a_commit_after_the_initial_history() {
 
     let host = Host::new(harness.clone(), executor);
     let response = host
+        .clone()
         .router()
         .oneshot(
             Request::get("/v1/runs/live/events?follow=true")
@@ -88,4 +89,44 @@ async fn following_events_reads_a_commit_after_the_initial_history() {
         serde_json::from_str(field(&input_event, "data:").unwrap()).unwrap();
     assert_eq!(event["seq"], received_id);
     assert!(event.to_string().contains("follow-up"));
+
+    // Resume at the current end. A finite download must stay empty, while
+    // the live reader must wake after an actual wait with no buffered events.
+    let request = |follow| {
+        Request::get(format!("/v1/runs/live/events?follow={follow}&after=0"))
+            .header("Last-Event-ID", received_id)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let history = host.clone().router().oneshot(request(false)).await.unwrap();
+    let live = host.router().oneshot(request(true)).await.unwrap();
+    assert!(history.status().is_success() && live.status().is_success());
+    let mut resumed = live.into_body().into_data_stream();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), resumed.next())
+            .await
+            .is_err()
+    );
+    harness
+        .send_input(
+            "live",
+            Message::text("after-idle", MessageRole::User, "New condition"),
+        )
+        .unwrap();
+    assert!(history
+        .into_body()
+        .into_data_stream()
+        .next()
+        .await
+        .is_none());
+    let next = tokio::time::timeout(Duration::from_secs(5), resumed.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let frame = std::str::from_utf8(&next).unwrap();
+    assert_eq!(field(frame, "event:"), Some("input_received"));
+    let data: serde_json::Value = serde_json::from_str(field(frame, "data:").unwrap()).unwrap();
+    assert_eq!(data["seq"], received_id + 1);
+    assert_eq!(data["data"]["message"]["message_id"], "after-idle");
 }
