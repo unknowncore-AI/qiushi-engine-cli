@@ -215,7 +215,7 @@ def usage_at(summary, as_of):
     return {**summary, "work": projected}
 
 
-def refresh_usage(service, run_id, *, confirmed_group=None, publish_events=None):
+def refresh_usage(service, run_id, *, confirmed_group=None, publish_events=None, through_event=None):
     target = service.db.target
     path = target.local_path.with_suffix(".run-usage") / sha256(run_id.encode()).hexdigest()
     with operation_lock(target, path, "research-run-usage", run_id, database=service.db) as check:
@@ -224,11 +224,22 @@ def refresh_usage(service, run_id, *, confirmed_group=None, publish_events=None)
                 {"run": run_id, "group": confirmed_group}):
             return
         summary = service.gateway.usage(run_id)
-        run = service.store.one("SELECT session_id,usage FROM research_runs WHERE id=:id", {"id": run_id})
+        if publish_events is None:
+            run = service.store.one("SELECT session_id,usage FROM research_runs WHERE id=:id", {"id": run_id})
+        else:
+            run = service.store.one("""SELECT r.session_id,r.usage,c.event_seq,c.tool_event_seq
+                FROM research_runs r LEFT JOIN research_run_cursors c ON c.run_id=r.id
+                WHERE r.id=:id""", {"id": run_id})
         usage = usage_projection(summary)
         as_of = (usage.get("work") or {}).get("as_of")
         previous = json.loads(run["usage"]) if run["usage"] else None
         encoded = encode(usage) if usage_at(previous, as_of) != usage else None
+        if publish_events is not None and previous is not None and run["tool_event_seq"] is not None:
+            # Another collector can publish this page while we read it. A later
+            # accounting correction still belongs to the original Run.
+            covered = min(run["event_seq"], run["tool_event_seq"])
+            if through_event is None or (type(through_event) is int and 0 < through_event <= covered):
+                publish_events = None
         if encoded is not None or confirmed_group or publish_events is not None:
             with service.store.transaction(run["session_id"]):
                 check()

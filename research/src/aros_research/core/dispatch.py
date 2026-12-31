@@ -401,7 +401,7 @@ def collect_usage(service, run_id):
         from aros_research.trace_files import enqueue_native
         enqueue_native(service, run_id=run_id, through_event=last)
 
-    refresh_usage(service, run_id, publish_events=publish_events)
+    refresh_usage(service, run_id, publish_events=publish_events, through_event=last)
     if last is None:
         return True
     # Read the latest observed boundary after publishing this event batch. A
