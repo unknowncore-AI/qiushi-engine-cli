@@ -232,7 +232,7 @@ def handle_session(service, session_id, arguments, *, actor, run_id, tool_call_i
     if action in {"start_loop", "continue_research"}:
         from aros_research.loop_work import coordinate, refresh
         with coordinate(service, session_id):
-            run = service.store.require("research_runs", run_id)
+            run = service.store.require("research_runs", run_id, columns="session_id,actor,status")
             if run["session_id"] != session_id or run["actor"] != actor:
                 raise ValueError("Use the actual Run actor and Session")
             if run["status"] != "pending_create":
@@ -247,7 +247,13 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
     from aros_research.instruction_access import check_action_fields
 
     action = arguments.get("action")
-    run = service.store.require("research_runs", run_id)
+    loop_action = action in {"start_loop", "continue_research"}
+    columns = "session_id,actor"
+    if loop_action:
+        columns += ",id,kind,parent_run_id,snapshot"
+    elif action in {"read", "set_methods", "revise_instructions"}:
+        columns += ",spec"
+    run = service.store.require("research_runs", run_id, columns=columns)
     if run["session_id"] != session_id or run["actor"] != actor:
         raise ValueError("Use the actual Run actor and Session")
     if "decision_id" in arguments:
@@ -278,7 +284,7 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
         from .session_read import read
         content = read(service, session_id, arguments, run, for_model=True)
         return {"status": "completed", "result": tool_result(tool_call_id, content)}
-    if action not in {"start_loop", "continue_research"}:
+    if not loop_action:
         raise ValueError("Unsupported Session action")
     independent = run["kind"] in {"spirit", "dialogue"}
     if run["kind"] == "branch":

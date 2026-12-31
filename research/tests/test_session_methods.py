@@ -26,6 +26,28 @@ class SessionMethodTests(unittest.TestCase):
                                              run_id=self.run, tool_call_id=key)
         return json.loads(result["result"]["content"][0]["text"])
 
+    def test_session_read_checks_the_stored_caller_without_fetching_run_history(self):
+        import sqlite3
+        from unittest.mock import Mock
+
+        self.service.gateway = Mock()
+        self.service.gateway.budget_group.return_value = {"usage": {"known_total_tokens": 0}}
+        columns = set()
+
+        def track(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and table == "research_runs":
+                columns.add(column)
+            return sqlite3.SQLITE_OK
+
+        driver = self.service.db.connection.connection.driver_connection
+        driver.set_authorizer(track)
+        self.addCleanup(driver.set_authorizer, None)
+        with self.assertRaisesRegex(ValueError, "actual Run actor"):
+            self.service.handle_session(self.sid, {"action": "read"}, actor="Agent1", run_id=self.run,
+                                        tool_call_id="wrong", snapshot={"actor": "Agent1"})
+        self.assertEqual(self.invoke("read", "read")["goal"], "Estimate the noise")
+        self.assertNotIn("snapshot", columns)
+
     def test_session_read_shares_only_the_goal_on_its_own_page(self):
         from unittest.mock import Mock
         from aros_research.human_identity import human_request
