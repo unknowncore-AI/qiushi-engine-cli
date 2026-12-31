@@ -34,6 +34,37 @@ class DelegatedAllowanceTests(unittest.TestCase):
 
         return service, runs, parent, child, wait
 
+    def test_sync_recognizes_native_membership_but_still_binds_unconfirmed_runs(self):
+        from unittest.mock import Mock
+        from aros_research.core.allowance import sync
+
+        service, _, parent, child, _ = self.session()
+        session = child["domain"]["session_id"]
+        group = child["budget_group_id"]
+        gateway = service.gateway = Mock()
+        gateway.update_budget_group.return_value = {"revision": 1}
+        usage = {"known_input_tokens": 50, "known_output_tokens": 3, "known_total_tokens": 53}
+        gateway.usage.side_effect = [TimeoutError("usage unavailable"), usage]
+        with self.assertRaises(TimeoutError):
+            sync(service, session)
+        membership = "SELECT run_id,group_id,migrated FROM research_budget_members WHERE run_id=:run"
+        self.assertIsNone(service.store.one(membership, {"run": parent}))
+        self.assertTrue(sync(service, session))
+        gateway.bind_budget_group.assert_not_called()
+        self.assertEqual(service._usage(session)["known_total_tokens"], 53)
+        self.assertEqual(service.store.one(membership, {"run": parent}),
+                         {"run_id": parent, "group_id": group, "migrated": 1})
+
+        # An intended group on the request alone does not prove Host acceptance.
+        native = child.copy()
+        del native["budget_group_id"]
+        observe(service, {"spec": native, "revision": 3, "status": "waiting"})
+        gateway.usage.side_effect = [usage]
+        self.assertTrue(sync(service, session))
+        self.assertTrue(sync(service, session))
+        gateway.bind_budget_group.assert_called_once_with(group, ["aux"], group + ":members:aux")
+        self.assertEqual(service._usage(session)["known_total_tokens"], 106)
+
     def test_only_an_actual_wait_on_the_holder_needs_attention(self):
         service, runs, parent, child, wait = self.session()
 
