@@ -409,6 +409,18 @@ impl Workspace {
                     self.publications = None;
                 }
             }
+            Enter
+                if self.place == Results
+                    && key.modifiers.is_empty()
+                    && self
+                        .results
+                        .as_ref()
+                        .is_some_and(Browser::can_check_working_files) =>
+            {
+                self.show_personal = false;
+                self.files = Some(Browser::working_files(self.api.clone(), &self.roots));
+                self.select(Files);
+            }
             Char('i' | 'I')
                 if self.input_path().is_some()
                     && !key
@@ -614,6 +626,16 @@ impl Workspace {
                     Results => self.results.as_ref().unwrap().hint(true, w),
                     Files if self.show_personal && w < 49 => "Workspace   W session   Esc back",
                     Files if self.show_personal => "Workspace   W session   Esc back   ← → views",
+                    Files
+                        if self.api.shared.is_none()
+                            && self.files.as_ref().is_some_and(Browser::in_workspace) =>
+                    {
+                        if w < 38 {
+                            "Working files  Esc back"
+                        } else {
+                            "Working files  W workspace  Esc back"
+                        }
+                    }
                     Files if self.api.shared.is_none() && w < 49 => {
                         "Session   W workspace   Esc back"
                     }

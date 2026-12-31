@@ -853,11 +853,21 @@ pub(super) struct SessionFiles {
     session: String,
     root: String,
     results_at: Option<&'static str>,
+    pub(super) standard_results: bool,
 }
 
 impl SessionFiles {
     pub fn new(mut api: ResearchApi, session: &Value, root: FileRoot) -> Result<Self> {
         let cwd = session["working_directory"].as_str();
+        let standard_results = matches!(root, FileRoot::Results)
+            && api.shared.is_none()
+            && session["session_directory"]
+                .as_str()
+                .zip(cwd)
+                .is_some_and(|(dir, cwd)| {
+                    cwd.split(['/', '\\'])
+                        .eq(dir.split(['/', '\\']).chain(["workspace"]))
+                });
         let (root, area) = match root {
             FileRoot::Personal => {
                 if api.shared.is_some() {
@@ -897,6 +907,7 @@ impl SessionFiles {
             session: field(session, "id").to_owned(),
             root,
             results_at,
+            standard_results,
         })
     }
 
@@ -1542,6 +1553,7 @@ mod tests {
             r"Sessions\S101\workspace\report.csv"
         );
         let results = SessionFiles::new(files.api.clone(), &session, FileRoot::Results).unwrap();
+        assert!(results.standard_results);
         assert_eq!(
             results.service_path("report.csv"),
             r"Sessions\S101\deliverables\report.csv"
@@ -1553,6 +1565,11 @@ mod tests {
             session: None,
             area: None,
         });
+        assert!(
+            !SessionFiles::new(api.clone(), &session, FileRoot::Results)
+                .unwrap()
+                .standard_results
+        );
         let shared = SessionFiles::new(api, &session, FileRoot::Session).unwrap();
         let request_path = |path: &str, current| {
             let mut record = record.clone();
@@ -1608,6 +1625,7 @@ mod tests {
         let (files, path) = open(&api, &session, "/files raw data");
         assert_eq!(files.service_path(&path), "Studies/a/inputs/raw data");
         let (personal, _) = open(&api, &session, "/results");
+        assert!(!personal.standard_results);
         assert_eq!(
             personal.service_path("Run A"),
             "Studies/a/deliverables/Run A"

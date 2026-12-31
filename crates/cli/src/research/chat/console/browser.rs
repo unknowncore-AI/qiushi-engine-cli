@@ -20,6 +20,7 @@ pub(super) struct Browser {
 #[derive(Clone, Copy)]
 enum Read {
     Refresh,
+    EnterFolder(&'static str),
     Restart,
     Next(u64),
     Previous(u64),
@@ -322,12 +323,7 @@ impl Page {
 }
 
 impl Browser {
-    pub(super) fn new(
-        api: ResearchApi,
-        session: &Value,
-        root: FileRoot,
-        initial: Option<&str>,
-    ) -> Self {
+    fn root(api: ResearchApi, session: &Value, root: FileRoot) -> Self {
         let mut page = Page::new(String::new(), Source::Folder);
         let files = match SessionFiles::new(api, session, root) {
             Ok(files) => Some(files),
@@ -336,13 +332,22 @@ impl Browser {
                 None
             }
         };
-        let mut browser = Self {
+        Self {
             files,
             parents: Vec::new(),
             page,
             pending: None,
             height: 1,
-        };
+        }
+    }
+
+    pub(super) fn new(
+        api: ResearchApi,
+        session: &Value,
+        root: FileRoot,
+        initial: Option<&str>,
+    ) -> Self {
+        let mut browser = Self::root(api, session, root);
         if let Some(path) = initial.filter(|_| browser.files.is_some()) {
             browser.parents.push(browser.page);
             for (i, _) in path.match_indices('/') {
@@ -353,6 +358,28 @@ impl Browser {
             browser.page = Page::new(path.into(), Source::File);
         }
         browser.refresh();
+        browser
+    }
+
+    pub(super) fn in_workspace(&self) -> bool {
+        self.page.path.split('/').next() == Some("workspace")
+    }
+
+    pub(super) fn can_check_working_files(&self) -> bool {
+        self.files.as_ref().is_some_and(|f| f.standard_results)
+            && self.page.path.is_empty()
+            && self.pending.is_none()
+            && matches!(&self.page.content, Content::Folder { listing, .. }
+                if listing.entries.is_empty() && !listing.truncated)
+    }
+
+    pub(super) fn working_files(api: ResearchApi, session: &Value) -> Self {
+        let mut browser = Self::root(api, session, FileRoot::Session);
+        if browser.files.is_some() {
+            browser.parents.push(browser.page);
+            browser.page = Page::new("workspace".into(), Source::Folder);
+            browser.request(Read::EnterFolder("deliverables"));
+        }
         browser
     }
 
@@ -478,7 +505,7 @@ impl Browser {
         let source = self.page.source;
         let offset = match read {
             Read::Refresh => self.page.offsets.last().copied().unwrap_or(0),
-            Read::Restart => 0,
+            Read::Restart | Read::EnterFolder(_) => 0,
             Read::Next(offset) | Read::Previous(offset) => offset,
         };
         self.page.read_error = None;
@@ -525,6 +552,20 @@ impl Browser {
             return true;
         }
         match read {
+            Read::EnterFolder(target) => {
+                self.page.content = content;
+                if let Content::Folder { listing, .. } = &self.page.content {
+                    if let Some(at) = listing
+                        .entries
+                        .iter()
+                        .position(|item| item.kind == EntryKind::Directory && name(item) == target)
+                    {
+                        self.page.position = at;
+                        self.key(KeyCode::Enter.into());
+                    }
+                }
+                return true;
+            }
             Read::Next(offset) => {
                 self.page.offsets.push(offset);
                 self.page.position = 0;
@@ -950,6 +991,13 @@ impl Browser {
                 error.clone()
             } else if self.pending.is_some() {
                 String::from("Loading…")
+            } else if self.can_check_working_files() {
+                if width < 36 {
+                    "Enter  Working files"
+                } else {
+                    "Enter  Check workspace/deliverables/"
+                }
+                .into()
             } else if self.openable().is_some() {
                 String::from("Enter open")
             } else {
@@ -1568,7 +1616,21 @@ mod tests {
             assert!(rows.contains(entry));
         }
         assert!(browser.openable().is_none());
+        assert!(browser
+            .rows(38, 7)
+            .join("\n")
+            .contains("Enter  Check workspace/deliverables/"));
+        assert!(rows.contains("Enter  Working files"));
+        browser.pending = Some((Read::Refresh, mpsc::channel().1));
+        assert!(!browser.can_check_working_files());
+        browser.pending = None;
+        browser.page.path = "units".to_owned();
+        assert!(!browser.can_check_working_files());
+        browser.page.path.clear();
+        browser.page.content = Content::ReadError("missing".to_owned());
+        assert!(!browser.can_check_working_files());
         browser.page.content = folder(&["notes.txt"]);
+        assert!(!browser.can_check_working_files());
         assert!(!browser.rows(28, 6).join("").contains("/history"));
     }
 
