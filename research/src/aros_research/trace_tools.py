@@ -184,43 +184,12 @@ def read_turn(service, session_id, path, call, *, cwd=None):
     return read(service, session_id, row["id"], call_id)
 
 
-def _display_json(value, indent=""):
-    """Match json.dumps(indent=2, ensure_ascii=False) for native JSON values.
-
-    JSONEncoder.iterencode still quotes an entire string at once. Escape
-    slices of a long field before encoding, so one page never needs its tail.
-    """
-    if isinstance(value, str):
-        if len(value) <= 8192:
-            yield json.encoder.encode_basestring(value)
-        else:
-            yield '"'
-            for start in range(0, len(value), 8192):
-                yield json.encoder.encode_basestring(value[start:start + 8192])[1:-1]
-            yield '"'
-    elif isinstance(value, (list, dict)):
-        obj = isinstance(value, dict)
-        yield "{" if obj else "["
-        child = indent + "  "
-        items = value.items() if obj else ((None, item) for item in value)
-        for index, (key, item) in enumerate(items):
-            yield (",\n" if index else "\n") + child
-            if obj:
-                yield from _display_json(key)
-                yield ": "
-            yield from _display_json(item, child)
-        if value:
-            yield "\n" + indent
-        yield "}" if obj else "]"
-    else:
-        yield json.dumps(value)
-
-
 def _display_fragments(record):
+    from .context.native_source import json_fragments
     yield "Arguments\n"
-    yield from _display_json(record["call"]["arguments"])
+    yield from json_fragments(record["call"]["arguments"], indent="")
     yield "\n\nResult\n"
-    yield from _display_json(record.get("result"))
+    yield from json_fragments(record.get("result"), indent="")
 
 
 def display_page(record, offset):
@@ -251,9 +220,8 @@ def display_page(record, offset):
 
 def read_source(service, caller, arguments):
     """Read one Session tool receipt in character pages without reinserting it into every context."""
-    from .context.native_source import text_page
+    from .context.native_source import json_page
     from .core.run_identity import registered
-    from .core.store import encode
 
     ref = arguments["ref"]
     if set(ref) != {"kind", "path", "call"} or arguments.keys() - {"ref", "offset", "limit", "query"}:
@@ -269,7 +237,7 @@ def read_source(service, caller, arguments):
     record = read_turn(service, session_id, ref["path"], ref["call"], cwd=cwd)
     body = {"name": record["call"]["name"], "arguments": record["call"]["arguments"],
             "result": record.get("result")}
-    page = text_page(encode(body), offset, min(limit, 32768), arguments.get("query"))
+    page = json_page(body, offset, min(limit, 32768), arguments.get("query"))
     parent = record.get("requested_by")
     return {"ref": ref, "media_type": "application/json", "offset_unit": "characters",
             "working_directory": record.get("working_directory", "."),

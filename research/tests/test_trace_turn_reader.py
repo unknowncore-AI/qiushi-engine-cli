@@ -14,6 +14,23 @@ from aros_research.tools import ResearchTools
 from aros_research.workspace_layout import model_location, tool_location
 
 
+class SourcePageTests(TestCase):
+    def test_agent_pages_match_complete_json_across_escape_and_search_boundaries(self):
+        from aros_research.context.native_source import json_page, text_page
+        from aros_research.core.store import encode
+
+        record = {"z": [None, True, 0.1], "samples": [{"x": i, "y": -i} for i in range(267)],
+                  "body": "λ" * 8180 + 'test"\\\n' + "α" * 19000 + "end"}
+        original = encode(record)
+        for start in (1, 8180, 16382, len(original) - 25):
+            for offset in (0, start, start + 1, len(original) + 1):
+                for query in (None, original[start:start + 45], "absent"):
+                    self.assertEqual(json_page(record, offset, 89, query),
+                                     text_page(original, offset, 89, query))
+        with self.assertRaises(ValueError):
+            json_page(record, 0, 8, "")
+
+
 class ParallelTurnExportTests(TestCase):
     def test_one_late_result_only_rewrites_the_requesting_turn_after_reopen(self):
         events = []

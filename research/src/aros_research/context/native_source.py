@@ -218,10 +218,97 @@ def text_page(text, offset, limit, query=None):
             "next_offset": end if end < len(text) else None}
 
 
+def json_fragments(value, indent=None):
+    """Emit sorted compact source JSON, or indented terminal JSON in field order.
+
+    JSONEncoder.iterencode still quotes an entire string at once. Escape
+    slices of a long field before encoding, so one page never needs its tail.
+    """
+    if isinstance(value, str):
+        if len(value) <= 8192:
+            yield json.encoder.encode_basestring(value)
+        else:
+            yield '"'
+            for start in range(0, len(value), 8192):
+                yield json.encoder.encode_basestring(value[start:start + 8192])[1:-1]
+            yield '"'
+    elif indent is None and isinstance(value, list) and len(value) >= 128:
+        # Keep the native encoder's throughput for tables. A source page
+        # needs the total length, so every row has to be counted anyway.
+        yield "["
+        for start in range(0, len(value), 128):
+            if start:
+                yield ","
+            yield encode(value[start:start + 128])[1:-1]
+        yield "]"
+    elif isinstance(value, (list, dict)):
+        obj = isinstance(value, dict)
+        yield "{" if obj else "["
+        child = None if indent is None else indent + "  "
+        items = value.items() if obj else ((None, item) for item in value)
+        if obj and indent is None:
+            items = sorted(items)
+        for index, (key, item) in enumerate(items):
+            if index:
+                yield ","
+            if child is not None:
+                yield "\n" + child
+            if obj:
+                yield from json_fragments(key if isinstance(key, str) else json.dumps(key))
+                yield ":" if indent is None else ": "
+            yield from json_fragments(item, child)
+        if value and indent is not None:
+            yield "\n" + indent
+        yield "}" if obj else "]"
+    else:
+        yield json.dumps(value)
+
+
+def _blocks(value, size):
+    parts, length = [], 0
+    for part in json_fragments(value):
+        parts.append(part)
+        length += len(part)
+        if length >= size:
+            yield "".join(parts)
+            parts, length = [], 0
+    if parts:
+        yield "".join(parts)
+
+
+def json_page(value, offset, limit, query=None):
+    """Keep the exact source length, match context and cursor without joining the document."""
+    if query is not None and (not isinstance(query, str) or not query):
+        raise ValueError("source query must be a nonempty string")
+    total, match, tail, page = 0, None, "", []
+    for block in _blocks(value, max(8192, len(query or ""))):
+        start = total
+        total += len(block)
+        if total <= offset:
+            continue
+        if query is not None and match is None:
+            # The first match may span blocks. Retain its possible prefix and
+            # enough preceding characters to center the match in the page.
+            start -= len(tail)
+            block = tail + block
+            position = block.find(query, max(0, offset - start))
+            if position < 0:
+                tail = block[-(len(query) + limit // 2):]
+                continue
+            match = start + position
+            offset = match_start(offset, match, len(query), limit)
+        if start < offset + limit:
+            page.append(block[max(0, offset - start):offset + limit - start])
+    end = offset + limit
+    return {"total_characters": total, "text": "".join(page), "offset": offset,
+            "next_offset": end if page and end < total else None,
+            **({"match_offset": match} if query is not None else {})}
+
+
 def _page(ref, spec, message, offset, limit, query):
     return {"ref": deepcopy(ref), "media_type": "application/json",
             "working_directory": spec.get("working_directory", "."),
-            "offset_unit": "characters", **text_page(encode(message), offset, limit, query)}
+            "offset_unit": "characters", **json_page(message, offset, limit, query)}
 
 
 def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, include_runtime=True, query=None):
