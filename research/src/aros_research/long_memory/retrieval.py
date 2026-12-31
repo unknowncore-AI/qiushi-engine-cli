@@ -218,6 +218,12 @@ def _source_range(text, start, end, item, fits, *, bounds=None):
     best = window(high)
     if fits(best):
         return best
+    if bounds is None:
+        # Character offsets identify the same saved source. Keep the full
+        # match in preference to optional byte offsets if only one fits.
+        del best["byte_range"]
+        if fits(best):
+            return best
     if not fits(window(0)):
         return None
     while low < high:

@@ -56,6 +56,11 @@ class MemoryPassages(TestCase):
         self.memory.record_steps("lab", [self.step])
         result = self.memory.select_memory("lab", task="冷却", max_tokens=1800)["retrieved_history"]
         item, = retrieved(result)["items"]
+        compact = {key: value for key, value in result["items"][0].items() if key != "byte_range"}
+        budget = len(encode({**result, "items": [compact]}).encode())
+        narrow = self.memory.select_memory("lab", task="冷却", max_tokens=budget)["retrieved_history"]
+        self.assertEqual(narrow["items"], [compact])
+        self.assertEqual(retrieved(narrow)["items"][0]["ref"], item["ref"])
         self.step["meta_trace"]["Deep-Reasoning"] = "Revised to 6.2 V."
         self.memory.record_steps("lab", [self.step])
         first, last = item["byte_range"]
