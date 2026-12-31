@@ -1084,10 +1084,7 @@ impl Harness {
                     snapshot.error=Some(ErrorInfo {code:reason.into(),message:if uncertain {"tool execution may have completed without a known result; it will not be replayed"} else {"model request was interrupted; continuation resumes the recorded request as a new physical attempt"}.into(),retryable:!uncertain,details:Default::default()});
                     emit(transaction,snapshot,RunEventKind::StatusChanged,json!({"status":snapshot.status,"waiting_reason":snapshot.waiting_reason,"error":snapshot.error}))?;
                 } else if snapshot.status==RunStatus::Waiting && matches!(snapshot.waiting_reason.as_deref(),Some("budget"|"budget_group")) {
-                    if budgets::can_resume_after_restart(transaction, snapshot)? {
-                        snapshot.status=RunStatus::Ready;snapshot.waiting_reason=None;snapshot.error=None;
-                        emit(transaction,snapshot,RunEventKind::StatusChanged,json!({"status":"ready","reason":"budget_usage_reconciled"}))?;
-                    }
+                    budgets::recover_wait(transaction, snapshot)?;
                 } else if snapshot.status==RunStatus::Running {
                     snapshot.status=RunStatus::Ready;snapshot.waiting_reason=Some("recovery".into());
                     emit(transaction,snapshot,RunEventKind::StatusChanged,json!({"status":"ready","reason":"recovery"}))?;

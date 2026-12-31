@@ -697,6 +697,36 @@ mod tests {
     }
 
     #[test]
+    fn restart_replaces_a_settled_reservation_with_the_exhausted_group_wait() {
+        let fixture = Fixture::new(Some(1_000));
+        fixture.run("holder");
+        let (turn, attempt) = fixture.admit("holder", None, &forecast(700, 0, 0)).unwrap();
+        fixture.run("waiter");
+        assert!(fixture.admit("waiter", None, &forecast(400, 0, 0)).is_none());
+        let waiter = fixture.harness.get_run("waiter").unwrap();
+        assert_eq!(waiter.error.unwrap().code, "budget_headroom_reserved");
+
+        // The final usage arrived, but the stream did not close before shutdown.
+        fixture.harness.inner.store.append_model_delta("holder", json!({
+            "turn_id":turn, "attempt_id":attempt, "event_type":"message",
+            "data":{"choices":[], "usage":{"prompt_tokens":700,"completion_tokens":300,"total_tokens":1000}}
+        })).unwrap();
+        let path = fixture.root.path().join("harness.sqlite");
+        drop(fixture.harness);
+        let harness = Harness::open(&path, fixture.executor.clone()).unwrap();
+        let after = harness.get_run("waiter").unwrap();
+        assert_eq!(harness.budget_group("group").unwrap().usage.total_tokens, Some(1_000));
+        assert_eq!(after.status, RunStatus::Waiting);
+        assert_eq!(after.waiting_reason.as_deref(), Some("budget_group"));
+        assert_eq!(after.error, Some(HarnessError::InvalidRequest("shared model token budget reached".into()).info()));
+        assert_eq!(after.turn_count, 0);
+        assert_eq!(after.last_event_seq, waiter.last_event_seq + 1);
+        drop(harness);
+        let reopened = Harness::open(path, fixture.executor).unwrap();
+        assert_eq!(reopened.get_run("waiter").unwrap(), after);
+    }
+
+    #[test]
     fn restart_reattaches_reserved_waits_without_releasing_human_waits() {
         let mut fixture = Fixture::new(Some(10_000));
         fixture.run("holder");

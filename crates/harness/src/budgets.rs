@@ -248,18 +248,31 @@ pub(crate) fn group_allowance(db: &Transaction, run: &str) -> Result<Option<(u64
     Ok(Some((limit, remaining(db, &group, limit)?)))
 }
 
+pub(crate) fn wait_at_token_limit(db: &Transaction, run: &mut RunSnapshot, run_exhausted: bool) -> Result<()> {
+    let (reason, message) = if run_exhausted {
+        ("budget", "total token budget reached")
+    } else {
+        ("budget_group", "shared model token budget reached")
+    };
+    run.status = RunStatus::Waiting;
+    run.waiting_reason = Some(reason.into());
+    run.error = Some(HarnessError::InvalidRequest(message.into()).info());
+    emit(db, run, RunEventKind::StatusChanged,
+        json!({"status":run.status,"waiting_reason":reason,"error":run.error}))
+}
+
 /// Recheck a saved Run wait against current usage. Older waits without a
 /// forecast can resume, and group waits still need a driver for peer releases.
-pub(crate) fn can_resume_after_restart(db: &Transaction, run: &RunSnapshot) -> Result<bool> {
+pub(crate) fn recover_wait(db: &Transaction, run: &mut RunSnapshot) -> Result<()> {
     let id = &run.spec.run_id;
     let error = run.error.as_ref();
     if error.is_some_and(|error| error.code == "budget_input_too_large") {
-        return Ok(false);
+        return Ok(());
     }
     if run.spec.budget.max_turns.is_some_and(|limit| run.turn_count >= limit)
         && !db.query_row(crate::store::queries::HAS_RETRYABLE_TURN, [id], |row| row.get::<_, bool>(0))?
     {
-        return Ok(false);
+        return Ok(());
     }
     if let Some(limit) = run.spec.budget.max_total_tokens {
         let required = error
@@ -268,13 +281,26 @@ pub(crate) fn can_resume_after_restart(db: &Transaction, run: &RunSnapshot) -> R
             .and_then(|items| items.iter().find(|item| item["scope"] == "run"))
             .and_then(|item| item["requested_tokens"].as_u64());
         if required.is_some() && !admission_pressure(db, run, None, required, false)?.is_empty() {
-            return Ok(false);
+            return Ok(());
         }
         if run_usage(db, id)?.known_total_tokens >= limit {
-            return Ok(false);
+            return Ok(());
         }
     }
-    Ok(!matches!(group_allowance(db, id)?, Some((_, 0))))
+    if matches!(group_allowance(db, id)?, Some((_, 0))) {
+        // An interrupted peer may have reported its final usage before disconnecting.
+        // Once spent, those tokens cannot be released by another settlement.
+        if run.waiting_reason.as_deref() == Some("budget_group")
+            && error.is_some_and(|error| error.code == "budget_headroom_reserved")
+        {
+            return wait_at_token_limit(db, run, false);
+        }
+        return Ok(());
+    }
+    run.status = RunStatus::Ready;
+    run.waiting_reason = None;
+    run.error = None;
+    emit(db, run, RunEventKind::StatusChanged, json!({"status":"ready","reason":"budget_usage_reconciled"}))
 }
 
 fn replay(db: &Connection, id: &str, request: &Value) -> Result<Option<BudgetGroupSnapshot>> {
