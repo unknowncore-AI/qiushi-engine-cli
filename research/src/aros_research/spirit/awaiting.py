@@ -386,8 +386,8 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, 
         if sibling:
             result["reason"] = "another_wait_returned"
         if status == "human_input":
-            from ..core.decisions import annotate
-            annotate(service, session_id, humans, for_model=True)
+            from .session_read import prepare_human_messages
+            prepare_human_messages(service, session_id, humans)
             if any(item["kind"] == "goal_revision" for item in humans):
                 current = service.store.one("""SELECT m.id,s.goal_revision FROM research_sessions s
                     JOIN research_messages m ON m.session_id=s.id
@@ -396,11 +396,6 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, 
                 for item in humans:
                     if current and item["id"] == current["id"]:
                         item["goal_revision"] = current["goal_revision"]
-            for human in humans:
-                human["content"] = json.loads(human["content"])
-                sources = json.loads(human.pop("sources"))
-                if sources:
-                    human["sources"] = sources
             result["human_messages"] = humans
             result["human_message"] = humans[-1]
         service.db.execute("UPDATE research_waits SET status=:status,result=:result,resolved_at=:time WHERE id=:id",

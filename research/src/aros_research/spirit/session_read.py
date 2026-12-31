@@ -2,7 +2,19 @@
 import json
 
 
-def _link_goal_text(service, session_id, page, sourced):
+def prepare_human_messages(service, session_id, rows):
+    """Expose the same recorded selections and source locations on read and wake."""
+    from aros_research.core.decisions import annotate
+
+    annotate(service, session_id, rows, for_model=True)
+    for row in rows:
+        row["content"] = json.loads(row["content"])
+        sources = json.loads(row.pop("sources"))
+        if sources:
+            row["sources"] = sources
+
+
+def _link_goal_text(service, session_id, page):
     """Keep one copy of a plain goal in this tool result, including on older pages."""
     from aros_research.storage.sql import json_text
 
@@ -10,7 +22,7 @@ def _link_goal_text(service, session_id, page, sourced):
     if not messages:
         return
     first = messages[0]
-    if (first["kind"] == "original_goal" and first["id"] not in sourced
+    if (first["kind"] == "original_goal" and not first.get("sources")
             and ("original_goal" in page or page["goal_revision"] == 1)):
         field = "original_goal" if "original_goal" in page else "goal"
         if first["content"] == [{"type": "text", "text": page[field]}]:
@@ -18,7 +30,7 @@ def _link_goal_text(service, session_id, page, sourced):
             first["goal_reference"] = field
 
     edit = next((row for row in reversed(messages) if row["kind"] == "goal_revision"), None)
-    if not edit or edit["id"] in sourced or edit["content"] != [{"type": "text", "text": page["goal"]}]:
+    if not edit or edit.get("sources") or edit["content"] != [{"type": "text", "text": page["goal"]}]:
         return
     # A direct human edit records the revision immediately before its message
     # in one transaction. A later Loop can reuse the text without that message.
@@ -88,18 +100,15 @@ def read(service, session_id, arguments, run, *, for_model=False):
     if before is not None:
         params["before"] = before
         boundary = " AND seq<:before"
-    rows = service.store.all("SELECT id,seq,kind,recipient,content,human_user_id,"
-        "CASE WHEN kind IN ('original_goal','goal_revision') THEN sources!='[]' END AS has_sources "
+    rows = service.store.all("SELECT id,seq,kind,recipient,content,human_user_id,sources "
         "FROM research_messages "
         "WHERE session_id=:session AND actor='human' AND kind!='mode_revision'" + boundary + " ORDER BY seq DESC"
         + (" LIMIT :limit" if pageable else ""), params)
     page = rows[:limit] if pageable else rows
-    sourced = {row["id"] for row in page if row.pop("has_sources")}
-    from aros_research.core.decisions import annotate
-    annotate(service, session_id, page, for_model=True)
-    content["human_messages"] = [{**row, "content": json.loads(row["content"])} for row in reversed(page)]
+    prepare_human_messages(service, session_id, page)
+    content["human_messages"] = list(reversed(page))
     if for_model and pageable and "view" in declared:
-        _link_goal_text(service, session_id, content, sourced)
+        _link_goal_text(service, session_id, content)
     content["next_before"] = rows[limit - 1]["seq"] if pageable and len(rows) > limit else None
     content["mode_selection"] = mode_view(service, session_id)
     inquiries = service.store.all("""SELECT id,session_id,question,options,questions,actor,step_id FROM research_decisions

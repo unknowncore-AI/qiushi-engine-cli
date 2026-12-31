@@ -118,7 +118,29 @@ class SessionMethodTests(unittest.TestCase):
                 model={"model": "local"}, sync_instruction_files=False, **attachments)["id"]
             original = read(self.service, sid, {}, run)["human_messages"]
             self.assertIn("content", original[0])
+            if "sources" in attachments:
+                self.assertEqual(original[0]["sources"], attachments["sources"])
             self.assertEqual(read(self.service, sid, {}, run, for_model=True)["human_messages"], original)
+
+    def test_read_pages_preserve_the_selected_versions_of_source_only_messages(self):
+        from unittest.mock import Mock
+
+        self.service.gateway = Mock()
+        self.service.gateway.budget_group.return_value = {"usage": {"known_total_tokens": 0}}
+        sent = []
+        for revision, offset in (("one", 3), ("two", 5)):
+            ref = {"origin": "research", "object_id": "data", "version_id": revision}
+            source = {"scope": {"user_id": "u", "workspace_id": "w"}, "ref": ref, "title": "Calibration",
+                      "location": {"ref": ref, "pointer": "/notes", "offset": offset}}
+            sent.append(self.service.message(self.sid, "", sources=[source], command_id=revision,
+                                             source_validator=lambda session, sources: sources))
+        page = self.invoke("latest", "read", limit=1)
+        for expected in reversed(sent):
+            row, = page["human_messages"]
+            for key in ("id", "content", "sources"):
+                self.assertEqual(row[key], expected[key])
+            page = self.invoke(expected["id"], "read", limit=1, before=page["next_before"])
+        self.assertNotIn("sources", page["human_messages"][0])
 
     def test_only_fresh_contexts_adopt_the_revision_for_their_role(self):
         self.assertTrue(instruction_files.path(self.service, self.sid, "core").endswith("/trace/AGENTS.md"))
