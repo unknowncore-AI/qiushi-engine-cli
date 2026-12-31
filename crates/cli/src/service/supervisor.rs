@@ -499,7 +499,9 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
     };
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
     socket.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())?;
-    socket.listen(4096)?;
+    const BACKLOG: i32 = 4096;
+    let somaxconn_hint = if cfg!(windows) { -BACKLOG } else { BACKLOG };
+    socket.listen(somaxconn_hint)?;
     let listener = TcpListener::from(socket);
     listener.set_nonblocking(true)?;
     let control = Control {
