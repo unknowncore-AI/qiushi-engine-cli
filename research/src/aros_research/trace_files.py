@@ -13,6 +13,7 @@ Historical native work is admitted once, through the same export outbox.
 """
 from __future__ import annotations
 
+import inspect
 import json
 from hashlib import sha256
 from urllib.parse import quote
@@ -378,6 +379,15 @@ def _native_history(service, target_session_id, native_history):
     return {"source_ref": None, "runs": len(seen)}
 
 
+_COMPACT_ACTORS = {
+    "SessionSpirit": "Spirit",
+    "Memory/Spirit": "Spirit",
+    "Memory/Progress": "Progress",
+    "Memory/Navigator": "Navigator",
+    "Memory/Tracer": "Tracer",
+}
+
+
 def _native_directory(service, payload, seq):
     from . import trace_native
     previous = payload.get("projection") or {}
@@ -398,8 +408,7 @@ def _native_directory(service, payload, seq):
         name = f"Step-{step['ordinal']:06d}" if step else "Step-000000" if payload.get("initial") else "Session"
         stage = f"{root}/{inherited}{name}"
     if payload.get("layout") == "compact" and "run_ordinal" in payload:
-        actor = {"SessionSpirit": "Spirit", "Memory/Spirit": "Spirit",
-                 "Memory/Progress": "Progress"}.get(payload["actor"], payload["actor"])
+        actor = _COMPACT_ACTORS.get(payload["actor"], payload["actor"])
         return f"{stage}/{trace_native.name(actor)}_{payload['run_ordinal']}"
     suffix = f"-{payload['run_ordinal']:02d}" if "run_ordinal" in payload else f"/Run-{seq:06d}"
     return f"{stage}/{trace_native.name(payload['actor'])}{suffix}"
@@ -674,18 +683,202 @@ def _legacy_transport(gateway, path, expected):
     return {"path": path, "sha256": sha256(text.encode()).hexdigest()}
 
 
-def _save_sources(service, command, sources, legacy, check, *, done=False, source_ref=None):
+def _sha256(text):
+    return sha256(text.encode("utf-8")).hexdigest()
+
+
+def _accepts_expected_sha256(writer):
+    target = getattr(writer, "side_effect", None)
+    if callable(target):
+        writer = target
+    try:
+        parameters = inspect.signature(writer).parameters
+    except (TypeError, ValueError):
+        return False
+    return ("expected_sha256" in parameters
+            or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()))
+
+
+def _read_existing(gateway, path):
+    reader = getattr(gateway, "read_text", None)
+    if reader is None:
+        return None, False
+    try:
+        return reader(path), True
+    except (FileNotFoundError, KeyError):
+        return None, True
+    except Exception as error:
+        if getattr(error, "status", None) == 404:
+            return None, True
+        raise
+
+
+def _projected_state(service, session_id):
+    dialect = service.db.dialect
+    files_json = json_text(dialect, "payload", "projection", "files")
+    sources_json = json_text(dialect, "payload", "projection", "sources")
+    legacy_json = json_text(dialect, "payload", "projection", "legacy_sources")
+    rows = service.store.all(f"""SELECT seq,{files_json} AS files,{sources_json} AS sources,
+        {legacy_json} AS legacy FROM research_outbox
+        WHERE session_id=:session AND operation='trace_export'
+        AND ({files_json} IS NOT NULL OR {sources_json} IS NOT NULL)
+        ORDER BY seq""", {"session": session_id})
+    latest_files = {}
+    known_sources = set()
+    max_order = 0
+    for row in rows:
+        if row["files"]:
+            entries = json.loads(row["files"])
+            if isinstance(entries, dict):
+                for path, item in entries.items():
+                    if isinstance(item, dict) and isinstance(item.get("sha256"), str):
+                        order = item.get("seq") if type(item.get("seq")) is int else row["seq"]
+                        max_order = max(max_order, order)
+                        previous = latest_files.get(path)
+                        if previous is None or order >= previous[0]:
+                            latest_files[path] = (order, item["sha256"])
+                    elif isinstance(item, str):
+                        max_order = max(max_order, row["seq"])
+                        latest_files[path] = (row["seq"], item)
+        if row["sources"]:
+            pending_legacy = json.loads(row["legacy"]) if row["legacy"] else {}
+            for path in json.loads(row["sources"]):
+                if not isinstance(pending_legacy, dict) or path not in pending_legacy:
+                    known_sources.add(path)
+    return {path: digest for path, (_, digest) in latest_files.items()}, known_sources, max_order
+
+
+def _tracer_markdown(memory):
+    parts = ["# Tracer", memory["overview"]]
+    names = {item["id"]: item["title"] for item in memory["threads"]}
+    for thread in memory["threads"]:
+        parts.extend(["## " + thread["title"], thread["text"]])
+        if thread["links"]:
+            parts.append("\n".join(f"- {names.get(link['target'], link['target'])}: {link['relation']}"
+                                   for link in thread["links"]))
+    return "\n\n".join(parts) + "\n"
+
+
+def _authoritative_projection_match(service, request, payload, path, existing_sha):
+    target_session_id = request["target_session_id"]
+    if payload.get("guidance") == "goal" and path.endswith(("/goals/current.md", "/goals/original.md")):
+        session = service.store.one("SELECT original_goal FROM research_sessions WHERE id=:id",
+                                    {"id": target_session_id})
+        if session and _sha256(session["original_goal"]) == existing_sha:
+            return True
+        rows = service.store.all("SELECT goal FROM research_goals WHERE session_id=:session",
+                                 {"session": target_session_id})
+        return any(_sha256(row["goal"]) == existing_sha for row in rows)
+    if "progress_job_id" in payload and path.endswith(("/memory/Progress.md", "/memory/Tracer.md")):
+        from .progress.files import markdown as progress_markdown
+        rows = service.store.all("""SELECT landscape FROM research_progress_jobs
+            WHERE session_id=:session AND landscape IS NOT NULL""", {"session": target_session_id})
+        for row in rows:
+            landscape = json.loads(row["landscape"])
+            if path.endswith("/memory/Progress.md") and _sha256(progress_markdown(landscape)) == existing_sha:
+                return True
+            if (path.endswith("/memory/Tracer.md") and landscape.get("memory")
+                    and _sha256(_tracer_markdown(landscape["memory"])) == existing_sha):
+                return True
+        return False
+    if "/explanation-" in path and path.endswith(".md") and ("step_id" in payload or "explanation_id" in payload):
+        if "step_id" in payload:
+            step = _stage(service, payload["step_id"])
+            rows = service.store.all("""SELECT text FROM research_step_explanation_jobs
+                WHERE session_id=:session AND step_id=:step AND text IS NOT NULL""",
+                {"session": step["session_id"], "step": step["id"]})
+        else:
+            rows = service.store.all("""SELECT text FROM research_step_explanation_jobs
+                WHERE session_id=:session AND step_id IS NULL AND text IS NOT NULL""",
+                {"session": target_session_id})
+        return any(_sha256(row["text"]) == existing_sha for row in rows)
+    return False
+
+
+def _write_projected_file(service, command, request, payload, path, text, latest_files):
+    from .client import HttpHarnessClient
+
+    desired_sha = _sha256(text)
+    last_sha = latest_files.get(path)
+    is_rebuild = ":rebuild:" in command["command_id"]
+    has_error = bool(command.get("error"))
+    gateway = service.gateway
+    writer = gateway.write_text
+    supports_cas = _accepts_expected_sha256(writer)
+    native_cas = isinstance(gateway, HttpHarnessClient) and supports_cas
+
+    if last_sha == desired_sha and not is_rebuild and not has_error:
+        return True, desired_sha
+
+    if native_cas and not has_error and not (is_rebuild and last_sha == desired_sha):
+        expected = last_sha if last_sha is not None else ""
+        try:
+            writer(path, text, expected_sha256=expected)
+            return True, desired_sha
+        except Exception as error:
+            if getattr(error, "status", None) != 409:
+                raise
+
+    existing_text, readable = _read_existing(gateway, path)
+    if not readable:
+        writer(path, text)
+        return True, desired_sha
+    if existing_text is None:
+        if supports_cas:
+            try:
+                writer(path, text, expected_sha256="")
+                return True, desired_sha
+            except Exception as error:
+                if getattr(error, "status", None) != 409:
+                    raise
+                after_text, _ = _read_existing(gateway, path)
+                return ((True, desired_sha) if (after_text is not None and _sha256(after_text) == desired_sha)
+                        else (False, None))
+        writer(path, text)
+        return True, desired_sha
+
+    existing_sha = _sha256(existing_text)
+    if existing_sha == desired_sha:
+        return True, desired_sha
+
+    if existing_sha != last_sha and not _authoritative_projection_match(
+            service, request, payload, path, existing_sha):
+        # An authored edit diverges from the projected revision; keep the researcher's file.
+        return False, None
+
+    if supports_cas:
+        try:
+            writer(path, text, expected_sha256=existing_sha)
+            return True, desired_sha
+        except Exception as error:
+            if getattr(error, "status", None) != 409:
+                raise
+            after_text, _ = _read_existing(gateway, path)
+            return ((True, desired_sha) if (after_text is not None and _sha256(after_text) == desired_sha)
+                    else (False, None))
+    writer(path, text)
+    return True, desired_sha
+
+
+def _save_projection(service, command, sources, legacy, files, check, *, done=False, source_ref=None):
     with service.store.transaction(command["session_id"]):
         check()
-        row = service.store.one("SELECT payload FROM research_outbox WHERE command_id=:id", {"id": command["command_id"]})
+        row = service.store.one("SELECT state,payload FROM research_outbox WHERE command_id=:id",
+                                {"id": command["command_id"]})
+        if row is None or row["state"] != "pending":
+            return (json.loads(row["payload"]).get("projection") or {}) if row else {}, False
         payload = json.loads(row["payload"])
         projection = dict(payload.get("projection") or {})
-        projection["sources"] = {**projection.get("sources", {}), **sources}
+        if sources or "sources" in projection:
+            projection["sources"] = {**projection.get("sources", {}), **sources}
+        if files or "files" in projection:
+            projection["files"] = {**projection.get("files", {}), **files}
         pending = {**projection.get("legacy_sources", {}), **legacy}
         for ordinal, (path, old) in enumerate(pending.items(), 1):
             if "command_id" not in old:
                 pending[path] = {**old, "command_id": f"trace-source-migration:{command['seq']}:{ordinal}"}
-        projection["legacy_sources"] = {} if done else pending
+        if pending or "legacy_sources" in projection or sources:
+            projection["legacy_sources"] = {} if done else pending
         payload["projection"] = projection
         service.db.execute("""UPDATE research_outbox SET payload=:payload,state=:state,error=NULL
             WHERE command_id=:id""", {"id": command["command_id"], "payload": encode(payload),
@@ -694,11 +887,11 @@ def _save_sources(service, command, sources, legacy, check, *, done=False, sourc
             request = {key: value for key, value in payload.items() if key != "projection"}
             service.store.event(command["session_id"], "trace_exported", {**request,
                 "command_id": command["command_id"], "source_ref": source_ref})
-    return projection
+    return projection, done
 
 
 def _advance(service, command_id, check):
-    command = service.store.one(f"""SELECT command_id,seq,session_id,state,payload,
+    command = service.store.one(f"""SELECT command_id,seq,session_id,state,error,payload,
         {_awaiting_capture(service.db.dialect)} AS awaiting_capture FROM research_outbox o
         WHERE command_id=:id AND operation='trace_export'""", {"id": command_id})
     if command is None:
@@ -712,7 +905,8 @@ def _advance(service, command_id, check):
     projection = payload.get("projection") or {}
     compact = projection.get("layout") == "compact"
     sources = {}
-    legacy = dict((payload.get("projection") or {}).get("legacy_sources") or {})
+    legacy = dict(projection.get("legacy_sources") or {})
+    recorded_files = {}
     path = None
     try:
         if "native_run_id" in payload and _personal_copilot(service, payload["native_run_id"]):
@@ -745,25 +939,44 @@ def _advance(service, command_id, check):
             files = _initial_explanation_files(service, **request)
         else:
             files = _files(service, payload["step_id"], payload["target_session_id"], compact=compact)
-        for candidate, text in files:
+        entries = list(files)
+        latest_files, known_sources, write_order = (
+            _projected_state(service, request["target_session_id"]) if entries else ({}, set(), 0)
+        )
+        known_sources.update((projection.get("sources") or {}).keys() - legacy.keys())
+        for candidate, text in entries:
             source = _transport_source(candidate, text, request)
             if source is not None:
                 sources[candidate] = source
-                if candidate not in (payload.get("projection") or {}).get("sources", {}):
+                if candidate not in known_sources and candidate not in legacy:
                     old = _legacy_transport(service.gateway, candidate, source)
                     if old:
                         legacy[candidate] = old
+                    known_sources.add(candidate)
                 continue
             path = candidate
-            service.gateway.write_text(path, text)
+            projected, digest = _write_projected_file(
+                service, command, request, payload, path, text, latest_files
+            )
+            if projected and digest is not None:
+                write_order += 1
+                recorded_files[path] = {"sha256": digest, "seq": write_order}
+                latest_files[path] = digest
             check()
-        if sources or legacy:
+        if legacy:
             from .trace_native import remove_legacy
-            projection = _save_sources(service, command, sources, legacy, check)
-            for old in projection["legacy_sources"].values():
+            saved_projection, _ = _save_projection(service, command, sources, legacy, recorded_files, check)
+            for old in saved_projection.get("legacy_sources", {}).values():
                 remove_legacy(service.gateway, old, old["command_id"])
-            _save_sources(service, command, sources, legacy, check, done=True, source_ref=path)
-            return {"command_id": command_id, "state": "done"}
+            _, done = _save_projection(
+                service, command, sources, legacy, recorded_files, check, done=True, source_ref=path
+            )
+            return {"command_id": command_id, "state": "done" if done else "pending"}
+        if sources or recorded_files:
+            _, done = _save_projection(
+                service, command, sources, {}, recorded_files, check, done=True, source_ref=path
+            )
+            return {"command_id": command_id, "state": "done" if done else "pending"}
     except Exception as error:
         with service.store.transaction(command["session_id"]):
             check()

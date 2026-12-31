@@ -118,7 +118,13 @@ class SessionLayoutTests(unittest.TestCase):
                 directory = trace_files._native_directory(service, first, 1)
                 self.assertEqual(directory, session["session_directory"] + "/trace/Activity/Progress_1")
                 self.assertEqual(directory, trace_files._native_directory(service, admit(4), 1))
-                for actor, label in (("SessionSpirit", "Spirit"), ("Copilot", "Copilot"), ("Agent1", "Agent1")):
+                for actor, label in (
+                    ("SessionSpirit", "Spirit"),
+                    ("Memory/Navigator", "Navigator"),
+                    ("Memory/Tracer", "Tracer"),
+                    ("Copilot", "Copilot"),
+                    ("Agent1", "Agent1"),
+                ):
                     run = {**first, "actor": actor, "run_ordinal": 15}
                     self.assertEqual(trace_files._native_directory(service, run, 9),
                                      session["session_directory"] + f"/trace/Activity/{label}_15")
@@ -233,3 +239,71 @@ class SessionLayoutTests(unittest.TestCase):
         export(rebuild_id="rebuild")
         self.assertEqual(reads[-1], ("spirit", 0))
         self.assertEqual(written, previous)
+
+    def test_projection_preserves_researcher_edits_updates_unedited_revisions_and_restores_deleted_files(self):
+        from aros_research.client import HarnessError
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        db = connect(Path(root) / "research.sqlite")
+        self.addCleanup(db.close)
+        files, writes = {}, []
+
+        def read_text(path):
+            if path not in files:
+                raise HarnessError(404, {"message": "Not found"})
+            return files[path]
+
+        def write_text(path, text, *, expected_sha256=None):
+            files[path] = text
+            writes.append(path)
+            return {"path": path}
+
+        gateway = SimpleNamespace(read_text=read_text, write_text=write_text)
+        service = ResearchService(db, gateway)
+        session = service.create_session(
+            "Initial spectral bound",
+            scope={"user_id": "u", "workspace_id": "w"},
+            workspace_root=root,
+            model={"model": "test"},
+            sync_instruction_files=False,
+        )
+        sid = session["id"]
+        goals_root = session["session_directory"] + "/trace/goals"
+
+        def drain():
+            for command in trace_files.pending(service):
+                self.assertEqual(trace_files.advance(service, command)["state"], "done")
+
+        drain()
+        self.assertEqual(files[goals_root + "/current.md"], "Initial spectral bound")
+        self.assertEqual(writes, [goals_root + "/current.md"])
+
+        # Unmodified system projection advances to the new goal revision without duplicating bodies in SQL.
+        writes.clear()
+        service.revise_goal(sid, "Refined periodic boundary bound", reason="PBC", expected_revision=1, command_id="g2")
+        drain()
+        self.assertEqual(files[goals_root + "/original.md"], "Initial spectral bound")
+        self.assertEqual(files[goals_root + "/current.md"], "Refined periodic boundary bound")
+
+        # Researcher edits current.md in the workspace; subsequent projection preserves the edit and skips unchanged original.md.
+        authored_note = "Refined periodic boundary bound\n\nResearcher note: hold L >= 40 fixed.\n"
+        files[goals_root + "/current.md"] = authored_note
+        writes.clear()
+        service.revise_goal(sid, "Third revision with L=80", reason="Scale", expected_revision=2, command_id="g3")
+        drain()
+        self.assertEqual(files[goals_root + "/current.md"], authored_note)
+        self.assertEqual(writes, [])
+        for row in service.store.all("SELECT payload FROM research_outbox WHERE session_id=:s", {"s": sid}):
+            self.assertNotIn("Third revision with L=80", row["payload"])
+            self.assertNotIn("Researcher note", row["payload"])
+
+        # Removing the edited workspace file allows the next projection to restore from SQL authority.
+        del files[goals_root + "/current.md"]
+        service.revise_goal(sid, "Fourth revision restored from authority", reason="Restore", expected_revision=3, command_id="g4")
+        drain()
+        self.assertEqual(files[goals_root + "/current.md"], "Fourth revision restored from authority")
+        self.assertEqual(writes, [goals_root + "/current.md"])
+
+
+if __name__ == "__main__":
+    unittest.main()
