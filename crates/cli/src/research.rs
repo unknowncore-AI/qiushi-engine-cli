@@ -268,7 +268,7 @@ pub enum SessionCommand {
         action: String,
         #[arg(
             long,
-            help = "For an interrupted study with --command-id, supply execution_control.revision from session show --json and keep it on retry."
+            help = "Resume only. With --command-id after an interruption, use execution_control.revision from session show --json and keep it on retry."
         )]
         revision: Option<u64>,
         #[arg(long)]
@@ -493,9 +493,6 @@ impl ResearchApi {
         let mut body = if action == "resume" {
             resume_body(revision)
         } else {
-            if revision.is_some() {
-                return Err("--revision is only valid for resume.".into());
-            }
             json!({"action": action})
         };
         body["command_id"] = json!(command_id);
@@ -509,6 +506,9 @@ impl ResearchApi {
         revision: Option<u64>,
         command_id: Option<String>,
     ) -> Result<Value> {
+        if action != "resume" && revision.is_some() {
+            return Err("--revision is only valid for resume.".into());
+        }
         let revision = if action == "resume" && revision.is_none() && command_id.is_none() {
             let snapshot = self.progress(session).or_else(|error| {
                 match error.downcast_ref::<crate::ApiFailure>() {
@@ -1863,6 +1863,16 @@ pub fn chat_scoped(
 mod startup_tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn an_invalid_control_option_never_suggests_retrying_with_it() -> Result<()> {
+        let api = ResearchApi::new(&Client::new(), &"http://localhost/".parse()?);
+        for action in ["pause", "cancel", "retry"] {
+            let error = api.control("S", action, Some(0), None).unwrap_err();
+            assert_eq!(error.to_string(), "--revision is only valid for resume.");
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_chat_burst_drains_publications_without_replaying_events() -> Result<()> {
