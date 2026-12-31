@@ -608,15 +608,22 @@ pub(super) fn calls(
     })
 }
 
-pub(super) fn call_parts(item: &Value) -> (&str, &str, String, Option<&str>) {
-    let actor = display::actor(field(item, "actor"));
-    let status = if item["is_error"] == true {
+fn tool_status(item: &Value) -> &str {
+    if item["is_error"] == true {
         "failed"
     } else {
         field(item, "status")
-    };
+    }
+}
+
+pub(super) fn call_parts(item: &Value) -> (&str, &str, String, Option<&str>) {
+    let actor = display::actor(field(item, "actor"));
+    let status = tool_status(item);
     let mut name = field(item, "name").to_owned();
-    if let Some(action) = item["action"].as_str() {
+    if let Some(action) = item["action"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != name)
+    {
         name.push_str(&format!(" {action}"));
     }
     let title = item["title"]
@@ -677,7 +684,7 @@ pub(super) fn call_detail(
         || ("view", "summary".to_owned()),
         |n| ("offset", n.to_string()),
     );
-    let record = api.request(
+    let mut record = api.request(
         &[
             "sessions",
             id,
@@ -693,6 +700,10 @@ pub(super) fn call_detail(
             return Err(
                 "This service needs a Turn path. Open the saved Turn in Files and press T.".into(),
             );
+        }
+        // Older services report the tool error on the list item only.
+        if record["is_error"].is_null() && item["is_error"] == true {
+            record["is_error"] = true.into();
         }
         let text = tool_page(&record, &format!("#{seq}  {actor}"), &seq.to_string())?;
         return Ok((text, record["next_offset"].as_u64()));
@@ -765,7 +776,7 @@ fn tool_page(page: &Value, title: &str, target: &str) -> Result<String> {
     let mut text = display::plain(&format!(
         "{title}  ·  {}  {}",
         field(page, "name"),
-        field(page, "status")
+        tool_status(page)
     ));
     if let Some(cwd) = page["working_directory"].as_str() {
         text.push_str(&format!("\nWorking directory  {}", display::plain(cwd)));
@@ -1235,6 +1246,11 @@ mod tests {
         assert!(!sequence.contains("fitted α"));
         assert!(sequence.contains(&format!("Requested by  /tool {PARENT} 4")));
         assert!(sequence.contains("/tool 42 --raw"));
+        let failed = json!({"sequence":42, "actor":"Agent3", "run_id":"r", "tool_call_id":"c",
+            "name":"list","action":"list", "is_error":true});
+        assert_eq!(call_parts(&failed).2, "list");
+        let (detail, _) = call_detail(&api, "S", &failed, Some(0))?;
+        assert!(detail.lines().next().unwrap().ends_with("write  failed"));
         let raw = inspect("/tool 42 --raw")?;
         let (page, next) = raw.split_once("\n\nContinue  ").unwrap();
         assert!(

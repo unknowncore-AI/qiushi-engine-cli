@@ -391,14 +391,16 @@ class TurnReaderTests(TestCase):
         slices = []
         field = Observed(('λ"\\\n\t🔬\x00' * 18000) + 'end')
         arguments = {"input": [None, 0, {}, True, [], 1.5]}
-        result = {"a": [{"sample": field}], "λ": "second"}
+        result = {"a": [{"sample": field}], "λ": "second", "is_error": True}
         record = {"call": {"name": "read", "arguments": arguments}, "result": result}
         page = trace_tools.display_page(record, 0)
+        self.assertTrue(page["is_error"])
         self.assertTrue(slices)
         self.assertLess(slices[-1][1], len(field))
         pages = [page["text"]]
         while page["next_offset"] is not None:
             page = trace_tools.display_page(record, page["next_offset"])
+            self.assertTrue(page["is_error"])
             pages.append(page["text"])
         expected = ("Arguments\n" + json.dumps(arguments, indent=2, ensure_ascii=False) +
                     "\n\nResult\n" + json.dumps(result, indent=2, ensure_ascii=False))

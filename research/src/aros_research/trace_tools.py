@@ -461,7 +461,9 @@ def display_page(record, offset):
     end = min(limit, len(page))
     while end < len(page) and page[end] & 0xc0 == 0x80:
         end -= 1
+    result = record.get("result")
     return {"name": record["call"]["name"], "status": record.get("status"),
+            **({"is_error": result["is_error"]} if isinstance(result, dict) and "is_error" in result else {}),
             "working_directory": record.get("working_directory", "."),
             "related_traces": record.get("related_traces", []),
             **({"requested_by": record["requested_by"]} if "requested_by" in record else {}),

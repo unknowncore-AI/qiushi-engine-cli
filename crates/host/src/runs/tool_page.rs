@@ -142,6 +142,8 @@ fn has_float(value: &Value) -> bool {
 pub(super) struct Page<'a> {
     name: &'a str,
     status: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_error: Option<bool>,
     working_directory: &'a str,
     text: String,
     next_offset: Option<usize>,
@@ -363,6 +365,7 @@ fn finish(
     Ok(Some(Page {
         name: &record.call.name,
         status: &record.status,
+        is_error: record.result.as_ref().map(|result| result.is_error),
         working_directory: &record.working_directory,
         next_offset: more.then_some(offset + text.len()),
         text,
@@ -413,6 +416,7 @@ mod tests {
         let mut joined = String::new();
         loop {
             let page = read(&record, offset).unwrap().unwrap();
+            assert_eq!(page.is_error, Some(true));
             joined.push_str(&page.text);
             let Some(next) = page.next_offset else { break };
             offset = next;
