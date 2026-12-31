@@ -23,7 +23,11 @@ def _link_goal_text(service, session_id, page, sourced):
     # A direct human edit records the revision immediately before its message
     # in one transaction. A later Loop can reuse the text without that message.
     message_id = json_text(service.db.dialect, "data", "message_id")
-    prior = service.store.one(f"""SELECT kind,data FROM research_events
+    data = "data"
+    if service.db.dialect == "sqlite":
+        # A long revision reason is not needed to identify its author or version.
+        data = "CASE WHEN kind='goal_revised' THEN json_remove(data,'$.reason') END AS data"
+    prior = service.store.one(f"""SELECT kind,{data} FROM research_events
         WHERE session_id=:session AND seq < (SELECT MIN(seq) FROM research_events
             WHERE session_id=:session AND kind='message' AND {message_id}=:id)
         ORDER BY seq DESC LIMIT 1""", {"session": session_id, "id": edit["id"]})
