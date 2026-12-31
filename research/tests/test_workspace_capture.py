@@ -16,7 +16,7 @@ class InspectionTests(TestCase):
         interrupted.headers = {"Content-Type": "text/event-stream"}
         receipt = {"snapshot_id": "saved", "relative_path": "study"}
         recovered = io.BytesIO(
-            b'event: snapshot\ndata: ' + json.dumps(receipt).encode("utf-8") + b"\n\n"
+            b'event: snapshot\\ndata: ' + json.dumps(receipt).encode("utf-8") + b"\\n\\n"
         )
         recovered.headers = {"Content-Type": "text/event-stream"}
         with patch.object(client, "_open", side_effect=[interrupted, recovered]) as opened:
