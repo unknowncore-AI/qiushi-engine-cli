@@ -377,6 +377,11 @@ impl Browser {
         self.request(Read::Refresh);
     }
 
+    pub(super) fn reopen_current(&mut self) {
+        self.pending = None;
+        self.refresh();
+    }
+
     pub(super) fn paged(&self) -> bool {
         self.page.offsets.len() > 1
             || matches!(self.page.content, Content::Text { next: Some(_), .. })
@@ -490,7 +495,7 @@ impl Browser {
         self.pending = None;
         self.page.visible_entries = None;
         if let Content::ReadError(error) = &content {
-            if matches!(self.page.content, Content::Text { .. }) {
+            if !matches!(read, Read::Refresh) && matches!(self.page.content, Content::Text { .. }) {
                 self.page.read_error = Some(error.clone());
                 return true;
             }
@@ -513,6 +518,7 @@ impl Browser {
             Read::Restart => {
                 self.page.offsets.truncate(1);
                 self.page.position = 0;
+                self.page.anchor = None;
             }
             Read::Refresh => {}
         }
@@ -723,6 +729,10 @@ impl Browser {
             });
         }
         self.height = (height - rows.len()).saturating_sub(1).max(1);
+        if matches!(self.pending, Some((Read::Refresh, _))) && self.page.publication.is_some() {
+            rows.push(paint(Tone::Muted, clip("Loading…", width)));
+            return rows;
+        }
         if let Content::Text { table, .. } = &mut self.page.content {
             match self.page.anchor {
                 Some(Anchor::Table { row, column }) => {
@@ -1185,6 +1195,11 @@ mod tests {
         assert!(browser.poll());
         assert_eq!(browser.rows(40, 3)[1], "three");
         assert_eq!(browser.page.offsets, [0]);
+        browser.pending = receive(Read::Refresh, Content::ReadError("File missing".into()));
+        assert!(browser.poll());
+        let missing = browser.rows(40, 5).join("");
+        assert!(missing.contains("File missing"));
+        assert!(!missing.contains("one") && !missing.contains("three"));
         browser.pending = receive(Read::Refresh, page_of(b"", 0, 14));
         assert!(browser.poll());
         assert!(browser.rows(40, 5).join("").contains("Empty file"));

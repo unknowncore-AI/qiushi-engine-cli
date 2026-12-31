@@ -78,7 +78,7 @@ impl Publications {
     fn open_file(&mut self, api: &ResearchApi, session: &Value, current: bool) {
         if let Some(mut other) = self.alternate.take() {
             if current {
-                other.refresh();
+                other.reopen_current();
             }
             self.alternate = self.preview.replace(other);
             self.current = current;
