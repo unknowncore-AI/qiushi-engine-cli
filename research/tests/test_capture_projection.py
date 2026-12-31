@@ -149,38 +149,46 @@ class CaptureProjectionTests(unittest.TestCase):
         observe(service, dict(snapshot, revision=2, context_version=1, messages=[later]))
         self.assertEqual(read(), (["Dry only.", "Below 7 K too."], True))
 
-    def test_organized_branch_opens_sources_in_order_and_returns_each_observation_once(self):
-        from aros_research.context import native_source
+    @staticmethod
+    def _save_cut(service, sid, key, snapshot, *, when, legacy=False):
         from aros_research.continuation import ContinuationService
         from aros_research.database import transaction
+
+        target = service.db.target
+        path = target.storage.target(target.local_path.with_name("continuation.sqlite"), "continuation")
+        ContinuationService(path, None, None)
+        run = snapshot["spec"]["run_id"]
+        revision = snapshot["revision"]
+        with transaction(path, write=True, owner=("continuation", run)) as db, service.store.transaction(sid):
+            db.execute("""INSERT INTO continuation_jobs(job_id,run_id,request,status,record)
+                VALUES(:job,:run,'{}','applied',:record)""",
+                dict(run=run, job=key, record=json.dumps({"snapshot": snapshot})))
+            service.db.execute("""INSERT INTO research_context_requests
+                (id,session_id,run_id,submission,control_epoch,state,job,created_at,updated_at)
+                VALUES(:job,:session,:run,'{}',0,'complete',:cursor,:date,:date)""",
+                dict(run=run, job=key, session=sid, date=when,
+                     cursor=None if legacy else json.dumps({"source_cursor": {"revision": revision}})))
+
+    def test_organized_branch_opens_sources_in_order_and_returns_each_observation_once(self):
+        from aros_research.context import native_source
         from aros_research.spirit import branch_context
 
         service, sid, run, _, _ = self.prepare_step()
         spec = json.loads(service.store.require("research_runs", run)["spec"])
-        target = service.db.target
-        path = target.storage.target(target.local_path.with_name("continuation.sqlite"), "continuation")
-        ContinuationService(path, None, None)
         prefix = [dict(role="user", message_id="question", content=[])]
         call = dict(role="assistant", message_id="open", content=[],
                     tool_calls=[dict(tool_call_id="probe", name="read", arguments={"path": "λ.csv", "message_id": "measured"})])
         value = dict(role="tool", message_id="measured", tool_call_id="probe",
                      content=[dict(type="text", text="12.4 V\0"), dict(type="image", source={"uri": "data:x"})])
-        with transaction(path, write=True, owner=("continuation", run)) as db, service.store.transaction(sid):
-            def save(key, revision, messages, *, before=True, legacy=False):
-                snapshot = dict(spec=spec, revision=revision, messages=prefix + messages, status="waiting")
-                db.execute("""INSERT INTO continuation_jobs(job_id,run_id,request,status,record)
-                    VALUES(:job,:run,'{}','applied',:record)""",
-                    dict(run=run, job=key, record=json.dumps({"snapshot": snapshot})))
-                service.db.execute("""INSERT INTO research_context_requests
-                    (id,session_id,run_id,submission,control_epoch,state,job,created_at,updated_at)
-                    VALUES(:job,:session,:run,'{}',0,'complete',:cursor,:date,:date)""",
-                    dict(run=run, job=key, session=sid, date="a" if before else "z",
-                         cursor=None if legacy else json.dumps({"source_cursor": {"revision": revision}})))
 
-            save("original", 2, [call, value])
-            save("retry", 2, [call, dict(value, content=[])])
-            save("earlier", 1, [call])
-            save("later", 3, [call, value, dict(role="user", message_id="correction", content=[])], before=False)
+        def save(key, revision, messages, *, before=True, legacy=False):
+            snapshot = dict(spec=spec, revision=revision, messages=prefix + messages, status="waiting")
+            self._save_cut(service, sid, key, snapshot, when="a" if before else "z", legacy=legacy)
+
+        save("original", 2, [call, value])
+        save("retry", 2, [call, dict(value, content=[])])
+        save("earlier", 1, [call])
+        save("later", 3, [call, value, dict(role="user", message_id="correction", content=[])], before=False)
         current = dict(id=run, session_id=sid, spec=spec, status="completed", revision=4,
                        snapshot=dict(revision=4, context_version=3, messages=[
                            dict(role="assistant", message_id="answer", content=[dict(type="text", text="Done")])]))
@@ -200,8 +208,7 @@ class CaptureProjectionTests(unittest.TestCase):
         self.assertEqual(json.loads(page["text"])["content"], value["content"][:1])
         self.assertFalse(any(json.dumps(call) in c.args[0] for c in loads.call_args_list))
         # A retained request without its summary still has its original source.
-        with transaction(path, write=True, owner=("continuation", run)) as db, service.store.transaction(sid):
-            save("legacy", 0, [dict(role="user", message_id="original-input", content=[])], legacy=True)
+        save("legacy", 0, [dict(role="user", message_id="original-input", content=[])], legacy=True)
         branch = dict(id="branch", snapshot_id="base", owns_pause=True)
         with patch.object(branch_context, "project", wraps=branch_context.project) as project:
             result, refs = branch_context.observations(service, current, branch, prefix)
@@ -238,8 +245,7 @@ class CaptureProjectionTests(unittest.TestCase):
         self.assertEqual([c.args[0]["revision"] for c in projected.call_args_list], [0, 1, 2])
         self.assertEqual([(r["revision"], r["status"]) for r in header["runs"]], [(2, "waiting")])
         self.assertEqual([e["source"]["message_id"] for e in events], ["question", "original-input", "open", "measured"])
-        with transaction(path, write=True, owner=("continuation", run)) as db, service.store.transaction(sid):
-            save("ambiguous", 5, [value, value])
+        save("ambiguous", 5, [value, value])
         with self.assertRaises(KeyError):
             native_source.read_source(service, dict(retry, continuation_job_id="ambiguous", revision=5), caller=spec)
 
@@ -392,8 +398,12 @@ class CaptureProjectionTests(unittest.TestCase):
                 source = dict(parent, spec=sub, messages=sub["messages"] + sample)
                 if received:
                     observe(service, source)
-                    with service.store.transaction(sid):
-                        service.store.preserve_native_snapshot(sid, sub["run_id"], 1)
+                    if corrected:
+                        created = service.store.require("research_runs", sub["run_id"])["created_at"]
+                        self._save_cut(service, sid, "archive", source, when=created)
+                    else:
+                        with service.store.transaction(sid):
+                            service.store.preserve_native_snapshot(sid, sub["run_id"], 1)
                     source.update(context_version=1, messages=[])
                 if corrected:
                     invalid = {"content": [{"type": "text", "text": '{"Method":"Main-Response","message":'}]}
@@ -426,7 +436,7 @@ class CaptureProjectionTests(unittest.TestCase):
                     returned = json.loads(result["content"][0]["text"].split("\n", 1)[1])
                     sent = next(m for m in returned["messages"] if m["message_id"] == "measured")
                     ref = json.loads(sent["content"][0]["text"].split(": ", 1)[1])["ref"]
-                    self.assertIn("snapshot_id", ref)
+                    self.assertIn("continuation_job_id" if corrected else "snapshot_id", ref)
                 else:
                     self.assertEqual(result["kind"], "tool_result")
                     ref = result["source"]["read_ref"]

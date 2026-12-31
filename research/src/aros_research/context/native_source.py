@@ -179,22 +179,29 @@ def _observer_owner(service, session_id, caller, run_id):
     return {"scope": json.loads(source["scope"]), "domain": json.loads(source["domain"])}
 
 
-def _saved_snapshot(db, run_id, job_id, *, message_id=None):
+def _saved_snapshot(db, run_id, job_id, *, message_id=None, returned_branch=False):
     if message_id is not None and db.dialect == "sqlite":
         # Select a unique top-level message, not a similarly named field inside
         # a tool payload. Keep the saved identity for the usual owner checks.
-        row = db.execute("""SELECT json_extract(record, '$.snapshot.revision', '$.snapshot.spec.run_id',
+        # A fork also needs the original reader to match a compact branch receipt.
+        # Reject copied calls from the input without loading the retained prefix.
+        catalog = ", '$.snapshot.spec.tools'" if returned_branch else ""
+        row = db.execute(f"""SELECT json_extract(record, '$.snapshot.revision', '$.snapshot.spec.run_id',
                 '$.snapshot.spec.scope', '$.snapshot.spec.domain', '$.snapshot.spec.working_directory',
                 (SELECT min(path) FROM json_tree(record, '$.snapshot.messages')
                  WHERE key='message_id' AND value=:message AND instr(path, '].')=0
-                 HAVING count(*)=1)) AS selected
-            FROM continuation_jobs WHERE run_id=:run AND job_id=:job""",
-            {"run": run_id, "job": job_id, "message": message_id}).fetchone()
+                 HAVING count(*)=1){catalog}) AS selected
+            FROM continuation_jobs WHERE run_id=:run AND job_id=:job AND (:branch=0 OR NOT EXISTS (
+                SELECT 1 FROM json_tree(record, '$.snapshot.spec.messages')
+                WHERE key='message_id' AND value=:message AND instr(path, '].')=0))""",
+            {"run": run_id, "job": job_id, "message": message_id, "branch": int(returned_branch)}).fetchone()
         if not row or row["selected"] is None:
             return None
-        revision, owner, scope, domain, cwd, message = json.loads(row["selected"])
-        return {"revision": revision, "messages": [message], "spec": {
-            "run_id": owner, "scope": scope, "domain": domain, "working_directory": cwd or "."}}
+        revision, owner, scope, domain, cwd, message, *tools = json.loads(row["selected"])
+        spec = {"run_id": owner, "scope": scope, "domain": domain, "working_directory": cwd or "."}
+        if tools:
+            spec["tools"] = tools[0] or []
+        return {"revision": revision, "messages": [message], "spec": spec}
     row = db.execute("SELECT record FROM continuation_jobs WHERE run_id=:run AND job_id=:job",
                      {"run": run_id, "job": job_id}).fetchone()
     return json.loads(row["record"]).get("snapshot") if row else None
@@ -222,7 +229,7 @@ def _ordered_jobs(db, run_id, owners):
 
 
 def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_id=None, through=None, observer=None,
-                            max_revision=None, message_id=None):
+                            max_revision=None, message_id=None, returned_branch=False):
     if observer:
         owners = {job_id: None}
     else:
@@ -267,7 +274,7 @@ def _continuation_snapshots(service, session_id, run_id, *, revision=None, job_i
                     break
                 if position == previous:
                     continue
-            snapshot = _saved_snapshot(db, run_id, key, message_id=message_id)
+            snapshot = _saved_snapshot(db, run_id, key, message_id=message_id, returned_branch=returned_branch)
             if not snapshot or (revision is not None and snapshot.get("revision") != revision):
                 continue
             spec = snapshot.get("spec", {})
@@ -552,7 +559,7 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
         saved = None
         origin, snapshot = next(iter(_continuation_snapshots(service, source_session, ref["run_id"],
             revision=ref["revision"], job_id=ref["continuation_job_id"], through=through,
-            observer=observer, message_id=ref.get("message_id"))), ({}, None))
+            observer=observer, message_id=ref.get("message_id"), returned_branch=bool(returned))), ({}, None))
     else:
         saved = service.store.one("""SELECT id,snapshot FROM research_native_snapshots
             WHERE run_id=:run AND revision=:revision AND session_id=:session
