@@ -71,6 +71,21 @@ class WorkEndTests(unittest.TestCase):
             invalid = {**response, "handoff": {**route, "understanding": missing}}
             self.assertIsNotNone(boundary._handoff_error({"routing": True}, boundary.handoff_response(invalid)))
 
+    def test_misplaced_fields_are_corrected_without_adopting_a_nested_decision(self):
+        reason = {"result": "The two measurements agree.", "scope": ["blue", "red"]}
+        route = {"state": "End"}
+        response = {"Method": "Spirit-Response"}
+        for field, container, value in (("handoff", "understanding", route),
+                                        ("understanding", "handoff", reason)):
+            enclosing = route if container == "handoff" else reason
+            nested = {**response, container: {**enclosing, field: value}}
+            error = boundary._handoff_error({"routing": True}, boundary.handoff_response(nested))
+            self.assertIn(f"{container}.{field}", error)
+            self.assertIn("top level", error)
+            self.assertNotIn("measurements", error)
+        corrected = {**response, "handoff": route, "understanding": reason}
+        self.assertIsNone(boundary._handoff_error({"routing": True}, corrected))
+
     def test_stop_is_bound_to_the_current_loop_and_expires_with_its_goal(self):
         current = self.instruction()
         old = self.review()

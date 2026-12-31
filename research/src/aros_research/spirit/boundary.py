@@ -259,6 +259,10 @@ def _handoff_error(review, record):
 
     handoff = record.get("handoff")
     if not isinstance(handoff, dict):
+        reason = record.get("understanding")
+        if isinstance(reason, dict) and isinstance(reason.get("handoff"), dict):
+            return ("Return one top-level JSON object. Move understanding.handoff to the top level as a sibling of "
+                    "Method and understanding. Keep the evidence in understanding.")
         return ("Missing handoff object. Return one top-level JSON object with Method=Spirit-Response "
                 "and handoff. Put state and any next_loop inside handoff. For End, explain the decision "
                 "in understanding alongside handoff.")
@@ -266,6 +270,9 @@ def _handoff_error(review, record):
     if record.get("Method") != "Spirit-Response" or decision is None:
         return "Step handoff requires Spirit-Response and handoff.state=Continue|End"
     if decision != "continue" and not record.get("understanding"):
+        if isinstance(handoff.get("understanding"), (dict, list)) and handoff["understanding"]:
+            return ("Move handoff.understanding to the top level as understanding alongside Method and "
+                    "handoff. Keep its contents intact and leave state and any next_loop in handoff.")
         return ("Explain the basis for ending the Loop in understanding. Return one JSON object with "
                 "Method=Spirit-Response, understanding and handoff at the top level.")
     if decision == "continue" and (handoff.get("agent") not in ROLES or handoff.get("phase") not in PHASES):
@@ -603,7 +610,8 @@ def prepare(service, session_id):
                 0 if outcome["status"] == "needs_attention" else outcome.get("protocol_corrections", 0))
             old = service.store.require("research_runs", previous["id"])
             snapshot = json.loads(old["snapshot"] or "{}")
-            original = snapshot.get("spec", json.loads(old["spec"])).get("messages", [])
+            spec = snapshot["spec"] if "spec" in snapshot else json.loads(old["spec"])
+            original = spec.get("messages", [])
             recovered_ids = recovery_source_ids(service, old)
             recovered = [deepcopy(item) for item in snapshot.get("messages", [])
                          if item["message_id"] in recovered_ids]
@@ -631,7 +639,7 @@ def prepare(service, session_id):
                 except ValueError as error:
                     response_error = str(error)
                 messages.append(text_message("spirit-review-protocol:" + previous["id"], "user",
-                    f"The saved Step handoff did not satisfy its response contract: {response_error}. "
+                    f"The saved Step handoff did not satisfy its response contract: {response_error.rstrip('.')}. "
                     "Use the retained evidence and original human goal to return the required Spirit-Response. "
                     "This is a protocol correction, not a new research task. Preserve uncertainties and unresolved "
                     "requirements; do not infer completion merely from having written an answer. "
