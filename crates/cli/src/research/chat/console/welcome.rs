@@ -8,6 +8,7 @@ use unicode_width::UnicodeWidthStr;
 pub(in crate::research) struct Home(Console);
 
 type RecentStudies = std::result::Result<Vec<Recent>, String>;
+type RecentResponse = mpsc::Receiver<(Option<String>, RecentStudies)>;
 
 struct Recent {
     id: String,
@@ -36,11 +37,12 @@ pub(super) struct Attachment {
 pub(super) struct Welcome {
     host: String,
     directory: String,
+    workspace: Option<String>,
     entry: Entry,
     project: Option<String>,
     pub materials: Vec<Attachment>,
     pub note: String,
-    recent: mpsc::Receiver<RecentStudies>,
+    recent: RecentResponse,
     studies: RecentStudies,
 }
 
@@ -69,6 +71,7 @@ impl Home {
             host,
             entry,
             directory: display::plain(&directory.display().to_string()),
+            workspace: None,
             materials: Vec::new(),
             note: String::new(),
             project: project.map(display::plain),
@@ -82,12 +85,13 @@ impl Home {
     pub fn project(&mut self, api: &ResearchApi, scope: &ScopeArgs, project: Option<&str>) {
         let welcome = self.0.home.as_mut().unwrap();
         welcome.project = project.map(display::plain);
+        welcome.workspace = None;
         welcome.studies = Ok(Vec::new());
         welcome.recent = Self::recent(api, scope);
         self.0.dirty = true;
     }
 
-    fn recent(api: &ResearchApi, scope: &ScopeArgs) -> mpsc::Receiver<RecentStudies> {
+    fn recent(api: &ResearchApi, scope: &ScopeArgs) -> RecentResponse {
         let (send, recent) = mpsc::channel();
         let client = api.clone();
         let scope = ScopeArgs {
@@ -102,9 +106,11 @@ impl Home {
                 ("page", "1".into()),
                 ("limit", "3".into()),
             ];
+            let mut workspace = None;
             let rows = scope
-                .query(&client)
-                .and_then(|mut params| {
+                .query_with_workspace(&client)
+                .and_then(|(mut params, root)| {
+                    workspace = root.as_deref().map(display::plain);
                     params.extend(query);
                     client.request(&["sessions"], &params, None)
                 })
@@ -124,7 +130,7 @@ impl Home {
                         })
                         .collect())
                 });
-            let _ = send.send(rows);
+            let _ = send.send((workspace, rows));
         });
         recent
     }
@@ -158,7 +164,8 @@ impl Home {
     pub fn read(&mut self) -> Result<Option<String>> {
         loop {
             let home = self.0.home.as_mut().unwrap();
-            if let Ok(rows) = home.recent.try_recv() {
+            if let Ok((workspace, rows)) = home.recent.try_recv() {
+                home.workspace = workspace;
                 home.studies = rows;
                 self.0.dirty = true;
             }
@@ -215,19 +222,30 @@ impl Welcome {
                 ));
             }
         }
-        if rows.len() < height && width >= 24 {
-            rows.push(format!(
-                "  {}  {}",
-                faint("Launch"),
-                location(&self.directory, width - 10)
-            ));
-        }
-        if rows.len() < height && width >= 24 {
-            rows.push(format!(
-                "  {}  {}",
-                faint("Host  "),
-                faint(&clip(&self.host, width - 10))
-            ));
+        if width >= 24 {
+            let column = if self.workspace.is_some() { 9 } else { 6 };
+            let room = width - column - 4;
+            for (label, path) in [
+                ("Workspace", self.workspace.as_deref()),
+                ("Launch", Some(self.directory.as_str())),
+            ] {
+                if let Some(path) = path {
+                    if rows.len() < height {
+                        rows.push(format!(
+                            "  {}  {}",
+                            faint(&format!("{label:<column$}")),
+                            location(path, room)
+                        ));
+                    }
+                }
+            }
+            if rows.len() < height {
+                rows.push(format!(
+                    "  {}  {}",
+                    faint(&format!("{:<column$}", "Host")),
+                    faint(&clip(&self.host, room))
+                ));
+            }
         }
         let room = height - rows.len();
         if room < 2 || width < 24 {
