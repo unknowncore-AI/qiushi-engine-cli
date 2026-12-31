@@ -260,7 +260,13 @@ fn rejected_field(error: &dyn std::error::Error, name: &str) -> bool {
 }
 
 impl Materials {
-    pub(super) fn create(&self, api: &ResearchApi, mut body: Value, id: &str) -> Result<Value> {
+    pub(super) fn create(
+        &self,
+        api: &ResearchApi,
+        mut body: Value,
+        id: &str,
+        direct: bool,
+    ) -> Result<Value> {
         if !self.files.is_empty() {
             body["briefing_files"] = self
                 .files
@@ -275,14 +281,35 @@ impl Materials {
                 .collect::<serde_json::Map<_, _>>()
                 .into();
         }
-        if self.references.is_empty() && self.files.is_empty() {
-            return api.command(&["sessions"], body, Some(id.into()));
-        }
         if !self.references.is_empty() {
             body["briefing_references"] = serde_json::to_value(&self.references)?;
         }
         body["command_id"] = id.into();
-        let submit = |body: &Value| api.request(&["sessions"], &[], Some(body));
+        // Direct runs consume the Loop response. Uploads and Spirit preparation
+        // need the original workspace or the current Loop on a replay.
+        let receipt = direct && self.files.is_empty() && api.shared.is_none();
+        let query = [("view", "receipt".into())];
+        let submit = |body: &Value| {
+            let send = || {
+                api.request(
+                    &["sessions"],
+                    if receipt { &query } else { &[] },
+                    Some(body),
+                )
+            };
+            let result = send();
+            // The creation may have committed before the reply timed out.
+            // Reconcile once through the same command, including its directory work.
+            if receipt
+                && result.as_ref().is_err_and(|e| {
+                    e.downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_timeout)
+                })
+            {
+                return send();
+            }
+            result
+        };
         let result = submit(&body).or_else(|error| {
             if self.references.is_empty() || !rejected_field(&*error, "briefing_references") {
                 return Err(error);

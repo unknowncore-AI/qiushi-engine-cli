@@ -120,6 +120,7 @@ pub struct Start {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Entry {
+    CreateOnly,
     Prepare,
     Direct,
     Noninteractive,
@@ -1155,7 +1156,8 @@ fn choose_connection(
     }
 }
 
-fn create_session(api: &ResearchApi, task: Goal, interactive: bool) -> Result<(Value, String)> {
+fn create_session(api: &ResearchApi, task: Goal, entry: Entry) -> Result<(Value, String)> {
+    let interactive = matches!(entry, Entry::Prepare | Entry::Direct);
     let client = &api.client;
     let base = &api.base;
     let Goal {
@@ -1246,7 +1248,8 @@ fn create_session(api: &ResearchApi, task: Goal, interactive: bool) -> Result<(V
     if !sources.is_empty() {
         body["sources"] = serde_json::to_value(sources)?;
     }
-    let session = materials.create(api, body, &command_id)?;
+    let direct = matches!(entry, Entry::Direct | Entry::Noninteractive);
+    let session = materials.create(api, body, &command_id, direct)?;
     materials.upload(api, &session).map_err(|error| format!(
         "Session {} could not load its materials. {error}\nAfter resolving the error, retry with the original materials and --command-id {command_id}.",
         field(&session, "id")
@@ -1257,7 +1260,7 @@ fn create_session(api: &ResearchApi, task: Goal, interactive: bool) -> Result<(V
 // Spirit owns the transition to the first research step. Its response identifies
 // a run, while the terminal must stay attached to the session that owns it.
 fn prepare_study(api: &ResearchApi, task: Goal) -> Result<String> {
-    let (created, command_id) = create_session(api, task, true)?;
+    let (created, command_id) = create_session(api, task, Entry::Prepare)?;
     let session = field(&created, "id");
     if created["current_loop"].is_null() {
         api.request(
@@ -1317,7 +1320,7 @@ pub fn launch(
         return join(api, &session, data_dir, &mut drafts);
     }
     let json = task.json;
-    let (created, command_id) = create_session(&api, task, interactive)?;
+    let (created, command_id) = create_session(&api, task, entry)?;
     let session_id = field(&created, "id");
     let session = wait::start(&api, session_id, &command_id, output.jsonl)?;
     if wait || follow {
@@ -1479,7 +1482,12 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
         }
         SessionCommand::Create { task, start } => {
             let json = task.json;
-            let (mut session, command_id) = create_session(&api, task, false)?;
+            let entry = if start {
+                Entry::Noninteractive
+            } else {
+                Entry::CreateOnly
+            };
+            let (mut session, command_id) = create_session(&api, task, entry)?;
             if start {
                 session = wait::start(&api, field(&session, "id"), &command_id, false)?;
             }
