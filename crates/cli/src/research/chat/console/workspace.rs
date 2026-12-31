@@ -29,6 +29,7 @@ pub(super) struct Workspace {
     status: Status,
     pub transcript: Transcript,
     study: Study,
+    show_preparation: bool,
     trace: Option<Trace>,
     offset: usize,
     page: usize,
@@ -58,6 +59,7 @@ impl Workspace {
             status: Status::new(session),
             transcript: Transcript::open(session),
             study: Study::new(session),
+            show_preparation: false,
             trace: None,
             offset: 0,
             page: 1,
@@ -242,15 +244,21 @@ impl Workspace {
     }
     fn move_study(&mut self, key: KeyCode, n: usize) {
         use KeyCode::*;
-        self.offset = match key {
+        let offset = match key {
             Up => self.offset.saturating_sub(n),
             Down => self.offset.saturating_add(n),
             PageUp => self.offset.saturating_sub(self.page),
             PageDown => self.offset.saturating_add(self.page),
             Home => 0,
             End => usize::MAX,
-            _ => self.offset,
+            Char('0') if self.study.has_preparation() => {
+                self.show_preparation = true;
+                return;
+            }
+            _ => return,
         };
+        self.show_preparation = false;
+        self.offset = offset;
     }
     fn navigate(&mut self, action: Action) {
         match action {
@@ -446,6 +454,9 @@ impl Workspace {
             Study => {
                 let total = self.study.height(width);
                 self.page = height.saturating_sub(1).max(1);
+                if self.show_preparation {
+                    self.offset = self.study.preparation_row(width).unwrap_or(0);
+                }
                 self.offset = self.offset.min(total.saturating_sub(height));
                 self.study.rows(width, height, self.offset)
             }
@@ -472,6 +483,12 @@ impl Workspace {
             _ => {
                 let hint = match self.place {
                     Calls => self.trace.as_ref().unwrap().hint(width),
+                    Study if self.study.has_preparation() && w < 67 => {
+                        "0 Spirit   Home latest   Enter tools   Esc chat"
+                    }
+                    Study if self.study.has_preparation() => {
+                        "0 Preparation   Home latest   Enter tools   ↑↓ scroll   Esc chat"
+                    }
                     Study if w < 49 => "Enter tools   ↑↓ scroll   Esc chat",
                     Study => "Enter tools   ↑↓ scroll   ← → views   Esc chat",
                     Files if self.turn_path().is_some() => "T /tool   type call number   Esc back",
@@ -579,6 +596,43 @@ fn clicks_select_the_transcript_or_the_visible_editor_rows() {
     w.click(4, 12);
     assert!(!w.key(KeyCode::Char('z').into(), true));
     assert!(!w.reading());
+}
+
+#[test]
+fn preparation_follows_the_wrapped_trajectory_without_inventing_a_step_for_direct_runs() {
+    use serde_json::json;
+    let api = ResearchApi::new(
+        &reqwest::blocking::Client::new(),
+        &"http://localhost/".parse().unwrap(),
+    );
+    let mut session = json!({
+        "run_history":{"sections":{"initial":{"total":1,"statuses":{"completed":1}}}},
+        "steps":[{"ordinal":1,"id":"s","run_id":"r","role":"Agent1","status":"committed"}],
+        "conversation":[
+            {"source_run_id":"r","content":[{"type":"text","text":"First calculation."}]},
+            {"step_id":"s","actor":"Agent1","content":[{"type":"text","text":"Revised calculation."}]},
+            {"step_id":"s","actor":"SessionSpirit","content":[{"type":"text","text":"Review."}]}
+        ]
+    });
+    let mut w = Workspace::new(&api, &session, String::new());
+    w.select(Study);
+    assert!(w.body(50, 4).join("\n").contains("Revised calculation."));
+    w.key(KeyCode::Char('0').into(), false);
+    for width in [50, 18, 79] {
+        assert!(w.body(width, 1)[0].contains("✓ Step 0"));
+    }
+    session["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"ordinal":2,"role":"Agent3","status":"running"}));
+    w.update(&session);
+    assert!(w.body(50, 1)[0].contains("✓ Step 0"));
+    w.key(KeyCode::Home.into(), false);
+    assert!(w.body(50, 2)[1].contains("Step 2"));
+    session["run_history"] = Value::Null;
+    w.update(&session);
+    w.key(KeyCode::Char('0').into(), false);
+    assert!(!w.body(50, 12).join("\n").contains("Step 0"));
 }
 
 #[test]
