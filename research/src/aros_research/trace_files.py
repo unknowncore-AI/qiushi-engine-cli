@@ -23,12 +23,16 @@ from .outputs import capture_matches
 from .storage.sql import json_int, json_text
 
 
-def _identity(service, source_step):
-    step_id = source_step if isinstance(source_step, str) else source_step["id"]
+def _stage(service, step_id):
     row = service.store.one("""SELECT id,session_id,ordinal,status FROM research_steps
         WHERE id=:id""", {"id": step_id})
     if row is None:
         raise KeyError(step_id)
+    return row
+
+
+def _identity(service, source_step):
+    row = _stage(service, source_step if isinstance(source_step, str) else source_step["id"])
     if row["status"] != "committed":
         raise ValueError("Only committed Steps have trace files")
     return row
@@ -241,21 +245,23 @@ def enqueue_native(service, snapshot=None, *, run_id=None, through_event=None, a
     source_session_id = row["session_id"] if row else domain.get("session_id") or session_id
     if domain.get("session_id") not in (None, source_session_id):
         raise ValueError("Native trace snapshot belongs to another Session")
-    service.store.require("research_sessions", session_id)
+    if not service.store.one("SELECT id FROM research_sessions WHERE id=:id", {"id": session_id}):
+        raise KeyError(session_id)
     if through_event is None and snapshot is not None:
         through_event = snapshot.get("last_event_seq")
     if through_event is not None and (type(through_event) is not int or through_event < 0):
         raise ValueError("Native trace event cursor must be nonnegative")
     if step_id is None:
         step_id = (row["step_id"] if row else None) or domain.get("step_id")
+    checkpoint = "COALESCE(trace_checkpoint,checkpoint)"
     context = service.store.one(f"""SELECT
-        {json_text(service.db.dialect, 'checkpoint', 'after_step_id')} AS after_step_id,
-        {json_text(service.db.dialect, 'checkpoint', 'purpose')} AS purpose
-        FROM research_run_contexts WHERE run_id=:run""", {"run": run_id}) if row else None
+        {json_text(service.db.dialect, checkpoint, 'after_step_id')} AS after_step_id,
+        {json_text(service.db.dialect, checkpoint, 'purpose')} AS purpose
+        FROM research_run_contexts WHERE run_id=:run""", {"run": run_id}) if row and step_id is None else None
     if step_id is None and context:
         step_id = context["after_step_id"]
     if step_id is not None:
-        step = service.store.require("research_steps", step_id)
+        step = _stage(service, step_id)
         if step["session_id"] != source_session_id:
             raise ValueError("Native trace Step belongs to another Session")
     if source_session_id != session_id:
@@ -293,6 +299,15 @@ def enqueue_native(service, snapshot=None, *, run_id=None, through_event=None, a
                 service.db.execute("""UPDATE research_outbox SET payload=:payload,state='pending',error=NULL
                     WHERE command_id=:id""", {"payload": encode(payload), "id": command_id})
         else:
+            if row and step_id is None and not payload["initial"]:
+                # Resolve implicit ownership once, before fixing the first path.
+                # Inherited exports above still require a recorded source Step.
+                from .trace_history import run_locations
+                location = run_locations(service, session_id, [run_id])[run_id]
+                step_id = location.get("step")
+                if step_id and _stage(service, step_id)["session_id"] != session_id:
+                    raise ValueError("Native trace Step belongs to another Session")
+                payload.update(step_id=step_id, initial=bool(location.get("initial")))
             # Number runs within this stage, not across the service's
             # unrelated outbox traffic. The Session transaction owns allocation.
             dialect = service.db.dialect
@@ -370,7 +385,7 @@ def _native_directory(service, payload, seq):
         return previous["directory"]
     session_id = payload["target_session_id"]
     step_id = payload.get("step_id")
-    step = service.store.require("research_steps", step_id) if step_id else None
+    step = _stage(service, step_id) if step_id else None
     if "run_ordinal" in payload or _numbered_trace(service, session_id):
         stage = (_directory(service, step, session_id) if step else
                  _stage_directory(service, payload["source_session_id"], session_id,
@@ -394,7 +409,7 @@ def _native_files(service, payload, seq, check):
     from . import trace_native
     session_id = payload["target_session_id"]
     step_id = payload.get("step_id")
-    step = service.store.require("research_steps", step_id) if step_id else None
+    step = _stage(service, step_id) if step_id else None
     directory = _native_directory(service, payload, seq)
     previous = payload.get("projection")
     legacy = trace_native.legacy_index(service.gateway, directory, payload["native_run_id"]) if previous is None else None

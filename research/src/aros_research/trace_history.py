@@ -38,6 +38,17 @@ def locations(rows):
     return result
 
 
+def run_locations(service, session_id, run_ids):
+    """Resolve the same owners for a reply page and a newly admitted trace."""
+    ids = list(dict.fromkeys(run_ids))
+    result = {}
+    for start in range(0, len(ids), 500):
+        batch = ids[start:start + 500]
+        places = locations(trace_views.directory(service, session_id, lineage=batch))
+        result.update((run, places[run]) for run in batch if run in places)
+    return result
+
+
 def support_section(row):
     if row.get("owner_ref") or memory_run(row):
         return "memory"

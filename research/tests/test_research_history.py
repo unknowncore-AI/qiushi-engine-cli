@@ -158,6 +158,8 @@ class SessionRunPageTests(TestCase):
 
     def test_watch_retains_preparation_and_parallel_reply_streams(self):
         from aros_research.spirit.dialogue import spirit
+        from aros_research import trace_files, work_views
+        import json
 
         service = self.service
         root = service.store.require("research_sessions", self.sid)["workspace_root"]
@@ -177,6 +179,15 @@ class SessionRunPageTests(TestCase):
         self.assertEqual(watch["main_run"]["id"], "parallel")
         self.assertEqual([row["id"] for row in watch["runs"]], [opening["id"], "parallel"])
         self.assertTrue(watch["runs"][-1]["location"]["initial"])
+        # Earlier Spirit records relied on the preparation event, without a purpose marker.
+        with service.store.transaction(sid):
+            service.db.execute("""UPDATE research_run_contexts SET checkpoint='{}',trace_checkpoint=NULL
+                WHERE run_id=:run""", {"run": opening["id"]})
+        self.assertEqual(work_views.run_steps(service, sid, ["parallel"])["parallel"]["step_ordinal"], 0)
+        command = trace_files.enqueue_native(service, run_id="parallel", through_event=3)
+        saved = service.store.one("SELECT seq,payload FROM research_outbox WHERE command_id=:id", {"id": command})
+        path = trace_files._native_directory(service, json.loads(saved["payload"]), saved["seq"])
+        self.assertIn("/trace/Step_0/Agent2_", path)
 
     def test_page_and_activity_read_only_visible_legacy_titles(self):
         from unittest.mock import patch
@@ -283,3 +294,16 @@ class SessionRunPageTests(TestCase):
         self.assertEqual(reader["ancestors"][0]["owner_ref"]["job_id"], "memory")
         self.assertEqual(trace_history.page(service, sid, run_id="reader"), reader)
         self.assertEqual(trace_history.page(service, sid, section="scaling"), reader)
+        from aros_research import trace_files, work_views
+        import json
+
+        self.assertEqual(work_views.run_steps(service, sid, ["reader"])["reader"]["step_ordinal"], 1)
+        def export(through):
+            command = trace_files.enqueue_native(service, run_id="reader", through_event=through)
+            row = service.store.one("SELECT seq,payload FROM research_outbox WHERE command_id=:id", {"id": command})
+            return trace_files._native_directory(service, json.loads(row["payload"]), row["seq"])
+        path = export(1)
+        self.assertIn("/trace/Step_1/TTCS-Reader_", path)
+        with service.store.transaction(sid):
+            service.db.execute("UPDATE research_runs SET parent_run_id=NULL WHERE id='reader'")
+        self.assertEqual(export(2), path)
