@@ -168,8 +168,8 @@ def conversation_outline(service, session_id, *, before=None, limit=80):
             "next_before": items[0]["seq"] if items else before}
 
 
-def progress(service, session_id):
-    """Read current work without loading the conversation or past runs."""
+def progress(service, session_id, *, events_after=None):
+    """Read current work and optionally a page of its events in one transaction."""
     from .core.status import update_activity
     with read_snapshot(service.db):
         row = service.store.one("""SELECT id,scope,current_loop,goal_revision,max_steps
@@ -179,6 +179,8 @@ def progress(service, session_id):
         session = decode(row, "scope")
         session["status"] = service._status(session_id)
         update_activity(service, [session])
+        if events_after is not None:
+            session["event_page"] = service.events(session_id, after=events_after)
         return session
 
 

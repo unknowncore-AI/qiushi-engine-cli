@@ -379,7 +379,8 @@ class ResearchApplication:
                     from .core.execution_control import detail
                     if query.get("view") == ["progress"]:
                         from .views import progress
-                        return detail(service, progress(service, session_id))
+                        after = int(query["events_after"][0]) if "events_after" in query else None
+                        return detail(service, progress(service, session_id, events_after=after))
                     if query.get("view") == ["workspace"] and query.get("projection") == ["watch"]:
                         from .views import watch
                         return detail(service, watch(service, session_id))

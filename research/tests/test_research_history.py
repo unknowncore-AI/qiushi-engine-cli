@@ -138,6 +138,23 @@ class SessionRunPageTests(TestCase):
         self.assertEqual([m.get("active_number") for m in compiled],
                          [m.get("active_number") for m in conversation(svc, sid)["items"]])
 
+    def test_progress_can_follow_the_same_event_sequence_across_a_page_boundary(self):
+        url = f"/v1/research/sessions/{self.sid}"
+        with self.service.store.transaction(self.sid):
+            start = self.service.store.event_cursor(self.sid)
+            for i in range(207):
+                self.service.store.event(self.sid, "progress_updated", {"value": i})
+        plain = self.app.dispatch("GET", url + "?view=progress")
+        self.assertNotIn("event_page", plain)
+        for count in (200, 7, 0):
+            page = self.app.dispatch("GET", url + f"?view=progress&events_after={start}")
+            events = page.pop("event_page")
+            self.assertEqual(page, plain)
+            self.assertEqual(events, self.app.dispatch("GET", url + f"/events?after={start}"))
+            self.assertEqual(len(events), count)
+            if events:
+                start = events[-1]["seq"]
+
     def test_watch_cursors_follow_this_session_even_when_only_activity_moves(self):
         url = f"/v1/research/sessions/{self.sid}/events?view=cursor"
         start = self.app.dispatch("GET", url)

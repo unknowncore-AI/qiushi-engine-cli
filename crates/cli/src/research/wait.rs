@@ -112,7 +112,11 @@ fn handoff_owner(step: &Value, owner: &str) -> bool {
 fn publication_page(api: &ResearchApi, sid: &str, run: &str, reference: &str) -> Result<Value> {
     api.request(
         &["sessions", sid, "messages"],
-        &[("publication_run_id", run.into()), ("message_ids", reference.into())],
+        &[
+            ("publication_run_id", run.into()),
+            ("message_ids", reference.into()),
+            ("include_work", "false".into()),
+        ],
         None,
     )
 }
@@ -280,6 +284,7 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
             &["sessions", sid, "messages"],
             &[
                 ("response_step_id", id.into()),
+                ("include_work", "false".into()),
                 ("before", seq.to_string()),
                 ("limit", "80".into()),
             ],
@@ -747,13 +752,23 @@ fn follow(
     let mut previous = String::new();
     let mut compact = initial.is_some_and(|s| s.get("handoff_status").is_some());
     loop {
-        let mut progress = if compact {
+        let mut progress = if compact && output.jsonl {
+            api.request(
+                &["sessions", id],
+                &[
+                    ("view", "progress".into()),
+                    ("events_after", cursor.events.to_string()),
+                ],
+                None,
+            )
+        } else if compact {
             api.progress(id)
         } else {
-            api.workspace(id)
+            api.chat_workspace(id)
         }?;
+        let mut events = progress.get_mut("event_page").map(Value::take);
         if compact && outcome(&progress).is_some() {
-            progress = api.workspace(id)?;
+            progress = api.chat_workspace(id)?;
         }
         compact = progress.get("handoff_status").is_some();
         let stopped = outcome(&progress);
@@ -763,10 +778,19 @@ fn follow(
             } else {
                 u64::MAX
             };
+            // The closing workspace can include events committed after the
+            // progress read. Drain through its own cursor, including when the
+            // bundled page was empty or an older service omitted it.
             while cursor.events < end {
-                api.event_page(id, cursor, end, |event| {
-                    line(&json!({"type":"event","event":event}))
-                })?;
+                let emit = |event: &Value| line(&json!({"type":"event","event":event}));
+                if let Some(page) = events.take() {
+                    if stopped.is_some() && page.as_array().is_some_and(Vec::is_empty) {
+                        continue;
+                    }
+                    ResearchApi::emit_events(&page, cursor, end, emit)?;
+                } else {
+                    api.event_page(id, cursor, end, emit)?;
+                }
                 if !cursor.more_events || stopped.is_none() {
                     break;
                 }

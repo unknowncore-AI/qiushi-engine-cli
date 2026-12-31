@@ -720,7 +720,7 @@ impl ResearchApi {
         session: &str,
         cursor: &mut Cursor,
         through: u64,
-        mut emit: impl FnMut(&Value) -> Result<()>,
+        emit: impl FnMut(&Value) -> Result<()>,
     ) -> Result<()> {
         let page = self.request(
             &["sessions", session, "events"],
@@ -730,6 +730,15 @@ impl ResearchApi {
             ],
             None,
         )?;
+        Self::emit_events(&page, cursor, through, emit)
+    }
+
+    fn emit_events(
+        page: &Value,
+        cursor: &mut Cursor,
+        through: u64,
+        mut emit: impl FnMut(&Value) -> Result<()>,
+    ) -> Result<()> {
         let events = page
             .as_array()
             .ok_or("research events must be a JSON array")?;
