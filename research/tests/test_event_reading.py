@@ -94,6 +94,24 @@ class EventReadingTests(TestCase):
         self.assertEqual(rows[-1]["content"], result["content"])
         self.assertNotIn("reason", text)
 
+    def test_oversized_history_keeps_errors_and_sources_without_tokenizing_every_body(self):
+        from aros_research.context import step_events
+        condition = "Below 7 K only."
+        report = "measurement failed " + "0123456789" * 3250
+        readable = "start" + " " * 4000 + "end"
+        group = dialogue("r", [("read", condition, False), ("read", report, True), ("read", readable, False)])
+        _, base, _ = reading([dialogue("r", [])])
+        target = base["base_input_estimate"] + 2600
+        with patch("aros_research.core.context_policy.initial_input_limit", return_value=(target, target)), \
+                patch.object(step_events, "history_size", wraps=step_events.history_size) as measured:
+            rows, _, _ = reading([group])
+        first, failed, last = [row for row in rows if row["kind"] == "tool_result"]
+        self.assertEqual([row["content"][0]["text"] for row in (first, last)], [condition, readable])
+        self.assertTrue(failed["is_error"])
+        self.assertEqual(failed["selection"], "reference_only")
+        self.assertEqual(failed["source"]["read_ref"]["message_id"], "result_1")
+        self.assertFalse(any(report in call.args[0] for call in measured.call_args_list))
+
     def test_parallel_results_release_only_their_own_requests_under_a_token_limit(self):
         calls = [dict(name="write", tool_call_id=str(i), arguments={"text": f"sample {i} " * 500})
                  for i in range(2)]

@@ -13,7 +13,7 @@ from aros_research.loop_compat import start_fields
 from aros_research.spirit.observations import SCHEMA as OBSERVATIONS_SCHEMA, model_messages, project
 from .compiler import actor_label
 from .history_selection import history_step_is_complete
-from .measurement import history_size, measure
+from .measurement import history_exceeds, history_size, measure
 from .meta_trace import output_object, result_source, result_text
 from .native_source import inherited_steps, iter_snapshots, reference
 
@@ -537,6 +537,9 @@ def select_events(session, messages, history, source, *, actor):
     def price(text, released_tokens=0, released_chars=0):
         # A character cut can reject a large payload without tokenizing it.
         if char_limit is not None and chars + len(text) - released_chars > char_limit:
+            return None
+        # wire_size discounts the two enclosing JSON quotes.
+        if available is not None and history_exceeds(text, available - used + released_tokens + 2):
             return None
         size = wire_size(text)
         if available is None or used + size - released_tokens <= available:
