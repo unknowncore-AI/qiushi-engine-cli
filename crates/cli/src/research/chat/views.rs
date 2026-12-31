@@ -922,7 +922,7 @@ impl SessionFiles {
         } else if self.root == "." {
             relative.to_owned()
         } else {
-            format!("{}/{relative}", self.root.trim_end_matches('/'))
+            display::join_directory(&self.root, relative)
         }
     }
 
@@ -973,11 +973,14 @@ impl SessionFiles {
     }
 
     fn session_relative<'a>(&self, path: &'a str) -> Option<&'a str> {
-        let relative = path
-            .strip_prefix(self.root.trim_end_matches('/'))?
-            .strip_prefix('/')?;
+        let root = self.root.trim_end_matches(['/', '\\']);
+        let (prefix, suffix) = path.split_at_checked(root.len())?;
+        if !prefix.split(['/', '\\']).eq(root.split(['/', '\\'])) {
+            return None;
+        }
+        let relative = suffix.strip_prefix(['/', '\\'])?;
         relative
-            .split('/')
+            .split(['/', '\\'])
             .all(|part| !matches!(part, "" | "." | ".."))
             .then_some(relative)
     }
@@ -1516,6 +1519,73 @@ mod tests {
         assert!(chunk_text(&chunk).is_none());
         chunk.data = vec![65, 0, 66];
         assert!(chunk_text(&chunk).is_none());
+    }
+
+    #[test]
+    fn windows_session_roots_keep_current_publication_inside_the_session() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let session = serde_json::json!({
+            "id": "S101",
+            "session_directory": r"Sessions\S101",
+            "working_directory": r"Sessions\S101\workspace"
+        });
+        let files = SessionFiles::new(api, &session, FileRoot::Session).unwrap();
+        assert_eq!(
+            files.service_path("trace/Step_1/Turn_1.md"),
+            r"Sessions\S101\trace\Step_1\Turn_1.md"
+        );
+        let record = serde_json::json!({"outputs": {"files": [{
+            "mode": "snapshot", "snapshot_id": "v1", "snapshot_path": "report.csv",
+            "path": r"Sessions\S101\workspace\report.csv"
+        }]}});
+        let file = display::file_references(&record).next().unwrap();
+        assert_eq!(
+            files.current_path(&file).unwrap(),
+            r"Sessions\S101\workspace\report.csv"
+        );
+        let results = SessionFiles::new(files.api.clone(), &session, FileRoot::Results).unwrap();
+        assert_eq!(
+            results.service_path("report.csv"),
+            r"Sessions\S101\deliverables\report.csv"
+        );
+        let mut api = files.api.clone();
+        api.shared = Some(SharedProjectRoute {
+            owner: "alice".into(),
+            project: "spectra".into(),
+            session: None,
+            area: None,
+        });
+        let shared = SessionFiles::new(api, &session, FileRoot::Session).unwrap();
+        let request_path = |path: &str, current| {
+            let mut record = record.clone();
+            record["outputs"]["files"][0]["path"] = path.into();
+            let file = display::file_references(&record).next().unwrap();
+            let (_, request) = shared.publication_request(&file, current).ok()?;
+            let request = request.build().unwrap();
+            let mut query = request.url().query_pairs();
+            query
+                .find(|(key, _)| key == "path")
+                .map(|(_, value)| value.into_owned())
+        };
+        let mixed = "Sessions/S101/workspace/光 %20.csv";
+        assert_eq!(request_path(mixed, true).unwrap(), "workspace/光 %20.csv");
+        assert_eq!(request_path(mixed, false).unwrap(), "report.csv");
+        assert_eq!(
+            request_path(file.current_path, true).unwrap(),
+            r"workspace\report.csv"
+        );
+        for invalid in [
+            "Sessions/S1010/x",
+            r"Sessions\S101\..\x",
+            "Sessions/S101//x",
+            "Sessions/S101/",
+            "资料",
+        ] {
+            assert!(request_path(invalid, true).is_none());
+        }
     }
 
     #[test]

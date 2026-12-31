@@ -956,10 +956,22 @@ fn title(session: &Value) -> Option<&str> {
         .then_some(title)
 }
 
+pub(super) fn join_directory(root: &str, relative: &str) -> String {
+    if root.contains('\\') && !root.contains('/') {
+        format!(
+            "{}\\{}",
+            root.trim_end_matches('\\'),
+            relative.replace('/', "\\")
+        )
+    } else {
+        format!("{}/{relative}", root.trim_end_matches('/'))
+    }
+}
+
 pub(super) fn results_directory(session: &Value) -> Option<String> {
     session["session_directory"]
         .as_str()
-        .map(|dir| format!("{}/deliverables", dir.trim_end_matches('/')))
+        .map(|dir| join_directory(dir, "deliverables"))
 }
 
 pub(super) fn token_usage(session: &Value) -> Option<String> {
