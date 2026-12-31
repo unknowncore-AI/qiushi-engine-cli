@@ -57,6 +57,30 @@ class SupportUpdates(TestCase):
             self.assertEqual(detail["error"], "not_found")
             self.assertIn(field, detail["message"])
 
+    def test_only_the_adopted_memories_supply_continuation_sources(self):
+        from aros_research.context.compiler import text_message
+        from aros_research.spirit.continuity import organized_inputs
+
+        run = self.spec["run_id"]
+        messages = []
+        with self.service.store.transaction(self.session):
+            for key, direction in (("first", "below"), ("second", "above"), ("last", "below")):
+                original = text_message(key, "user", f"Only {direction} the threshold.")
+                memory = {"covered_sources": [_source(run, [original])], "text": direction}
+                self.service.db.execute("""INSERT INTO research_context_requests
+                    (id,session_id,run_id,submission,control_epoch,state,job,created_at,updated_at)
+                    VALUES(:id,:session,:run,'{}',0,'resumed',:job,'now','now')""",
+                    dict(id=key, session=self.session, run=run, job=json.dumps({"status": "applied", "memory": memory})))
+                messages.append(text_message("continuation-memory-" + digest([key, memory]), "user", direction))
+
+        first, second, last = messages
+        with patch("aros_research.spirit.continuity.digest", wraps=digest) as identify:
+            self.assertEqual(organized_inputs(self.service, run, [last]), {"last"})
+            self.assertEqual(identify.call_count, 1)
+        self.assertEqual(organized_inputs(self.service, run, [first, second]), {"first", "second"})
+        edited = {**last, "content": second["content"]}
+        self.assertEqual(organized_inputs(self.service, run, [first, edited]), {"first"})
+
     def test_file_only_result_survives_wait_and_context_organization(self):
         task = {"task_id": "check", "terminal": False, "integration": {"status": "ready"},
                 "branches": [{"branch_id": "A", "role": "Generator", "run_id": "first",

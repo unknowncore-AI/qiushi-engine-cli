@@ -6,6 +6,27 @@ from aros_research.continuation import same_message
 from aros_research.ttcs._runs import digest
 
 
+def _memory_jobs(service, source_run_id):
+    """Read recent cuts first. Each saved memory can include all earlier sources."""
+    args = {"source": source_run_id, "limit": 1}
+    before = ""
+    while True:
+        rows = service.store.all(f"""WITH RECURSIVE ancestors(id,parent_run_id,session_id) AS (
+            SELECT id,parent_run_id,session_id FROM research_runs WHERE id=:source
+            UNION
+            SELECT r.id,r.parent_run_id,r.session_id FROM research_runs r JOIN ancestors a ON r.id=a.parent_run_id
+            WHERE r.session_id=a.session_id
+        ) SELECT q.id,q.job,q.seq FROM research_context_requests q JOIN ancestors a ON q.run_id=a.id
+          WHERE q.session_id=a.session_id AND q.job IS NOT NULL {before}
+          ORDER BY q.seq DESC LIMIT :limit""", args)
+        yield from rows
+        if len(rows) < args["limit"]:
+            return
+        args["before"] = rows[-1]["seq"]
+        before = "AND q.seq < :before"
+        args["limit"] = min(16, args["limit"] * 2)
+
+
 def organized_inputs(service, source_run_id, messages, *, observations=None, ttcs_runs=None):
     """Source identities represented by adopted memory in this native prefix."""
     present = {item["message_id"]: item for item in messages
@@ -13,13 +34,7 @@ def organized_inputs(service, source_run_id, messages, *, observations=None, ttc
     if not present:
         return set()
     if observations is None:
-        rows = service.store.all("""WITH RECURSIVE ancestors(id,parent_run_id,session_id) AS (
-            SELECT id,parent_run_id,session_id FROM research_runs WHERE id=:source
-            UNION
-            SELECT r.id,r.parent_run_id,r.session_id FROM research_runs r JOIN ancestors a ON r.id=a.parent_run_id
-            WHERE r.session_id=a.session_id
-        ) SELECT q.id,q.job FROM research_context_requests q JOIN ancestors a ON q.run_id=a.id
-          WHERE q.session_id=a.session_id AND q.job IS NOT NULL""", {"source": source_run_id})
+        rows = _memory_jobs(service, source_run_id)
     else:
         rows = service.store.all("""SELECT id,job FROM research_context_requests
             WHERE run_id=:source AND job IS NOT NULL ORDER BY seq""", {"source": source_run_id})
@@ -44,6 +59,10 @@ def organized_inputs(service, source_run_id, messages, *, observations=None, ttc
                     ttcs_runs.update(source.get("ttcs_runs", ()))
         if receipt and job.get("source_cursor", {}).get("revision") == receipt["revision"]:
             observed.update((mid, versions[mid]) for mid in receipt["observed_inputs"] if mid in versions)
+        if observations is None:
+            present.pop(identifier)
+            if not present:
+                break
     if observations is None:
         return set(covered)
     return {mid for mid, version in covered.items() if version and observed.get(mid) == version}
