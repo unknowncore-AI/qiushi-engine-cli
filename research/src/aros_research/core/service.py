@@ -294,6 +294,7 @@ class ResearchService:
                                     owner=("session_create", identity("create")) if ident is None and not command_id else None,
                                     owners=[("project", project)] if project else ()):
             saved = self.store.replay(command_id, "create_session", replay_request)
+            goal_queued = False
             if saved:
                 ident = saved["id"]
             else:
@@ -347,7 +348,7 @@ class ResearchService:
                 from aros_research.step_explanations import initialize as initialize_explanations
                 initialize_explanations(self, ident)
                 from aros_research.guidance_trace import enqueue_current
-                enqueue_current(self, ident)
+                goal_queued = bool(enqueue_current(self, ident))
                 saved = {"id": ident, "directories": initial_directories(directory, parent)}
                 if briefing_files:
                     briefing = (PurePosixPath(directory) / "briefing").as_posix()
@@ -365,8 +366,8 @@ class ResearchService:
             for directory in directories:
                 ensure_directory(directory)
         if sync_instruction_files:
-            from aros_research.instruction_files import sync
-            sync(self, ident)
+            from aros_research.instruction_files import sync_at_creation
+            sync_at_creation(self, ident, goal_queued=goal_queued)
         if include_snapshot:
             return self.snapshot(ident)
         return {"id": ident, "command_id": command_id}

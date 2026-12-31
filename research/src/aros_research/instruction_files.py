@@ -117,12 +117,18 @@ def sync(service, session_id, *, target=None, resolution=None, expected_revision
                         expected_revision=expected_revision, expected_file_content=expected_file_content, publish=True)
 
 
+def sync_at_creation(service, session_id, *, goal_queued):
+    # Creation and later goal revisions enqueue their projections atomically.
+    # Replaying an older receipt may still need to register its current goal.
+    return _synchronize(service, session_id, publish=True, goal_queued=goal_queued)
+
+
 def refresh(service, session_id, *, target=None):
-    return _synchronize(service, session_id, target=target, resolution=None,
-                        expected_revision=None, expected_file_content=None, publish=False)
+    return _synchronize(service, session_id, target=target, publish=False)
 
 
-def _synchronize(service, session_id, *, target, resolution, expected_revision, expected_file_content, publish):
+def _synchronize(service, session_id, *, publish, target=None, resolution=None,
+                 expected_revision=None, expected_file_content=None, goal_queued=False):
     if service.db.in_transaction:
         raise RuntimeError("Instruction file I/O must run outside the research transaction")
     if resolution not in (None, "file", "version"):
@@ -141,15 +147,16 @@ def _synchronize(service, session_id, *, target, resolution, expected_revision, 
         lock_path = database.local_path.with_name(database.local_path.name + ".instruction-locks") / sha256(key.encode()).hexdigest()
         with operation_lock(database, lock_path, "instruction-file", key) as check:
             results.append(_sync(service, session_id, name, resolution, expected_revision, expected_file_content, check,
-                                 publish=publish))
+                                 publish=publish, goal_queued=goal_queued))
     return results
 
 
-def _sync(service, session_id, target, resolution, expected_revision, expected_file_content, check, *, publish):
+def _sync(service, session_id, target, resolution, expected_revision, expected_file_content, check, *, publish,
+          goal_queued):
     filename = path(service, session_id, target)
     saved = service.store.one("""SELECT revision,path FROM research_instruction_files
         WHERE session_id=:session AND target=:target""", {"session": session_id, "target": target})
-    if saved is None:
+    if saved is None and not goal_queued:
         from .guidance_trace import enqueue_current
         enqueue_current(service, session_id)
     base = instructions.read(service, session_id, target=target, revision=saved["revision"]) if saved else None

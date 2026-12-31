@@ -88,6 +88,49 @@ class SessionLayoutTests(unittest.TestCase):
             self.assertEqual(len(service.store.all("SELECT id FROM research_sessions")), 1)
             self.assertEqual(len(service.store.all("SELECT id FROM research_messages")), 1)
 
+    def test_creation_queues_each_goal_once_and_imports_intervening_edits(self):
+        from aros_research import guidance_trace
+        from aros_research.core import instructions
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        files = {"Sessions/lab/trace/Spirit.md": "Keep the original units."}
+        gateway = SimpleNamespace(read_text=files.get)
+        app = ResearchApplication(root, gateway)
+
+        def edit_after_commit(paths):
+            with app.service() as editor:
+                editor.revise_goal("lab", "Use the revised measurements", reason="New data",
+                                   expected_revision=1, command_id="revise", include_snapshot=False)
+            files["Sessions/lab/trace/AGENTS.md"] = "Keep three digits."
+
+        gateway.ensure_directories = edit_after_commit
+        with app.service() as service, patch.object(guidance_trace, "enqueue_goal",
+                                                     wraps=guidance_trace.enqueue_goal) as enqueue:
+            service.create_session("Measure", scope={"user_id": "u", "workspace_id": "w"}, session_id="lab",
+                workspace_root=root, model={"model": "test"}, command_id="create", include_snapshot=False)
+            self.assertEqual([item.args[2] for item in enqueue.call_args_list], [1, 2])
+            self.assertEqual(set(trace_files.pending(service)), {"trace-goal:lab:1", "trace-goal:lab:2"})
+            for target, filename in (("core", "AGENTS.md"), ("spirit", "Spirit.md")):
+                revision = instructions.read(service, "lab", target=target)
+                self.assertEqual(revision["content"], files["Sessions/lab/trace/" + filename])
+                self.assertEqual(revision["source"]["kind"], "file")
+
+    def test_replaying_a_legacy_receipt_still_queues_the_missing_goal(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        app = ResearchApplication(root, SimpleNamespace(read_text=lambda path: None))
+        request = dict(goal="Measure", scope={"user_id": "u", "workspace_id": "w"}, session_id="lab",
+                       workspace_root=root, model={"model": "test"}, command_id="create", include_snapshot=False)
+        with app.service() as service:
+            receipt = service.create_session(**request, sync_instruction_files=False)
+            with service.store.transaction("lab"):
+                service.db.execute("DELETE FROM research_outbox WHERE command_id='trace-goal:lab:1'")
+                service.db.execute("UPDATE research_commands SET result=:result WHERE id='create'",
+                                   {"result": json.dumps({"id": "lab"})})
+        with app.service() as service:
+            self.assertEqual(service.create_session(**request), receipt)
+            self.assertEqual(trace_files.pending(service), ["trace-goal:lab:1"])
+            self.assertEqual(len(service.store.all("SELECT * FROM research_instruction_files")), 2)
+
     def test_only_an_absent_batch_route_falls_back_to_single_directory_requests(self):
         client = HttpHarnessClient()
         paths = ["work", "work/notes"]
