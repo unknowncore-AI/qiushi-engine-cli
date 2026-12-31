@@ -1170,34 +1170,7 @@ mod tests {
         const PARENT: &str = "Sessions/S 光 #1/trace/Step_2/Agent1_1/Turn_3.md";
         const RELATED: &str = "Sessions/S 光 #1/trace/Step_2/Knowledge_3/Turn_1.md";
         const START: &str = "Arguments\n{\n  \"content\": \"拟合 α🌐";
-        const END: &str = "\"\n}\n\nResult\n{\n  \"text\": \"已保存\"
-    #[test]
-    fn windows_session_roots_keep_current_publication_inside_the_session() {
-        let api = ResearchApi::new(
-            &reqwest::blocking::Client::new(),
-            &"http://localhost/".parse().unwrap(),
-        );
-        let session = serde_json::json!({
-            "id": "S101",
-            "session_directory": r"Sessions\\S101",
-            "working_directory": r"Sessions\\S101\\workspace"
-        });
-        let files = SessionFiles::new(api, &session, FileRoot::Session).unwrap();
-        assert_eq!(
-            files.service_path("trace/Step_1/Turn_1.md"),
-            r"Sessions\\S101\\trace\\Step_1\\Turn_1.md"
-        );
-        let record = serde_json::json!({"outputs": {"files": [{
-            "mode": "snapshot", "snapshot_id": "v1", "snapshot_path": "report.csv",
-            "path": r"Sessions\\S101\\workspace\\report.csv"
-        }]}});
-        let file = display::file_references(&record).next().unwrap();
-        assert_eq!(
-            files.current_path(&file).unwrap(),
-            r"Sessions\\S101\\workspace\\report.csv"
-        );
-    }
-\n}";
+        const END: &str = "\"\n}\n\nResult\n{\n  \"text\": \"已保存\"\n}";
         let record = || {
             json!({
                 "call":{"name":"write","arguments":{"path":"fit.txt","content":"fitted α"}},
@@ -1600,4 +1573,31 @@ mod tests {
         let (files, path) = open(&api, &session, "/files");
         assert_eq!(files.service_path(&path), "Studies/a/inputs");
     }
+    #[test]
+    fn windows_session_roots_keep_current_publication_inside_the_session() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let session = serde_json::json!({
+            "id": "S101",
+            "session_directory": r"Sessions\\S101",
+            "working_directory": r"Sessions\\S101\\workspace"
+        });
+        let files = SessionFiles::new(api, &session, FileRoot::Session).unwrap();
+        assert_eq!(
+            files.service_path("trace/Step_1/Turn_1.md"),
+            r"Sessions\\S101\\trace\\Step_1\\Turn_1.md"
+        );
+        let record = serde_json::json!({"outputs": {"files": [{
+            "mode": "snapshot", "snapshot_id": "v1", "snapshot_path": "report.csv",
+            "path": r"Sessions\\S101\\workspace\\report.csv"
+        }]}});
+        let file = display::file_references(&record).next().unwrap();
+        assert_eq!(
+            files.current_path(&file).unwrap(),
+            r"Sessions\\S101\\workspace\\report.csv"
+        );
+    }
+
 }
