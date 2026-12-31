@@ -911,7 +911,7 @@ impl SessionFiles {
         } else if self.root == "." {
             relative.to_owned()
         } else {
-            format!("{}/{relative}", self.root.trim_end_matches('/'))
+            join_path(&self.root, relative)
         }
     }
 
@@ -961,26 +961,31 @@ impl SessionFiles {
         read_chunk(request)
     }
 
-    fn session_relative<'a>(&self, path: &'a str) -> Option<&'a str> {
-        let relative = path
-            .strip_prefix(self.root.trim_end_matches('/'))?
-            .strip_prefix('/')?;
+    fn session_relative(&self, path: &str) -> bool {
+        let root = self.root.trim_end_matches(['/', '\\']);
+        let path = path.replace('\\', "/");
+        let root = root.replace('\\', "/");
+        let Some(relative) = path
+            .strip_prefix(&root)
+            .and_then(|path| path.strip_prefix('/'))
+        else {
+            return false;
+        };
         relative
             .split('/')
             .all(|part| !matches!(part, "" | "." | ".."))
-            .then_some(relative)
     }
 
     fn current_path<'a>(&self, file: &display::PublishedFile<'a>) -> Result<&'a str> {
         let relative = self.session_relative(file.current_path);
-        if file.snapshot.is_some() && relative.is_none() {
+        if file.snapshot.is_some() && !relative {
             return Err(
                 "Current file location is unavailable in this session. Use /outputs or /files."
                     .into(),
             );
         }
-        if self.api.shared.is_some() {
-            return relative.ok_or_else(|| "This file is outside the shared session.".into());
+        if self.api.shared.is_some() && !relative {
+            return Err("This file is outside the shared session.".into());
         }
         Ok(file.current_path)
     }
@@ -1014,7 +1019,7 @@ impl SessionFiles {
             })?;
         let (path, mut request) = self.publication_request(&file, current)?;
         let (version, link) = if file.snapshot.is_some() && !current {
-            let link = if self.session_relative(file.current_path).is_some() {
+            let link = if self.session_relative(file.current_path) {
                 format!("\nCurrent file: /outputs {number} {index} current")
             } else {
                 String::new()
@@ -1047,6 +1052,17 @@ impl SessionFiles {
             "Step {number} · {version} · {path}\n{body}{link}"
         )))
     }
+}
+
+fn join_path(root: &str, relative: &str) -> String {
+    let separator = if root.contains('\\') && !root.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let root = root.trim_end_matches(['/', '\\']);
+    let relative = relative.replace(['/', '\\'], &separator.to_string());
+    format!("{root}{separator}{relative}")
 }
 
 fn format_preview_body(
@@ -1154,7 +1170,34 @@ mod tests {
         const PARENT: &str = "Sessions/S 光 #1/trace/Step_2/Agent1_1/Turn_3.md";
         const RELATED: &str = "Sessions/S 光 #1/trace/Step_2/Knowledge_3/Turn_1.md";
         const START: &str = "Arguments\n{\n  \"content\": \"拟合 α🌐";
-        const END: &str = "\"\n}\n\nResult\n{\n  \"text\": \"已保存\"\n}";
+        const END: &str = "\"\n}\n\nResult\n{\n  \"text\": \"已保存\"
+    #[test]
+    fn windows_session_roots_keep_current_publication_inside_the_session() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let session = serde_json::json!({
+            "id": "S101",
+            "session_directory": r"Sessions\\S101",
+            "working_directory": r"Sessions\\S101\\workspace"
+        });
+        let files = SessionFiles::new(api, &session, FileRoot::Session).unwrap();
+        assert_eq!(
+            files.service_path("trace/Step_1/Turn_1.md"),
+            r"Sessions\\S101\\trace\\Step_1\\Turn_1.md"
+        );
+        let record = serde_json::json!({"outputs": {"files": [{
+            "mode": "snapshot", "snapshot_id": "v1", "snapshot_path": "report.csv",
+            "path": r"Sessions\\S101\\workspace\\report.csv"
+        }]}});
+        let file = display::file_references(&record).next().unwrap();
+        assert_eq!(
+            files.current_path(&file).unwrap(),
+            r"Sessions\\S101\\workspace\\report.csv"
+        );
+    }
+\n}";
         let record = || {
             json!({
                 "call":{"name":"write","arguments":{"path":"fit.txt","content":"fitted α"}},
