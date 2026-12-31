@@ -75,6 +75,7 @@ impl Screen {
     fn load<T: Send + 'static>(
         &mut self,
         label: &str,
+        selected_filter: Option<&str>,
         fetch: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<Option<T>> {
         let (send, recv) = mpsc::channel();
@@ -83,7 +84,24 @@ impl Screen {
         });
         let mut dirty = true;
         loop {
-            match recv.recv_timeout(Duration::from_millis(40)) {
+            let reply = recv.recv_timeout(Duration::from_millis(40));
+            // Process a queued filter edit before accepting a session. Otherwise
+            // the search term (and Enter) could land in the previous selection's chat.
+            while (selected_filter.is_some() || reply.is_err()) && event::poll(Duration::ZERO)? {
+                let input = event::read()?;
+                if back(&input) {
+                    return Ok(None);
+                }
+                dirty |= self.edit(&input);
+                if selected_filter.is_some_and(|filter| filter != self.query) {
+                    return Ok(None);
+                }
+                if matches!(input, Event::Resize(..)) {
+                    self.previous.clear();
+                    dirty = true;
+                }
+            }
+            match reply {
                 Ok(result) => return Ok(Some(result?)),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Read interrupted".into()),
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
@@ -102,17 +120,6 @@ impl Screen {
                 }
                 self.draw("", rows)?;
                 dirty = false;
-            }
-            while event::poll(Duration::ZERO)? {
-                let input = event::read()?;
-                if back(&input) {
-                    return Ok(None);
-                }
-                dirty |= self.edit(&input);
-                if matches!(input, Event::Resize(..)) {
-                    self.previous.clear();
-                    dirty = true;
-                }
             }
         }
     }
@@ -412,7 +419,7 @@ pub(super) fn select_project(
 ) -> Result<Option<Item>> {
     let mut screen = Screen::open()?;
     let (client, owner) = (api.clone(), scope.clone());
-    let Some(mut items) = screen.load("Loading projects", move || {
+    let Some(mut items) = screen.load("Loading projects", None, move || {
         projects::projects(&client, &owner)
     })?
     else {
@@ -429,7 +436,7 @@ pub(super) fn select_project(
             status: String::new(),
         },
     );
-    let rows = items
+    let mut rows = items
         .iter()
         .map(|item| Study {
             id: item.id.clone(),
@@ -443,7 +450,7 @@ pub(super) fn select_project(
             },
         })
         .collect();
-    match choose(&mut screen, api, &[], rows, None, true)? {
+    match choose(&mut screen, api, &[], &mut rows, &mut None, true)? {
         Selection::Project(title) => Ok(Some(creation.prepare(&title).submit(api, scope)?)),
         Selection::Open(id) => Ok(items.into_iter().find(|item| item.id == id)),
         Selection::Back => Ok(None),
@@ -463,7 +470,7 @@ pub(super) fn select_session(
     }
     let mut screen = Screen::open()?;
     let (client, scope) = (api.clone(), scope.cloned());
-    let Some((query, rows, more)) = screen.load("Loading studies", move || {
+    let Some((query, mut rows, mut more)) = screen.load("Loading studies", None, move || {
         let query = scope
             .map(|scope| scope.query(&client))
             .transpose()?
@@ -474,14 +481,24 @@ pub(super) fn select_session(
     else {
         return Ok(None);
     };
-    let Selection::Open(id) = choose(&mut screen, api, &query, rows, more, false)? else {
-        return Ok(None);
-    };
-    let client = api.clone();
-    let state = crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?;
-    screen.load(&format!("Opening {}", display::plain(&id)), move || {
-        Opened::selected(&client, &id, &state)
-    })
+    loop {
+        let Selection::Open(id) = choose(&mut screen, api, &query, &mut rows, &mut more, false)?
+        else {
+            return Ok(None);
+        };
+        let client = api.clone();
+        let state = crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?;
+        let filter = screen.query.clone();
+        let opened = screen.load(
+            &format!("Opening {}", display::plain(&id)),
+            Some(&filter),
+            move || Opened::selected(&client, &id, &state),
+        )?;
+        // Editing the filter revokes the selection, but keeps the loaded pages.
+        if screen.query == filter {
+            return Ok(opened);
+        }
+    }
 }
 
 enum Selection {
@@ -494,8 +511,8 @@ fn choose(
     screen: &mut Screen,
     api: &ResearchApi,
     scope: &[(&'static str, String)],
-    mut studies: Vec<Study>,
-    mut more: Option<String>,
+    studies: &mut Vec<Study>,
+    more: &mut Option<String>,
     projects: bool,
 ) -> Result<Selection> {
     let mut selected = if projects && screen.query.is_empty() {
@@ -547,13 +564,16 @@ fn choose(
                     KeyCode::End => selected = last,
                     KeyCode::Tab if more.is_some() => {
                         let (client, scope) = (api.clone(), scope.to_vec());
-                        let Some((page, next)) = screen
-                            .load("Loading older studies", move || page(&client, &scope, more))?
+                        let cursor = more.take();
+                        let Some((page, next)) =
+                            screen.load("Loading older studies", None, move || {
+                                page(&client, &scope, cursor)
+                            })?
                         else {
                             return Ok(Selection::Back);
                         };
                         studies.extend(page);
-                        more = next;
+                        *more = next;
                         if phrase(&screen.query).to_lowercase() != needle {
                             selected = 0;
                         }
