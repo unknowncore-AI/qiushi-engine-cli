@@ -109,7 +109,7 @@ class MemoryPassages(TestCase):
 
     def test_a_retained_step_does_not_cover_its_archived_user_message(self):
         condition = "Never extrapolate the impedance beyond 3 kHz."
-        text = 'Impedance "α"\n' + "Table. " * 1200 + condition + " Sample. " * 400
+        text = 'Impedance "α"\n' + "Table. " * 1200 + condition + " See sensor_loss.db. " + " Sample. " * 400
         note = {"actor": "human", "session_id": "lab", "kind": "communication", "recipient": None,
                 "id": "message_85b2", "content": [{"type": "text", "text": text}]}
         self.memory.record_steps("lab", [{**self.step, "human_inputs": [note]}])
@@ -126,6 +126,13 @@ class MemoryPassages(TestCase):
         first, last = item["byte_range"]
         original = read_source(self.root, self.gateway, item["ref"], scope=self.scope, offset=first, limit=last-first)
         self.assertEqual(original["text"], item["excerpt"])
+        for term in ("sensor", "loss"):
+            partial = self.memory.select_memory("lab", task=term, history_state=state, max_tokens=850)
+            hit, = retrieved(partial["retrieved_history"])["items"]
+            self.assertEqual(hit["actor"], "human")
+            self.assertEqual(hit["ref"], item["ref"])
+            self.assertIn(condition, hit["excerpt"])
+            self.assertIn("sensor_loss.db", hit["excerpt"])
         for pending in ([], [note["id"]]):
             session = {**state, **reading, "pending_human_message_ids": pending}
             messages, _ = ContextCompiler().compile(session, actor="Agent1")

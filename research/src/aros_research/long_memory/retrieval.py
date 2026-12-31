@@ -143,8 +143,13 @@ def _human_match(record, terms, archived):
                 continue
             words = {word for group in task_terms(block["text"]) for word in group}
             anchor = max((word for group in terms for word in group if word in words), key=len, default=None)
+            if not anchor:
+                # An indexed substring can name part of a parameter or file.
+                # Check the author's text, not JSON keys or the rest of the Step.
+                folded = block["text"].casefold()
+                anchor = max((word for word in terms[1] if word in folded), key=len, default=None)
             if anchor:
-                matches = re.finditer(re.escape(anchor), encode(block["text"]), re.IGNORECASE)
+                matches = re.finditer(re.escape(anchor), block["text"], re.IGNORECASE)
                 if match := max(matches, key=re.Match.start, default=None):
                     return row, block, match
 
@@ -157,8 +162,10 @@ def _human_excerpt(record, hit, item, fits):
     item["actor"] = "human"
     if row.get("human_user_id"):
         item["human_user_id"] = row["human_user_id"]
-    return _source_range(text, start + match.start(), start + match.end(), item, fits,
-                         bounds=(start + 1, start + len(match.string) - 1))
+    # The range addresses the saved JSON, including escapes before the hit.
+    position = start + len(encode(match.string[:match.start()])) - 1
+    return _source_range(text, position, position + len(match[0]), item, fits,
+                         bounds=(start + 1, start + len(encode(match.string)) - 1))
 
 
 def _search_excerpt(record, hit, item, fits):
