@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from email.message import Message as HeaderMessage
+from http.client import IncompleteRead
 import json
 import os
 from ipaddress import ip_address
@@ -279,31 +280,40 @@ class HttpHarnessClient:
 
     def inspect_workspace_snapshot(self, relative_path, command_id, paths):
         request = {"snapshot": {"relative_path": relative_path, "command_id": command_id}, "paths": paths}
+        path = "/v1/workspace/snapshots/inspect"
         try:
-            response = self._open("/v1/workspace/snapshots/inspect", request, stream=True)
+            response = self._open(path, request, stream=True)
         except HarnessError as exc:
-            # Older Hosts have no inspection route. A stream error after
-            # admission belongs to the original command, even for a 404.
+            # Only the initial open can establish that an older Host lacks
+            # inspection. Never change routes after admission.
             if exc.status not in (404, 405) or exc.error.get("code") != "http_error":
                 raise
             return self.snapshot_workspace(relative_path, command_id), None
-        with response:
-            result = self._snapshot_receipt(response)
+        result = self._workspace_snapshot(path, request, response=response)
         return result["snapshot"], result["files"]
 
-    def _workspace_snapshot(self, path, payload):
-        with self._open(path, payload, stream=True) as response:
-            return self._snapshot_receipt(response)
-
-    @staticmethod
-    def _snapshot_receipt(response):
+    def _workspace_snapshot(self, path, payload, *, response=None):
+        """Recover a lost SSE receipt only through the original command."""
         from .loop_compat import metadata
-        if not response.headers.get("Content-Type", "").startswith("text/event-stream"):
-            return metadata(json.load(response))
-        for reference in sse_events(response):
-            return metadata(reference)
+
+        command_id = payload.get("snapshot", payload).get("command_id")
+        for _ in range(2 if command_id else 1):
+            if response is None:
+                response = self._open(path, payload, stream=True)
+            cause = None
+            with response:
+                if not response.headers.get("Content-Type", "").startswith("text/event-stream"):
+                    return metadata(json.load(response))
+                try:
+                    for reference in sse_events(response):
+                        return metadata(reference)
+                except (IncompleteRead, ConnectionError, TimeoutError) as error:
+                    cause = error
+            # The Host serializes identical requests by command ID. Reopen
+            # after EOF or transport loss, never after an explicit stream error.
+            response = None
         raise HarnessError(502, {"code": "snapshot_interrupted", "retryable": True,
-                                "message": "Workspace snapshot connection ended before its saved receipt arrived"})
+                                "message": "Workspace snapshot connection ended before its saved receipt arrived"}) from cause
 
     def preview_purge_runs(self, scope, run_ids, session_id=None):
         payload = {"scope": scope, "run_ids": run_ids}
