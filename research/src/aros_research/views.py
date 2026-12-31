@@ -234,7 +234,20 @@ def watch(service, session_id):
         return session
 
 
-def session_view(service, session_id, *, view="full", include_work=True):
+def _panel_messages(service, session_id):
+    """The terminal already has the text. Resolve current ownership and file bindings."""
+    from .human_identity import attributed
+    rows = service.store.all("""SELECT m.id,m.seq,m.actor,m.kind,m.step_id,m.source_run_id,s.ordinal AS step_ordinal
+        FROM research_messages m LEFT JOIN research_steps s ON s.id=m.step_id AND s.session_id=m.session_id
+        WHERE m.session_id=:session ORDER BY m.seq DESC LIMIT 81""", {"session": session_id})
+    items = outputs.messages(service, [attributed(row) for row in reversed(rows[:80])])
+    for item in items:
+        if item["outputs"]:
+            item["outputs"] = {"files": item["outputs"].get("files", [])}
+    return {"items": items, "has_more": len(rows) > 80, "next_before": items[0]["seq"] if items else None}
+
+
+def session_view(service, session_id, *, view="full", include_work=True, panel=False):
     if view not in {"full", "workspace"}:
         raise ValueError("Session view must be full or workspace")
     with read_snapshot(service.db):
@@ -244,9 +257,12 @@ def session_view(service, session_id, *, view="full", include_work=True):
                                                        session_id=session_id)
         from .core.context_policy import configuration
         session["context_policy"] = configuration(service, session_id)["context_policy"]
-        goals = service.store.all("SELECT * FROM research_goals WHERE session_id=:session ORDER BY revision", {"session": session_id})
+        goals = service.store.all("SELECT * FROM research_goals WHERE session_id=:session ORDER BY revision"
+                                  + (" DESC LIMIT 1" if panel else ""), {"session": session_id})
         loops = service.store.all("SELECT * FROM research_loops WHERE session_id=:session ORDER BY ordinal", {"session": session_id})
-        columns = "id session_id loop_id ordinal role phase status run_id error created_at committed_at".split()
+        columns = "id loop_id ordinal role phase status run_id".split()
+        if not panel:
+            columns.extend(("session_id", "error", "created_at", "committed_at"))
         steps = service.store.history_rows({key: key for key in columns}, "research_steps WHERE session_id=:session",
                                            "ordinal", {"session": session_id})
         from . import trace_views
@@ -256,7 +272,8 @@ def session_view(service, session_id, *, view="full", include_work=True):
         step_counts(steps, runs)
         decisions = _decisions(service, session_id)
         # Resolve reply work outside this read transaction. Host may be busy.
-        page = conversation(service, session_id, defer_work=True)
+        page = (_panel_messages(service, session_id) if panel
+                else conversation(service, session_id, defer_work=True))
         usage = service._usage(session_id, runs=runs)
         if view == "workspace":
             from .trace_history import activity as active_runs, summary
@@ -271,6 +288,9 @@ def session_view(service, session_id, *, view="full", include_work=True):
         from .core.status import update_activity
         update_activity(service, [session])
         session["budget"] = service._budget(session)
+        if panel:
+            session["projection"] = "panel"
+            del session["goal_versions"]
         session.update(service.metadata.get(session_id))
         session["lifecycle"] = service.lifecycle.get("session", session_id)
         session.update(deleted_at=session["lifecycle"]["deleted_at"], lifecycle_revision=session["lifecycle"]["revision"])

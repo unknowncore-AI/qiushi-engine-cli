@@ -50,6 +50,24 @@ class ResearchHistoryTests(TestCase):
                               if i["name"] == "research_run_family")
                 self.assertEqual(family["column_names"][:3], ["session_id", "step_id", "parent_run_id"])
 
+    def test_sqlite_panel_reads_ownership_from_the_session_order_index_after_upgrade(self):
+        from aros_research.storage.heads import HEADS
+
+        with closing(connect(self.root / "old.sqlite")) as db, db.session():
+            migrate(db, "research_publications")
+            db.execute("""INSERT INTO research_sessions
+                (id,original_goal,goal_revision,scope,workspace_root,model,tools,mode,instructions,paused,created_at)
+                VALUES('s','Measure drift',1,'{}',:root,'{}','[]','discovery','',1,'then')""",
+                {"root": str(self.root)})
+            body = "测量" * 65536
+            db.execute("""INSERT INTO research_messages(id,session_id,actor,kind,content,created_at)
+                VALUES('m','s','Agent1','response',:body,'then')""", {"body": body})
+            migrate(db, HEADS["research"])
+            self.assertEqual(db.execute("SELECT content FROM research_messages WHERE id='m'").fetchone()[0], body)
+            plan = db.execute("""EXPLAIN QUERY PLAN SELECT id,seq,actor,kind,step_id,source_run_id
+                FROM research_messages WHERE session_id='s' ORDER BY seq DESC LIMIT 81""")
+            self.assertTrue(any("COVERING INDEX research_messages_session_seq" in row[3] for row in plan))
+
     def test_unrelated_index_is_not_replaced_on_a_failed_merge(self):
         with closing(connect(self.root / "research.sqlite")) as db, db.session():
             migrate(db, "research_0042_poll")
@@ -176,6 +194,36 @@ class SessionRunPageTests(TestCase):
             self.assertEqual([row["id"] for row in watch["runs"]], [self.main])
             for key in ("steps", "conversation", "goal_versions", "run_history", "usage"):
                 self.assertNotIn(key, watch)
+
+    def test_panel_refresh_keeps_live_bindings_and_omits_already_paged_text(self):
+        from unittest.mock import patch
+        from aros_research import outputs, views
+
+        service, sid = self.service, self.sid
+        url = f"/v1/research/sessions/{sid}?view=workspace&include_work=false"
+        with service.store.transaction(sid):
+            for i in range(83):
+                last = service.store.message(sid, "Agent1", [{"type": "text", "text": f"测量 {i} " + "x"*4096}],
+                    source_run_id=self.main, kind="response")
+        original = self.app.dispatch("GET", url)
+        with service.store.transaction(sid):
+            outputs.associate(service, last, {"source_run_id": self.main, "artifacts": [{"path": "plot.csv"}],
+                "files": [{"mode": "current", "path": "plot.csv"}]})
+        with patch.object(views, "conversation", side_effect=AssertionError("reloaded message bodies")):
+            panel = self.app.dispatch("GET", url + "&projection=panel")
+        self.assertEqual(panel["projection"], "panel")
+        self.assertEqual(len(panel["conversation"]), 80)
+        self.assertEqual(panel["conversation"][-1]["outputs"], {"files": [{"mode": "current", "path": "plot.csv"}]})
+        for row, full in zip(panel["conversation"], original["conversation"]):
+            self.assertNotIn("content", row)
+            for field in ("seq", "id", "actor", "kind", "step_id", "source_run_id", "step_ordinal"):
+                self.assertEqual(row[field], full[field])
+        for key in ("runs", "run_history", "decisions", "usage", "budget", "goal", "main_run"):
+            self.assertEqual(panel[key], original[key])
+        for step, full in zip(panel["steps"], original["steps"], strict=True):
+            self.assertEqual(step, {k: full[k] for k in step})
+        self.assertEqual(self.app.dispatch("GET", url)["conversation"][-1]["content"],
+                         original["conversation"][-1]["content"])
 
     def test_watch_retains_preparation_and_parallel_reply_streams(self):
         from aros_research.spirit.dialogue import spirit

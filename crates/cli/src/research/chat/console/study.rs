@@ -35,14 +35,12 @@ impl Study {
     }
 
     fn excerpt(&mut self, text: &str, lines: usize) {
-        let first = text
-            .lines()
-            .map(str::trim)
-            .find(|s| !s.is_empty() && !s.starts_with('#'))
-            .unwrap_or_else(|| text.trim().trim_start_matches('#').trim());
-        let first = first.trim_start_matches("- ").trim_matches('*');
+        self.show_excerpt(excerpt(text), lines);
+    }
+
+    fn show_excerpt(&mut self, first: String, lines: usize) {
         if !first.is_empty() {
-            self.lines.push((Tone::Normal, clip(first, 512), lines));
+            self.lines.push((Tone::Normal, first, lines));
         }
     }
 
@@ -206,24 +204,24 @@ impl Study {
             if message["kind"] == "decision_request" {
                 continue;
             }
-            let Some(text) = message_text(message) else {
+            if message_text(message).is_none() {
                 continue;
-            };
+            }
             let author = field(message, "actor");
             if let Some(run) = message["source_run_id"]
                 .as_str()
                 .filter(|id| !id.is_empty())
             {
-                by_run.insert((run, author), (index, text));
+                by_run.insert((run, author), index);
             }
             if let Some(step) = message["step_id"]
                 .as_str()
                 .filter(|id| !id.is_empty() && !author.is_empty())
             {
-                by_step.insert((step, author), (index, text));
+                by_step.insert((step, author), index);
             }
             if author == "SessionSpirit" && message["step_ordinal"] == 0 {
-                preparation_text = Some(text);
+                preparation_text = message_excerpt(message);
             }
         }
         for step in steps.iter().rev() {
@@ -263,9 +261,11 @@ impl Study {
             ]
             .into_iter()
             .flatten()
-            .max_by_key(|(index, _)| *index);
-            if let Some(text) = title.or_else(|| publication.map(|(_, text)| *text)) {
+            .max();
+            if let Some(text) = title {
                 self.excerpt(text, 2);
+            } else if let Some(text) = publication.and_then(|&i| message_excerpt(&messages[i])) {
+                self.show_excerpt(text, 2);
             }
         }
         if preparation {
@@ -281,7 +281,7 @@ impl Study {
             self.lines
                 .push((tone, format!("{mark} Step 0  Spirit · Preparation"), 1));
             if let Some(text) = preparation_text {
-                self.excerpt(text, 2);
+                self.show_excerpt(text, 2);
             }
         }
     }
@@ -380,7 +380,72 @@ fn items(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
+fn excerpt(text: &str) -> String {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !s.starts_with('#'))
+        .unwrap_or_else(|| text.trim().trim_start_matches('#').trim());
+    let first = first.trim_start_matches("- ").trim_matches('*');
+    clip(first, 512)
+}
+
+// Keep only the visible lines from the last page. File bindings, Step
+// ownership and activity always come from the new workspace snapshot.
+#[derive(Default)]
+pub(in crate::research) struct Panel {
+    excerpts: HashMap<String, Option<String>>,
+}
+
+impl Panel {
+    pub(in crate::research) fn new(snapshot: &Value) -> Self {
+        Self {
+            excerpts: items(&snapshot["conversation"])
+                .iter()
+                .filter_map(|message| {
+                    Some((message["id"].as_str()?.to_owned(), message_excerpt(message)))
+                })
+                .collect(),
+        }
+    }
+
+    pub(in crate::research) fn fill(&self, snapshot: &mut Value, arrivals: &[Value]) -> bool {
+        let Some(messages) = snapshot["conversation"].as_array_mut() else {
+            return false;
+        };
+        let fresh: HashMap<_, _> = arrivals
+            .iter()
+            .filter_map(|m| Some((m["id"].as_str()?, m)))
+            .collect();
+        for message in messages {
+            let Some(id) = message["id"].as_str() else {
+                return false;
+            };
+            let text = if let Some(new) = fresh.get(id) {
+                message_excerpt(new)
+            } else if let Some(saved) = self.excerpts.get(id) {
+                saved.clone()
+            } else {
+                // The workspace can advance beyond the preceding message GET.
+                return false;
+            };
+            message["panel_excerpt"] = Value::from(text);
+        }
+        true
+    }
+}
+
+fn message_excerpt(message: &Value) -> Option<String> {
+    match message.get("panel_excerpt") {
+        Some(saved) => saved.as_str().map(str::to_owned),
+        None => message_text(message).map(excerpt),
+    }
+}
+
 fn message_text(message: &Value) -> Option<&str> {
+    if let Some(saved) = message.get("panel_excerpt") {
+        return saved.as_str();
+    }
     items(&message["content"]).iter().find_map(|block| {
         block["text"]
             .as_str()
@@ -581,4 +646,26 @@ fn usage_keeps_labels_with_counts_when_resizing() {
             );
         }
     }
+}
+
+#[test]
+fn panel_joins_excerpts_by_publication_and_refreshes_file_ownership() {
+    use serde_json::json;
+    let first = json!({"id":"one","actor":"SessionSpirit","step_ordinal":0,
+        "content":[{"type":"text","text":"# Preparation\n- **测量光谱**"}]});
+    let arrived = json!({"id":"two","actor":"Agent1","step_id":"s",
+        "content":[{"type":"text","text":"Second pass"}]});
+    let prior = Panel::new(&json!({"conversation":[first]}));
+    let mut snapshot = json!({"steps":[{"id":"s","ordinal":1,"role":"Agent1"}],
+        "run_history":{"sections":{"initial":{"total":1}}},
+        "conversation":[{"id":"one","actor":"SessionSpirit","step_ordinal":0,
+            "outputs":{"files":[{"mode":"current","path":"latest.csv"}]}},
+            {"id":"two","actor":"Agent1","step_id":"s"}]});
+    assert!(!prior.fill(&mut snapshot.clone(), &[]));
+    assert!(prior.fill(&mut snapshot, &[arrived]));
+    let study = Study::new(&snapshot);
+    for text in ["测量光谱", "Second pass", "latest.csv · current"] {
+        assert!(study.lines.iter().any(|line| line.1.contains(text)));
+    }
+    assert!(!Panel::new(&snapshot).fill(&mut json!({"conversation":[{"id":"other"}]}), &[]));
 }

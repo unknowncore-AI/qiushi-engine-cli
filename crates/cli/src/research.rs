@@ -762,7 +762,7 @@ impl ResearchApi {
     }
 
     fn message_page(&self, session: &str, cursor: &mut Cursor, through: u64) -> Result<Vec<Value>> {
-        let page = self.request(
+        let mut page = self.request(
             &["sessions", session, "messages"],
             &[
                 ("after", cursor.messages.to_string()),
@@ -772,7 +772,7 @@ impl ResearchApi {
             None,
         )?;
         let messages = page["items"]
-            .as_array()
+            .as_array_mut()
             .ok_or("research message page must contain items")?;
         let mut result = Vec::new();
         for message in messages {
@@ -784,7 +784,7 @@ impl ResearchApi {
             if seq <= cursor.messages {
                 return Err("research message cursor did not advance".into());
             }
-            result.push(message.clone());
+            result.push(message.take());
             cursor.messages = seq;
         }
         cursor.more_messages = page["has_more"] == true && cursor.messages < through;
@@ -823,8 +823,22 @@ impl ResearchApi {
             if unread || through.is_none() || cursor.more_messages {
                 update.messages = self.message_page(session, cursor, through.unwrap_or(u64::MAX))?;
             }
-            let snapshot = if cursor.panel {
-                self.chat_workspace(session)?
+            let snapshot = if let Some(panel) = &cursor.panel {
+                let mut snapshot = self.workspace_snapshot(
+                    session,
+                    &[
+                        ("view", "workspace".into()),
+                        ("include_work", "false".into()),
+                        ("projection", "panel".into()),
+                    ],
+                )?;
+                if snapshot["projection"] == "panel"
+                    && !panel.fill(&mut snapshot, &update.messages)
+                {
+                    snapshot = self.chat_workspace(session)?;
+                }
+                cursor.panel = Some(std::sync::Arc::new(chat::console::Panel::new(&snapshot)));
+                snapshot
             } else {
                 self.watch_snapshot(session)?
             };
@@ -843,7 +857,7 @@ impl ResearchApi {
             cursor.status = status;
         }
         output.extend(display::decision_updates(
-            snapshot, &mut cursor.decisions, cursor.panel, &self.command_prefix(),
+            snapshot, &mut cursor.decisions, cursor.panel.is_some(), &self.command_prefix(),
         ));
         output
     }
@@ -906,7 +920,7 @@ struct Cursor {
     messages: u64,
     status: String,
     decisions: display::DecisionStates,
-    panel: bool,
+    panel: Option<std::sync::Arc<chat::console::Panel>>,
     more_events: bool,
     more_messages: bool,
 }
@@ -1806,7 +1820,7 @@ mod startup_tests {
         assert_eq!(tail.messages, [json!({"seq":201})]);
         assert!(!cursor.more_messages);
         cursor.events = 700;
-        cursor.panel = true;
+        cursor.panel = Some(Default::default());
         let status = api.poll_update("S", &mut cursor, false)?;
         assert!(status.snapshot.is_some() && status.messages.is_empty());
         let full = status.snapshot.unwrap();

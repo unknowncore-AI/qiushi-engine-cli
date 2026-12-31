@@ -471,7 +471,7 @@ fn conversation(
     if let Some(text) = notice {
         console.write(&text)?;
     }
-    cursor.panel = full;
+    cursor.panel = full.then(|| Arc::new(console::Panel::new(&snapshot)));
     if !full {
         console.opening(&display::opening(&snapshot, &status, &api.command_prefix()))?;
         console.write(&format!(
@@ -496,6 +496,7 @@ fn conversation(
             let mut cursor = cursor;
             let mut streams = Streams::new(poll_api.clone(), signal.clone(), updates.clone());
             streams.observe(&initial, cursor.messages);
+            drop(initial);
             let mut last_error = String::new();
             while !signal.load(Ordering::Acquire) {
                 let mut next = cursor.clone();

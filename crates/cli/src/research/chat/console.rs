@@ -8,6 +8,7 @@ mod resources;
 mod side;
 mod status;
 mod study;
+pub(in crate::research) use study::Panel;
 mod trace;
 mod transcript;
 mod workspace;
