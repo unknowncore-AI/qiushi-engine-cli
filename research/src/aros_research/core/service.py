@@ -622,7 +622,7 @@ class ResearchService:
                 "SELECT id,loop_id,ordinal,role,phase,status,run_id,meta_trace,artifacts,created_at,committed_at FROM research_steps WHERE session_id=:session ORDER BY ordinal", params)]
         if recheck != "core":
             from .decisions import annotate
-            annotate(self, session_id, session["conversation"], for_model=True)
+            annotate(self, session_id, session["conversation"], for_model=True, complete=True)
         session["pending_human_message_ids"] = [row["message_id"] for row in self.store.all(
             "SELECT message_id FROM research_replies WHERE session_id=:session AND state IN ('pending','awaiting','needs_attention')",
             {"session": session_id})]
@@ -1042,7 +1042,7 @@ class ResearchService:
             from aros_research.spirit.publication import publish_active
             message = publish_active(self, run, tool_call_id, arguments.get("message"),
                 has_choices=bool(arguments.get("questions") or arguments.get("options")))
-            ref = str(numbers(self, session_id).get(message["id"], message["id"]))
+            ref = str(numbers(self, session_id, [message["id"]]).get(message["id"], message["id"]))
             if run["kind"] == "spirit" and run["step_id"]:
                 from aros_research.spirit.boundary import _review
                 if (_review(self, run_id) or {}).get("routing"):

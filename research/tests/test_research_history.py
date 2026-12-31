@@ -85,6 +85,41 @@ class SessionRunPageTests(TestCase):
         self.main = admit_step(self.service, self.sid, execution_allowed=True)
         self.step = self.service.store.require("research_runs", self.main)["step_id"]
 
+    def test_short_references_survive_paging_other_sessions_and_reply_only_reads(self):
+        from aros_research.core import active_numbers, decisions
+        from aros_research.views import conversation
+
+        svc, sid = self.service, self.sid
+        root = svc.store.require("research_sessions", sid)["workspace_root"]
+        other = svc.create_session("Change the detector", workspace_root=root, model={"model": "fixture"},
+            scope={"user_id": "u", "workspace_id": "w"}, tools=[], sync_instruction_files=False)["id"]
+        with svc.store.transaction(other):
+            foreign = svc.store.message(other, "Agent1", [{"type": "text", "text": "Other study"}])
+        with svc.store.transaction(sid):
+            first = svc.store.message(sid, "SessionSpirit", [{"type": "text", "text": "Started"}])
+            svc.store.message(sid, "Agent4", [{"type": "text", "text": "Intermediate"}], kind="response")
+            human = svc.store.message(sid, "human", [{"type": "text", "text": "Use both runs"}])
+        question = svc.request_decision(sid, "What spacing?", ["1°", "2°"], actor="Agent1")
+        svc.resolve_decision(question["id"], "1°")
+        reply, = conversation(svc, sid, limit=1)["items"]
+        self.assertEqual((reply["kind"], reply["active_number"]), ("decision_reply", 2))
+        with svc.store.transaction(sid):
+            last = svc.store.message(sid, "Agent3", [{"type": "text", "text": "Done"}])
+        self.assertEqual(active_numbers.message_id(svc, sid, "1"), first)
+        self.assertEqual(active_numbers.message_id(svc, other, 1), foreign)
+        self.assertEqual(decisions.resolve_reference(svc, sid, "2"), question["id"])
+        self.assertEqual(active_numbers.message_id(svc, sid, 3), last)
+        self.assertEqual(active_numbers.message_id(svc, sid, first), first)
+        for ref in (0, "01", "4", "१", "9" * 256):
+            self.assertIsNone(active_numbers.message_id(svc, sid, ref))
+        self.assertEqual(active_numbers.numbers(svc, sid, [last, human, last, foreign]), {last: 3})
+        page = conversation(svc, sid, message_ids=[last, first])["items"]
+        self.assertEqual([row["active_number"] for row in page], [1, 3])
+        compiled = svc.context_state(sid)["conversation"]
+        self.assertEqual([m["active_number"] for m in compiled if "active_number" in m], [1, 2, 2, 3])
+        self.assertEqual([m.get("active_number") for m in compiled],
+                         [m.get("active_number") for m in conversation(svc, sid)["items"]])
+
     def test_watch_cursors_follow_this_session_even_when_only_activity_moves(self):
         url = f"/v1/research/sessions/{self.sid}/events?view=cursor"
         start = self.app.dispatch("GET", url)

@@ -1,7 +1,7 @@
 """Schema versions shared by domain initialization and storage transfer."""
 
 HEADS = {
-    "research": "research_run_pages",
+    "research": "research_publications",
     "ttcs": "ttcs_0003",
     "continuation": "continuation_0003",
     "knowledge": "knowledge_0038",
