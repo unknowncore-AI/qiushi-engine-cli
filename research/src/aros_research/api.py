@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .client import HarnessError, host_metadata
 from .database import StorageConfig, connect
 from .storage.connection import SQLITE_POOL_SIZE
+from .progress_reads import ProgressReaders
 from .storage.sqlite_pool import SQLiteQueue
 from .knowledge import UniverseError
 from .http_body import BodyError, read_body
@@ -47,7 +48,7 @@ class ResearchApplication:
                                  if personal_user_id is None else personal_user_id)
         self.storage = storage or StorageConfig.from_environment()
         # Bursts of watchers otherwise open and discard a copy of the SQLite schema per client.
-        self._progress_readers = (SQLiteQueue(SQLITE_POOL_SIZE)
+        self._progress_readers = (ProgressReaders(SQLITE_POOL_SIZE)
                                   if self.storage.kind == "sqlite" else None)
         self._launches = SQLiteQueue(SQLITE_POOL_SIZE) if self.storage.kind == "sqlite" else None
         from .storage.transfer import assert_import_complete
@@ -285,8 +286,9 @@ class ResearchApplication:
             from .core.execution_control import attach_control
             from .views import progress
             after = int(query["events_after"][0]) if "events_after" in query else None
-            readers = self._progress_readers.turn() if self._progress_readers else nullcontext()
-            with readers, self.service(sql_only=True) as service:
+            if self._progress_readers:
+                return self._progress_readers.read(self, parts[1], after)
+            with self.service(sql_only=True) as service:
                 session = progress(service, parts[1], events_after=after)
             return attach_control(self.gateway, session)
         if method == "POST" and parts == ["sessions"]:

@@ -173,6 +173,92 @@ class SessionRunPageTests(TestCase):
             self.assertEqual(result["execution_control"]["session_id"], self.sid)
             self.assertEqual(result["execution_control"]["readers"], 0)
 
+    def _queued_polls(self, *queries):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import ExitStack
+        from time import monotonic, sleep
+        from aros_research.storage.connection import SQLITE_POOL_SIZE
+
+        readers = self.app._progress_readers
+        clients = self.enterContext(ThreadPoolExecutor(max_workers=len(queries)))
+        with ExitStack() as occupied:
+            for _ in range(SQLITE_POOL_SIZE):
+                occupied.enter_context(readers.slots.turn())
+            calls = [clients.submit(readers.read, self.app, sid, after) for sid, after in queries]
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                with readers.lock:
+                    if readers.waiting and len(readers.waiting[0]) == len(queries):
+                        return calls
+                sleep(0.001)
+            self.fail("Readers did not queue before the snapshot")
+
+    def test_overlapping_polls_keep_cursors_and_route_control_by_session(self):
+        from unittest.mock import Mock
+
+        service = self.service
+        other = service.create_session("Check setup", scope={"user_id": "v", "workspace_id": "other"},
+            workspace_root=str(self.app.data_dir), model={"model": "fixture"}, tools=[],
+            sync_instruction_files=False)["id"]
+        cursor = service.store.event_cursor(self.sid)
+        with service.store.transaction(self.sid):
+            service.store.event(self.sid, "progress_updated", {"value": 7})
+        latest = service.store.event_cursor(self.sid)
+        self.assertGreater(latest, cursor + 1)
+        gateway = self.app.gateway = Mock()
+        gateway.domain_states.return_value = [
+            dict(scope={"user_id": "v", "workspace_id": "other"}, session_id=other, state="paused",
+                 revision=9, interruption=None)]
+        gateway.domain_state.return_value = dict(scope={"user_id": "u", "workspace_id": "w"},
+            session_id=self.sid, state="running", revision=3, interruption=None)
+        first, current, second = self._queued_polls((self.sid, cursor), (self.sid, latest), (other, None))
+        page = first.result(timeout=5)
+        self.assertEqual([event["seq"] for event in page["event_page"]], [latest])
+        self.assertEqual(current.result(timeout=5)["event_page"], [])
+        self.assertEqual(page["execution_control"]["revision"], 3)
+        other_page = second.result(timeout=5)
+        self.assertNotIn("event_page", other_page)
+        self.assertEqual(other_page["execution_control"]["revision"], 9)
+        gateway.domain_states.assert_called_once()
+        self.assertCountEqual([row["session_id"] for row in gateway.domain_states.call_args.args[0]], [self.sid, other])
+
+    def test_one_unknown_session_or_bad_cursor_does_not_fail_other_polls(self):
+        for bad, error in ((("absent", 0), KeyError), ((self.sid, -1), ValueError),
+                           ((self.sid, 1 << 70), OverflowError)):
+            with self.subTest(bad=bad):
+                missing, valid = self._queued_polls(bad, (self.sid, 0))
+                with self.assertRaises(error):
+                    missing.result(timeout=5)
+                self.assertEqual(valid.result(timeout=5)["event_page"][0]["seq"], 1)
+
+    def test_poll_started_during_host_lookup_sees_intervening_commit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        entered, release = Event(), Event()
+
+        class Host:
+            def domain_state(self, scope, session_id):
+                if not entered.is_set():
+                    entered.set()
+                    release.wait(10)
+                return dict(scope=scope, session_id=session_id, state="running", revision=1, interruption=None)
+
+        self.app.gateway = Host()
+        cursor = self.service.store.event_cursor(self.sid)
+        path = f"/v1/research/sessions/{self.sid}?view=progress&events_after={cursor}"
+        with ThreadPoolExecutor(max_workers=2) as clients:
+            before = clients.submit(self.app.dispatch, "GET", path)
+            try:
+                self.assertTrue(entered.wait(5))
+                with self.service.store.transaction(self.sid):
+                    self.service.store.event(self.sid, "progress_updated", {"value": 15})
+                after = clients.submit(self.app.dispatch, "GET", path).result(timeout=5)
+                self.assertEqual([row["seq"] for row in after["event_page"]], [cursor + 1])
+            finally:
+                release.set()
+            self.assertEqual(before.result()["event_page"], [])
+
     def test_empty_progress_page_keeps_state_and_distinguishes_unknown_session(self):
         from aros_research.views import progress
 

@@ -48,8 +48,12 @@ def details(service, sessions):
         session["execution_control"] = None
     if not sessions or service.db.in_transaction:
         return sessions
+    return attach_controls(service.gateway, sessions)
+
+
+def attach_controls(gateway, sessions):
     try:
-        states = service.gateway.domain_states([
+        states = gateway.domain_states([
             {**session["scope"], "session_id": session["id"]} for session in sessions])
         by_session = {(state["scope"]["user_id"], state["scope"]["workspace_id"], state["session_id"]): state
                       for state in states

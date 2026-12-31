@@ -170,13 +170,21 @@ def conversation_outline(service, session_id, *, before=None, limit=80):
 
 def progress(service, session_id, *, events_after=None):
     """Read current work and optionally a page of its events in one transaction."""
+    return progress_pages(service, [(session_id, events_after)])[0]
+
+
+def progress_pages(service, requests):
     from .core.status import update_activity
     with read_snapshot(service.db):
-        session = {"id": session_id}
-        update_activity(service, [session], include_session=True)
-        if events_after is not None:
-            session["event_page"] = service._event_page(session_id, after=events_after)
-        return session
+        sessions = {sid: {"id": sid} for sid, _ in requests}
+        update_activity(service, sessions.values(), include_session=True)
+        pages = []
+        for session_id, after in requests:
+            page = sessions[session_id].copy()
+            if after is not None:
+                page["event_page"] = service._event_page(session_id, after=after)
+            pages.append(page)
+        return pages
 
 
 def positions(service, session_id):
