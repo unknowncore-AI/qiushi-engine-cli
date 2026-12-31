@@ -34,6 +34,49 @@ class DelegatedAllowanceTests(unittest.TestCase):
 
         return service, runs, parent, child, wait
 
+    def test_loop_reserves_one_allowance_and_waits_for_concurrent_budget_edit(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from aros_research.core.allowance import sync
+        from aros_research.core.budget import update_budget
+        from aros_research.knowledge_access import interpretation_spec
+        from aros_research.ttcs import NotReady
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        path = Path(root) / "research.sqlite"
+        db, other = connect(path), connect(path)
+        self.addCleanup(db.close)
+        self.addCleanup(other.close)
+        gateway = Mock(spec=["update_budget_group"])
+        service, editor = ResearchService(db, gateway), ResearchService(other, gateway)
+        app = SimpleNamespace(service=lambda: nullcontext(service))
+        scope = {"user_id": "u", "workspace_id": "w"}
+        sid = service.create_session("Compare spectra", scope=scope, workspace_root=root, max_total_tokens=8000,
+            model={"model": "fixture"}, sync_instruction_files=False)["id"]
+        service.start_loop(sid, command_id="start", include_snapshot=False)
+        editor.start_loop(sid, command_id="start", include_snapshot=False)
+        reserved = editor.store.one("SELECT group_id FROM research_budget_groups WHERE session_id=:sid", {"sid": sid})
+        self.assertIsNotNone(reserved)
+        gateway.update_budget_group.assert_not_called()
+        attempts = []
+
+        def accept(group, owner, limit, command, *, expected_revision, session_id):
+            attempts.append((group, limit, expected_revision))
+            if len(attempts) == 1:
+                update_budget(editor, sid, max_total_tokens=5000, include_snapshot=False)
+            return {"revision": expected_revision + 1}
+
+        gateway.update_budget_group.side_effect = accept
+        with self.assertRaises(NotReady):
+            interpretation_spec(app, scope, sid, "scan")
+        self.assertIn(sid, service.pending_sessions())
+        spec = interpretation_spec(app, scope, sid, "scan")
+        group = spec["budget_group_id"]
+        self.assertTrue(sync(service, sid))
+        self.assertEqual(group, reserved["group_id"])
+        self.assertEqual(attempts, [(group, 8000, 0), (group, 5000, 1)])
+
     def test_sync_recognizes_native_membership_but_still_binds_unconfirmed_runs(self):
         from unittest.mock import Mock
         from aros_research.core.allowance import sync

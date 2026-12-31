@@ -83,10 +83,8 @@ def read_source(data_dir, gateway, ref, *, scope, offset=0, limit=65536, storage
 
 
 def configure(application, research, session_id, *, expected_revision=None, **changes):
-    from .core.allowance import sync
-    from .ttcs import NotReady
-    if not sync(research, session_id):
-        raise NotReady("The Session allowance update is still being applied")
+    from .core.allowance import require_synced
+    require_synced(research, session_id)
     session = decode(research.store.require("research_sessions", session_id), "scope")
     memory = owner(application)
     try:

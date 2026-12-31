@@ -170,6 +170,10 @@ def start_options(agent, phase, delivery, *, stage=None, mode=None, max_steps=No
 def create(service, session, *, mode, max_steps, stage, agent=None, phase=None, delivery=False,
            handoff=None, initiator_run_id=None, expected_domain_revision=None):
     """Called under the owner's Session transaction and Loop coordination."""
+    # The first worker can synchronize immediately, without queuing another
+    # write to allocate the Session allowance after publishing loop_started.
+    from .allowance import register
+    register(service, session["id"])
     ident = identity("loop")
     ordinal = service.db.execute("SELECT COUNT(*)+1 FROM research_loops WHERE session_id=:session",
                                  {"session": session["id"]}).fetchone()[0]

@@ -44,6 +44,12 @@ def session_usage(service, session_id):
             "max_total_tokens": session["max_total_tokens"], "usage": service._usage(session_id)}
 
 
+def require_synced(service, session_id):
+    from aros_research.ttcs import NotReady
+    if not sync(service, session_id):
+        raise NotReady("The Session allowance update is still being applied")
+
+
 def sync(service, session_id):
     configuration = """SELECT g.*,s.max_total_tokens FROM research_budget_groups g
         JOIN research_sessions s ON s.id=g.session_id WHERE g.session_id=:session"""
@@ -77,17 +83,23 @@ def sync(service, session_id):
                     AND {reason}='budget_group'""", parameters):
                 observe(service, service.gateway.get(row["id"]))
         with service.store.transaction(session_id):
-            service.db.execute("""UPDATE research_budget_groups SET
+            receipt = service.db.execute("""UPDATE research_budget_groups SET
                 synced_revision=CASE WHEN synced_revision>:synced THEN synced_revision ELSE :synced END,
                 remote_revision=CASE WHEN remote_revision>:remote THEN remote_revision ELSE :remote END
-                WHERE session_id=:session""",
-                {"synced": group["revision"], "remote": accepted["revision"], "session": session_id})
+                WHERE session_id=:session RETURNING revision,synced_revision""",
+                {"synced": group["revision"], "remote": accepted["revision"], "session": session_id}).fetchone()
+            # Another client may have edited the limit while Host applied our request.
+            if receipt["synced_revision"] < receipt["revision"]:
+                return False
     source_group = json_text(service.db.dialect, "r.control_data", "spec", "budget_group_id")
     observed_group = json_text(service.db.dialect, "r.control_data", "snapshot", "spec", "budget_group_id")
+    # Check membership against indexed Run identities before touching snapshots.
     rows = service.store.all(f"""SELECT r.id,{source_group} AS requested,{observed_group} AS observed
-        FROM research_runs r
-        LEFT JOIN research_budget_members b ON b.run_id=r.id
-        WHERE r.session_id=:session AND r.snapshot IS NOT NULL AND b.run_id IS NULL ORDER BY r.id""", {"session": session_id})
+        FROM research_runs r WHERE r.id IN (
+            SELECT candidate.id FROM research_runs candidate
+            LEFT JOIN research_budget_members b ON b.run_id=candidate.id
+            WHERE candidate.session_id=:session AND b.run_id IS NULL
+        ) AND r.snapshot IS NOT NULL ORDER BY r.id""", {"session": session_id})
     ids = []
     for row in rows:
         # Host binds a new Run in the create transaction. Rebinding it emits
