@@ -67,6 +67,106 @@ class SessionLayoutTests(unittest.TestCase):
         self.assertEqual(len({item["id"] for item in receipts}), waiting.parties)
         self.assertEqual(host.ensure_directories.call_count, waiting.parties)
 
+    def test_create_receipt_joins_inflight_directory_work_only_for_identical_inputs(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from aros_research.api import ApiError
+        from aros_research.core.store import CommandConflict
+        from aros_research.human_identity import human_request
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        host = Mock(spec=["ensure_directories"])
+        entered, release, waiting = Event(), Event(), Event()
+        app = ResearchApplication(root, host)
+        path = "/v1/research/sessions?view=receipt"
+        body = {"command_id": "open", "goal": "Measure", "tools": [], "model": {"model": "fixture"},
+                "workspace_root": root, "scope": {"user_id": "u", "workspace_id": "w"},
+                "sync_instruction_files": False}
+
+        def create(user="u", **changes):
+            with human_request(user):
+                return app.dispatch("POST", path, {**body, **changes})
+
+        def prepare(paths):
+            entered.set()
+            self.assertTrue(release.wait(10))
+
+        def join(operations):
+            waiting.set()
+            return ResearchApplication._await_launch(operations)
+
+        host.ensure_directories.side_effect = prepare
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(create)
+            try:
+                self.assertTrue(entered.wait(5))
+                with patch("aros_research.api.RECEIPT_WAIT", 0), self.assertRaises(ApiError) as pending:
+                    create()
+                self.assertEqual((pending.exception.status, pending.exception.code), (503, "launch_pending"))
+                with self.assertRaises(CommandConflict):
+                    create(user="other")
+                with patch.object(app, "_await_launch", join):
+                    second = pool.submit(create)
+                    self.assertTrue(waiting.wait(5))
+                    self.assertFalse(second.done())
+            finally:
+                release.set()
+            self.assertEqual(first.result(5), second.result(5))
+        host.ensure_directories.assert_called_once()
+        self.assertFalse(app._creating)
+        with self.assertRaises(CommandConflict):
+            create(goal="Different")
+        host.ensure_directories.side_effect = OSError("Workspace offline")
+        with self.assertRaisesRegex(OSError, "Workspace offline"):
+            create()
+        self.assertFalse(app._creating)
+        host.ensure_directories.side_effect = None
+        self.assertEqual(create(), first.result())
+
+    def test_waiting_creator_finishes_failed_setup_without_rejoining_fresh_launches(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import sqlite3
+        from threading import Event
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        app = ResearchApplication(root, None)
+        path = "/v1/research/sessions?view=receipt"
+        body = {"command_id": "new", "goal": "Inspect", "tools": [], "model": {"model": "fixture"},
+                "workspace_root": root, "scope": {"user_id": "u", "workspace_id": "w"}}
+        entered, release, waiting = Event(), Event(), Event()
+        seen = []
+
+        def prepare(service, sid, **kwargs):
+            seen.append(sid)
+            if len(seen) == 1:
+                entered.set()
+                self.assertTrue(release.wait(10))
+                raise sqlite3.OperationalError("database is locked")
+
+        def join(operations):
+            waiting.set()
+            return ResearchApplication._await_launch(operations)
+
+        with patch("aros_research.instruction_files.sync_at_creation", prepare), \
+                patch.object(app._launches, "turn", wraps=app._launches.turn) as ticket, \
+                patch.object(app, "_await_launch", join), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(app.dispatch, "POST", path, body)
+            try:
+                self.assertTrue(entered.wait(5))
+                second = pool.submit(app.dispatch, "POST", path, body)
+                self.assertTrue(waiting.wait(5))
+            finally:
+                release.set()
+            with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                first.result(5)
+            receipt = second.result(5)
+            self.assertEqual(seen, [receipt["id"], receipt["id"]])
+            self.assertEqual(app.dispatch("POST", path, body), receipt)
+            ticket.assert_called_once()
+        with app.service() as service:
+            self.assertEqual(len(service.store.all("SELECT id FROM research_sessions")), 1)
+        self.assertFalse(app._creating)
+
     def test_waiting_sqlite_clients_receive_the_next_opening_in_order(self):
         from concurrent.futures import ThreadPoolExecutor
         from queue import Queue
@@ -179,7 +279,6 @@ class SessionLayoutTests(unittest.TestCase):
                 workspace_root=root, model={"model": "fixture"}, sync_instruction_files=False)["id"]
         path = f"/v1/research/sessions/{sid}"
         queued, release, reading = Event(), Event(), Event()
-        wait_for = app._loop_finished.wait_for
 
         @contextmanager
         def blocked():
@@ -187,17 +286,22 @@ class SessionLayoutTests(unittest.TestCase):
             self.assertTrue(release.wait(10))
             yield
 
-        def observe(ready, timeout):
-            if not ready():
+        def observe(operations):
+            if operations:
                 reading.set()
-            return wait_for(ready, timeout)
+            return ResearchApplication._await_launch(operations)
 
-        with patch.object(app._launches, "turn", blocked), patch.object(app._loop_finished, "wait_for", observe), \
+        with patch.object(app._launches, "turn", blocked), patch.object(app, "_await_launch", observe), \
                 ThreadPoolExecutor(2) as pool:
             post = pool.submit(app.dispatch, "POST", path + "/loops?view=receipt", {"command_id": "queued:start"})
             try:
                 self.assertTrue(queued.wait(5))
-                get = pool.submit(app.dispatch, "GET", path + "?view=loop_receipt&command_id=queued%3Astart")
+                receipt = path + "?view=loop_receipt&command_id=queued%3Astart"
+                with patch("aros_research.api.RECEIPT_WAIT", 0), self.assertRaises(ApiError) as pending:
+                    app.dispatch("GET", receipt)
+                self.assertEqual((pending.exception.status, pending.exception.code), (503, "launch_pending"))
+                reading.clear()
+                get = pool.submit(app.dispatch, "GET", receipt)
                 self.assertTrue(reading.wait(5))
                 with self.assertRaises(ApiError):
                     app.dispatch("GET", path + "?view=loop_receipt&command_id=other")

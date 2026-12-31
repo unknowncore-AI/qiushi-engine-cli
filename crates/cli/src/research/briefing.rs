@@ -297,16 +297,17 @@ impl Materials {
                     Some(body),
                 )
             };
-            let result = send();
-            // The creation may have committed before the reply timed out.
-            // Reconcile once through the same command, including its directory work.
-            if receipt
-                && result.as_ref().is_err_and(|e| {
-                    e.downcast_ref::<reqwest::Error>()
-                        .is_some_and(reqwest::Error::is_timeout)
-                })
-            {
+            if !receipt {
                 return send();
+            }
+            // On a lost reply, rejoin the original creation including its
+            // directory work. Only a confirmed pending operation can extend it.
+            let result = super::wait::await_receipt(send);
+            if result.as_ref().is_err_and(|e| {
+                e.downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_timeout)
+            }) {
+                return super::wait::await_receipt(send);
             }
             result
         };

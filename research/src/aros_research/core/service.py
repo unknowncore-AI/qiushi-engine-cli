@@ -182,7 +182,7 @@ class ResearchService:
                        session_directory=None, sync_instruction_files=True, include_snapshot=True,
                        context_policy=UNSET, sources=None, source_validator=None, briefing_files=None,
                        briefing_sha256=None, briefing_references=None, draft=False, execution_target=UNSET,
-                       on_recorded=None):
+                       launch_queue=None):
         from .briefing import initial_goal, initial_message, normalize_files, normalize_references, normalize_sha256, reference_text
         from aros_research.knowledge.human_sources import normalize
         from aros_research.human_identity import current_user_id
@@ -257,6 +257,7 @@ class ResearchService:
         ident = None if session_id is None else validate_session_id(session_id)
         project = scope.get("project_id")
         replay_request = request
+        previous = None
         if command_id:
             previous = self.store.one("SELECT operation,request,result FROM research_commands WHERE id=:id", {"id": command_id})
             if previous and previous["operation"] == "create_session":
@@ -291,9 +292,12 @@ class ResearchService:
             if source_validator is None:
                 raise ValueError("Goal sources require authenticated Universe validation")
             verified = source_validator({"scope": encode(scope)}, sources)
-        with self.store.transaction(ident, command_id=command_id,
-                                    owner=("session_create", identity("create")) if ident is None and not command_id else None,
-                                    owners=[("project", project)] if project else ()):
+        # An existing receipt must not wait behind fresh launches to finish
+        # directory work. Recheck identity and input inside the transaction.
+        opening = launch_queue.turn() if launch_queue and not previous else nullcontext()
+        with opening, self.store.transaction(ident, command_id=command_id,
+                owner=("session_create", identity("create")) if ident is None and not command_id else None,
+                owners=[("project", project)] if project else ()):
             saved = self.store.replay(command_id, "create_session", replay_request)
             goal_queued = False
             if saved:
@@ -356,8 +360,6 @@ class ResearchService:
                     if briefing not in saved["directories"]:
                         saved["directories"].append(briefing)
                 self.store.remember(command_id, "create_session", request, saved)
-        if on_recorded is not None:
-            on_recorded()
         # Replay the committed layout in order, with all Host I/O outside SQL.
         directories = saved.get("directories")
         ensure_directories = getattr(self.gateway, "ensure_directories", None)

@@ -1,7 +1,8 @@
 """Local research-domain adapter. The Rust host remains the execution owner."""
 from __future__ import annotations
 
-from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
+from concurrent.futures import Future, wait
+from contextlib import closing, contextmanager, nullcontext, suppress
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
@@ -22,6 +23,8 @@ from .ttcs import Conflict, NotReady
 
 LOG = logging.getLogger(__name__)
 PREFIX = "/v1/research"
+# Leave headroom for the response within one 30 s client request.
+RECEIPT_WAIT = 20
 
 
 class ApiError(ValueError):
@@ -38,7 +41,8 @@ class ResearchApplication:
         self.gateway = gateway
         self._pending_session_areas = {}
         self._loop_starts = {}
-        self._loop_finished = threading.Condition()
+        self._creating = {}
+        self._launch_lock = threading.Lock()
         from .trace_tools import ScalingReceipts
         self.scaling_receipts = ScalingReceipts()
         self.wake = wake or (lambda _: None)
@@ -168,16 +172,23 @@ class ResearchApplication:
             yield
             return
         key = session_id, command_id
-        with self._loop_finished:
-            self._loop_starts[key] = self._loop_starts.get(key, 0) + 1
+        finished = Future()
+        with self._launch_lock:
+            self._loop_starts.setdefault(key, set()).add(finished)
         try:
             yield
         finally:
-            with self._loop_finished:
-                self._loop_starts[key] -= 1
-                if not self._loop_starts[key]:
+            with self._launch_lock:
+                starts = self._loop_starts[key]
+                starts.remove(finished)
+                if not starts:
                     del self._loop_starts[key]
-                    self._loop_finished.notify_all()
+            finished.set_result(None)
+
+    @staticmethod
+    def _await_launch(operations):
+        if operations and wait(operations, timeout=RECEIPT_WAIT).not_done:
+            raise ApiError(503, "launch_pending", "The original request is still in progress.")
 
     def _loop_receipt(self, session_id, query, project_access):
         """Confirm a default start after a lost reply without issuing another command."""
@@ -190,11 +201,11 @@ class ResearchApplication:
         if len(keys) != 1 or not keys[0]:
             raise ApiError(400, "invalid_request", "Select one launch command")
         command_id = keys[0]
-        # The POST can outlive the client connection while queued for SQLite.
-        # Wait outside SQL, leaving time for the receipt read within the CLI's
-        # 30-second request. Only the committed command can confirm a start.
-        with self._loop_finished:
-            self._loop_finished.wait_for(lambda: (session_id, command_id) not in self._loop_starts, timeout=25)
+        # Wait only for this command, outside SQL. A finished POST is not
+        # confirmation: check the committed command and the current Loop.
+        with self._launch_lock:
+            starts = tuple(self._loop_starts.get((session_id, command_id), ()))
+        self._await_launch(starts)
         with self.service(sql_only=True) as service, read_snapshot(service.db):
             try:
                 saved = service.store.replay(command_id, "start_loop",
@@ -207,6 +218,40 @@ class ResearchApplication:
         raise ApiError(404, "not_found", "No matching current launch")
 
     def _create_session(self, payload, query, command_id, project_access):
+        from .core.store import encode
+        from .human_identity import current_user_id
+
+        if (query.get("view") != ["receipt"] or not isinstance(command_id, str) or
+                not command_id or project_access is not None):
+            return self._create(payload, query, command_id, project_access)
+
+        # A second connection can arrive while the first is queued or still
+        # preparing its directories. Share only identical personal requests.
+        key = current_user_id(), command_id
+        with self._launch_lock:
+            active = self._creating.get(key)
+            if active is None:
+                result = Future()
+                self._creating[key] = (payload, result)
+        if active is not None:
+            original, result = active
+            self._await_launch([result])
+            receipt = result.result()
+            if receipt is not None and encode(original) == encode(payload):
+                return receipt
+            # A failed original may have recorded the command but not finished
+            # the workspace. Replay checks the input and completes that work.
+            return self._create(payload, query, command_id, project_access)
+        receipt = None
+        try:
+            receipt = self._create(dict(payload), query, command_id, project_access)
+            return receipt
+        finally:
+            with self._launch_lock:
+                del self._creating[key]
+            result.set_result(receipt)
+
+    def _create(self, payload, query, command_id, project_access):
         from .knowledge.human_sources import bind, validate
         from .views import session_view
 
@@ -218,20 +263,16 @@ class ResearchApplication:
             payload["tools"] = self.default_tools()
             payload["tool_policy"] = "host"
 
-        # Source validation can wait on Universe. Directory work runs after commit.
-        with ExitStack() as opening:
-            if self._launches and not payload.get("sources"):
-                opening.enter_context(self._launches.turn())
-            with self.service() as service:
-                created = service.create_session(goal, command_id=command_id,
-                    include_snapshot=False, on_recorded=opening.close, **payload,
-                    source_validator=lambda session, sources: validate(self, session, sources, project_access=project_access))
-                original = service.store.one("""SELECT * FROM research_messages
-                    WHERE session_id=:session AND kind='original_goal' ORDER BY seq LIMIT 1""", {"session": created["id"]})
-                if original and json.loads(original["sources"]):
-                    from .core.service import decoded
-                    bind(self, service, created["id"], decoded(original, "content"))
-                return created if view == "receipt" else session_view(service, created["id"])
+        with self.service() as service:
+            created = service.create_session(goal, command_id=command_id,
+                include_snapshot=False, launch_queue=self._launches, **payload,
+                source_validator=lambda session, sources: validate(self, session, sources, project_access=project_access))
+            original = service.store.one("""SELECT * FROM research_messages
+                WHERE session_id=:session AND kind='original_goal' ORDER BY seq LIMIT 1""", {"session": created["id"]})
+            if original and json.loads(original["sources"]):
+                from .core.service import decoded
+                bind(self, service, created["id"], decoded(original, "content"))
+            return created if view == "receipt" else session_view(service, created["id"])
 
     def dispatch(self, method: str, target: str, body=None, *, project_access=None, read_only=False):
         url = urlsplit(target)
@@ -293,7 +334,9 @@ class ResearchApplication:
             return attach_control(self.gateway, session)
         if method == "POST" and parts == ["sessions"]:
             return self._create_session(payload, query, command_id, project_access)
-        with self.service() as service:
+        start = method == "POST" and len(parts) == 3 and parts[0] == "sessions" and parts[2] == "loops"
+        pending = self._starting_loop(parts[1], command_id) if start else nullcontext()
+        with pending, self.service() as service:
             if parts == ["model-defaults"]:
                 from .core.model_defaults import configure, read
                 user_id = (query.get("user_id", [self.user_id])[0] if method == "GET"
@@ -670,10 +713,9 @@ class ResearchApplication:
                                                     command_id="reply:" + result["id"])
                     elif action == "loops":
                         from .loop_compat import start_fields
-                        with self._starting_loop(session_id, command_id):
-                            result = service.start_loop(session_id, command_id=command_id,
-                                                        include_snapshot=False, launch_queue=self._launches,
-                                                        **start_fields(payload))
+                        result = service.start_loop(session_id, command_id=command_id,
+                                                    include_snapshot=False, launch_queue=self._launches,
+                                                    **start_fields(payload))
                     elif action == "control":
                         operation = payload.pop("action")
                         controls = {"pause": service.pause, "resume": service.resume,

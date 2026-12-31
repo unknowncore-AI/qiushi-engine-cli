@@ -629,9 +629,26 @@ pub(super) fn superseded(error: &(dyn std::error::Error + 'static)) -> bool {
         })
 }
 
+// Continue only when Research is still processing this exact operation.
+// Never repeat a Loop start or treat an unrelated 503 as a pending receipt.
+pub(super) fn await_receipt(request: impl Fn() -> Result<Value>) -> Result<Value> {
+    loop {
+        let result = request();
+        let pending = result.as_ref().is_err_and(|error| {
+            error.downcast_ref::<crate::ApiFailure>().is_some_and(|e| {
+                e.status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    && e.code.as_deref() == Some("launch_pending")
+            })
+        });
+        if !pending {
+            return result;
+        }
+    }
+}
+
 fn confirmed_launch(api: &ResearchApi, id: &str, start_id: &str, receipt: bool) -> Option<Value> {
-    let saved = api
-        .request(
+    let saved = await_receipt(|| {
+        api.request(
             &["sessions", id],
             &[
                 ("view", "loop_receipt".into()),
@@ -639,7 +656,8 @@ fn confirmed_launch(api: &ResearchApi, id: &str, start_id: &str, receipt: bool) 
             ],
             None,
         )
-        .ok()?;
+    })
+    .ok()?;
     // A session view from an older service cannot identify the accepted command.
     if saved["id"] != id
         || saved["command_id"] != start_id
@@ -1059,15 +1077,34 @@ mod tests {
             .route(
                 "/v1/research/sessions/S",
                 get(move |Query(q): Query<HashMap<String, String>>| async move {
+                    use axum::response::IntoResponse;
                     if q.is_empty() {
                         reads.lock().unwrap().push("GET session".into());
                         return Json(
                             json!({"id":"S","current_loop":"A","original_goal":"Measure"}),
-                        );
+                        )
+                        .into_response();
                     }
                     assert_eq!(q["view"], "loop_receipt");
                     let id = &q["command_id"];
-                    reads.lock().unwrap().push(format!("GET {id}"));
+                    let mut seen = reads.lock().unwrap();
+                    seen.push(format!("GET {id}"));
+                    if id == "queued:start"
+                        && seen.iter().filter(|it| *it == "GET queued:start").count() < 3
+                    {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"code":"launch_pending"})),
+                        )
+                            .into_response();
+                    }
+                    if id == "busy:start" {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"code":"database_busy"})),
+                        )
+                            .into_response();
+                    }
                     Json(match id.as_str() {
                         "moved:start" => {
                             json!({"id":"S","command_id":id,"current_loop":"previous"})
@@ -1079,11 +1116,12 @@ mod tests {
                         }
                         _ => json!({"id":"S","command_id":id,"current_loop":"A"}),
                     })
+                    .into_response()
                 }),
             );
         server.spawn(async move { axum::serve(listener, app).await.unwrap() });
         let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
-        for key in ["ok", "lost #1"] {
+        for key in ["ok", "lost #1", "queued"] {
             assert_eq!(start(&api, "S", key, false, true)?["current_loop"], "A");
         }
         assert_eq!(
@@ -1105,7 +1143,7 @@ mod tests {
             .unwrap_err();
         assert!(superseded(direct.as_ref()));
         assert!(!direct.to_string().contains("retrying"));
-        for key in ["deny", "wrong", "legacy", "other"] {
+        for key in ["deny", "wrong", "legacy", "other", "busy"] {
             let error = start(&api, "S", key, false, true).unwrap_err().to_string();
             assert!(error.contains(if key == "deny" {
                 "Rejected"
@@ -1120,6 +1158,10 @@ mod tests {
                 "POST ok:start",
                 "POST lost #1:start",
                 "GET lost #1:start",
+                "POST queued:start",
+                "GET queued:start",
+                "GET queued:start",
+                "GET queued:start",
                 "POST one:start",
                 "GET one:start",
                 "GET session",
@@ -1135,6 +1177,8 @@ mod tests {
                 "GET legacy:start",
                 "POST other:start",
                 "GET other:start",
+                "POST busy:start",
+                "GET busy:start",
             ]
         );
         Ok(())
