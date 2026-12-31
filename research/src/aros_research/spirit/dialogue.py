@@ -161,7 +161,12 @@ def _dialogue_source(service, session, actor, kind, parent):
     model = resolve(service, session["id"], actor, mode=None if kind == "dialogue" else session["mode"])
     source = service.admission_context_source(session, model=model)
     source.pop("pending_human_message_ids")
-    source["conversation"] = select_conversation(session, actor)
+    # Messages are appended with their original content. A reply's question and
+    # publication number are derived when read, so compare those as well.
+    source["conversation"] = [
+        {key: row.get(key) for key in ("seq", "id", "actor", "recipient", "kind", "active_number", "in_reply_to")}
+        for row in select_conversation(session, actor)
+    ]
     source["control_epoch"] = control_epoch(service, session["id"])
     source["runs"] = service.store.all("""SELECT r.id,r.revision,r.status,r.consumed FROM research_runs r
         LEFT JOIN research_steps s ON s.id=r.step_id

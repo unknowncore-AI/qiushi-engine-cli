@@ -597,12 +597,25 @@ class ResearchService:
         if recheck in {"core", "branch"}:
             # The admission source compares the last sequence. Only goal_editor
             # needs any message body, including when a later reply follows it.
-            messages = self.store.all("""SELECT seq,id,actor,kind,source_message_id,
+            messages = self.store.all("""SELECT seq,id,actor,kind,
+                CASE WHEN kind='goal_revision' THEN source_message_id END AS source_message_id,
                 CASE WHEN kind='goal_revision' THEN content END AS content
                 FROM research_messages WHERE session_id=:session AND seq IN (
                     SELECT MAX(seq) FROM research_messages WHERE session_id=:session
                     UNION ALL SELECT MAX(seq) FROM research_messages WHERE session_id=:session AND kind='goal_revision')
                 ORDER BY seq""", params)
+        elif recheck == "dialogue":
+            # Addressing and decision annotations are needed for the recheck.
+            # Only goal edits inspect the original blocks and attached sources.
+            columns = {name: name for name in ("seq", "id", "actor", "recipient", "kind")}
+            messages = self.store.history_rows(columns, "research_messages WHERE session_id=:session", "seq", params)
+            edits = {row["id"]: row for row in messages if row["kind"] == "goal_revision"}
+            if edits:
+                # A CASE in the ranked SQLite query still materializes large
+                # bodies before evaluating the projection. Fetch edits separately.
+                for edit in self.store.all("""SELECT id,content,sources,source_run_id,source_message_id
+                        FROM research_messages WHERE session_id=:session AND kind='goal_revision'""", params):
+                    edits[edit["id"]].update(edit)
         else:
             messages = self.store.all("SELECT * FROM research_messages WHERE session_id=:session ORDER BY seq", params)
         session["conversation"] = [decoded(row, "content") for row in messages]
