@@ -1,0 +1,65 @@
+"""Check study accounting without launching a model or service."""
+import json
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import live_studies
+
+
+class StudyAccounting(unittest.TestCase):
+    def batch(self, *cases):
+        args = SimpleNamespace(cli="unused", connection=None, max_total_tokens=None,
+                               max_steps=4, sessions=len(cases), clients=1)
+
+        def study(index, case):
+            def stream(command, reader):
+                yield json.dumps(dict(type="session", id=case.pop("session", str(index))))
+                yield json.dumps(dict(type="result", outcome="completed", **case))
+                reader["exit_code"] = 0
+            return live_studies.study(index, args, stream, ())
+
+        with patch.object(live_studies, "emit") as emit:
+            rows = [study(index, case) for index, case in enumerate(cases)]
+            status = live_studies.summarize(rows, args, 1, False, ())
+            return status, emit.call_args.kwargs, rows
+
+    def test_live_studies_forward_only_requested_limits(self):
+        for limits in ([], ["--max-steps", "17"], ["--max-total-tokens", "900000"]):
+            with self.subTest(limits=limits), patch("sys.argv", ["study", *limits]):
+                args = live_studies.arguments("Study")
+                stream = unittest.mock.Mock(return_value=())
+                with patch.object(live_studies, "emit"):
+                    live_studies.study(0, args, stream, ())
+                command = stream.call_args.args[0]
+                self.assertEqual(command[command.index("--jsonl") + 1:], limits)
+
+    def test_declarations_and_previous_files_are_not_closing_outputs(self):
+        status, totals, rows = self.batch(
+            dict(answer="  ", outputs={"artifacts": [{"path": "a"}], "file_errors": [{"code": "missing"}]}),
+            dict(previous_files_step=1), dict(outputs={"artifacts": [{"label": "note"}]}),
+            dict(unresolved_publication="old"))
+        self.assertEqual(status, 1)
+        self.assertEqual(totals["completed_with_output"], 0)
+        self.assertEqual((totals["file_errors"], totals["unresolved_publications"]), (1, 1))
+        self.assertEqual(rows[1]["previous_files_step"], 1)
+
+    def test_a_successful_part_does_not_hide_a_failed_file(self):
+        for errors in ([], [{"code": "not_file"}]):
+            status, totals, _ = self.batch(dict(answer="Answer"),
+                dict(outputs={"files": [{"path": "a"}], "file_errors": errors}))
+            self.assertEqual(totals["completed_with_output"], 2)
+            self.assertEqual(status, int(bool(errors)))
+
+    def test_result_cannot_change_the_study_or_count_one_twice(self):
+        status, totals, rows = self.batch(dict(id="other", answer="A"),
+            dict(session="shared", answer="B"), dict(session="shared", answer="C"))
+        self.assertEqual(status, 1)
+        self.assertEqual(totals["reader_errors"], 1)
+        self.assertEqual(totals["duplicate_sessions"], 1)
+        self.assertEqual(totals["completed_with_output"], 0)
+        self.assertEqual(rows[0]["id"], "0")
+
+
+if __name__ == "__main__":
+    unittest.main()

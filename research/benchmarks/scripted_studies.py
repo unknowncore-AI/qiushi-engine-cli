@@ -47,7 +47,7 @@ def main():
     with TemporaryDirectory() as home, ExitStack() as stack:
         workspace = Path(home) / "Lab"
         workspace.mkdir()
-        env = {k: os.environ[k] for k in ("PATH", "LANG", "ORIGO_HOST_BINARY", "ORIGO_UNIVERSE_BINARY")
+        env = {k: os.environ[k] for k in ("PATH", "LANG", "SYSTEMROOT", "ORIGO_HOST_BINARY", "ORIGO_UNIVERSE_BINARY")
                if k in os.environ}
         env.update(HOME=home, TMPDIR=home, ORIGO_DATA_DIR=str(Path(home) / "data"),
                    ORIGO_RESEARCH_ROOT=str(ROOT), ORIGO_PYTHON=sys.executable, PYTHONDONTWRITEBYTECODE="1")
@@ -64,7 +64,8 @@ def main():
             stack.callback(server.shutdown)
             servers.append(server)
         stack.callback(cli, "service", "down")
-        cli("service", "up", "--workspace", workspace)
+        cli("service", "up", "--workspace", workspace, "--port", "0", "--research-port", "0",
+            "--external-access", "none")
         for server in servers:
             cli("models", "connect", "custom", "--connection", server.model, "--model", server.model,
                 "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--key-stdin", input="local\n")

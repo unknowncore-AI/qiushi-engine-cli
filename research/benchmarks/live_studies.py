@@ -4,12 +4,15 @@
     python3 research/benchmarks/live_studies.py --sessions 12 --clients 4 --max-steps 16 > studies.jsonl
 
 Each invocation starts new research loops, using the saved model and real quota.
+No step or token limits are added unless requested. Provider charges may vary.
 For an isolated run without quota, use scripted_studies.py instead.
 Ctrl+C detaches the readers and skips queued cases. Follow a study with qiushi status ID.
 Per-study times start at launch. Batch time includes all waves of clients.
 Times measure when CLI events arrive. A gap between messages or committed steps
 can include useful work. Only last_step_queue_ms measures reported model queuing.
-Output counts refer to declared publications. Assess their contents in the study.
+An output is closing text or a file binding. Neither verifies the science or the
+download. Missing files and unresolved publications fail the batch even if some
+other output arrives. Earlier publications are reported separately.
 """
 import argparse
 from collections import Counter
@@ -64,8 +67,11 @@ def publication(row):
         outcome=row["outcome"], last_step_queue_ms=row.get("step_model_queue_ms"),
         waiting_reason=row.get("waiting_reason"), error_code=(row.get("error") or {}).get("code"),
         known_tokens=(row.get("budget") or {}).get("known_tokens_used"),
-        answer=bool(row.get("answer")), files=len(outputs.get("files") or []),
-        artifacts=len(outputs.get("artifacts") or []), results_directory=row.get("results_directory"),
+        answer=bool((row.get("answer") or "").strip()), files=len(outputs.get("files") or []),
+        artifacts=len(outputs.get("artifacts") or []), file_errors=len(outputs.get("file_errors") or []),
+        unresolved_publication=row.get("unresolved_publication"),
+        publication_message_id=row.get("publication_message_id"),
+        previous_files_step=row.get("previous_files_step"), results_directory=row.get("results_directory"),
     )
 
 
@@ -76,7 +82,9 @@ def study(index, args, stream, scripts):
     else:
         topic, goal = objective(index)
         connection = args.connection
-    command = [args.cli, "run", goal, "--jsonl", "--max-steps", str(args.max_steps)]
+    command = [args.cli, "run", goal, "--jsonl"]
+    if args.max_steps is not None:
+        command.extend(["--max-steps", str(args.max_steps)])
     if connection:
         command.extend(["--connection", connection])
     if args.max_total_tokens:
@@ -93,8 +101,10 @@ def study(index, args, stream, scripts):
         try:
             row = json.loads(line)
             now = monotonic()
+            if row["type"] in ("session", "result") and row.get("id"):
+                if session.setdefault("id", row["id"]) != row["id"]:
+                    raise ValueError("CLI switched study ID")
             if row["type"] == "session":
-                session["id"] = row["id"]
                 emit("session", **session, created_s=round(now - start, 3))
             elif row["type"] == "event":
                 event = row["event"]
@@ -113,8 +123,10 @@ def study(index, args, stream, scripts):
                 gap = max(gap, now - last)
                 last = now
             elif row["type"] == "result":
-                if "id" in row:
-                    session.setdefault("id", row["id"])
+                if result is not None:
+                    raise ValueError("duplicate closing result")
+                if not session.get("id"):
+                    raise ValueError("missing study ID")
                 result = publication(row)
                 if scripts:
                     result["answer_matches"] = row.get("answer") == replies[-1]
@@ -143,11 +155,11 @@ def arguments(description, scripted=False):
         parser.set_defaults(max_steps=4, max_total_tokens=None)
     else:
         parser.add_argument("--connection", help="Saved model connection")
-        parser.add_argument("--max-steps", type=int, default=8, help="Per study")
+        parser.add_argument("--max-steps", type=int, help="Optional step budget per study")
         parser.add_argument("--max-total-tokens", type=int, help="Per-study token budget")
     args = parser.parse_args()
     args.clients = args.sessions if args.clients is None else min(args.sessions, args.clients)
-    if min(args.clients, args.max_steps) < 1 or (args.max_total_tokens is not None and args.max_total_tokens < 1):
+    if any(n is not None and n < 1 for n in (args.clients, args.max_steps, args.max_total_tokens)):
         parser.error("Sessions, clients, steps and token budgets must be positive")
     return args
 
@@ -189,15 +201,25 @@ def run(args, *, env=None, scripts=()):
     finally:
         signal.signal(signal.SIGINT, previous)
     elapsed = monotonic() - start
+    return summarize(rows, args, elapsed, interrupted, scripts)
+
+
+def summarize(rows, args, elapsed, interrupted, scripts):
     messages = sorted(r["first_message_s"] for r in rows if r["first_message_s"] is not None)
-    completed = [r for r in rows if r["outcome"] == "completed" and r["exit_code"] == 0]
-    delivered = sum(bool(r["answer"] or r["files"] or r["artifacts"]) for r in completed)
+    ids = Counter(r["id"] for r in rows if r.get("id"))
+    duplicates = sum(n - 1 for n in ids.values())
+    completed = [r for r in rows if r["outcome"] == "completed" and r["exit_code"] == 0
+                 and "reader_error" not in r and ids[r.get("id")] == 1]
+    delivered = sum(bool(r["answer"] or r["files"]) for r in completed)
+    missing = sum(r["file_errors"] for r in rows)
+    unresolved = sum(r["unresolved_publication"] is not None for r in rows)
     durations = sorted(r["elapsed_s"] for r in completed)
     errors = sum("reader_error" in r for r in rows)
     mismatches = sum(not r["answer_matches"] or r["committed"] != args.max_steps
                      for r in completed if scripts)
     emit("summary", sessions=len(rows), clients=args.clients, outcomes=Counter(r["outcome"] for r in rows),
          elapsed_s=round(elapsed, 3), completed_with_output=delivered, first_messages=len(messages),
+         duplicate_sessions=duplicates, file_errors=missing, unresolved_publications=unresolved,
          reader_errors=errors, completed_with_output_per_min=round(60 * delivered / elapsed, 3),
          completion_median_s=median(durations) if durations else None,
          completion_p95_s=durations[ceil(.95 * len(durations)) - 1] if durations else None,
@@ -206,7 +228,8 @@ def run(args, *, env=None, scripts=()):
          first_message_p95_s=messages[ceil(.95 * len(messages)) - 1] if messages else None,
          max_gap_s=max(r["max_gap_s"] for r in rows),
          **({"script_mismatches": mismatches} if scripts else {}))
-    return 130 if interrupted else int(delivered != args.sessions or errors > 0 or mismatches > 0)
+    failed = delivered != args.sessions or errors or mismatches or missing or unresolved or duplicates
+    return 130 if interrupted else int(bool(failed))
 
 
 def main():
