@@ -3643,6 +3643,7 @@ class CopilotMessage(TypedDict):
     work: NotRequired[ResearchMessageWork | None]
 
 class CopilotConversation(TypedDict):
+    confirmed_command_id: NotRequired[str]
     session_id: str
     items: list[CopilotMessage]
     usage: ObserverUsage | None

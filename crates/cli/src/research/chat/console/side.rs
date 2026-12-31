@@ -11,6 +11,7 @@ pub(super) enum Channel {
 
 pub(super) struct Thread {
     pub(super) lines: Vec<(Tone, String)>,
+    pub(super) confirmed_command_id: Option<String>,
     pub(super) last_answer: Option<usize>,
     pub(super) older: Option<u64>,
     pub(super) running: bool,
@@ -19,7 +20,7 @@ pub(super) struct Thread {
 
 pub(super) fn load(api: &ResearchApi, id: &str, channel: Channel) -> Result<Vec<(Tone, String)>> {
     if channel == Channel::Discuss {
-        return Ok(read_thread(api, id, None)?.lines);
+        return Ok(read_thread(api, id, None, None)?.lines);
     }
     let page = api.request(&["sessions", id, "progress"], &[], None)?;
     if page["session_id"] != id {
@@ -28,16 +29,27 @@ pub(super) fn load(api: &ResearchApi, id: &str, channel: Channel) -> Result<Vec<
     Ok(overview::progress_lines(&page))
 }
 
-pub(super) fn read_thread(api: &ResearchApi, id: &str, before: Option<u64>) -> Result<Thread> {
+pub(super) fn read_thread(
+    api: &ResearchApi,
+    id: &str,
+    before: Option<u64>,
+    confirm: Option<&str>,
+) -> Result<Thread> {
     let mut query = vec![("limit", "40".to_owned())];
     if let Some(cursor) = before {
         query.push(("before", cursor.to_string()));
+    } else if let Some(command) = confirm {
+        query.push(("confirm", command.to_owned()));
     }
     let page = api.request(&["sessions", id, "copilot"], &query, None)?;
     if page["session_id"] != id {
         return Err("Could not match this conversation to the current study.".into());
     }
-    conversation(&page)
+    let mut thread = conversation(&page)?;
+    thread.confirmed_command_id = confirm
+        .filter(|&id| before.is_none() && page["confirmed_command_id"] == id)
+        .map(str::to_owned);
+    Ok(thread)
 }
 
 fn reference(item: &Value) -> Option<String> {
@@ -115,6 +127,7 @@ pub(super) fn conversation(page: &Value) -> Result<Thread> {
     }
     Ok(Thread {
         lines,
+        confirmed_command_id: None,
         last_answer,
         older: page["next_cursor"].as_u64(),
         running: running_id.is_some(),
@@ -267,7 +280,7 @@ mod tests {
             Some("answer")
         );
         assert_eq!(text(&load(&api, "S", Channel::Discuss)?), ["You", "Why?"]);
-        let older = read_thread(&api, "S", Some(7))?;
+        let older = read_thread(&api, "S", Some(7), None)?;
         assert_eq!(text(&older.lines), ["You", "Earlier"]);
         assert!(older.older.is_none());
         assert_eq!(stop(&api, "S", "answer")?, "Copilot stopped.");

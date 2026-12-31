@@ -17765,6 +17765,10 @@
         "next_cursor"
       ],
       "properties": {
+        "confirmed_command_id": {
+          "type": "string",
+          "description": "The requested command ID, only when its question belongs to this viewer and is present on this page."
+        },
         "session_id": {
           "type": "string"
         },

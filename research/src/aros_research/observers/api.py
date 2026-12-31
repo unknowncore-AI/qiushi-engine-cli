@@ -65,7 +65,7 @@ def dispatch(application, service, method, session_id, rest, query, payload, com
         return source(service, session_id, payload)
     if rest == ["copilot"] and method == "GET":
         cursors = {key: int(query[key][0]) for key in ("after", "before", "limit") if key in query}
-        return copilot.conversation(service, session_id, **cursors)
+        return copilot.conversation(service, session_id, confirm=query.get("confirm", [None])[0], **cursors)
     if rest == ["copilot"] and method == "POST":
         result = copilot.ask(service, session_id, payload.get("text"), refs=payload.get("refs", []),
                              command_id=command_id, viewer=viewer)

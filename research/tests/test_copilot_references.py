@@ -49,6 +49,18 @@ class CopilotReferenceTests(TestCase):
         self.addCleanup(db.close)
         return ResearchService(db, self.gateway)
 
+    def test_copilot_confirms_only_a_requested_command_in_the_viewers_page(self):
+        service = self.service
+        with human_request("alice"):
+            copilot.ask(service, self.sid, "Which sample?", command_id="asked")
+            self.assertNotIn("confirmed_command_id", copilot.conversation(service, self.sid))
+            page = copilot.conversation(service, self.sid, confirm="asked")
+            self.assertEqual(page["confirmed_command_id"], "asked")
+            self.assertNotIn("confirmed_command_id", copilot.conversation(service, self.sid, limit=1, confirm="asked"))
+            with human_request("bob"):
+                copilot.ask(service, self.sid, "Which sample?", command_id="other")
+                self.assertNotIn("confirmed_command_id", copilot.conversation(service, self.sid, confirm="asked"))
+
     def test_existing_capacity_wait_keeps_the_answer_and_explains_the_active_window(self):
         ask = copilot.ask(self.service, self.sid, "Compare the fits.", command_id="compare")
         answer_id = ask["answer"]["id"]

@@ -67,7 +67,7 @@ def _view(row):
             "input_message_count": row["input_message_count"], "input_context_version": row["input_context_version"]}
 
 
-def conversation(service, session_id, *, after=None, before=None, limit=200):
+def conversation(service, session_id, *, after=None, before=None, limit=200, confirm=None):
     service.store.require("research_sessions", session_id)
     limit = max(1, min(200, int(limit)))
     clauses = ["m.session_id=:session", "COALESCE(m.human_user_id,'')=:user"]
@@ -82,9 +82,12 @@ def conversation(service, session_id, *, after=None, before=None, limit=200):
     earlier = rows and service.store.one("""SELECT 1 FROM research_observer_copilot_messages
         WHERE session_id=:session AND COALESCE(human_user_id,'')=:user AND seq<:first LIMIT 1""",
         {**params, "first": rows[0]["seq"]})
-    return {"session_id": session_id, "items": [_view(row) for row in rows],
+    page = {"session_id": session_id, "items": [_view(row) for row in rows],
             "next_cursor": rows[0]["seq"] if earlier else None,
             "usage": runs.usage(service, session_id, human_user_id=current_user_id()).get("copilot")}
+    if confirm and any(row["actor"] == "human" and row["command_id"] == confirm for row in rows):
+        page["confirmed_command_id"] = confirm
+    return page
 
 
 def _references(refs):

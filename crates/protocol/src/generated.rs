@@ -13706,6 +13706,8 @@ impl Default for CopilotMessage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CopilotConversation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_command_id: Option<String>,
     pub session_id: String,
     pub items: Vec<CopilotMessage>,
     #[serde(deserialize_with = "required_nullable")]
@@ -13717,6 +13719,7 @@ pub struct CopilotConversation {
 impl Default for CopilotConversation {
     fn default() -> Self {
         Self {
+            confirmed_command_id: Default::default(),
             session_id: Default::default(),
             items: Default::default(),
             usage: Default::default(),

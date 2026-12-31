@@ -412,6 +412,28 @@ impl Page {
         self.other = other.has_draft().then_some(other);
     }
 
+    fn retry_id(&self) -> Option<&str> {
+        self.editor
+            .retry()
+            .or_else(|| self.other.as_ref()?.retry())
+            .map(|q| q.command_id.as_str())
+    }
+
+    fn accept_receipt(&mut self, command: &str) {
+        if self.editor.retry().is_some_and(|q| q.command_id == command) {
+            self.swap_draft();
+        }
+        if self
+            .other
+            .as_ref()
+            .and_then(Editor::retry)
+            .is_some_and(|q| q.command_id == command)
+        {
+            self.confirm_question();
+            self.follow = true;
+        }
+    }
+
     fn confirm_question(&mut self) {
         let Some(mut sent) = self.other.take() else {
             return;
@@ -885,6 +907,10 @@ impl Desk {
         let cursor = page.cursor(turn).map(str::to_owned);
         let project = self.project.as_ref().map(|p| p.id.clone());
         let before = page.before;
+        let confirm = match (&request, place) {
+            (Request::Read, Observer) => page.retry_id().map(str::to_owned),
+            _ => None,
+        };
         let (tx, rx) = mpsc::channel();
         page.pending = Some(rx);
         page.submitting = !matches!(request, Request::Read | Request::Browse(_));
@@ -894,14 +920,21 @@ impl Desk {
             let run = || -> Result<Data> {
                 match request {
                     Request::Ask(question) => {
-                        let running = side::ask(
+                        return side::ask(
                             &api,
                             &id,
                             side::Channel::Discuss,
                             &question.text,
-                            question.command_id,
-                        )?;
-                        return Ok(Data::Sent(running));
+                            question.command_id.clone(),
+                        )
+                        .map(Data::Sent)
+                        .or_else(|error| {
+                            side::read_thread(&api, &id, None, Some(&question.command_id))
+                                .ok()
+                                .filter(|thread| thread.confirmed_command_id.is_some())
+                                .map(Data::Conversation)
+                                .ok_or(error)
+                        });
                     }
                     Request::Stop(answer) => {
                         side::stop(&api, &id, &answer)?;
@@ -910,7 +943,12 @@ impl Desk {
                     _ => {}
                 }
                 match place {
-                    Observer => Ok(Data::Conversation(side::read_thread(&api, &id, before)?)),
+                    Observer => Ok(Data::Conversation(side::read_thread(
+                        &api,
+                        &id,
+                        before,
+                        confirm.as_deref(),
+                    )?)),
                     Progress => Ok(Data::Lines(side::load(&api, &id, side::Channel::Observe)?)),
                     Sessions | Projects => {
                         let owner = scope::from_record(&scope)?;
@@ -996,6 +1034,9 @@ impl Desk {
                 page.width = 0;
             }
             Ok(Data::Conversation(reply)) => {
+                if let Some(command_id) = &reply.confirmed_command_id {
+                    page.accept_receipt(command_id);
+                }
                 page.older = reply.older;
                 if page.follow && page.before.is_none() && !reply.running {
                     page.open_answer = reply.last_answer;
@@ -1955,6 +1996,28 @@ mod tests {
         page.editor.insert("新问题");
         assert!(page.editor.retry().is_none());
         assert_ne!(page.question().command_id, sent.command_id);
+    }
+
+    #[test]
+    fn a_receipt_only_clears_the_original_unedited_question() {
+        let mut page = Page::default();
+        page.editor.insert("Same question");
+        let first = page.question();
+        page.editor.insert(&first.text);
+        page.accept_receipt("unrelated");
+        assert_eq!(page.retry_id(), Some(first.command_id.as_str()));
+        page.accept_receipt(&first.command_id);
+        assert_eq!(page.editor.text(), first.text);
+        assert!(page.other.is_none());
+        let second = page.question();
+        assert_ne!(first.command_id, second.command_id);
+        page.swap_draft();
+        page.accept_receipt(&first.command_id);
+        assert_eq!(page.retry_id(), Some(second.command_id.as_str()));
+        page.editor.insert(" edited");
+        page.accept_receipt(&second.command_id);
+        assert_eq!(page.editor.text(), "Same question edited");
+        assert!(page.retry_id().is_none());
     }
 
     #[test]
