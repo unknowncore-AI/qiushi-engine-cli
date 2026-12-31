@@ -369,8 +369,8 @@ class CaptureProjectionTests(unittest.TestCase):
         from aros_research.core.dispatch import consume, observe
         from aros_research.source_tools import READ_SOURCE_TOOL
 
-        for received in (True, False):
-            with self.subTest(received=received):
+        for received, corrected in ((True, False), (False, False), (True, True), (False, True)):
+            with self.subTest(received=received, corrected=corrected):
                 service, sid, run, step, _ = self.prepare_step(tools=[READ_SOURCE_TOOL])
                 spec = json.loads(service.store.require("research_runs", run)["spec"])
                 parent = dict(spec=spec, status="running", revision=1, messages=spec["messages"], turn_count=0, last_event_seq=1)
@@ -395,6 +395,15 @@ class CaptureProjectionTests(unittest.TestCase):
                     with service.store.transaction(sid):
                         service.store.preserve_native_snapshot(sid, sub["run_id"], 1)
                     source.update(context_version=1, messages=[])
+                if corrected:
+                    invalid = {"content": [{"type": "text", "text": '{"Method":"Main-Response","message":'}]}
+                    observe(service, dict(source, revision=2, status="completed", result=invalid,
+                        messages=source["messages"] + [dict(invalid, role="assistant", message_id="invalid")]))
+                    consume(service, sub["run_id"])
+                    final_id = service.store.require("research_branches", branch["id"])["run_id"]
+                    self.assertNotEqual(final_id, sub["run_id"])
+                    final = json.loads(service.store.require("research_runs", final_id)["spec"])
+                    source = dict(parent, spec=final, messages=final["messages"])
                 reply = {"content": [{"type": "text", "text": "See the calibration record."}]}
                 observe(service, dict(source, revision=2, status="completed", result=reply,
                                       messages=source["messages"] + [dict(reply, role="assistant", message_id="answer")]))
@@ -421,6 +430,11 @@ class CaptureProjectionTests(unittest.TestCase):
                 else:
                     self.assertEqual(result["kind"], "tool_result")
                     ref = result["source"]["read_ref"]
+                self.assertEqual(ref["run_id"], sub["run_id"])
+                if corrected and not received:
+                    parent_events = read_steps(service, service.context_state(sid), visible_conversation_ids=set())
+                    observation, = [m for _, group in parent_events for m in group if m["kind"] == "tool_result"]
+                    self.assertEqual(observation["source"]["read_ref"], ref)
                 original = json.loads(read_source(service, ref, caller=caller)["text"])
                 self.assertEqual(original["content"], sample[1]["content"])
                 self.assertTrue(original["is_error"])
@@ -428,6 +442,11 @@ class CaptureProjectionTests(unittest.TestCase):
                     read_source(service, dict(ref, revision=2, message_id="answer"), caller=caller)
                 with self.assertRaises(KeyError):
                     read_source(service, ref, caller={**caller, "scope": dict(spec["scope"], user_id="other")})
+                if corrected:
+                    with service.store.transaction(sid):
+                        service.db.execute("UPDATE research_runs SET parent_run_id=NULL WHERE id=:run", {"run": final_id})
+                    with self.assertRaises(KeyError):
+                        read_source(service, ref, caller=caller)
 
     def test_source_search_and_media_refs_use_the_same_saved_observation(self):
         from aros_research.core.dispatch import observe

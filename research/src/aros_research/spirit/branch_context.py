@@ -15,9 +15,9 @@ def inherited_prefix(service, branch):
 
 
 def observations(service, run, branch, prefix):
+    from .response_recovery import recovery_attempts
     snapshot = run["snapshot"] or {}
-    saved = service.store.one("SELECT checkpoint FROM research_run_contexts WHERE run_id=:run", {"run": run["id"]})
-    corrections = json.loads(saved["checkpoint"]).get("response_recovery", []) if saved else []
+    corrections = recovery_attempts(service, run["id"])
     organized = snapshot.get("context_version") or corrections
     result = project({"branch_id": branch["id"], "source_snapshot": branch["snapshot_id"],
         "run_id": run["id"], "revision": snapshot.get("revision"), "status": run["status"],

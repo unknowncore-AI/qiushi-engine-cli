@@ -53,52 +53,78 @@ def inherited_steps(service, context):
     return [(session_id, step, cuts[session_id]) for session_id, step in records if session_id in cuts]
 
 
-def inherited_branch_tools(service, context, session_id, step_id, run_id, scope):
-    """Recover just the tools handed back by a merged branch at the fork boundary."""
-    cuts = {step["id"]: step["through_event"] for step in
-            context.get("input_events", {}).get(session_id, {}).get("steps", []) if step.get("through_event")}
-    if step_id not in cuts:
-        return None
-    published = {m["id"] for m in context.get("conversation", [])
-                 if m.get("session_id") == session_id and m.get("source_run_id") == run_id and not m.get("recipient")}
-    if not published:
-        return None
+def returned_branch_tools(service, context, session_id, step_id, run_id, scope):
+    """Resolve only tools in the frozen handoff, including original response attempts."""
+    from aros_research.spirit.response_recovery import correction_sources
+
+    cut = None
+    if context is not None:
+        cuts = {step["id"]: step["through_event"] for step in
+                context.get("input_events", {}).get(session_id, {}).get("steps", []) if step.get("through_event")}
+        if step_id not in cuts:
+            return {}
+        cut = max(cuts.values())
     dialect = service.db.dialect
-    row = service.store.one(f"""SELECT b.id,b.receipt_message_id,b.snapshot_id,o.payload,r.control_data
+    row = service.store.one(f"""WITH RECURSIVE candidates(id) AS (
+            SELECT CAST(:run AS TEXT)
+            UNION SELECT r.id FROM candidates c JOIN research_runs r ON r.parent_run_id=c.id
+                WHERE r.kind='branch' AND r.session_id=:session AND r.step_id=:step
+        )
+        SELECT b.id AS branch_id,b.receipt_message_id,b.snapshot_id,b.source_run_id,o.payload,
+               r.id,r.session_id,r.step_id,r.kind,r.actor,r.parent_run_id,r.control_data
         FROM research_branches b JOIN research_runs p ON p.id=b.source_run_id AND p.session_id=b.session_id
         JOIN research_runs r ON r.id=b.run_id AND r.step_id=p.step_id AND r.session_id=b.session_id
         JOIN research_outbox o ON o.command_id='branch-result:' || b.id AND o.operation='input'
             AND o.session_id=b.session_id AND o.run_id=p.id
-        WHERE b.run_id=:run AND b.session_id=:session AND b.status='merged'
-            AND p.kind IN ('core','spirit') AND p.step_id=:step AND EXISTS (
+        WHERE b.run_id IN (SELECT id FROM candidates) AND b.session_id=:session AND b.status='merged'
+            AND r.kind='branch' AND p.kind IN ('core','spirit') AND p.step_id=:step AND EXISTS (
                 SELECT 1 FROM research_events e WHERE e.session_id=b.session_id
-                    AND e.kind='branch_merged' AND e.seq<=:cut
+                    AND e.kind='branch_merged' AND (CAST(:cut AS BIGINT) IS NULL OR e.seq<=:cut)
                     AND {json_text(dialect, 'e.data', 'branch_id')}=b.id
                     AND {json_text(dialect, 'e.data', 'message_id')}=b.receipt_message_id)""",
-        {"run": run_id, "session": session_id, "step": step_id, "cut": max(cuts.values())})
-    if not row or row["receipt_message_id"] not in published:
-        return None
-    owner = json.loads(row["control_data"]).get("spec") or {}
-    registered_scope = owner.get("scope") or {}
-    if (owner.get("domain") or {}).get("session_id") != session_id or any(
-            registered_scope.get(k) != scope.get(k) for k in ("user_id", "workspace_id")):
-        return None
+        {"run": run_id, "session": session_id, "step": step_id, "cut": cut})
+    if not row:
+        return {}
+    sources = []
+    if row["parent_run_id"] and row["parent_run_id"] != row["source_run_id"]:
+        sources = correction_sources(service, row)
+        if not sources or sources[0]["parent_run_id"] != row["source_run_id"]:
+            return {}
+    sources.append(row)
+    ids = {source["id"] for source in sources}
+    if run_id not in ids:
+        return {}
+    if context is not None and not any(m.get("session_id") == session_id and m.get("source_run_id") in ids
+            and m["id"] == row["receipt_message_id"] and not m.get("recipient") for m in context.get("conversation", [])):
+        return {}
     wire = json.loads(row["payload"])
     if wire.get("message_id") != row["receipt_message_id"] or wire.get("role") != "user":
-        return None
+        return {}
     try:
         receipt = json.loads(wire["content"][-1]["text"].partition("\n")[2])
     except (KeyError, IndexError, ValueError):
-        return None
+        return {}
     if (not isinstance(receipt, dict) or receipt.get("schema") != OBSERVATIONS_SCHEMA
-            or receipt.get("branch_id") != row["id"]
-            or receipt.get("source_snapshot") != row["snapshot_id"] or receipt.get("run_id") != run_id
+            or receipt.get("branch_id") != row["branch_id"]
+            or receipt.get("source_snapshot") != row["snapshot_id"] or receipt.get("run_id") != row["id"]
             or type(receipt.get("revision")) is not int or not isinstance(receipt.get("messages"), list)):
-        return None
+        return {}
     tools = {m["message_id"]: m for m in receipt["messages"] if m.get("role") == "tool"
              or (m.get("role") == "assistant" and m.get("tool_calls"))}
-    if tools:
-        return {"revision": receipt["revision"], "run_id": run_id, "owner": owner, "messages": tools}
+    if not tools:
+        return {}
+    row["revision"] = receipt["revision"]
+    result = {}
+    for source in sources:
+        owner = json.loads(source["control_data"]).get("spec") or {}
+        registered_scope = owner.get("scope") or {}
+        if (source["step_id"] != step_id or type(source["revision"]) is not int
+                or (owner.get("domain") or {}).get("session_id") != session_id
+                or any(registered_scope.get(k) != scope.get(k) for k in ("user_id", "workspace_id"))):
+            return {}
+        result[source["id"]] = {"revision": source["revision"], "run_id": source["id"],
+                                "owner": owner, "messages": tools}
+    return result
 
 
 def returned_tool(receipt, snapshot, origin, message):
@@ -509,7 +535,8 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
         if through is None:
             raise missing
         if run["kind"] == "branch":
-            returned = inherited_branch_tools(service, context, run["session_id"], run["step_id"], ref["run_id"], current)
+            sources = returned_branch_tools(service, context, run["session_id"], run["step_id"], ref["run_id"], current)
+            returned = sources.get(ref["run_id"])
             if (not returned or ref["revision"] > returned["revision"]
                     or ref.get("message_id") not in returned["messages"]):
                 raise missing
@@ -556,6 +583,10 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
     if len(messages) != 1:
         raise missing
     if returned:
+        # A corrected response inherits its predecessor's tools in the input.
+        # Only the Run that performed a call can supply its reference.
+        if any(m["message_id"] == ref["message_id"] for m in spec.get("messages", [])):
+            raise missing
         observed = project({"run_id": ref["run_id"], "revision": ref["revision"], "messages": messages})["messages"]
         if not observed or not returned_tool(returned, snapshot, origin, observed[0]):
             raise missing

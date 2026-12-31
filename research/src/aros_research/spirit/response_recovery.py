@@ -5,6 +5,7 @@ import json
 from aros_research.context.compiler import branch_prefix, digest, text_message
 from aros_research.context.meta_trace import result_text
 from aros_research.core.store import encode
+from aros_research.storage.sql import json_text
 from .boundary import MAX_PROTOCOL_CORRECTIONS
 from .finalization import response_contract
 
@@ -47,19 +48,37 @@ def response_marker(text):
     return None
 
 
+def recovery_attempts(service, run_id):
+    """Read the correction list without transferring the entire retained tool history."""
+    expression = json_text(service.db.dialect, "checkpoint", "response_recovery")
+    if service.db.dialect == "postgresql":
+        # A retained observation can contain a JSON null character unsupported by jsonb.
+        expression = rf"CASE WHEN strpos(checkpoint, '\u0000') > 0 THEN checkpoint ELSE {expression} END"
+    saved = service.store.one(f"SELECT {expression} AS attempts FROM research_run_contexts WHERE run_id=:run",
+                              {"run": run_id})
+    if not saved or not saved["attempts"]:
+        return []
+    data = json.loads(saved["attempts"])
+    return data.get("response_recovery", []) if isinstance(data, dict) else data
+
+
 def recovery_sources(service, run):
     """Resolve the recorded Spirit correction chain, not ordinary parent history."""
     if run["actor"] != "SessionSpirit" or run["kind"] not in {"spirit", "branch"}:
         return []
+    return correction_sources(service, run)
+
+
+def correction_sources(service, run):
+    """Match retained response attempts to the original actor and parent chain."""
     if run["parent_run_id"] is None:
         return []
-    saved = service.store.one("SELECT checkpoint FROM research_run_contexts WHERE run_id=:run", {"run": run["id"]})
-    attempts = json.loads(saved["checkpoint"]).get("response_recovery", []) if saved else []
+    attempts = recovery_attempts(service, run["id"])
     if not attempts:
         return []
     ids = {"source_" + str(index): attempt["run_id"] for index, attempt in enumerate(attempts)}
     names = ",".join(":" + name for name in ids)
-    sources = {row["id"]: row for row in service.store.all(f"""SELECT id,session_id,step_id,actor,kind,parent_run_id
+    sources = {row["id"]: row for row in service.store.all(f"""SELECT id,session_id,step_id,actor,kind,parent_run_id,control_data
         FROM research_runs WHERE id IN ({names}) AND session_id=:session AND actor=:actor AND kind=:kind""",
         {**ids, "session": run["session_id"], "actor": run["actor"], "kind": run["kind"]})}
     parent = run["parent_run_id"]
@@ -67,7 +86,7 @@ def recovery_sources(service, run):
         if parent != ident or ident not in sources:
             return []
         parent = sources[ident]["parent_run_id"]
-    return [sources[ident] for ident in ids.values()]
+    return [dict(sources[item["run_id"]], revision=item.get("revision")) for item in attempts]
 
 
 def publications(service, run, *, include_recovery=False):
@@ -203,7 +222,6 @@ def failure_record(run):
 
 def observation_prefix(service, run_id):
     """Earlier correction attempts have not yet delivered their tool evidence."""
-    from aros_research.storage.sql import json_text
     expression = json_text(service.db.dialect, "checkpoint", "response_recovery_inherited_ids")
     row = service.store.one(f"SELECT {expression} AS ids FROM research_run_contexts WHERE run_id=:run", {"run": run_id})
     return [{"message_id": ident} for ident in json.loads(row["ids"])] if row and row["ids"] else None

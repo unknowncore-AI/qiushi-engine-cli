@@ -16,7 +16,7 @@ from .compiler import actor_label
 from .history_selection import history_step_is_complete
 from .measurement import history_exceeds, history_size, measure
 from .meta_trace import output_object, result_source, result_text
-from .native_source import inherited_branch_tools, inherited_steps, iter_snapshots, reference, returned_tool
+from .native_source import inherited_steps, iter_snapshots, reference, returned_branch_tools, returned_tool
 
 
 INTRO = (
@@ -222,7 +222,8 @@ CURRENT_INPUT = """r.control_data, CASE WHEN NOT EXISTS (
 
 # A responsive branch can return after its parent has finished. Read that
 # branch's observations from the original Run unless the parent got them.
-STEP_RUNS = """SELECT r.id,r.actor,r.kind,r.step_id,r.revision,r.status,{payload},b.receipt_message_id
+STEP_RUNS = """SELECT r.id,r.actor,r.kind,r.step_id,r.revision,r.status,{payload},
+        b.receipt_message_id,r.parent_run_id<>b.source_run_id AS corrected
     FROM research_runs r LEFT JOIN research_branches b ON r.kind='branch'
         AND b.run_id=r.id AND b.session_id=r.session_id AND b.status='merged'
     WHERE r.session_id=:session AND r.step_id=:step AND (
@@ -232,6 +233,23 @@ STEP_RUNS = """SELECT r.id,r.actor,r.kind,r.step_id,r.revision,r.status,{payload
                 AND parent.step_id=r.step_id AND parent.status IN ('completed','failed','cancelled')
                 AND o.state IN ('pending','retained'))))
     ORDER BY r.created_at,b.id IS NOT NULL,r.id"""
+
+
+def _step_runs(service, rows, seen, excluded, session, session_id):
+    inherited = (session.get("inherited_context") or {}) if session_id != session["id"] else None
+    for run in rows:
+        if run["id"] in excluded or run["receipt_message_id"] in seen:
+            continue
+        if run["kind"] == "branch" and (inherited is not None or run["corrected"]):
+            # A syntax correction keeps earlier observations in the new prefix.
+            # Use their original Runs and omit that prefix in the final Run.
+            sources = returned_branch_tools(service, inherited, session_id, run["step_id"], run["id"], session["scope"])
+            for ident, returned in sources.items():
+                if ident not in excluded and (ident != run["id"] or inherited is not None):
+                    yield dict(run, id=ident, revision=returned["revision"], snapshot=None), returned
+            if inherited is not None:
+                continue
+        yield run, None
 
 
 def _frozen_snapshots(run, snapshots):
@@ -322,19 +340,10 @@ def read_steps(service, session, *, visible_conversation_ids, excluded_run_ids=(
         events, seen = [], set()
         rows = service.store.all(STEP_RUNS.format(payload=payload),
             {"session": session_id, "step": step["id"]})
-        for run in rows:
-            if run["id"] in excluded_run_ids or run["receipt_message_id"] in seen:
-                continue
-            returned = None
-            if through is None:
+        for run, returned in _step_runs(service, rows, seen, excluded_run_ids, session, session_id):
+            if through is None and not returned:
                 snapshots = _current_snapshots(service, session_id, run)
             else:
-                if run["kind"] == "branch":
-                    returned = inherited_branch_tools(service, inherited, session_id, step["id"],
-                                                       run["id"], session["scope"])
-                    if not returned:
-                        continue
-                    run["revision"] = returned["revision"]
                 cuts = iter_snapshots(service, run, session_id, through=through, returned=returned)
                 snapshots = _frozen_snapshots(run, cuts)
             additions = _run_events(run, snapshots, conversation, visible_conversation_ids, seen=seen,
