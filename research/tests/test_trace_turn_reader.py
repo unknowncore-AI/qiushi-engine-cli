@@ -206,6 +206,24 @@ class TurnReaderTests(TestCase):
         self.gateway.read_tool_call.assert_not_called()
         self.assertEqual(self.app.dispatch("GET", url + by_number.split("?")[0]), record)
 
+    def test_agent_reads_character_windows_only_after_resolving_the_session(self):
+        path = self.export(self.run, [("blue", "read")])
+        ref = {"kind": "trace_tool", "path": path, "call": 1}
+        expected = self.read(ref, offset=701, limit=89)
+        self.gateway.read_tool_call.reset_mock()
+        window = {key: expected[key] for key in ("offset", "text", "total_characters", "next_offset")}
+        self.gateway.read_tool_source = Mock(side_effect=[
+            {"name": "read", "source_page": window}, self.calls[self.run, "blue"]])
+        with self.assertRaises(KeyError):
+            trace_tools.read(self.service, self.session(), self.run, "blue", source=(701, 89))
+        self.gateway.read_tool_source.assert_not_called()
+        for _ in range(2):
+            self.assertEqual(self.read(ref, offset=701, limit=89), expected)
+            self.gateway.read_tool_source.assert_called_with(self.run, "blue", 701, 89)
+        self.gateway.read_tool_call.assert_not_called()
+        self.assertIn("blue", self.read(ref, query="blue")["text"])
+        self.gateway.read_tool_call.assert_called_once_with(self.run, "blue")
+
     def test_summary_is_explicit_and_keeps_original_and_paged_reads_separate(self):
         self.export(self.run, [("blue", "read")])
         original = self.calls[self.run, "blue"]

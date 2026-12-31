@@ -181,7 +181,7 @@ impl Harness {
         &self,
         run_id: &str,
         call_id: &str,
-        project: impl FnOnce(RunToolRecord, usize, usize, &dyn Fn(usize, usize) -> Result<Vec<u8>>) -> Result<Option<T>>,
+        project: impl FnOnce(RunToolRecord, usize, usize, Option<&[(usize, usize)]>, &dyn Fn(usize, usize) -> Result<Vec<u8>>) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         let mut db = self.inner.store.reader()?;
         let tx = db.snapshot_transaction()?;
@@ -204,6 +204,7 @@ impl Harness {
         #[derive(Deserialize)]
         struct TextIndex {
             text_bytes: usize,
+            text_positions: Option<Vec<(usize, usize)>>,
             is_error: bool,
             execution_json: Option<String>,
         }
@@ -224,7 +225,7 @@ impl Harness {
             run_id: run_id.into(), turn_id, status, call: serde_json::from_str(&call)?,
             result: Some(result), working_directory: directory.unwrap_or_else(|| ".".into()),
         };
-        let out = project(record, index.text_bytes, encoded, &|offset, count| {
+        let out = project(record, index.text_bytes, encoded, index.text_positions.as_deref(), &|offset, count| {
             if offset > encoded || count > encoded - offset {
                 return Err(HarnessError::InvalidRequest("Outside the saved result".into()));
             }

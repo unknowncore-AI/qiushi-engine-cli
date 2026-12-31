@@ -51,11 +51,16 @@ def page(service, session_id, *, name=None, before=None, limit=20):
         for key in ("actor", "kind", "step_id")}) for item in value["items"] if item["run_id"] in owners]}
 
 
-def read(service, session_id, run_id, tool_call_id, *, offset=None, summary=False, links=True):
+def read(service, session_id, run_id, tool_call_id, *, offset=None, summary=False, links=True, source=None):
     owner = service.store.one("SELECT session_id,actor,kind FROM research_runs WHERE id=:run", {"run": run_id})
     if owner is None or owner["session_id"] != session_id:
         raise KeyError(run_id)
-    if offset is None:
+    source_reader = getattr(service.gateway, "read_tool_source", None) if source else None
+    if source_reader:
+        # Older Hosts ignore source_offset and return a complete receipt.
+        record = source_reader(run_id, tool_call_id, *source)
+        name = record["name"] if "source_page" in record else record["call"]["name"]
+    elif offset is None:
         preview = getattr(service.gateway, "read_tool_summary", None) if summary else None
         record = (preview or service.gateway.read_tool_call)(run_id, tool_call_id)
         # An older Host ignores the summary query and returns the full call.
@@ -284,7 +289,7 @@ def _knowledge_traces(service, session_id, run_id, call_id):
     return list(dict.fromkeys(path for row in rows if (path := _first_turn(row, session_id))))
 
 
-def read_turn(service, session_id, path, call, *, cwd=None, offset=None, links=True):
+def read_turn(service, session_id, path, call, *, cwd=None, offset=None, links=True, source=None):
     """Resolve a numbered call through the acknowledged turn, never through editable Markdown."""
     from .trace_files import trace_directory
 
@@ -339,7 +344,7 @@ def read_turn(service, session_id, path, call, *, cwd=None, offset=None, links=T
     call_id = turn["tool_ids"][call - 1]
     if index["tools"][call_id]["turn"] != turn_id:
         raise missing
-    return read(service, session_id, row["id"], call_id, offset=offset, links=links)
+    return read(service, session_id, row["id"], call_id, offset=offset, links=links, source=source)
 
 
 def _display_fragments(record):
@@ -394,11 +399,16 @@ def read_source(service, caller, arguments):
     cwd = caller.get("working_directory", ".")
     # A continuation already has the assignment links. A fresh search may
     # start at any character position and should still show the surrounding work.
+    query = arguments.get("query")
+    limit = min(limit, 32768)
+    source = (offset, limit) if query is None and offset < 2**63 else None
     record = read_turn(service, session_id, ref["path"], ref["call"], cwd=cwd,
-                       links=not offset or bool(arguments.get("query")))
-    body = {"name": record["call"]["name"], "arguments": record["call"]["arguments"],
-            "result": record.get("result")}
-    page = json_page(body, offset, min(limit, 32768), arguments.get("query"))
+                       links=not offset or bool(query), source=source)
+    page = record.get("source_page")
+    if page is None:
+        body = {"name": record["call"]["name"], "arguments": record["call"]["arguments"],
+                "result": record.get("result")}
+        page = json_page(body, offset, limit, query)
     parent = record.get("requested_by")
     return {"ref": ref, "media_type": "application/json", "offset_unit": "characters",
             "working_directory": record.get("working_directory", "."),

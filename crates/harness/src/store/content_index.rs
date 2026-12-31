@@ -70,16 +70,44 @@ pub(crate) fn event(value: &RunEvent) -> Result<String> {
     Ok(indexed.to_string())
 }
 
+// The source tool counts characters, while the ledger addresses bytes.
+// Keep sparse positions inside the JSON string. For ASCII the two offsets
+// are identical, including every byte of an escaped control character.
+fn text_positions(text: &str) -> Vec<(usize, usize)> {
+    let mut stops = Vec::new();
+    if !text.is_ascii() {
+        let (mut chars, mut bytes, mut last) = (0, 0, 0);
+        for c in text.chars() {
+            let extra = match c {
+                '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 1,
+                '\0'..='\u{1f}' => 5,
+                _ => 0,
+            };
+            chars += 1 + extra;
+            bytes += c.len_utf8() + extra;
+            if bytes - last >= 32768 {
+                stops.push((chars, bytes));
+                last = bytes;
+            }
+        }
+        if bytes != last {
+            stops.push((chars, bytes));
+        }
+    }
+    stops
+}
+
 pub(crate) fn tool(call: &ToolCall, result: Option<&ToolResult>) -> Result<String> {
     let mut fields = tool_fields(&call.name, &call.arguments, result.map(|value| value.is_error),
         result.map(|value| serde_json::to_string(&value.assets)).transpose()?)?;
     // A single string has the same escaped bytes in compact and pretty JSON.
-    // Store only its decoded size and optional execution reference. Legacy
+    // Retain offsets and optional execution reference, no second body. Legacy
     // records and compound results continue through the typed reader.
     if let Some(value) = result {
         if let [aros_protocol::ContentBlock::Text { text }] = value.content.as_slice() {
             if text.len() > 32 * 1024 && value.assets.is_empty() && value.tool_call_id == call.tool_call_id {
                 fields["text_bytes"] = json!(text.len());
+                fields["text_positions"] = json!(text_positions(text));
                 if let Some(id) = &value.execution_id {
                     fields["execution_json"] = json!(serde_json::to_string(id)?);
                 }
