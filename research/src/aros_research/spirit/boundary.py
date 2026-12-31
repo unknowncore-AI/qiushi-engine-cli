@@ -529,12 +529,27 @@ def _handoff_in_progress(service, session_id):
         LIMIT 1""", {"session": session_id})
 
 
-def _file_notice(step):
+def _file_notice(step, session):
     if not step["trace_record"]:
         return ""
-    outputs = json.loads(step["trace_record"]).get("outputs") or {}
-    if not outputs.get("file_errors") or outputs.get("source_run_id") != step["run_id"]:
+    record = json.loads(step["trace_record"])
+    outputs = record.get("outputs") or {}
+    if outputs and outputs.get("source_run_id") != step["run_id"]:
         return ""
+    if not outputs.get("file_errors"):
+        if "outputs" not in record or outputs.get("artifacts") or outputs.get("files"):
+            return ""
+        current = next((row for row in reversed(session["steps"]) if row["id"] == step["id"]), None)
+        if not current or current["run_id"] != step["run_id"] or relay_state(current["meta_trace"]) != "End":
+            return ""
+        if not any(isinstance(item, dict) and str(item.get("uri", "")).startswith("workspace:///")
+                   for item in current["artifacts"]):
+            return ""
+        if any(row.get("step_id") == step["id"] and row["actor"] not in ("human", "runtime")
+               and not row.get("recipient") and row["kind"] in ("communication", "response", "decision_request")
+               for row in session["conversation"]):
+            return ""
+        return "This Step recorded workspace files. It has no user-facing reply or declared file outputs.\n"
     problems = [{"artifact_index": error["artifact_index"], "path": error["path"], "code": error["code"]}
                 for error in outputs["file_errors"]]
     return ("These declarations did not yield readable files in this Step's snapshot "
@@ -582,7 +597,7 @@ def prepare(service, session_id):
             f"Core Step {step['ordinal']} ({step['role']}, {step['phase']}) has committed its Meta-Trace. "
             "Read the research-history record above and the latest human input. "
             "Finish this Step's strategic handoff so the next Core can proceed.\n"
-            + _file_notice(latest_step) + reminder + handoff_contract()))
+            + _file_notice(latest_step, session) + reminder + handoff_contract()))
         checkpoint["after_step_id"] = step["id"]
         human = service.store.one("""SELECT seq FROM research_messages WHERE session_id=:session AND actor='human'
             AND (recipient IS NULL OR recipient='SessionSpirit') ORDER BY seq DESC LIMIT 1""", {"session": session_id})

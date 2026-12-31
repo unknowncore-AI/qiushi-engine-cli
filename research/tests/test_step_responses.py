@@ -27,14 +27,14 @@ class StepResponseTests(unittest.TestCase):
 
         self.service, self.sid, self.run, self.step = service, sid, run, step
 
-    def _closing_run(self):
+    def _closing_run(self, record=None):
         from aros_research.spirit import boundary
         service = self.service
         with service.store.transaction(self.sid):
             service.db.execute("UPDATE research_runs SET status='completed',consumed=1 WHERE id=:run",
                                {"run": self.run})
-            service.db.execute("UPDATE research_steps SET status='committed',meta_trace='{}' WHERE id=:step",
-                               {"step": self.step})
+            service.db.execute("UPDATE research_steps SET status='committed',meta_trace=:record WHERE id=:step",
+                               {"step": self.step, "record": json.dumps(record or {})})
         boundary.prepare(service, self.sid)
         return service.store.one("SELECT * FROM research_runs WHERE kind='spirit' AND step_id=:step", {"step": self.step})
 
@@ -48,6 +48,50 @@ class StepResponseTests(unittest.TestCase):
                 {"Method": "Spirit-Response", "understanding": "Comparison complete.",
                  "handoff": {"state": "End"}, **fields})
         return step_view(self.service, self.sid, self.step, view="record")["trace"].get("reused_publication")
+
+    def test_workspace_files_are_not_publications_and_explicit_delivery_keeps_its_paths(self):
+        sid = self.sid
+        uri = f"workspace:///Sessions/{sid}/workspace/fit.csv"
+        with self.service.store.transaction(sid):
+            self.service.db.execute("""UPDATE research_steps SET artifacts=:assets, trace_record=:trace
+                WHERE id=:step""", {"step": self.step, "assets": json.dumps([{"uri": uri}]),
+                    "trace": json.dumps({"outputs": {"source_run_id": self.run, "files": [], "artifacts": []}})})
+        review = self._closing_run({"Research-Relay": {"state": "End"}})
+        instructions = json.loads(review["spec"])["messages"][-1]["content"][0]["text"]
+        self.assertIn("no user-facing reply or declared file outputs", instructions)
+        self.assertIn("top-level message", instructions)
+        self.assertIn("top-level artifacts", instructions)
+        self.assertNotIn(uri, instructions)
+        self.assertEqual(conversation(self.service, sid, response_step_id=self.step)["items"], [])
+        self._finish(review, message="Use the calibrated curve.", artifacts=[{"uri": uri}])
+        reply, = conversation(self.service, sid, response_step_id=self.step)["items"]
+        self.assertEqual(reply["content"][0]["text"], "Use the calibrated curve.")
+        file, = reply["outputs"]["files"]
+        self.assertEqual((file["mode"], file["path"]), ("current", f"Sessions/{sid}/workspace/fit.csv"))
+
+    def test_file_notice_is_specific_to_the_step_and_its_author(self):
+        from aros_research.spirit.boundary import _file_notice
+
+        assets = [{"uri": "workspace:///Sessions/s/workspace/table.csv"}]
+        step = {"id": "s1", "run_id": "core", "trace_record": json.dumps({"outputs": None})}
+        current = {**step, "meta_trace": {"Research-Relay": {"state": "End"}}, "artifacts": assets}
+        def notice(messages=(), **changes):
+            return _file_notice(step, {"steps": [{**current, **changes}], "conversation": messages})
+
+        note = {"step_id": "s1", "actor": "Agent1", "kind": "communication", "recipient": None}
+        self.assertEqual(notice([note]), "")
+        self.assertTrue(notice([{**note, "step_id": "earlier"}, {**note, "actor": "human"},
+                                {**note, "recipient": "Agent4"}]))
+        self.assertEqual(notice(meta_trace={"Research-Relay": {"state": "Continue"}}), "")
+        self.assertEqual(notice(artifacts=[{"uri": "execution:///tmp/result"}]), "")
+        self.assertEqual(notice(run_id="replacement"), "")
+        step["trace_record"] = json.dumps({"outputs": {"source_run_id": "core", "files": [{"path": "table.csv"}]}})
+        self.assertEqual(notice(), "")
+        step["trace_record"] = json.dumps({"outputs": {"source_run_id": "core", "file_errors": [
+            {"artifact_index": 0, "path": "absent.csv", "code": "missing"}]}})
+        self.assertIn("absent.csv", notice())
+        step["trace_record"] = None
+        self.assertEqual(notice(), "")
 
     def test_failed_handoff_reports_only_the_current_unretried_review(self):
         from aros_research.core.dispatch import consume
