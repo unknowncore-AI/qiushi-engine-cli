@@ -27,6 +27,7 @@ pub(crate) fn routes() -> Router<Host> {
         .route("/v1/run-domains/states", post(domain_states))
         .route("/v1/run-domains/interruption", post(domain_interruption))
         .route("/v1/runs/{id}", get(snapshot))
+        .route("/v1/runs/{id}/initial-messages", get(initial_messages))
         .route("/v1/runs/{id}/state", get(run_state))
         .route("/v1/runs/{id}/observation", get(observation))
         .route("/v1/runs/{id}/history", get(history))
@@ -311,6 +312,11 @@ async fn list(
     Query(query): Query<ListQuery>,
 ) -> Result<Response, ApiError> {
     blocking_json(move || host.harness.list_runs(query.limit.unwrap_or(50).min(1_000))).await
+}
+
+async fn initial_messages(State(host): State<Host>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let body = blocking(move || host.harness.initial_messages_json(&id)).await?;
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 async fn snapshot(State(host): State<Host>, Path(id): Path<String>) -> Result<Response, ApiError> {

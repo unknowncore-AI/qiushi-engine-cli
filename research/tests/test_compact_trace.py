@@ -27,7 +27,6 @@ class CompactTraceTests(unittest.TestCase):
         self.assertIn("[Context 0](Inputs/Context-000000.md)", files["README.md"])
         self.assertEqual(state["inputs"], [{"path": "Inputs/00000003-user.md", "role": "user", "event": 3}])
 
-    
     def test_large_initial_context_keeps_a_lazy_source_pointer(self):
         large = "Long input" * 20000
         events = [
@@ -71,3 +70,27 @@ class CompactTraceTests(unittest.TestCase):
             "role": "user", "content": [{"type": "text", "text": "Check the units."}]})])
         self.assertIn("Inputs/00000008-user.md", more["README.md"])
         self.assertNotIn("00000007-user.md", more["README.md"])
+
+    def test_native_creation_links_once_to_the_original_input(self):
+        events = [
+            self.event(1, "created", command_id="start"),
+            self.event(2, "turn_started", turn_id="a", turn_count=1),
+            self.event(3, "message_added", message={"role": "assistant",
+                "content": [{"type": "text", "text": "Resolve the gap."}]}),
+            self.event(4, "message_added", message={"role": "user",
+                "content": [{"type": "text", "text": "光" * 24000}]}),
+            self.event(5, "turn_started", turn_id="b", turn_count=2),
+            self.event(6, "message_added", message={"role": "assistant",
+                "content": [{"type": "text", "text": "Shift the grid."}]}),
+        ]
+        events = [dict(event, run_id="a/b") for event in events]
+        files, state = trace_native.render(None, events, run_id="a/b", actor="Knowledge", layout="compact")
+        self.assertIn("/v1/runs/a%2Fb/initial-messages", files["Turn_1.md"])
+        self.assertNotIn("initial-messages", files["Turn_2.md"])
+        self.assertIn("events?after=3&follow=false", files["Inputs/00000004-user.md"])
+        # The database can reorder object keys between event batches.
+        state["turns"] = dict(reversed(list(state["turns"].items())))
+        more, _ = trace_native.render(state, [dict(self.event(7, "message_added", message={
+            "role": "assistant", "content": [{"type": "text", "text": "Recheck."}]}), run_id="a/b")],
+            run_id="a/b", actor="Knowledge", layout="compact")
+        self.assertNotIn("initial-messages", more["Turn_2.md"])

@@ -73,6 +73,8 @@ def _state(run_id, actor, layout="turns"):
 def _turn(state, turn_id=None, number=None):
     turn_id = turn_id or state.get("current_turn") or "unassociated"
     if turn_id not in state["turns"]:
+        if not state["turns"]:
+            state["initial_turn"] = turn_id
         ordinal = number if type(number) is int and number >= 0 else len(state["turns"]) + 1
         directory = f"Turn_{ordinal}" if state.get("layout") == "compact" else f"Turn-{ordinal:06d}"
         state["turns"][turn_id] = {"ordinal": ordinal, "directory": directory, "attempts": {}, "tool_ids": []}
@@ -186,12 +188,15 @@ def _context(state, files, version, messages):
     entry["message_count"] = len(messages)
     if messages:
         entry["path"] = ("" if state.get("layout") == "turns" else "Inputs/") + f"Context-{version:06d}.md"
-        body = input_text(messages, version)
-        if state.get("layout") == "compact" and len(body.encode("utf-8")) > COMPACT_INLINE_BYTES:
+        limit = COMPACT_INLINE_BYTES if state.get("layout") == "compact" else None
+        body = input_text(messages, version, byte_limit=limit)
+        if body is None:
             files[entry["path"]] = (f"# Context {version}\n\n"
                                     "The full context remains in the owning Run and is opened on demand.\n\n"
                                     f"- [Open Run]({state['run_ref']})\n"
                                     f"- [Open event stream]({state['events_ref']})\n")
+            if version == 0:
+                files[entry["path"]] += f"- [Initial messages]({state['run_ref']}/initial-messages)\n"
             entry["inline"] = False
         else:
             files[entry["path"]] = body
@@ -233,6 +238,11 @@ def _turn_page(state, turn_id, fragments):
             and state["status"] in {"cancelled", "failed"}):
         title += " · " + state["status"]
     lines = [title, ""]
+    # Native creation events contain a command ID, not a copy of the
+    # research input. Link once to the immutable initial messages.
+    if (state.get("layout") == "compact" and state.get("created_event")
+            and turn_id == state.get("initial_turn") and "0" not in state["contexts"]):
+        lines.extend([f"[Initial messages]({state['run_ref']}/initial-messages)", ""])
     for attempt in sorted(turn["attempts"].values(), key=lambda item: item["ordinal"]):
         prefix = attempt["directory"]
         output = fragments.get(prefix + "/Output.md")
@@ -416,11 +426,11 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                 # later inputs. Keep it separate from the one-page Turn file.
                 path = ("Input-" if state.get("layout") == "turns" else "Inputs/") + f"{seq:08d}-{name(message['role'])}.md"
                 body = _blocks(message.get("content"))
-                if state.get("layout") == "compact" and len(body.encode("utf-8")) > COMPACT_INLINE_BYTES:
+                if compact and (len(body) > COMPACT_INLINE_BYTES or len(body.encode("utf-8")) > COMPACT_INLINE_BYTES):
                     body = (f"# {message['role'].title()} input\n\n"
                             "The full input remains in the owning Run and is opened on demand.\n\n"
                             f"- [Open Run]({state['run_ref']})\n"
-                            f"- [Open event stream]({state['events_ref']})\n")
+                            f"- [Input event {seq}]({state['events_ref']}?after={seq-1}&follow=false)\n")
                 files[path] = body
                 state["inputs"].append({"path": path, "role": message["role"], "event": seq})
         elif kind in {"tool_requested", "tool_started"}:
