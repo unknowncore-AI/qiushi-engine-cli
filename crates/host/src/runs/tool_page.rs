@@ -7,6 +7,8 @@ use serde_json::Value;
 use std::io::{self, Write};
 
 const LIMIT: usize = 32 * 1024;
+const PREVIEW: usize = 128 * 1024;
+const STRUCTURED: usize = 512 * 1024;
 
 // Only the terminal's summary opts in to this view. Never expose a
 // shortened record as the original I/O to a client or a model.
@@ -29,8 +31,8 @@ pub(super) fn summary(mut record: RunToolRecord) -> Summary {
     if let Some(result) = &mut record.result {
         for block in &mut result.content {
             if let ContentBlock::Text { text } = block {
-                if text.len() > 512 * 1024 {
-                    text.truncate(text.floor_char_boundary(128 * 1024));
+                if text.len() > STRUCTURED {
+                    text.truncate(text.floor_char_boundary(PREVIEW));
                     // A JSON prefix must never be parsed as a complete result.
                     text.push_str("\n…");
                     partial = true;
@@ -39,6 +41,63 @@ pub(super) fn summary(mut record: RunToolRecord) -> Summary {
         }
     }
     Summary { record, partial }
+}
+
+// A JSON string can end mid-scalar or mid-escape at any byte boundary.
+// Canonical serde_json emits at most six bytes for a single control code.
+// Decode a complete prefix only, expanding the read for escape-heavy text.
+fn prefix(
+    encoded_len: usize,
+    fetch: &dyn Fn(usize, usize) -> Result<Vec<u8>>,
+) -> Result<Option<String>> {
+    let mut bytes = vec![b'"'];
+    let mut target = PREVIEW + 8;
+    loop {
+        let start = bytes.len() - 1;
+        let end = target.min(encoded_len);
+        bytes.extend(fetch(start, end - start)?);
+        // If the final character was cut, retry from its first byte on
+        // the next fetch. No earlier byte needs to be fetched again.
+        for _ in 0..=5 {
+            bytes.push(b'"');
+            let decoded = serde_json::from_slice::<String>(&bytes);
+            bytes.pop();
+            if let Ok(mut text) = decoded {
+                if text.len() >= PREVIEW {
+                    text.truncate(text.floor_char_boundary(PREVIEW));
+                    text.push_str("\n…");
+                    return Ok(Some(text));
+                }
+                break;
+            }
+            bytes.pop();
+        }
+        if end == encoded_len || end >= 6 * PREVIEW + 8 {
+            return Ok(None);
+        }
+        target = (target * 2).min(6 * PREVIEW + 8);
+    }
+}
+
+pub(super) fn text_summary(
+    mut record: RunToolRecord,
+    size: usize,
+    encoded_len: usize,
+    fetch: &dyn Fn(usize, usize) -> Result<Vec<u8>>,
+) -> Result<Option<Summary>> {
+    if size <= STRUCTURED {
+        return Ok(None);
+    }
+    let Some(text) = prefix(encoded_len, fetch)? else {
+        return Ok(None);
+    };
+    let Some(result) = record.result.as_mut() else {
+        return Ok(None);
+    };
+    result.content[0] = ContentBlock::Text { text };
+    let mut preview = summary(record);
+    preview.partial = true;
+    Ok(Some(preview))
 }
 
 struct Window {
@@ -103,6 +162,53 @@ pub(super) fn read(record: &RunToolRecord, offset: usize) -> Result<Option<Page<
         bytes: Vec::new(),
     };
     let encoded = encode(&mut out, record);
+    finish(record, offset, out, encoded)
+}
+
+// Pretty JSON changes indentation, but the bytes *inside* the encoded
+// string are identical. Splice only the visible interval between the two
+// halves of the empty-result rendering, even for deep cursors.
+pub(super) fn read_text<'a>(
+    record: &'a RunToolRecord,
+    offset: usize,
+    encoded_len: usize,
+    fetch: &dyn Fn(usize, usize) -> Result<Vec<u8>>,
+) -> Result<Option<Page<'a>>> {
+    if has_float(&record.call.arguments) {
+        return Ok(None);
+    }
+    let result = serde_json::to_string_pretty(&record.result)?;
+    let Some(start) = result.find("\"text\": \"\"") else {
+        return Ok(None);
+    };
+    let (prefix, suffix) = result.split_at(start + "\"text\": \"".len());
+    let mut out = Window {
+        skip: offset,
+        bytes: Vec::new(),
+    };
+    let encoded = (|| -> Result<()> {
+        out.write_all(b"Arguments\n")?;
+        serde_json::to_writer_pretty(&mut out, &record.call.arguments)?;
+        out.write_all(b"\n\nResult\n")?;
+        out.write_all(prefix.as_bytes())?;
+        let from = out.skip.min(encoded_len);
+        out.skip -= from;
+        let count = (encoded_len - from).min(LIMIT + 1 - out.bytes.len());
+        if count != 0 {
+            out.bytes.extend(fetch(from, count)?);
+        }
+        out.write_all(suffix.as_bytes())?;
+        Ok(())
+    })();
+    finish(record, offset, out, encoded)
+}
+
+fn finish(
+    record: &RunToolRecord,
+    offset: usize,
+    mut out: Window,
+    encoded: Result<()>,
+) -> Result<Option<Page<'_>>> {
     let more = out.bytes.len() > LIMIT;
     if !more {
         encoded?;
@@ -208,6 +314,56 @@ mod tests {
         assert_eq!(all, expected);
         assert!(read(&record, expected.find('λ').unwrap() + 1).is_err());
         assert!(read(&record, expected.len()).is_err());
+    }
+
+    #[test]
+    fn partial_previews_never_split_unicode_or_escapes() {
+        for pattern in ["λ、光谱🔭", "\\\n\\\t\"", "\0", "x"] {
+            let text = pattern.repeat(STRUCTURED / pattern.len() + 1);
+            let json = serde_json::to_vec(&text).unwrap();
+            let body = &json[1..json.len() - 1];
+            let actual = prefix(body.len(), &|start, count| {
+                assert!(start + count < body.len());
+                Ok(body[start..start + count].to_vec())
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                actual,
+                format!("{}\n…", &text[..text.floor_char_boundary(PREVIEW)])
+            );
+        }
+    }
+
+    #[test]
+    fn text_windows_only_fetch_the_visible_bytes() {
+        let text = "Δλ🔬\\\n\t\"\0".repeat(26000);
+        let json = serde_json::to_vec(&text).unwrap();
+        let body = &json[1..json.len() - 1];
+        let mut record = RunToolRecord::default();
+        record.call.arguments = json!({"text":"", "path":"Δ.csv"});
+        record.result = Some(ToolResult {
+            content: vec![ContentBlock::Text { text: text.clone() }],
+            ..ToolResult::default()
+        });
+        let mut empty = record.clone();
+        empty.result.as_mut().unwrap().content[0] = ContentBlock::Text {
+            text: String::new(),
+        };
+        let mut offset = 0;
+        loop {
+            let page = read_text(&empty, offset, body.len(), &|i, n| {
+                assert!(n <= LIMIT + 1);
+                Ok(body[i..i + n].to_vec())
+            })
+            .unwrap()
+            .unwrap();
+            let original = read(&record, offset).unwrap().unwrap();
+            assert_eq!(page.text, original.text);
+            assert_eq!(page.next_offset, original.next_offset);
+            let Some(next) = page.next_offset else { break };
+            offset = next;
+        }
     }
 
     #[test]

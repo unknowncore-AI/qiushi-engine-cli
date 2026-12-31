@@ -171,3 +171,73 @@ impl Harness {
             working_directory: row.4.unwrap_or_else(|| ".".into()) })
     }
 }
+
+impl Harness {
+    /// Project a canonical one-block result without loading its text. The
+    /// callback sees an empty string in its place and can read any interval
+    /// of the original JSON string (escaped bytes, excluding its quotes).
+    /// None asks the caller to use the existing complete-record reader.
+    pub fn project_tool_text<T>(
+        &self,
+        run_id: &str,
+        call_id: &str,
+        project: impl FnOnce(RunToolRecord, usize, usize, &dyn Fn(usize, usize) -> Result<Vec<u8>>) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let mut db = self.inner.store.reader()?;
+        let tx = db.snapshot_transaction()?;
+        let meta = tx.query_row(Sql::new("indexed text tool",
+            "SELECT t.rowid,t.turn_id,t.status,t.call,t.index_data,octet_length(t.result),
+                    json_extract(r.snapshot,'$.spec.working_directory')
+             FROM tool_calls t JOIN runs r ON r.run_id=t.run_id
+             WHERE t.run_id=?1 AND t.tool_call_id=?2 AND json_extract(t.index_data,'$.text_bytes') IS NOT NULL",
+            "SELECT t.row_order,t.turn_id,t.status,t.call,t.index_data,octet_length(t.result),
+                    r.snapshot::jsonb#>>'{spec,working_directory}'
+             FROM tool_calls t JOIN runs r ON r.run_id=t.run_id
+             WHERE t.run_id=$1 AND t.tool_call_id=$2 AND t.index_data::jsonb ? 'text_bytes'"),
+            params![run_id, call_id], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?,
+                r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, usize>(5)?,
+                r.get::<_, Option<String>>(6)?))).optional()?;
+        let Some((row, turn_id, status, call, index, size, directory)) = meta else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        #[derive(Deserialize)]
+        struct TextIndex {
+            text_bytes: usize,
+            is_error: bool,
+            execution_json: Option<String>,
+        }
+        let index: TextIndex = serde_json::from_str(&index)?;
+        let result = ToolResult {
+            tool_call_id: call_id.into(),
+            content: vec![ContentBlock::Text { text: String::new() }],
+            is_error: index.is_error,
+            execution_id: index.execution_json.as_deref().map(serde_json::from_str).transpose()?,
+            assets: vec![],
+        };
+        let template = serde_json::to_string(&result)?;
+        let Some((prefix, _)) = template.split_once(r#""text":"""#) else { return Ok(None) };
+        let start = prefix.len() + r#""text":""#.len();
+        let Some(encoded) = size.checked_sub(template.len()).filter(|n| *n >= index.text_bytes)
+            else { return Ok(None) };
+        let record = RunToolRecord {
+            run_id: run_id.into(), turn_id, status, call: serde_json::from_str(&call)?,
+            result: Some(result), working_directory: directory.unwrap_or_else(|| ".".into()),
+        };
+        let out = project(record, index.text_bytes, encoded, &|offset, count| {
+            if offset > encoded || count > encoded - offset {
+                return Err(HarnessError::InvalidRequest("Outside the saved result".into()));
+            }
+            if tx.is_postgres() {
+                Ok(tx.query_row(Sql::new("saved result bytes", "",
+                    "SELECT substring(convert_to(result,'UTF8') FROM $3 FOR $4)
+                     FROM tool_calls WHERE run_id=$1 AND tool_call_id=$2"),
+                    params![run_id, call_id, start + offset + 1, count], |r| r.get(0))?)
+            } else {
+                Ok(tx.sqlite_cell_bytes("tool_calls", "result", row, start + offset, count)?)
+            }
+        })?;
+        tx.commit()?;
+        Ok(out)
+    }
+}

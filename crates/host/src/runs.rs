@@ -73,6 +73,18 @@ async fn read_tool_call(
     Query(query): Query<ToolRead>,
 ) -> Result<Response, ApiError> {
     blocking(move || {
+        if query.display_offset.is_some() || query.summary {
+            let page = host.harness.project_tool_text(&run_id, &tool_call_id, |record, size, len, read| {
+                if let Some(offset) = query.display_offset {
+                    Ok(tool_page::read_text(&record, offset, len, read)?.map(|p| Json(p).into_response()))
+                } else {
+                    Ok(tool_page::text_summary(record, size, len, read)?.map(|p| Json(p).into_response()))
+                }
+            })?;
+            if let Some(response) = page {
+                return Ok(response);
+            }
+        }
         let record = host.harness.read_tool_call(&run_id, &tool_call_id)?;
         if let Some(offset) = query.display_offset {
             if let Some(page) = tool_page::read(&record, offset)? {
