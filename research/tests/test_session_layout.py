@@ -278,6 +278,17 @@ class SessionLayoutTests(unittest.TestCase):
         self.assertEqual(files[goals_root + "/current.md"], "Initial spectral bound")
         self.assertEqual(writes, [goals_root + "/current.md"])
 
+        # Pre-digest exports still name the source that was last delivered.
+        def remove_digests(revision):
+            params = {"id": f"trace-goal:{sid}:{revision}"}
+            row = service.store.one("SELECT payload FROM research_outbox WHERE command_id=:id", params)
+            payload = json.loads(row["payload"])
+            del payload["projection"]["files"]
+            with service.store.transaction(sid):
+                db.execute("UPDATE research_outbox SET payload=:payload WHERE command_id=:id",
+                           {**params, "payload": json.dumps(payload)})
+
+        remove_digests(1)
         # Unmodified system projection advances to the new goal revision without duplicating bodies in SQL.
         writes.clear()
         service.revise_goal(sid, "Refined periodic boundary bound", reason="PBC", expected_revision=1, command_id="g2")
@@ -285,23 +296,31 @@ class SessionLayoutTests(unittest.TestCase):
         self.assertEqual(files[goals_root + "/original.md"], "Initial spectral bound")
         self.assertEqual(files[goals_root + "/current.md"], "Refined periodic boundary bound")
 
+        remove_digests(2)
+        files[goals_root + "/current.md"] = "Initial spectral bound"
+        writes.clear()
+        service.revise_goal(sid, "Alternate estimate", reason="Reassess", expected_revision=2, command_id="alternate")
+        drain()
+        self.assertEqual(files[goals_root + "/current.md"], "Initial spectral bound")
+        self.assertEqual(writes, [])
+
         # Researcher edits current.md in the workspace; subsequent projection preserves the edit and skips unchanged original.md.
         authored_note = "Refined periodic boundary bound\n\nResearcher note: hold L >= 40 fixed.\n"
         files[goals_root + "/current.md"] = authored_note
         writes.clear()
-        service.revise_goal(sid, "Third revision with L=80", reason="Scale", expected_revision=2, command_id="g3")
+        service.revise_goal(sid, "L=80 estimate", reason="Scale", expected_revision=3, command_id="g4")
         drain()
         self.assertEqual(files[goals_root + "/current.md"], authored_note)
         self.assertEqual(writes, [])
         for row in service.store.all("SELECT payload FROM research_outbox WHERE session_id=:s", {"s": sid}):
-            self.assertNotIn("Third revision with L=80", row["payload"])
+            self.assertNotIn("L=80 estimate", row["payload"])
             self.assertNotIn("Researcher note", row["payload"])
 
         # Removing the edited workspace file allows the next projection to restore from SQL authority.
         del files[goals_root + "/current.md"]
-        service.revise_goal(sid, "Fourth revision restored from authority", reason="Restore", expected_revision=3, command_id="g4")
+        service.revise_goal(sid, "Restored from authority", reason="Restore", expected_revision=4, command_id="g5")
         drain()
-        self.assertEqual(files[goals_root + "/current.md"], "Fourth revision restored from authority")
+        self.assertEqual(files[goals_root + "/current.md"], "Restored from authority")
         self.assertEqual(writes, [goals_root + "/current.md"])
 
 
