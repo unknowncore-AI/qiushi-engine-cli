@@ -94,12 +94,10 @@ def handoff_spirit_sql(dialect):
 
 
 def _has_budget_sql(dialect):
-    from aros_research.storage.sql import json_int
-    known = json_int(dialect, "usage_run.usage", "known_total_tokens")
-    total = json_int(dialect, "usage_run.usage", "total_tokens")
+    from .allowance import known_tokens_sql
+    used = known_tokens_sql(dialect, "owner.id")
     return f"""(owner.max_steps IS NULL OR (SELECT COUNT(*) FROM research_steps used WHERE used.session_id=owner.id)<owner.max_steps)
-        AND (owner.max_total_tokens IS NULL OR (SELECT COALESCE(SUM(COALESCE({known},{total},0)),0)
-            FROM research_runs usage_run WHERE usage_run.session_id=owner.id)<owner.max_total_tokens)"""
+        AND (owner.max_total_tokens IS NULL OR ({used})<owner.max_total_tokens)"""
 
 
 def _handoff_ready_sql(dialect):

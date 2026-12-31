@@ -25,6 +25,17 @@ def register(service, session_id):
     return group_id
 
 
+def known_tokens_sql(dialect, session):
+    # Match the full usage ledger, including older Runs with only total_tokens.
+    # The SQLite expression also keys research_token_totals.
+    if dialect == "sqlite":
+        amount = "COALESCE(json_extract(usage,'$.known_total_tokens'),json_extract(usage,'$.total_tokens'))"
+    else:
+        amount = "CAST(COALESCE(CAST(usage AS jsonb)->>'known_total_tokens',CAST(usage AS jsonb)->>'total_tokens') AS NUMERIC)"
+    return f"""SELECT COALESCE(SUM({amount}),0) FROM research_runs
+        WHERE session_id={session} AND usage IS NOT NULL"""
+
+
 def session_usage(service, session_id):
     session = service.store.require("research_sessions", session_id)
     group = service.store.one("""SELECT group_id,synced_revision,remote_revision

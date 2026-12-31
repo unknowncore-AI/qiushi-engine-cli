@@ -168,11 +168,12 @@ def _dialogue_source(service, session, actor, kind, parent):
         for row in select_conversation(session, actor)
     ]
     source["control_epoch"] = control_epoch(service, session["id"])
-    source["runs"] = service.store.all("""SELECT r.id,r.revision,r.status,r.consumed FROM research_runs r
-        LEFT JOIN research_steps s ON s.id=r.step_id
+    source["runs"] = service.store.history_rows(
+        {name: "r." + name for name in ("id", "revision", "status", "consumed")},
+        """research_runs r LEFT JOIN research_steps s ON s.id=r.step_id
         WHERE r.session_id=:session AND (r.id=:parent OR (r.kind IN ('core','spirit') AND s.status='committed')
-            OR (r.kind='spirit' AND r.step_id IS NULL AND r.status='completed' AND r.consumed=1))
-        ORDER BY r.id""", {"session": session["id"], "parent": parent})
+            OR (r.kind='spirit' AND r.step_id IS NULL AND r.status='completed' AND r.consumed=1))""",
+        "r.id", {"session": session["id"], "parent": parent})
     return source
 
 

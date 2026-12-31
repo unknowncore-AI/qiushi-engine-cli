@@ -232,7 +232,8 @@ def watch(service, session_id):
                 "SELECT id,status,max_steps FROM research_loops WHERE session_id=:session AND id=:loop",
                 {**values, "loop": session["current_loop"]})
             limit = service.store.one("SELECT max_total_tokens FROM research_sessions WHERE id=:session", values)
-            session["budget"] = service._budget({**session, **limit, "usage": service._usage(session_id)})
+            usage = {"known_total_tokens": service._known_tokens(session_id)}
+            session["budget"] = service._budget({**session, **limit, "usage": usage})
         return session
 
 

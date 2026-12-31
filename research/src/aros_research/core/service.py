@@ -519,6 +519,11 @@ class ResearchService:
             {"session": session_id})
         return control_view(command) if command else None
 
+    def _known_tokens(self, session_id):
+        from .allowance import known_tokens_sql
+        query = known_tokens_sql(self.db.dialect, ":session")
+        return int(self.db.execute(query, {"session": session_id}).fetchone()[0])
+
     def _usage(self, session_id, *, runs=None):
         rows = runs if runs is not None else self.store.all(
             "SELECT id,usage FROM research_runs WHERE session_id=:session", {"session": session_id})
@@ -544,7 +549,8 @@ class ResearchService:
                 else:
                     cache_unknown[key] = None
             for key in totals:
-                known_totals[key] += usage.get("known_" + key, usage.get(key)) or 0
+                amount = usage.get("known_" + key)
+                known_totals[key] += amount if amount is not None else (usage.get(key) or 0)
                 if usage.get(key) is not None:
                     totals[key] += usage[key]
                 else:
@@ -622,7 +628,8 @@ class ResearchService:
         from aros_research.context.conversation import goal_editor
         session["goal_source"] = goal_editor(session, goal)
         if not recheck or session["max_total_tokens"] is not None:
-            session["usage"] = self._usage(session_id)
+            # Compiler budgets need the amount, never individual attempt lists.
+            session["usage"] = {"known_total_tokens": self._known_tokens(session_id)}
         if recheck == "branch":
             return session
         session["loops"] = self.store.all("SELECT * FROM research_loops WHERE session_id=:session ORDER BY ordinal", params)

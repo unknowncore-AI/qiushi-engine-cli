@@ -46,9 +46,14 @@ class ResearchHistoryTests(TestCase):
                 from aros_research.storage.heads import HEADS
                 migrate(db, HEADS["research"])
                 self.assertEqual([dict(row) for row in db.execute("SELECT * FROM research_runs")], [run])
-                family = next(i for i in sa.inspect(db.connection).get_indexes("research_runs")
-                              if i["name"] == "research_run_family")
-                self.assertEqual(family["column_names"][:3], ["session_id", "step_id", "parent_run_id"])
+                self.assertIn("research_run_family", [row[1] for row in db.execute("PRAGMA index_list(research_runs)")])
+                family = [row[2] for row in db.execute("PRAGMA index_info(research_run_family)")]
+                self.assertEqual(family[:3], ["session_id", "step_id", "parent_run_id"])
+                from aros_research.core.allowance import known_tokens_sql
+                total = known_tokens_sql(db.dialect, ":session")
+                self.assertEqual(db.execute(total, {"session": "s"}).fetchone()[0], 17)
+                plan = db.execute("EXPLAIN QUERY PLAN " + total, {"session": "s"})
+                self.assertTrue(any("research_token_totals" in row[3] for row in plan))
 
     def test_sqlite_panel_reads_ownership_from_the_session_order_index_after_upgrade(self):
         from aros_research.storage.heads import HEADS
