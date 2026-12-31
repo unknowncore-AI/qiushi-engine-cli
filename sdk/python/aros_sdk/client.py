@@ -101,6 +101,9 @@ def discover_local_service(data_dir: str | Path | None = None) -> LocalServiceCo
         raise ValueError("Multiple local services found. Pass data_dir explicitly.")
     root, = found
     cfg = json.loads((root / "service/config.json").read_text(encoding="utf-8"))
+    owner = cfg.get("data_dir")
+    if owner is not None and not root.samefile(owner):
+        raise ValueError(f"Service configuration at {root} belongs to a different data directory: {owner}")
     return LocalServiceConfig(
         data_dir=root,
         workspace=Path(cfg["workspace"]),

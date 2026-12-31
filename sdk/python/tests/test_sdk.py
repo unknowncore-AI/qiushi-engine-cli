@@ -125,6 +125,14 @@ class ArosSdkTests(unittest.TestCase):
             self.assertEqual(cfg.host_url, "http://127.0.0.1:18780")
             self.assertEqual(cfg.workspace, home / "Research")
 
+            copy = Path(root) / "backup"
+            (copy / "service").mkdir(parents=True)
+            (copy / "service/config.json").write_bytes((state / "service/config.json").read_bytes())
+            with patch.object(ArosClient, "health") as health:
+                with self.assertRaisesRegex(ValueError, "different data directory"):
+                    ArosClient.from_local(copy)
+                health.assert_not_called()
+
     def test_ambiguous_discovery_needs_an_explicit_directory(self):
         with tempfile.TemporaryDirectory() as root:
             dirs = [Path(root) / name for name in ("first", "second")]
