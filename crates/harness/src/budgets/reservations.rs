@@ -856,11 +856,42 @@ mod tests {
         }) };
         assert_single_closing_owner(storage.domain("owner"));
         assert_unreported_settlement(storage.domain("missing"));
+        assert_interrupted_stream(storage.domain("stream"));
         assert_historical_usage(storage.domain("history"));
         assert_later_input(storage.domain("later"));
         let fixture = Fixture::with_storage(Some(10_000), storage);
         let retained = prepare_release_waiters(&fixture);
         assert_released_waiters(&fixture, &retained);
+    }
+
+    #[test]
+    fn interrupted_stream_requires_all_choices_to_finish_across_pages() {
+        assert_interrupted_stream(Default::default());
+    }
+
+    fn assert_interrupted_stream(storage: aros_storage::StoreConfig) {
+        let fixture = Fixture::with_storage(Some(10_000), storage);
+        let harness = &fixture.harness;
+        for (id, expected) in [("partial", None), ("final", Some(38))] {
+            fixture.run(id);
+            let (turn, attempt) = fixture.admit(id, None, &forecast(800, 1500, 1500)).unwrap();
+            let delta = |data| json!({"turn_id":turn,"attempt_id":attempt,"event_type":"message","data":data});
+            let store = &harness.inner.store;
+            store.append_model_delta(id, delta(json!({"choices":[{"index":0,"finish_reason":null}]}))).unwrap();
+            let fragments = vec![delta(json!({"choices":[{"index":1,"delta":{"content":"Δ"}}]})); 128];
+            for _ in 0..3 {
+                store.append_model_deltas(id, &fragments).unwrap();
+            }
+            let mut choices = vec![json!({"index":1,"finish_reason":"stop"})];
+            if id == "final" {
+                choices.push(json!({"index":0,"finish_reason":"stop"}));
+            }
+            store.append_model_delta(id, delta(json!({"choices":choices,
+                "usage":{"prompt_tokens":31,"completion_tokens":7,"total_tokens":38}}))).unwrap();
+            let error = HarnessError::Provider("Stream closed before DONE".into());
+            harness.record_attempt_error(id, &turn, &attempt, &error, "failed").unwrap();
+            assert_eq!(harness.run_usage_summary(id).unwrap().total_tokens, expected);
+        }
     }
 
     #[test]

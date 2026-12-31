@@ -40,7 +40,15 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
 }
 
 pub(crate) fn recover_attempt_usage(db: &Connection, attempt: &str) -> Result<Option<Usage>> {
-    let (run, response, model, operation): (Option<String>, Option<String>, Option<String>, Option<String>) = db.query_row(
+    let recovered = read_attempt_usage(attempt, || Ok(db))?;
+    save_attempt_usage(db, attempt, recovered)
+}
+
+pub(crate) fn read_attempt_usage<C: std::ops::Deref<Target = Connection>>(
+    attempt: &str,
+    connection: impl Fn() -> Result<C>,
+) -> Result<(Option<Usage>, &'static str)> {
+    let (run, response, model, operation): (Option<String>, Option<String>, Option<String>, Option<String>) = connection()?.query_row(
         crate::store::queries::ATTEMPT_USAGE_CONTEXT, [attempt], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let model: Option<ModelConfig> = model.map(|s| serde_json::from_str(&s)).transpose()?;
     let provider = model.as_ref().map_or("openai_compatible", |m| m.provider.as_str());
@@ -50,15 +58,35 @@ pub(crate) fn recover_attempt_usage(db: &Connection, attempt: &str) -> Result<Op
     } else if let Some(response) = response {
         (Some(crate::model::ModelClient::usage(provider, &serde_json::from_str(&response)?)), "response")
     } else {
-        let values = db.prepare(crate::store::queries::ATTEMPT_STREAM_USAGE)?
-            .query_map(params![run,attempt], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let deltas: Vec<Value> = values.iter().map(|s| serde_json::from_str::<aros_protocol::RunEvent>(s).map(|event| event.data))
-            .collect::<std::result::Result<_, _>>()?;
-        let usage = crate::model::reported_usage::reported_usage(provider, &deltas);
+        // A dropped connection can leave a long stream with no response.
+        // Keep only the provider's terminal state between pages. Release
+        // each pooled reader before decoding so live views can make progress.
+        const PAGE: usize = 256;
+        let mut stream = crate::model::reported_usage::StreamUsage::new(provider);
+        let mut after = -1_i64;
+        loop {
+            let rows = connection()?.query_repeated(crate::store::queries::ATTEMPT_STREAM_USAGE,
+                params![run, attempt, after, PAGE as i64])?;
+            let last = rows.len() < PAGE;
+            for row in rows {
+                after = row.get(0)?;
+                let event: RunEvent = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                stream.observe(&event.data);
+            }
+            if last { break; }
+        }
+        let usage = stream.finish();
         let source = if usage.is_some() { "stream" } else { "unreported" };
         (usage, source)
     };
+    Ok((usage, source))
+}
+
+pub(crate) fn save_attempt_usage(
+    db: &Connection,
+    attempt: &str,
+    (usage, source): (Option<Usage>, &'static str),
+) -> Result<Option<Usage>> {
     let counts = usage.clone().unwrap_or_default();
     db.execute(crate::store::queries::UPDATE_USAGE,
         params![attempt,counts.input_tokens,counts.output_tokens,counts.total_tokens,source])?;

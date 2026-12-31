@@ -67,10 +67,10 @@ pub const ATTEMPT_USAGE_CONTEXT: Sql<'static> = Sql::new(
 
 pub const ATTEMPT_STREAM_USAGE: Sql<'static> = Sql::new(
     "attempt_stream_usage",
-    r#"SELECT event FROM events
+    r#"SELECT seq,event FROM events
             WHERE run_id=?1 AND json_extract(event,'$.kind')='model_delta'
-            AND json_extract(event,'$.data.attempt_id')=?2 ORDER BY seq"#,
-    r#"SELECT event FROM events WHERE run_id=$1 AND index_data::jsonb->>'kind'='model_delta' AND index_data::jsonb#>>'{data,attempt_id}'=$2 ORDER BY seq"#,
+            AND json_extract(event,'$.data.attempt_id')=?2 AND seq>?3 ORDER BY seq LIMIT ?4"#,
+    r#"SELECT seq,event FROM events WHERE run_id=$1 AND index_data::jsonb->>'kind'='model_delta' AND index_data::jsonb#>>'{data,attempt_id}'=$2 AND seq>$3 ORDER BY seq LIMIT $4"#,
 );
 
 pub const UPDATE_USAGE: Sql<'static> = Sql::new(
