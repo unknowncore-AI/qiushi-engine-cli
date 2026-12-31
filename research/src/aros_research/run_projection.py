@@ -10,8 +10,9 @@ def spec_control_projection(spec):
     return control
 
 
-def context_position(snapshot):
-    return {"context_version": snapshot.get("context_version", 0), "message_count": len(snapshot["messages"]),
+def context_position(snapshot, *, message_count=None):
+    return {"context_version": snapshot.get("context_version", 0),
+            "message_count": len(snapshot["messages"]) if message_count is None else message_count,
             "context_policy": (snapshot.get("spec") or {}).get("context_policy")}
 
 
