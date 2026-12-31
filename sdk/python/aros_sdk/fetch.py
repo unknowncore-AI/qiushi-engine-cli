@@ -2,7 +2,7 @@
 import argparse
 import os
 from http.client import HTTPException
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from shutil import copyfileobj
 
@@ -31,6 +31,20 @@ def fetch(results, session_id, message_id, destination, *, tree=False):
     return download_files(results, results.message(session_id, message_id), destination, tree=tree)
 
 
+def _workspace_relative_path(value):
+    """Interpret recorded workspace paths independently of the client OS."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("Expected a workspace-relative filename")
+    normalized = value.replace("\\", "/")
+    if (normalized.startswith("/")
+            or normalized.startswith("workspace://")
+            or (len(normalized) >= 2 and normalized[0].isalpha() and normalized[1] == ":")):
+        raise ValueError("Expected a workspace-relative filename")
+    path = PurePosixPath(normalized)
+    if not path.name or ".." in path.parts:
+        raise ValueError("Expected a workspace-relative filename")
+    return Path(*path.parts)
+
 def download_files(results, publication, destination, *, tree=False, latest_step=False):
     outputs = publication.get("outputs") or {}
     files = outputs.get("files", [])
@@ -50,10 +64,8 @@ def download_files(results, publication, destination, *, tree=False, latest_step
     destination.mkdir(parents=True)
     for file in files:
         try:
-            path = Path(file["path"])
+            path = _workspace_relative_path(file["path"])
             if tree:
-                if path.anchor or ".." in path.parts or not path.name:
-                    raise ValueError("Expected a workspace-relative filename")
                 target = destination / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists():
