@@ -270,7 +270,7 @@ enum Data {
     Lines(Vec<(Tone, String)>),
     List(Vec<Item>),
     Created(Item),
-    Conversation(side::Thread),
+    Conversation(side::Thread, Option<u64>),
     Sent(Option<String>),
     Stopped,
 }
@@ -283,6 +283,7 @@ enum PageTurn {
 
 enum Request {
     Read,
+    OpenThread(Option<u64>),
     Browse(PageTurn),
     Ask(Question),
     Stop(String),
@@ -906,14 +907,22 @@ impl Desk {
         };
         let cursor = page.cursor(turn).map(str::to_owned);
         let project = self.project.as_ref().map(|p| p.id.clone());
-        let before = page.before;
+        let before = match request {
+            Request::OpenThread(before) => before,
+            _ => page.before,
+        };
         let confirm = match (&request, place) {
-            (Request::Read, Observer) => page.retry_id().map(str::to_owned),
+            (Request::Read | Request::OpenThread(None), Observer) => {
+                page.retry_id().map(str::to_owned)
+            }
             _ => None,
         };
         let (tx, rx) = mpsc::channel();
         page.pending = Some(rx);
-        page.submitting = !matches!(request, Request::Read | Request::Browse(_));
+        page.submitting = matches!(
+            request,
+            Request::Ask(_) | Request::Stop(_) | Request::Create(_)
+        );
         page.notice.clear();
         page.next_poll = None;
         thread::spawn(move || {
@@ -932,7 +941,7 @@ impl Desk {
                             side::read_thread(&api, &id, None, Some(&question.command_id))
                                 .ok()
                                 .filter(|thread| thread.confirmed_command_id.is_some())
-                                .map(Data::Conversation)
+                                .map(|thread| Data::Conversation(thread, None))
                                 .ok_or(error)
                         });
                     }
@@ -943,12 +952,10 @@ impl Desk {
                     _ => {}
                 }
                 match place {
-                    Observer => Ok(Data::Conversation(side::read_thread(
-                        &api,
-                        &id,
+                    Observer => Ok(Data::Conversation(
+                        side::read_thread(&api, &id, before, confirm.as_deref())?,
                         before,
-                        confirm.as_deref(),
-                    )?)),
+                    )),
                     Progress => Ok(Data::Lines(side::load(&api, &id, side::Channel::Observe)?)),
                     Sessions | Projects => {
                         let owner = scope::from_record(&scope)?;
@@ -1033,7 +1040,9 @@ impl Desk {
                 page.lines = lines;
                 page.width = 0;
             }
-            Ok(Data::Conversation(reply)) => {
+            Ok(Data::Conversation(reply, before)) => {
+                page.follow |= page.before != before;
+                page.before = before;
                 if let Some(command_id) = &reply.confirmed_command_id {
                     page.accept_receipt(command_id);
                 }
@@ -1191,14 +1200,12 @@ impl Desk {
             Char('o')
                 if ctrl && place == Observer && page.pending.is_none() && page.older.is_some() =>
             {
-                page.before = page.older;
-                page.follow = true;
-                self.start(place, Request::Read);
+                let before = page.older;
+                self.start(place, Request::OpenThread(before));
             }
             Char('l') if ctrl && place == Observer && page.pending.is_none() => {
-                page.before = None;
-                page.follow = true;
-                self.start(place, Request::Read);
+                page.follow |= page.before.is_none();
+                self.start(place, Request::OpenThread(None));
             }
             Enter if place == Progress => return Some(Action::Show(Observer)),
             _ if place == Observer && super::line_break(key) => page.editor.insert("\n"),
@@ -1376,98 +1383,84 @@ impl Desk {
                 None,
             );
         }
-        let (name, placeholder, hint) = match place {
+        let (name, placeholder, actions): (_, _, &[&str]) = match place {
             Chooser => (
                 " Find › ",
                 "Filter views",
-                if w < 44 {
-                    "↑↓ select  Enter open  F1/Esc back"
-                } else {
-                    "↑↓ select   Enter open   F1 or Esc back"
-                },
+                &["↑↓ select", "Enter open", "F1/Esc back"],
             ),
             Projects if p.creation.is_some() => (
                 " New project › ",
                 "Project title",
-                "Enter create   Esc discard",
+                &["Enter create", "Esc discard"],
             ),
             Projects | Sessions if self.api.shared.is_some() => (
                 " Find › ",
                 "Filter list",
-                "Enter open   ↑↓ select   Esc back",
+                &["Enter open", "↑↓ select", "Esc back"],
             ),
             Projects => (
                 " Find › ",
                 "Project name",
-                "Enter open   Ctrl+N create   Esc back",
+                &["Enter open", "Ctrl+N create", "Esc back"],
             ),
             Sessions => (
                 " Find › ",
                 "Session title or ID",
-                "Enter open   Ctrl+N new   Esc back",
+                &["Enter open", "Ctrl+N new", "Esc back"],
             ),
-            Progress => (
-                "",
-                "",
-                if w < 47 {
-                    "Enter ask Copilot  Ctrl+R refresh  Esc"
-                } else {
-                    "Enter ask Copilot   Ctrl+R refresh   Esc chat"
-                },
-            ),
+            Progress => ("", "", &["Enter ask Copilot", "Ctrl+R refresh", "Esc chat"]),
             Observer => {
-                let hint = if reading {
-                    "↑↓ scroll   Esc edit   End latest"
+                let keys: &[&str] = if reading {
+                    &["↑↓ scroll", "Esc edit", "End latest"]
                 } else if p.submitting {
-                    "Editing next question   Esc chat"
-                } else if p.editor.retry().is_some() && p.running_id.is_none() && p.before.is_none()
-                {
-                    if p.other.is_some() {
-                        "Enter retry  Ctrl+P switch drafts  Esc"
+                    &["Editing next question", "Esc chat"]
+                } else if p.before.is_some() {
+                    if p.older.is_some() {
+                        &["Ctrl+L latest", "Ctrl+O older", "Esc chat"]
                     } else {
-                        "Enter retry   Ctrl+R refresh   Esc chat"
+                        &["Ctrl+L latest", "Esc chat"]
+                    }
+                } else if p.editor.retry().is_some() && p.running_id.is_none() {
+                    if p.other.is_some() {
+                        &["Enter retry", "Ctrl+P switch drafts", "Esc chat"]
+                    } else {
+                        &["Enter retry", "Ctrl+R refresh", "Esc chat"]
                     }
                 } else if p.other.is_some() {
-                    if w < 50 {
-                        "Ctrl+P switch drafts   Esc chat"
-                    } else {
-                        "Ctrl+P switch drafts   Ctrl+R refresh   Esc chat"
-                    }
-                } else if p.before.is_some() {
-                    "Ctrl+L latest   Ctrl+O older   Esc chat"
+                    &["Ctrl+P switch drafts", "Esc chat", "Ctrl+R refresh"]
                 } else if p.running_id.is_some() {
-                    "Ctrl+T stop this reply   Esc chat"
-                } else if p.older.is_some() && w < 53 {
-                    "Enter ask   Ctrl+O older   Esc chat"
+                    &["Ctrl+T stop this reply", "Esc chat"]
                 } else if p.older.is_some() {
-                    "Enter ask   Ctrl+O older   Ctrl+R refresh   Esc chat"
+                    &["Enter ask", "Ctrl+O older", "Esc chat", "Ctrl+R refresh"]
                 } else {
-                    "Enter ask   ↑↓ history   Ctrl+R refresh   Esc chat"
+                    &["Enter ask", "↑↓ history", "Esc chat", "Ctrl+R refresh"]
                 };
-                (" Copilot › ", "Ask about this study", hint)
+                (" Copilot › ", "Ask about this study", keys)
             }
             _ => (
                 " Search › ",
                 "Type to filter",
                 match &p.catalog {
-                    _ if p.pending.is_some() => "Esc chat",
-                    _ if p.query != p.editor.text() => "Enter search   Ctrl+U clear   Esc chat",
-                    None => "Enter retry   Ctrl+R refresh   Esc chat",
+                    _ if p.pending.is_some() => &["Esc chat"],
+                    _ if p.query != p.editor.text() => {
+                        &["Enter search", "Ctrl+U clear", "Esc chat"]
+                    }
+                    None => &["Enter retry", "Ctrl+R refresh", "Esc chat"],
                     Some(_)
                         if p.turn(KeyCode::PageDown).is_some()
                             && p.turn(KeyCode::PageUp).is_some() =>
                     {
-                        "PgUp previous   PgDn more   Esc chat"
+                        &["PgUp previous", "PgDn more", "Esc chat"]
                     }
                     Some(_) if p.turn(KeyCode::PageDown).is_some() => {
-                        "PgDn more   Ctrl+R refresh   Esc chat"
+                        &["PgDn more", "Ctrl+R refresh", "Esc chat"]
                     }
                     Some(_) if p.turn(KeyCode::PageUp).is_some() => {
-                        "PgUp previous   Ctrl+R refresh   Esc chat"
+                        &["PgUp previous", "Ctrl+R refresh", "Esc chat"]
                     }
-                    Some(c) if c.entries.is_empty() => "Ctrl+R refresh   Esc chat",
-                    Some(_) if w < 55 => "↑↓ select   Enter details   Esc chat",
-                    Some(_) => "↑↓ select   Enter details   Ctrl+R refresh   Esc chat",
+                    Some(c) if c.entries.is_empty() => &["Ctrl+R refresh", "Esc chat"],
+                    Some(_) => &["↑↓ select", "Enter details", "Esc chat", "Ctrl+R refresh"],
                 },
             ),
         };
@@ -1487,8 +1480,9 @@ impl Desk {
             }
             rows.extend(input);
         }
-        if h > 1 {
-            rows.push(paint(Tone::Muted, clip(&format!("  {hint}"), w)));
+        if h > 1 && w > 2 {
+            let hint = projects::hints(w.saturating_sub(2), actions);
+            rows.push(paint(Tone::Muted, format!("  {hint}")));
         }
         (rows, cursor)
     }
@@ -1604,6 +1598,49 @@ mod tests {
     }
 
     #[test]
+    fn copilot_only_leaves_history_after_the_latest_page_arrives() {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"about:blank".parse().unwrap(),
+        );
+        let mut desk = Desk::new(&api, &serde_json::json!({"id":"A"}));
+        desk.paste(Observer, "Next question");
+        desk.pages.get_mut(&Observer).unwrap().before = Some(3);
+        desk.key(
+            Observer,
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+        );
+        let (tx, rx) = mpsc::channel();
+        desk.pages.get_mut(&Observer).unwrap().pending = Some(rx);
+        tx.send(Err("Page unavailable".into())).unwrap();
+        assert!(desk.poll(Observer));
+        let hint = desk.bottom(Observer, 39, 12, false).0.pop().unwrap();
+        assert!(hint.contains("Ctrl+L latest") && !hint.contains("Ctrl+O"));
+        desk.key(Observer, KeyCode::Enter.into());
+        let page = desk.pages.get_mut(&Observer).unwrap();
+        assert!(page.pending.is_none());
+        assert_eq!(page.editor.text(), "Next question");
+
+        let (tx, rx) = mpsc::channel();
+        page.pending = Some(rx);
+        let data = serde_json::json!({"items":[{"actor":"human","content":"Earlier"}]});
+        tx.send(Ok(Data::Conversation(
+            side::conversation(&data).unwrap(),
+            None,
+        )))
+        .unwrap();
+        assert!(desk.poll(Observer));
+        let hint = desk.bottom(Observer, 39, 12, false).0.pop().unwrap();
+        assert!(hint.contains("Enter ask") && !hint.contains('…'));
+        assert!(desk
+            .pages
+            .get_mut(&Observer)
+            .unwrap()
+            .ask_request()
+            .is_some());
+    }
+
+    #[test]
     fn long_answer_opens_at_its_start_and_refresh_keeps_the_readers_place() {
         let api = ResearchApi::new(
             &reqwest::blocking::Client::new(),
@@ -1621,8 +1658,11 @@ mod tests {
                 {"actor":"copilot","state":"complete",
                  "content":format!("## First batch\n\n{}Last detail", "note\n\n".repeat(20))}
             ]});
-            tx.send(Ok(Data::Conversation(side::conversation(&data).unwrap())))
-                .unwrap();
+            tx.send(Ok(Data::Conversation(
+                side::conversation(&data).unwrap(),
+                None,
+            )))
+            .unwrap();
             assert!(desk.poll(Observer));
             desk.body(Observer, 40, 14)
         };
