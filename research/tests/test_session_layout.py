@@ -40,6 +40,24 @@ class SessionLayoutTests(unittest.TestCase):
                 with self.subTest(path=path), self.assertRaises(ValueError):
                     create(working_directory=path)
 
+    def test_loop_receipt_starts_once_and_keeps_the_full_view_available(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        wake = []
+        app = ResearchApplication(root, None, wake=wake.append)
+        with app.service() as service:
+            sid = service.create_session("Inspect", scope={"user_id": "u", "workspace_id": "w"},
+                workspace_root=root, model={"model": "fixture"}, sync_instruction_files=False)["id"]
+        url = f"/v1/research/sessions/{sid}/loops"
+        command = {"command_id": "start-one"}
+        with patch("aros_research.views.session_view", side_effect=AssertionError("unexpected full view")):
+            receipt = app.dispatch("POST", url + "?view=receipt", command)
+        self.assertEqual(wake, [sid])
+        full = app.dispatch("POST", url, command)
+        self.assertEqual(receipt, {"id": sid, "current_loop": full["current_loop"]})
+        self.assertTrue(receipt["current_loop"])
+        self.assertEqual(len(full["loops"]), 1)
+        self.assertEqual(full["goal"], "Inspect")
+
     def test_explicit_root_is_not_a_retry_of_default_session_storage(self):
         from aros_research.core.store import CommandConflict
 

@@ -619,14 +619,22 @@ fn start_recovery(
     )
 }
 
-pub(super) fn start(api: &ResearchApi, id: &str, command_id: &str, jsonl: bool) -> Result<Value> {
+pub(super) fn start(
+    api: &ResearchApi,
+    id: &str,
+    command_id: &str,
+    jsonl: bool,
+    receipt: bool,
+) -> Result<Value> {
     // A closed output pipe must not prevent the accepted study from starting.
     let announced = if jsonl { session_line(id, 0) } else { Ok(()) };
     let start_id = format!("{command_id}:start");
+    let compact = receipt && api.shared.is_none();
+    let query = [("view", "receipt".into())];
     let session = api
         .request(
             &["sessions", id, "loops"],
-            &[],
+            if compact { &query } else { &[] },
             Some(&json!({"command_id": start_id})),
         )
         .map_err(|error| {
@@ -778,7 +786,10 @@ fn follow(
     initial: Option<&Value>,
 ) -> Result<(Value, &'static str)> {
     let mut previous = String::new();
-    let mut compact = initial.is_some_and(|s| s.get("handoff_status").is_some());
+    let mut compact = initial.is_some_and(|s| {
+        s.get("handoff_status").is_some()
+            || (s.get("current_loop").is_some() && s.get("status").is_none())
+    });
     loop {
         let mut progress = if compact && output.jsonl {
             api.request(

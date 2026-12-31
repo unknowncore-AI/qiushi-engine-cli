@@ -1322,7 +1322,9 @@ pub fn launch(
     let json = task.json;
     let (created, command_id) = create_session(&api, task, entry)?;
     let session_id = field(&created, "id");
-    let session = wait::start(&api, session_id, &command_id, output.jsonl)?;
+    // Joining or following reads the current view separately. A one-shot command prints the full response.
+    let receipt = wait || follow || interactive;
+    let session = wait::start(&api, session_id, &command_id, output.jsonl, receipt)?;
     if wait || follow {
         return wait::finish(&api, session_id, json, output, 0, Some(&session));
     }
@@ -1489,7 +1491,7 @@ pub fn run_scoped(api: ResearchApi, command: SessionCommand) -> Result<()> {
             };
             let (mut session, command_id) = create_session(&api, task, entry)?;
             if start {
-                session = wait::start(&api, field(&session, "id"), &command_id, false)?;
+                session = wait::start(&api, field(&session, "id"), &command_id, false, false)?;
             }
             print(&session, json, |s| {
                 display::session(s, &api.command_prefix())

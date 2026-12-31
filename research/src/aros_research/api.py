@@ -608,7 +608,8 @@ class ResearchApplication:
                                                     command_id="reply:" + result["id"])
                     elif action == "loops":
                         from .loop_compat import start_fields
-                        service.start_loop(session_id, command_id=command_id, include_snapshot=False, **start_fields(payload))
+                        result = service.start_loop(session_id, command_id=command_id, include_snapshot=False,
+                                                    **start_fields(payload))
                     elif action == "control":
                         operation = payload.pop("action")
                         controls = {"pause": service.pause, "resume": service.resume,
@@ -640,6 +641,8 @@ class ResearchApplication:
                     else:
                         raise ApiError(404, "not_found", "No such Session operation")
                     self.wake(session_id)
+                    if action == "loops" and query.get("view") == ["receipt"]:
+                        return result
                     if action in {"loops", "control", "goals", "budget", "advance"}:
                         from .core.execution_control import detail
                         return detail(service, session_view(service, session_id))
