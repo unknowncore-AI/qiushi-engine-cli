@@ -67,7 +67,12 @@ qiushi --goal-file study/cloaking.md --briefing study/baseline
 
 You can edit the brief before launch and add your LaTeX templates with `--briefing ./templates`. For your own study, run `qiushi` and paste the objective. **Alt+Enter** adds a line and **Enter** submits. Use `/goal-file goal.md` to read a file into the editor.
 
-In the interactive terminal, Spirit opens **Step 0** with your objective and materials. You can discuss the problem while Spirit prepares the study. Spirit can start the research loop when ready. The first Core step is **Step 1**. To launch the loop directly from an agent or script, use [`qiushi run`](#run-from-a-script).
+On a personal Host, **Workspace** shows where research files live. **Launch** shows the directory where you started the terminal command. For example, `--briefing ./templates` reads from Launch and copies the templates into the study in Workspace.
+
+| How you start | What happens first |
+| --- | --- |
+| `qiushi` or `qiushi --goal-file goal.md` in a terminal | **Step 0 · Spirit** reads your objective and materials. You can discuss the problem while Spirit prepares the study and starts the research loop. |
+| [`qiushi run`](#run-from-a-script), `--wait` or noninteractive input | **Step 1 · Direct** starts the first Core step. There is no preparation step to replay. |
 
 Type `/` for commands, use ↑ and ↓ to choose, **Tab** to complete and **Esc** to return to the draft. From the shell, `qiushi -h` gives a short guide and `qiushi --help` lists every command.
 
@@ -130,6 +135,7 @@ qiushi resume --pick
 | `/trace` · `/tool N` | List saved calls across runs and inspect one outcome, including after reconnecting |
 | **F5** · `/activity` | Expand or fold completed calls and file lists |
 | **F2** · **F3** · **F4** | Open Trajectory, Files or Results |
+| **0** in Trajectory | Revisit Spirit’s preparation when available. **Home** returns to the top of the trajectory. |
 | **F1** or **Tab** · **Esc** | Find any view or return to the conversation |
 | **←** **→** | Move between conversation, trajectory, observer, progress, files and results when the input is empty |
 | **F7** · **F8** | Ask Copilot in a separate conversation or read research progress |
