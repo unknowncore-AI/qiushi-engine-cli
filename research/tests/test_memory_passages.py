@@ -125,6 +125,54 @@ class MemoryPassages(TestCase):
             page = read_source(self.root, self.gateway, item["ref"], scope=self.scope, offset=first, limit=last-first)
             self.assertEqual(page["text"], item["excerpt"])
 
+    def test_full_step_links_only_the_same_visible_human_input_and_reopens_its_sources(self):
+        from aros_research.source_tools import session_reader
+
+        condition = "Only dry samples below 3 kHz."
+        source = {"ref": {"origin": "store", "object_id": "sample", "version_id": "v1"},
+                  "scope": self.scope, "title": "sample.csv"}
+        note = {"id": "correction", "actor": "human", "session_id": "lab", "human_user_id": "reader",
+                "recipient": None, "kind": "communication", "sources": [source],
+                "content": [{"type": "text", "text": "Impedance. " * 140 + condition}]}
+        later = {**note, "id": "follow-up", "content": [{"type": "text", "text": "Continue."}]}
+        self.memory.record_steps("lab", [{**self.step, "human_inputs": [note, later]}])
+        reading = self.memory.select_memory("lab", task="impedance")["retrieved_history"]
+        state = {"id": "lab", "mode": "discovery", "goal_revision": 1, "goal": "Measure",
+                 "original_goal": "Measure", "steps": [], "budget": {}, "tools": [session_reader()],
+                 "model": {"model": "local"}, "conversation": [note, later], "retrieved_history": reading}
+        compiler = ContextCompiler()
+
+        def compile_view(actor="Agent1", **changes):
+            messages, checkpoint = compiler.compile({**state, **changes}, actor=actor)
+            self.assertEqual(checkpoint["retrieved_history"], reading)
+            entry = next(m for m in messages if m["message_id"] == "context-retrieved-history")
+            item, = json.loads(entry["content"][0]["text"].split("\n", 1)[1])["items"]
+            return messages, item
+
+        for actor in ("Agent1", "SessionSpirit"):
+            messages, item = compile_view(actor)
+            self.assertEqual(encode(messages).count(condition), 1)
+            self.assertIn("Session conversation", item["record"]["human_inputs"][0]["content_reference"])
+            self.assertEqual(next(m for m in messages if m["message_id"] == note["id"])["content"][1], note["content"][0])
+            self.assertEqual(encode(messages).count("sample.csv"), 2)  # One attachment per human message.
+            self.assertFalse(item["complete"])
+            raw = read_source(self.root, self.gateway, item["ref"], scope=self.scope)
+            self.assertEqual(json.loads(raw["text"])["human_inputs"], [note, later])
+        revised = {**source, "ref": {**source["ref"], "version_id": "v2"}}
+        for changes in ({"id": "other"}, {"session_id": "parent"}, {"human_user_id": "other"},
+                        {"recipient": "Agent2"}, {"sources": [revised]}, {"content": later["content"]},
+                        {"in_reply_to": {"selected_options": {"question": ["B"]}}}):
+            with self.subTest(changes=changes):
+                _, item = compile_view(conversation=[{**note, **changes}, later])
+                self.assertEqual(item["record"]["human_inputs"][0]["content"], note["content"])
+        prior = {"session_id": "lab", "revision": 1, "run_id": "report", "through_event": 8,
+                 "source_cut": {"through_message": 1}, "content": {}}
+        archived, item = compile_view(spirit_memory=prior, conversation=[dict(note, seq=1), dict(later, seq=2)])
+        self.assertNotIn(note["id"], [message["message_id"] for message in archived])
+        self.assertEqual(item["record"]["human_inputs"][0]["content"], note["content"])
+        _, item = compile_view(tools=[])
+        self.assertEqual(item, retrieved(reading)["items"][0])
+
     def test_a_retained_step_does_not_cover_its_archived_user_message(self):
         condition = "Never extrapolate the impedance beyond 3 kHz."
         text = 'Impedance "α"\n' + "Table. " * 1200 + condition + " See sensor_loss.db. " + " Sample. " * 400
