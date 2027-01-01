@@ -475,6 +475,13 @@ fn scoped_search_has_stable_pages_across_new_revisions() {
     revise["object_id"] = second["ref"]["object_id"].clone();
     revise["expected_version"] = second["ref"]["version_id"].clone();
     execute(&mut store, revise).unwrap();
+    let mistyped = format!("{}\"", page["next_cursor"].as_str().unwrap());
+    let error = execute(
+        &mut store,
+        json!({"op":"find","scope":scope(),"query":"spectral","cursor":mistyped}),
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::Invalid(ref message) if message.contains("next_cursor")));
     let continuation = execute(
         &mut store,
         json!({"op":"find","scope":scope(),"query":"spectral","cursor":page["next_cursor"]}),

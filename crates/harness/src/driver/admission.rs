@@ -51,16 +51,7 @@ impl Harness {
             let group = budgets::group_allowance(transaction, id)?;
             let group_left = group.map(|(_, left)| left);
             if run_left == Some(0) || group_left == Some(0) {
-                let (reason, message) = if run_left == Some(0) {
-                    ("budget", "total token budget reached")
-                } else {
-                    ("budget_group", "shared model token budget reached")
-                };
-                snapshot.status = RunStatus::Waiting;
-                snapshot.waiting_reason = Some(reason.into());
-                snapshot.error = Some(HarnessError::InvalidRequest(message.into()).info());
-                emit(transaction, snapshot, RunEventKind::StatusChanged,
-                    json!({"status":snapshot.status,"waiting_reason":reason,"error":snapshot.error}))?;
+                budgets::wait_at_token_limit(transaction, snapshot, run_left == Some(0))?;
                 return Ok(None);
             }
             let group_limit = group.map(|(limit, _)| limit);

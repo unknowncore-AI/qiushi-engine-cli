@@ -1,4 +1,5 @@
 import json
+from functools import lru_cache
 
 from aros_research.run_statistics import model_queue_view
 from aros_research.storage.sql import json_int, json_text
@@ -27,18 +28,23 @@ def waiting_review_sql(dialect):
                 WHERE newer.session_id=s.id AND newer.loop_id=step.loop_id AND newer.ordinal>step.ordinal)"""
 
 
-def session_status_sql(service):
+def session_status_sql(service, *, batch=False):
+    return _session_status(service.db.dialect, batch)
+
+
+@lru_cache(maxsize=4)
+def _session_status(dialect, batch):
     from aros_research.spirit.boundary import UNPREPARED, attention_sql
+    from .decisions import pending_sql
     from .loops import alignment_pending_sql
 
-    dialect = service.db.dialect
     working = """EXISTS(SELECT 1 FROM research_runs r WHERE r.session_id=s.id
         AND r.kind!='auxiliary' AND r.consumed=0 AND r.status IN ('ready','running','pending_create'))"""
     return f"""CASE WHEN s.cancelled=1 THEN 'cancelled' WHEN s.paused=1 THEN 'paused'
-        WHEN EXISTS(SELECT 1 FROM research_decisions d WHERE d.session_id=s.id AND d.status='pending') THEN 'waiting_for_human'
+        WHEN {pending_sql('s.id', batch=batch)} THEN 'waiting_for_human'
         WHEN EXISTS(SELECT 1 FROM research_steps t WHERE t.session_id=s.id AND t.status='needs_attention') THEN 'needs_attention'
         WHEN EXISTS(SELECT 1 FROM research_replies q WHERE q.session_id=s.id AND q.state='needs_attention') THEN 'needs_attention'
-        WHEN {attention_sql(service)} THEN 'needs_attention'
+        WHEN {attention_sql(dialect)} THEN 'needs_attention'
         WHEN {model_attention_sql(dialect, 's.id')} THEN 'needs_attention'
         WHEN {working} THEN 'running'
         WHEN EXISTS(SELECT 1 FROM research_runs r WHERE r.session_id=s.id
@@ -138,10 +144,10 @@ def _run_error(row):
         return json.loads(row["run_error"])
 
 
-def update_activity(service, sessions):
+def update_activity(service, sessions, *, include_session=False):
     from aros_research.spirit.boundary import current_step_sql, latest_review_sql, retry_condition_sql
 
-    current = activity(service, [item["id"] for item in sessions])
+    current = activity(service, [item["id"] for item in sessions], include_session=include_session)
     blocked = {}
     for item in sessions:
         item.update(current[item["id"]])
@@ -163,20 +169,18 @@ def update_activity(service, sessions):
             blocked[row.pop("session_id")]["handoff_error"] = row
 
 
-def activity(service, session_ids):
-    if not session_ids:
-        return {}
+@lru_cache(maxsize=4)
+def _activity_sql(dialect, placeholders, include_session, batch):
     from .loops import handoff_status_sql
-    values = {f"session_{index}": ident for index, ident in enumerate(session_ids)}
-    placeholders = ",".join(f":{name}" for name in values)
-    dialect = service.db.dialect
-    rows = service.store.all(f"""SELECT s.id,s.current_loop,
+    extra = (f"s.scope,s.goal_revision,s.max_steps,{_session_status(dialect, batch)} AS session_status,"
+             if include_session else "")
+    return f"""SELECT s.id,s.current_loop,{extra}
         active_loop.status AS loop_status,active_loop.stage AS loop_stage,
         COALESCE({json_int(dialect, 'ending.data', 'goal_revision')},active_loop.goal_revision) AS loop_goal_revision,
         CASE WHEN {json_text(dialect, 'ending.data', 'status')}='stop'
                  AND {json_int(dialect, 'ending.data', 'goal_revision')}=s.goal_revision
             THEN {json_text(dialect, 'ending.data', 'source_message_id')} END AS stopped_by_message_id,
-        CASE WHEN active_loop.status='completed' THEN {handoff_status_sql(dialect)} END AS handoff_status,
+        CASE WHEN active_loop.status='completed' THEN {handoff_status_sql(dialect, batch=batch)} END AS handoff_status,
         step.ordinal AS step_number,step.phase AS step_phase,
         c.command_id,{json_text(dialect, 'c.payload', 'action')} AS action,
         c.state AS control_state,c.created_at AS requested_at,c.error AS control_error,
@@ -186,8 +190,9 @@ def activity(service, session_ids):
         {json_text(dialect, 'r.control_data', 'snapshot', 'error')} AS run_error,
         r.capacity_request,r.context_error,r.delegated_error,r.child_id,r.child_reason,
         review.id AS waiting_review_id,review.step_id AS waiting_step_id,
-        (SELECT error FROM research_outbox o WHERE o.run_id=r.id AND o.state='pending'
-            AND o.error IS NOT NULL ORDER BY o.seq LIMIT 1) AS delivery_error
+        (SELECT o.error FROM research_outbox o
+            WHERE o.session_id=r.session_id AND o.run_id=r.id AND o.state='pending'
+                AND o.error IS NOT NULL ORDER BY o.seq LIMIT 1) AS delivery_error
         FROM research_sessions s
         LEFT JOIN research_loops active_loop ON active_loop.id=s.current_loop
         LEFT JOIN research_events ending ON ending.seq=CASE WHEN active_loop.status='completed' THEN (
@@ -220,7 +225,16 @@ def activity(service, session_ids):
             ) r ON r.session_id=s.id AND r.position=1
         LEFT JOIN research_steps step ON step.id=r.step_id AND step.loop_id=s.current_loop
         LEFT JOIN research_runs review ON r.id IS NULL AND review.id=({waiting_review_sql(dialect)})
-        WHERE s.id IN ({placeholders})""", values)
+        WHERE s.id IN ({placeholders})"""
+
+
+def activity(service, session_ids, *, include_session=False):
+    if not session_ids:
+        return {}
+    values = {f"session_{index}": ident for index, ident in enumerate(session_ids)}
+    placeholders = ",".join(f":{name}" for name in values)
+    dialect = service.db.dialect
+    rows = service.store.all(_activity_sql(dialect, placeholders, include_session, len(values) > 1), values)
     result = {row["id"]: {
         **({"stopped_by_message_id": row["stopped_by_message_id"]} if row["stopped_by_message_id"] else {}),
         "loop_status": row["loop_status"], "loop_stage": row["loop_stage"],
@@ -232,6 +246,11 @@ def activity(service, session_ids):
         **model_queue_view(row),
         "error": _run_error(row),
         "delivery_error": row["delivery_error"]}, "pending_work": None} for row in rows}
+    if include_session:
+        for row in rows:
+            result[row["id"]].update(
+                scope=json.loads(row["scope"]), current_loop=row["current_loop"], status=row["session_status"],
+                goal_revision=row["goal_revision"], max_steps=row["max_steps"])
     waiting = {row["id"]: row for row in rows if row["waiting_review_id"] is not None}
     if waiting:
         for ident, row in waiting.items():

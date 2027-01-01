@@ -4,6 +4,8 @@ pub(super) type Entry = (&'static str, &'static str);
 
 const HOME: &[Entry] = &[
     ("/resume", "Find and open a study"),
+    ("/projects", "Choose a project for this study"),
+    ("/project-new ", "Create and select a project"),
     ("/goal-file ", "Load a research objective from a file"),
     ("/reference ", "Link a server path, workspace URI or URL"),
     ("/briefing ", "Copy a local file or directory"),
@@ -28,24 +30,28 @@ const CHAT: &[Entry] = &[
     ("/status", "See progress and active tasks"),
     ("/study", "Open the live research overview"),
     ("/progress", "Read the saved progress and next steps"),
-    (
-        "/branches",
-        "See fork origin and parallel research branches",
-    ),
-    ("/branch", "Open a result by number from /branches"),
+    ("/views", "All views and resources (F1)"),
+    ("/observe", "Ask Copilot outside the main chat"),
+    ("/sessions", "Browse and open studies"),
+    ("/projects", "Choose or create a project"),
+    ("/knowledge", "Search sources"),
+    ("/extensions", "Browse session extensions"),
+    ("/env", "Inspect execution environments"),
+    ("/schedules", "Inspect scheduled tasks"),
     ("/goal", "Read the full research objective"),
     ("/revise", "Edit the current research objective"),
     ("/steps", "Review recent steps"),
-    ("/activity", "Expand or fold completed tools (F5)"),
+    ("/activity", "Expand or fold tools and file lists (F5)"),
     ("/decisions", "See questions awaiting your answer"),
     ("/results", "Open the results browser"),
-    ("/outputs", "List or read a file (/outputs 2 1 [current])"),
+    ("/outputs", "Read published or current files (/outputs 2 1 [current] [--offset N])"),
     ("/files", "Browse this study's files"),
     ("/budget", "Check steps and token use"),
     ("/history", "Read earlier messages"),
     ("/jobs", "See commands and their execution IDs"),
     ("/trace", "Inspect saved tool calls (F6)"),
-    ("/tool ", "Inspect saved arguments and results"),
+    ("/tool ", "Inspect by number or Turn file and call number"),
+    ("/input ", "Read original JSON from the first Turn or an Inputs file"),
     ("/new", "Start another study"),
     ("/switch", "Open another study"),
     ("/answer ", "Reply to a question by number"),
@@ -63,7 +69,7 @@ const CHAT: &[Entry] = &[
     ("/pending", "List unconfirmed messages"),
     ("/retry-send", "Resend a saved message"),
     ("/discard-send ", "Remove a saved message by ID"),
-    ("/help", "See commands and shortcuts"),
+    ("/help", "All commands and shortcuts"),
     ("/exit", "Detach from this study"),
 ];
 
@@ -79,6 +85,20 @@ impl Menu {
             return Vec::new();
         }
         let prefix: String = text.iter().collect();
+        // Keep the first menu short. A typed prefix searches the complete set,
+        // including recovery commands. Legacy aliases still work when typed in full.
+        if !home && prefix == "/" {
+            return CHAT
+                .iter()
+                .copied()
+                .filter(|(name, _)| {
+                    matches!(
+                        *name,
+                        "/views" | "/observe" | "/outputs" | "/files" | "/history" | "/help"
+                    )
+                })
+                .collect();
+        }
         if !home && prefix.starts_with("/to ") {
             let name = prefix[4..].trim_start().to_ascii_lowercase();
             return RECIPIENTS
@@ -117,22 +137,34 @@ impl Menu {
                 let active = i == self.index;
                 let marker = if active { "›" } else { " " };
                 let name = key.trim_end();
-                let row = if width >= 32 {
-                    format!(" {marker} {name:<16}{description}")
-                } else {
-                    format!(" {marker} {name}")
-                };
-                let label = clip(&row, width);
+                let key = format!(" {marker} {name:<16}");
+                let tone = if active { Tone::Selected } else { Tone::Accent };
+                if width < 32 {
+                    return paint(tone, clip(key.trim_end(), width));
+                }
+                let explanation = clip(description, width.saturating_sub(key.chars().count()));
                 if active {
-                    let padding =
-                        width.saturating_sub(unicode_width::UnicodeWidthStr::width(label.as_str()));
-                    paint(Tone::Selected, format!("{label}{}", " ".repeat(padding)))
+                    paint(tone, format!("{key}{explanation}"))
                 } else {
-                    label
+                    paint(tone, key) + &paint(Tone::Muted, explanation)
                 }
             })
             .collect()
     }
+}
+
+#[test]
+fn short_menu_preserves_direct_access_to_all_commands() {
+    let menu = Menu::default();
+    let common = menu.options(false, &['/']);
+    assert_eq!(common.len(), 6);
+    assert!(common.iter().any(|(key, _)| *key == "/help"));
+    assert!(common.iter().all(|(key, _)| !changes_study(key)));
+    assert!(menu
+        .options(false, &['/', 'r', 'e'])
+        .iter()
+        .any(|(key, _)| *key == "/retry-step"));
+    assert!(menu.options(false, &['/', 'p', 'a', 'r']).is_empty());
 }
 
 pub(super) fn changes_study(command: &str) -> bool {

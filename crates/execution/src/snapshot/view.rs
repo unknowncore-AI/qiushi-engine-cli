@@ -1,7 +1,10 @@
 mod archive;
 use super::{invalid, portable, safe_relative, valid_digest, Entry, Manifest};
-use crate::{storage, LocalExecutor, Result, Workspace};
-use aros_protocol::{DirectoryEntry, DirectoryListing, DirectoryPage, EntryKind};
+use crate::{storage, ExecutionError, LocalExecutor, Result, Workspace};
+use aros_protocol::{
+    DirectoryEntry, DirectoryListing, DirectoryPage, EntryKind, SnapshotFileCheck,
+    SnapshotFileStatus,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -24,8 +27,28 @@ impl LocalExecutor {
     /// Open history within a caller-selected workspace scope. A shared Session
     /// can only open captures inside that Session, not a wider user capture.
     pub fn snapshot_view(&self, id: &str, scope: &Workspace) -> Result<SnapshotView> {
+        Ok(self.locked_snapshot_view(id, scope)?.1)
+    }
+
+    pub(super) fn inspect_saved(&self, id: &str, paths: Vec<String>) -> Vec<SnapshotFileCheck> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        match self.locked_snapshot_view(id, self.workspace()) {
+            Ok((_lock, view)) => inspect_files(&view.store, paths, |key| view.entries.get(key)),
+            Err(_) => paths
+                .into_iter()
+                .map(|path| SnapshotFileCheck {
+                    path,
+                    status: SnapshotFileStatus::Unavailable,
+                })
+                .collect(),
+        }
+    }
+
+    fn locked_snapshot_view(&self, id: &str, scope: &Workspace) -> Result<(File, SnapshotView)> {
         self.workspace_scope(scope)?;
-        let _store_lock = self.snapshot_store_lock(false)?;
+        let lock = self.snapshot_store_lock(false)?;
         if !valid_digest(id) {
             return Err(invalid("invalid snapshot identity"));
         }
@@ -64,11 +87,14 @@ impl LocalExecutor {
                 return Err(invalid("duplicate snapshot entry path"));
             }
         }
-        Ok(SnapshotView {
-            id: id.into(),
-            store,
-            entries,
-        })
+        Ok((
+            lock,
+            SnapshotView {
+                id: id.into(),
+                store,
+                entries,
+            },
+        ))
     }
 }
 
@@ -233,6 +259,14 @@ impl SnapshotView {
     }
 
     fn resolve(&self, path: &str) -> Result<Vec<String>> {
+        Self::resolve_with(path, |key| self.entries.get(key))
+    }
+
+    fn resolve_with<'a>(
+        path: &str,
+        get: impl Fn(&str) -> Option<&'a Entry>,
+    ) -> Result<Vec<String>> {
+        let entry = |key: &str| get(key).ok_or_else(|| missing_entry(key));
         let mut pending = parts(path)?;
         let mut resolved: Vec<String> = Vec::new();
         let mut links = HashSet::new();
@@ -241,7 +275,7 @@ impl SnapshotView {
                 links.remove(&link);
                 continue;
             }
-            if !resolved.is_empty() && self.entry(&resolved.join("/"))?.kind != "directory" {
+            if !resolved.is_empty() && entry(&resolved.join("/"))?.kind != "directory" {
                 return Err(io::Error::new(
                     io::ErrorKind::NotADirectory,
                     "snapshot path traverses a file",
@@ -257,7 +291,7 @@ impl SnapshotView {
                 Part::Name(name) => {
                     resolved.push(name);
                     let key = resolved.join("/");
-                    let entry = self.entry(&key)?;
+                    let entry = entry(&key)?;
                     if entry.kind == "symlink" {
                         if !links.insert(key.clone()) {
                             return Err(invalid("snapshot symlink cycle"));
@@ -286,11 +320,6 @@ impl SnapshotView {
         if entry.kind != "file" {
             return Err(invalid("snapshot reading requires a regular file"));
         }
-        let digest = entry
-            .digest
-            .as_deref()
-            .filter(|value| valid_digest(value))
-            .ok_or_else(|| invalid("invalid snapshot blob"))?;
         // Preview grants can retain this parsed view for many minutes. Hold
         // the GC lock only until an actual retained blob handle is open.
         let _store_lock = super::purge::lock_store(&self.store, false)?;
@@ -300,22 +329,62 @@ impl SnapshotView {
                 .join("manifests")
                 .join(format!("{}.json", self.id)),
         )?;
-        let file = storage::open_regular(&self.store.join("blobs").join(digest))?;
-        if file.metadata()?.len() != entry.bytes {
-            return Err(invalid("snapshot blob length mismatch"));
-        }
-        Ok(file)
+        open_blob(&self.store, entry)
     }
 
     fn entry(&self, path: &str) -> Result<&Entry> {
-        self.entries.get(path).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("file is not in this snapshot: {path}"),
-            )
-            .into()
-        })
+        self.entries.get(path).ok_or_else(|| missing_entry(path))
     }
+}
+
+fn missing_entry(path: &str) -> ExecutionError {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("file is not in this snapshot: {path}"),
+    )
+    .into()
+}
+
+fn open_blob(store: &Path, entry: &Entry) -> Result<File> {
+    let digest = entry
+        .digest
+        .as_deref()
+        .filter(|value| valid_digest(value))
+        .ok_or_else(|| invalid("invalid snapshot blob"))?;
+    let file = storage::open_regular(&store.join("blobs").join(digest))?;
+    if file.metadata()?.len() != entry.bytes {
+        return Err(invalid("snapshot blob length mismatch"));
+    }
+    Ok(file)
+}
+
+// The caller holds the capture store lock for the whole batch. Only absence
+// during path resolution proves a missing entry. A lost blob is unavailable.
+pub(super) fn inspect_files<'a>(
+    store: &Path,
+    paths: Vec<String>,
+    get: impl Fn(&str) -> Option<&'a Entry>,
+) -> Vec<SnapshotFileCheck> {
+    use SnapshotFileStatus::{File, Missing, NotFile, Unavailable};
+    paths
+        .into_iter()
+        .map(|path| {
+            let status = match SnapshotView::resolve_with(&path, &get) {
+                Ok(parts) if parts.is_empty() => NotFile,
+                Ok(parts) => match get(&parts.join("/")) {
+                    Some(entry) if entry.kind != "file" => NotFile,
+                    Some(entry) if open_blob(store, entry).is_ok() => File,
+                    _ => Unavailable,
+                },
+                Err(ExecutionError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Missing,
+                Err(ExecutionError::Io(err)) if err.kind() == io::ErrorKind::NotADirectory => {
+                    NotFile
+                }
+                Err(_) => Unavailable,
+            };
+            SnapshotFileCheck { path, status }
+        })
+        .collect()
 }
 
 fn metadata(path: String, entry: &Entry) -> DirectoryEntry {

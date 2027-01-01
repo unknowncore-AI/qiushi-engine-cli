@@ -31,6 +31,26 @@ class PreparationDecisionTests(unittest.TestCase):
         return self.service.handle_session(self.sid, dict(action=action, **source),
             actor="SessionSpirit", run_id=self.run, tool_call_id=call)["result"]["content"]
 
+    def test_active_loop_rejects_a_new_start_but_keeps_the_original_question_and_receipt(self):
+        route = {"agent": "Agent3", "phase": "Execute"}
+
+        def propose(call):
+            return self.service.handle_session(self.sid, {"action": "start_loop", **route},
+                actor="SessionSpirit", run_id=self.run, tool_call_id=call)
+
+        question = propose("proposal")["decision"]
+        resolved = self.service.resolve_decision(question["id"], "Go on")
+        saved = self.invoke("authorized", decision_id=question["id"], **route)
+        self.reopen()
+        before = self.service.snapshot(self.sid)
+        with self.assertRaisesRegex(ValueError, "already has an active Loop"):
+            propose("duplicate")
+        self.assertEqual(propose("proposal")["decision"], resolved)
+        self.assertEqual(self.invoke("repeat", decision_id=question["id"], **route), saved)
+        after = self.service.snapshot(self.sid)
+        for key in ("current_loop", "decisions", "conversation", "loops"):
+            self.assertEqual(after[key], before[key])
+
     def test_single_reply_revises_and_starts_then_replays_after_a_later_edit(self):
         self.invoke("revise", "revise_goal", decision_id="1", goal="Compare B only",
                     reason="New scope", expected_revision=1)

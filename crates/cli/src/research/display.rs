@@ -111,7 +111,7 @@ pub(super) fn message(message: &Value) -> String {
 }
 
 pub(super) fn history_message(message: &Value, decisions: &Value) -> String {
-    render_message(message, false, decisions)
+    render_message(message, false, decisions, false)
 }
 
 pub(super) fn previous_files_step(record: &Value) -> Option<u64> {
@@ -125,14 +125,60 @@ pub(super) struct PublishedFile<'a> {
     pub path: &'a str,
     pub snapshot: Option<&'a str>,
     pub current_path: &'a str,
+    artifact_index: Option<u64>,
+}
+
+impl std::fmt::Display for PublishedFile<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.path)?;
+        if let Some(index) = self.artifact_index {
+            write!(f, " · artifacts[{index}]")?;
+        }
+        Ok(())
+    }
+}
+
+fn errors(message: &Value) -> &[Value] {
+    message["outputs"]["file_errors"]
+        .as_array()
+        .map_or(&[], Vec::as_slice)
+}
+
+pub(super) fn file_errors(message: &Value) -> impl Iterator<Item = String> + '_ {
+    errors(message).iter().map(|error| {
+        format!(
+            "artifacts[{}] · {}",
+            error["artifact_index"],
+            file_error(error)
+        )
+    })
+}
+
+pub(super) fn chat_file_errors(message: &Value) -> impl Iterator<Item = String> + '_ {
+    errors(message).iter().map(file_error)
+}
+
+fn file_error(error: &Value) -> String {
+    let reason = match field(error, "code") {
+        "missing" => "Missing from snapshot",
+        "not_file" => "Not a file in snapshot",
+        _ => "Snapshot file unavailable",
+    };
+    plain(&format!("{reason}: {}", field(error, "path")))
+}
+
+pub(super) fn incomplete_files(record: &Value, listed: usize) -> bool {
+    let declared = &record["outputs"]["files"];
+    !declared.is_null() && declared.as_array().map(Vec::len) != Some(listed)
 }
 
 pub(super) fn file_references(message: &Value) -> impl Iterator<Item = PublishedFile<'_>> {
+    let mixed = !errors(message).is_empty();
     message["outputs"]["files"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|file| {
+        .filter_map(move |file| {
             let (version, path) = match field(file, "mode") {
                 "current" => (None, field(file, "path")),
                 "snapshot" => {
@@ -145,15 +191,95 @@ pub(super) fn file_references(message: &Value) -> impl Iterator<Item = Published
                 path,
                 snapshot: version,
                 current_path: field(file, "path"),
+                artifact_index: file["artifact_index"].as_u64().filter(|_| mixed),
             })
         })
 }
 
-pub(super) fn published_files(message: &Value) -> impl Iterator<Item = String> + '_ {
-    file_references(message).map(|PublishedFile { path, snapshot, .. }| {
-        let version = snapshot.map_or_else(|| "current".to_owned(), |id| format!("snapshot {id}"));
-        plain(&format!("File ({version}): {path}"))
-    })
+/// References and notes without a file binding are still part of the publication.
+pub(super) fn other_outputs(message: &Value) -> impl Iterator<Item = String> + '_ {
+    let outputs = &message["outputs"];
+    let artifacts = outputs["artifacts"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut bound = vec![false; artifacts.len()];
+    let mut unindexed = false;
+    for file in outputs["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(errors(message))
+    {
+        if let Some(flag) = file["artifact_index"]
+            .as_u64()
+            .and_then(|n| bound.get_mut(n as usize))
+        {
+            *flag = true;
+        } else {
+            unindexed = true;
+        }
+    }
+    artifacts
+        .iter()
+        .zip(bound)
+        .filter_map(move |(item, bound)| {
+            if bound {
+                return None;
+            }
+            let location = item
+                .get("file")
+                .filter(|file| file.is_object())
+                .unwrap_or(item);
+            let mut parts = Vec::new();
+            for text in [
+                item.as_str().unwrap_or_default(),
+                field(item, "title"),
+                field(item, "uri"),
+                field(location, "uri"),
+                if unindexed {
+                    ""
+                } else {
+                    field(location, "path")
+                },
+                field(item, "caption"),
+                field(item, "description"),
+                field(item, "note"),
+            ] {
+                let text = text.trim();
+                if !text.is_empty() && !text.starts_with("data:") && !parts.contains(&text) {
+                    parts.push(text);
+                }
+            }
+            (!parts.is_empty()).then(|| plain(&format!("Reference · {}", parts.join(" · "))))
+        })
+}
+
+pub(super) fn published_files(message: &Value, inline: bool) -> impl Iterator<Item = String> + '_ {
+    let step = message["step_ordinal"].as_u64().filter(|&n| n > 0);
+    file_references(message)
+        .map(move |file| {
+            let PublishedFile { path, snapshot, .. } = file;
+            // History keeps exact snapshot handles. The panel also needs them
+            // to group files from the same capture before drawing the transcript.
+            if let (true, Some(_), Some(n)) = (inline, snapshot, step) {
+                return plain(&format!("Snapshot · {path}  /outputs {n}"));
+            }
+            let version =
+                snapshot.map_or_else(|| "current".to_owned(), |id| format!("snapshot {id}"));
+            plain(&format!("File ({version}): {file}"))
+        })
+        .chain(errors(message).iter().map(move |error| {
+            if inline {
+                file_error(error)
+            } else {
+                format!(
+                    "artifacts[{}] · {}",
+                    error["artifact_index"],
+                    file_error(error)
+                )
+            }
+        }))
+        .chain(other_outputs(message))
 }
 
 fn reply_answers<'a>(message: &'a Value, decisions: &'a Value) -> Option<&'a [Value]> {
@@ -172,7 +298,26 @@ fn reply_answers<'a>(message: &'a Value, decisions: &'a Value) -> Option<&'a [Va
     decision["answers"].as_array().map(Vec::as_slice)
 }
 
-fn render_message(message: &Value, skip_goal: bool, decisions: &Value) -> String {
+pub(super) fn render_message(
+    message: &Value,
+    skip_goal: bool,
+    decisions: &Value,
+    inline: bool,
+) -> String {
+    message_with_files(
+        message,
+        skip_goal,
+        decisions,
+        published_files(message, inline),
+    )
+}
+
+fn message_with_files(
+    message: &Value,
+    skip_goal: bool,
+    decisions: &Value,
+    files: impl IntoIterator<Item = String>,
+) -> String {
     let mut actor = actor(field(message, "actor")).to_owned();
     if field(message, "actor") == "human" {
         if let Some(human) = message["human_user_id"].as_str() {
@@ -216,8 +361,15 @@ fn render_message(message: &Value, skip_goal: bool, decisions: &Value) -> String
         .collect();
     if let Some(answers) = reply_answers(message, decisions) {
         for (index, answer) in answers.iter().enumerate() {
-            if let Some(values) = answer["selected_options"].as_array().filter(|v| !v.is_empty()) {
-                let choices = values.iter().map(Value::to_string).collect::<Vec<_>>().join(", ");
+            if let Some(values) = answer["selected_options"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+            {
+                let choices = values
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 content.push(format!("Selected for question {}: {choices}", index + 1));
             }
         }
@@ -231,7 +383,7 @@ fn render_message(message: &Value, skip_goal: bool, decisions: &Value) -> String
             plain(field(&source["ref"], "version_id"))
         ));
     }
-    content.extend(published_files(message));
+    content.extend(files);
     if skip_goal && content.is_empty() {
         return String::new();
     }
@@ -241,7 +393,10 @@ fn render_message(message: &Value, skip_goal: bool, decisions: &Value) -> String
 pub(super) fn status(session: &Value) -> String {
     let mut text = format!("{} · {}", plain(field(session, "id")), progress(session));
     if let Some(error) = super::wait::handoff_error(session) {
-        text.push_str(&format!("\nSpirit could not finish the handoff. {}", plain(field(error, "message"))));
+        text.push_str(&format!(
+            "\nSpirit could not finish the handoff. {}",
+            plain(field(error, "message"))
+        ));
         if session["deleted_at"].is_null() {
             text.push_str("\nThe step is saved. Use /retry-step in chat to retry the handoff.");
         }
@@ -312,7 +467,11 @@ pub(super) fn has_preparation(session: &Value) -> bool {
         .as_u64()
         .is_some_and(|n| n > 0)
         || initial(&session["main_run"])
-        || session["runs"].as_array().into_iter().flatten().any(initial)
+        || session["runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(initial)
 }
 
 pub(super) fn active_runs(session: &Value) -> impl Iterator<Item = &Value> {
@@ -346,7 +505,6 @@ pub(super) fn run_activity(run: &Value) -> String {
         (state, _) => plain(state),
     };
     match field(run, "kind") {
-        "branch" => text.insert_str(0, "branch · "),
         "dialogue" => text.insert_str(0, "reply · "),
         _ => {}
     }
@@ -399,15 +557,22 @@ pub(super) fn step_limit(session: &Value) -> Option<(&'static str, &'static str)
     let budget = &session["budget"];
     let steps = session["steps"].as_array()?;
     if budget["steps_used"].as_u64()? != steps.len() as u64
-        || steps.iter().any(|step| !matches!(field(step, "status"), "committed" | "cancelled"))
+        || steps
+            .iter()
+            .any(|step| !matches!(field(step, "status"), "committed" | "cancelled"))
         || budget["max_total_tokens"].as_u64().is_some_and(|limit| {
-            budget["known_tokens_used"].as_u64().is_some_and(|used| used >= limit)
+            budget["known_tokens_used"]
+                .as_u64()
+                .is_some_and(|used| used >= limit)
         })
     {
         return None;
     }
     let id = session["current_loop"].as_str()?;
-    let current = session["loops"].as_array()?.iter().find(|item| item["id"] == id)?;
+    let current = session["loops"]
+        .as_array()?
+        .iter()
+        .find(|item| item["id"] == id)?;
     if current["status"] != "budget_exhausted" {
         return None;
     }
@@ -416,7 +581,10 @@ pub(super) fn step_limit(session: &Value) -> Option<(&'static str, &'static str)
         steps.iter().filter(|step| step["loop_id"] == id).count() as u64 >= limit
     });
     match (session_full, loop_full) {
-        (true, true) => Some(("Session and current loop step limits reached", "--max-steps N --loop-max-steps M")),
+        (true, true) => Some((
+            "Session and current loop step limits reached",
+            "--max-steps N --loop-max-steps M",
+        )),
         (true, false) => Some(("Session step limit reached", "--max-steps N")),
         (false, true) => Some(("Current loop step limit reached", "--loop-max-steps N")),
         _ => None,
@@ -505,9 +673,16 @@ fn status_label(session: &Value) -> &str {
                     return "Waiting for reserved tokens to be released"
                 }
                 ("budget_group", "budget_input_too_large" | "invalid_request")
-                    if lifecycle == "waiting_for_condition" => return "Waiting for the shared budget update",
-                ("budget_group", "budget_input_too_large") => return "Estimated request exceeds the shared token allowance",
-                ("budget", "budget_input_too_large") => return "Estimated request exceeds the Run token allowance",
+                    if lifecycle == "waiting_for_condition" =>
+                {
+                    return "Waiting for the shared budget update"
+                }
+                ("budget_group", "budget_input_too_large") => {
+                    return "Estimated request exceeds the shared token allowance"
+                }
+                ("budget", "budget_input_too_large") => {
+                    return "Estimated request exceeds the Run token allowance"
+                }
                 ("external_tools", "budget_input_too_large") if lifecycle == "budget_exhausted" => {
                     return "Delegated request exceeds its token allowance"
                 }
@@ -556,7 +731,8 @@ fn status_label(session: &Value) -> &str {
                 _ => "Waiting to continue",
             };
         }
-        if matches!(status, "pending_create" | "ready" | "running") && initial(main_trace(session)) {
+        if matches!(status, "pending_create" | "ready" | "running") && initial(main_trace(session))
+        {
             return "Preparing research";
         }
         if matches!(status, "pending_create" | "ready") {
@@ -596,7 +772,7 @@ fn status_label(session: &Value) -> &str {
             "Research stopped at your request"
         }
         "idle" if super::wait::outcome(session) == Some("completed") => {
-            "Research complete · Ready for your next message"
+            "Research loop ended · Ready for your next message"
         }
         "idle" => "Ready for your next message",
         "active" | "running" => "Research in progress",
@@ -604,8 +780,10 @@ fn status_label(session: &Value) -> &str {
         "waiting_for_model" => "Waiting for the model",
         "waiting_for_human" | "waiting_human" | "awaiting_decision" => "Waiting for your answer",
         "waiting_for_condition" => "Waiting to continue",
-        "budget_exhausted" => step_limit(session).map_or("Research budget reached", |(label, _)| label),
-        "completed" => "Research complete",
+        "budget_exhausted" => {
+            step_limit(session).map_or("Research budget reached", |(label, _)| label)
+        }
+        "completed" => "Research loop ended",
         "cancelled" => "Research stopped",
         "cancelling" => "Stopping research",
         "failed" | "needs_attention" => "Research needs attention",
@@ -619,7 +797,9 @@ fn choice_text(option: &Value) -> (&str, &str) {
 }
 
 pub(super) fn choice_value(option: &Value) -> &str {
-    option["value"].as_str().unwrap_or_else(|| choice_text(option).0)
+    option["value"]
+        .as_str()
+        .unwrap_or_else(|| choice_text(option).0)
 }
 
 pub(super) fn option_title(option: &Value, show_value: bool) -> String {
@@ -632,7 +812,12 @@ pub(super) fn option_title(option: &Value, show_value: bool) -> String {
     }
 }
 
-pub(super) fn append_choice(text: &mut String, option: &Value, show_value: bool, selected: &[Value]) {
+pub(super) fn append_choice(
+    text: &mut String,
+    option: &Value,
+    show_value: bool,
+    selected: &[Value],
+) {
     let (_, description) = choice_text(option);
     text.push_str(&option_title(option, show_value));
     if selected.iter().any(|v| v == choice_value(option)) {
@@ -708,7 +893,9 @@ pub(super) fn pending_message(session: &Value, message: &Value) -> bool {
         return false;
     };
     text["type"] == "text"
-        && !message["sources"].as_array().is_some_and(|sources| !sources.is_empty())
+        && !message["sources"]
+            .as_array()
+            .is_some_and(|sources| !sources.is_empty())
         && published_question(&session["decisions"], message).is_some_and(|item| {
             matches!(field(item, "status"), "pending" | "open") && item["question"] == text["text"]
         })
@@ -718,19 +905,29 @@ pub(super) type DecisionStates = std::collections::HashMap<String, String>;
 
 pub(super) fn decision_states(session: &Value) -> DecisionStates {
     pending_decisions(session)
-        .map(|item| (field(item, "id").to_owned(), field(item, "status").to_owned()))
+        .map(|item| {
+            (
+                field(item, "id").to_owned(),
+                field(item, "status").to_owned(),
+            )
+        })
         .collect()
 }
 
 pub(super) fn question_ref(item: &Value) -> String {
-    item["active_number"].as_u64()
+    item["active_number"]
+        .as_u64()
         .map(|number| number.to_string())
         .unwrap_or_else(|| field(item, "id").to_owned())
 }
 
 fn prompt(item: &Value, session: &Value, command: &str) -> String {
     use super::routing::shell_arg;
-    let suffix = if item["status"] == "open" { " (optional)" } else { "" };
+    let suffix = if item["status"] == "open" {
+        " (optional)"
+    } else {
+        ""
+    };
     let reference = question_ref(item);
     let scope = if item["active_number"].is_u64() {
         session["id"]
@@ -748,15 +945,33 @@ fn prompt(item: &Value, session: &Value, command: &str) -> String {
     )
 }
 
+pub(super) fn decision_notice(session: &Value) -> Option<&'static str> {
+    if session.get("execution_control").is_some_and(Value::is_null) {
+        return None;
+    }
+    match super::wait::outcome(session)? {
+        "cancelled" => Some("Your answer will be saved. Start a new loop to continue."),
+        "paused" => Some("Your answer will be saved. Resume research separately to continue."),
+        _ => None,
+    }
+}
+
 pub(super) fn decisions(session: &Value, command: &str) -> String {
-    pending_decisions(session)
+    let prompts = pending_decisions(session)
         .map(|item| prompt(item, session, command))
         .collect::<Vec<_>>()
-        .join("\n\n")
+        .join("\n\n");
+    match decision_notice(session) {
+        Some(note) if !prompts.is_empty() => format!("{note}\n{prompts}"),
+        _ => prompts,
+    }
 }
 
 fn choice_hint(item: &Value) -> String {
-    if item["questions"].as_array().is_some_and(|qs| !qs.is_empty()) {
+    if item["questions"]
+        .as_array()
+        .is_some_and(|qs| !qs.is_empty())
+    {
         format!("/choose {} · ", question_ref(item))
     } else {
         String::new()
@@ -765,19 +980,34 @@ fn choice_hint(item: &Value) -> String {
 
 fn panel_prompt(item: &Value, single: bool) -> String {
     let title = actor(field(item, "actor"));
-    let number = item["active_number"].as_u64().map(|n| format!(" · #{n}")).unwrap_or_default();
-    let optional = if item["status"] == "open" { " (optional)" } else { "" };
+    let number = item["active_number"]
+        .as_u64()
+        .map(|n| format!(" · #{n}"))
+        .unwrap_or_default();
+    let optional = if item["status"] == "open" {
+        " (optional)"
+    } else {
+        ""
+    };
     let action = if single {
         "/answer + Tab".into()
     } else {
         format!("/answer {} <text>", question_ref(item))
     };
-    format!("{title}{number}{optional}\n{}\n{}{action}", decision_prompt(item), choice_hint(item))
+    format!(
+        "{title}{number}{optional}\n{}\n{}{action}",
+        decision_prompt(item),
+        choice_hint(item)
+    )
 }
 
 pub(super) fn panel_questions(session: &Value) -> String {
     let pending: Vec<_> = pending_decisions(session).collect();
-    pending.iter().map(|item| panel_prompt(item, pending.len() == 1)).collect::<Vec<_>>().join("\n\n")
+    pending
+        .iter()
+        .map(|item| panel_prompt(item, pending.len() == 1))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 pub(super) fn decision_updates(
@@ -793,7 +1023,8 @@ pub(super) fn decision_updates(
         match previous.get(id) {
             Some(status) if status == field(item, "status") => {}
             Some(_) if item["status"] == "pending" => updates.push(format!(
-                "Answer now required. Use /answer {} <text> or /decisions to review.", question_ref(item)
+                "Answer now required. Use /answer {} <text> or /decisions to review.",
+                question_ref(item)
             )),
             _ if panel => updates.push(panel_prompt(item, single)),
             _ => updates.push(prompt(item, session, command)),
@@ -813,10 +1044,22 @@ fn title(session: &Value) -> Option<&str> {
         .then_some(title)
 }
 
+pub(super) fn join_directory(root: &str, relative: &str) -> String {
+    if root.contains('\\') && !root.contains('/') {
+        format!(
+            "{}\\{}",
+            root.trim_end_matches('\\'),
+            relative.replace('/', "\\")
+        )
+    } else {
+        format!("{}/{relative}", root.trim_end_matches('/'))
+    }
+}
+
 pub(super) fn results_directory(session: &Value) -> Option<String> {
     session["session_directory"]
         .as_str()
-        .map(|dir| format!("{}/deliverables", dir.trim_end_matches('/')))
+        .map(|dir| join_directory(dir, "deliverables"))
 }
 
 pub(super) fn token_usage(session: &Value) -> Option<String> {
@@ -858,7 +1101,9 @@ pub(super) fn usage(session: &Value) -> String {
         .filter(|_| !session["main_run"]["step_number"].is_number())
     {
         let limit = budget["max_steps"].as_u64();
-        if session["loop_status"] == "completed" || super::wait::outcome(session) == Some("completed") {
+        if session["loop_status"] == "completed"
+            || super::wait::outcome(session) == Some("completed")
+        {
             let cap = limit.map(|n| format!(" (limit {n})")).unwrap_or_default();
             parts.push(format!("Steps used {count}{cap}"));
         } else {
@@ -876,6 +1121,63 @@ pub(super) fn session_with_status(session: &Value, status: &str, command: &str) 
 
 pub(super) fn opening(session: &Value, status: &str, command: &str) -> String {
     session_text(session, status, true, command, None)
+}
+
+fn wait_outputs(data: &Value, heading: bool) -> Option<String> {
+    let files: Vec<_> = file_references(data)
+        .map(|file| {
+            let source = if file.snapshot.is_some() {
+                "Snapshot"
+            } else {
+                "Current"
+            };
+            (
+                file.artifact_index,
+                plain(&format!("{source} · {}", file.path)),
+            )
+        })
+        .chain(
+            errors(data)
+                .iter()
+                .map(|e| (e["artifact_index"].as_u64(), file_error(e))),
+        )
+        .collect();
+
+    let mut references = other_outputs(data).peekable();
+    let has_references = references.peek().is_some();
+    if files.is_empty() && !has_references {
+        return None;
+    }
+    let mut title = String::new();
+    if heading {
+        if data["publication_message_id"].is_string() {
+            title = if has_references {
+                "Closing publication"
+            } else {
+                "Closing publication files"
+            }
+            .to_owned();
+        } else if let Some(step) = data["step"].as_u64() {
+            let kind = if has_references { "Outputs" } else { "Files" };
+            title = format!("{kind} from Step {step}");
+        }
+    }
+    if files.iter().any(|(index, _)| index.is_some()) {
+        if !title.is_empty() {
+            title.push_str(" · ");
+        }
+        title.push_str("artifacts[n]");
+    }
+    for (index, file) in files.into_iter().chain(references.map(|line| (None, line))) {
+        if !title.is_empty() {
+            title.push('\n');
+        }
+        if let Some(n) = index {
+            title.push_str(&format!("[{n}] "));
+        }
+        title.push_str(&file);
+    }
+    Some(title)
 }
 
 pub(super) fn session_text(
@@ -926,6 +1228,16 @@ pub(super) fn session_text(
         0
     };
     let publication = result.and_then(|r| r["publication_message_id"].as_str());
+    let update = result.and_then(|data| {
+        let note = &data["last_communication"];
+        let label = format!(
+            "Step {} update · Message {}",
+            data["step"].as_u64()?,
+            note["seq"].as_u64()?
+        );
+        Some((note["id"].as_str()?, label, note))
+    });
+    let mut update_shown = false;
     let mut shown = false;
     for item in &messages[start..] {
         if (recent && item["kind"] == "original_goal") || pending_message(session, item) {
@@ -936,12 +1248,27 @@ pub(super) fn session_text(
             && item["actor"] == "human"
             && first["type"] == "text"
             && field(first, "text").trim() == goal;
-        let rendered = render_message(item, repeated_goal, &session["decisions"]);
+        let rendered = if result.is_some() {
+            message_with_files(
+                item,
+                repeated_goal,
+                &session["decisions"],
+                wait_outputs(item, false),
+            )
+        } else {
+            render_message(item, repeated_goal, &session["decisions"], recent)
+        };
         if !rendered.is_empty() {
             text.push_str("\n\n");
             if publication.is_some_and(|id| item["id"] == id) {
                 text.push_str("Closing publication · ");
                 shown = true;
+            } else if let Some((_, label, _)) =
+                update.as_ref().filter(|(id, _, _)| item["id"] == *id)
+            {
+                text.push_str(label);
+                text.push_str(" · ");
+                update_shown = true;
             }
             text.push_str(&rendered);
         }
@@ -950,8 +1277,16 @@ pub(super) fn session_text(
         if let Some(answer) = data["answer"].as_str() {
             text.push_str(&format!("\n\nClosing answer\n{}", plain(answer)));
         }
-        for file in published_files(data) {
-            text.push_str(&format!("\n{file}"));
+        if let Some((_, label, note)) = update.filter(|_| !update_shown) {
+            text.push_str(&format!(
+                "\n\n{label} · {}\n{}",
+                plain(actor(field(note, "actor"))),
+                plain(field(note, "text"))
+            ));
+        }
+        if let Some(files) = wait_outputs(data, true) {
+            text.push_str("\n\n");
+            text.push_str(&files);
         }
     }
     if recent
@@ -970,7 +1305,7 @@ pub(super) fn session_text(
     text
 }
 
-pub(super) fn subject(session: &Value) -> String {
+fn subject_chars(session: &Value) -> impl Iterator<Item = char> + '_ {
     let goal = field(session, "goal").trim();
     let first = title(session).unwrap_or_else(|| {
         goal.lines()
@@ -980,7 +1315,16 @@ pub(super) fn subject(session: &Value) -> String {
             .unwrap_or_default()
     });
     let first = first.trim_start_matches("- ").trim_matches('*');
-    let mut chars = first.chars().filter(|c| !c.is_control());
+    first.chars().filter(|c| !c.is_control())
+}
+
+// Session lists shorten the title to the available columns, keeping its end.
+pub(super) fn study_title(session: &Value) -> String {
+    subject_chars(session).collect()
+}
+
+pub(super) fn subject(session: &Value) -> String {
+    let mut chars = subject_chars(session);
     let mut label = chars.by_ref().take(80).collect::<String>();
     if chars.next().is_some() {
         label.push('…');
@@ -1081,7 +1425,10 @@ mod status_tests {
             "loops":[{"id":"a","status":"completed"},{"id":"b","status":"budget_exhausted","max_steps":1}],
             "steps":[{"loop_id":"a","status":"committed"},{"loop_id":"b","status":"committed"}]
         });
-        assert_eq!(step_limit(&session).unwrap().1, "--max-steps N --loop-max-steps M");
+        assert_eq!(
+            step_limit(&session).unwrap().1,
+            "--max-steps N --loop-max-steps M"
+        );
         session["budget"]["steps_remaining"] = json!(2);
         assert_eq!(step_limit(&session).unwrap().1, "--loop-max-steps N");
         session["loops"][1]["max_steps"] = json!(2);
@@ -1144,6 +1491,36 @@ mod status_tests {
     }
 
     #[test]
+    fn unbound_references_survive_pagination_without_becoming_files() {
+        let outputs = json!({
+            "artifacts":[{"title":"Paper","file":{"uri":"https://example.invalid/p#table"}},
+                {"path":"original.csv"},{"note":"Long baseline"},{"path":"gone.csv"}],
+            "files":[{"mode":"current","path":"latest.csv","artifact_index":1}],
+            "file_errors":[{"artifact_index":3,"code":"missing","path":"gone.csv"}]
+        });
+        let response =
+            json!({"id":"published","actor":"SessionSpirit","content":[],"outputs":outputs});
+        let data = json!({"step":1,"publication_message_id":"published","outputs":outputs});
+        for text in [
+            message(&response),
+            session_text(
+                &json!({"conversation":[response]}),
+                "Ended",
+                false,
+                "cli",
+                Some(&data),
+            ),
+            session_text(&json!({}), "Ended", false, "cli", Some(&data)),
+        ] {
+            assert!(text.contains("Paper · https://example.invalid/p#table"));
+            assert!(text.contains("Reference · Long baseline"));
+            assert!(!text.contains("original.csv"));
+            assert_eq!(text.matches("gone.csv").count(), 1);
+            assert_eq!(text.matches("latest.csv").count(), 1);
+        }
+    }
+
+    #[test]
     fn file_only_reply_keeps_the_published_version_and_its_own_path() {
         let publication = json!({"actor":"SessionSpirit", "content":[], "outputs":{
             "artifacts":[{"path":"unresolved.txt"}],
@@ -1158,6 +1535,55 @@ mod status_tests {
             message(&publication),
             "Spirit\nFile (snapshot original): figures/plot.pdf\nFile (current): draft/figure #2.pdf"
         );
+        assert_eq!(
+            render_message(&publication, false, &Value::Null, true),
+            message(&publication)
+        );
+        let mut numbered = publication.clone();
+        numbered["step_ordinal"] = json!(3);
+        assert_eq!(
+            render_message(&numbered, false, &Value::Null, true),
+            "Spirit\nSnapshot · figures/plot.pdf  /outputs 3\nFile (current): draft/figure #2.pdf"
+        );
+        assert_eq!(message(&numbered), message(&publication));
+        let result = json!({"step":3, "outputs":publication["outputs"]});
+        let summary = session_text(&json!({}), "Complete", false, "cli", Some(&result));
+        assert!(summary.contains(
+            "Files from Step 3\nSnapshot · figures/plot.pdf\nCurrent · draft/figure #2.pdf"
+        ));
+        assert!(!summary.contains("original"));
+        let mixed = json!({"step":3, "outputs":{
+            "files":[{"mode":"current","path":"data.csv","artifact_index":2}],
+            "file_errors":[{"code":"missing","path":"gone.csv","artifact_index":0},
+                           {"code":"missing","path":"other.csv"}]
+        }});
+        let text = session_text(&json!({}), "Complete", false, "cli", Some(&mixed));
+        assert!(text.contains(concat!(
+            "Files from Step 3 · artifacts[n]\n[2] Current · data.csv\n",
+            "[0] Missing from snapshot: gone.csv\nMissing from snapshot: other.csv"
+        )));
+    }
+
+    #[test]
+    fn active_publication_keeps_snapshot_handles_in_history_only() {
+        let item = json!({"id":"note","kind":"communication","actor":"Agent1","active_number":1,
+        "content":[{"type":"text","text":"Peak position"}],
+        "outputs":{"source_run_id":"core","files":[
+            {"mode":"snapshot","artifact_index":0,"snapshot_id":"saved-id",
+             "snapshot_path":"workspace/测量 B.csv","path":"Sessions/s/workspace/测量 B.csv"},
+            {"mode":"current","artifact_index":1,"path":"Knowledge/other.csv"}
+        ]}});
+        let session = json!({"conversation":[item]});
+        let result = json!({"publication_message_id":"note","answer":"Peak position","step":1,
+                            "outputs":item["outputs"]});
+        let text = session_text(&session, "Complete", false, "cli", Some(&result));
+        assert!(text.contains(concat!(
+            "Closing publication · Orchestrator · #1\nPeak position\n",
+            "Snapshot · workspace/测量 B.csv\nCurrent · Knowledge/other.csv"
+        )));
+        assert_eq!(text.matches("测量 B.csv").count(), 1);
+        assert!(!text.contains("saved-id"));
+        assert!(message(&item).contains("File (snapshot saved-id): workspace/测量 B.csv"));
     }
 
     #[test]
@@ -1184,23 +1610,38 @@ mod status_tests {
             "status":"waiting", "waiting_reason":"budget_group",
             "error":{"code":"budget_headroom_reserved"}
         }});
-        assert_eq!(status_label(&session), "Waiting for reserved tokens to be released");
+        assert_eq!(
+            status_label(&session),
+            "Waiting for reserved tokens to be released"
+        );
         assert_eq!(super::super::wait::outcome(&session), None);
         session["status"] = json!("budget_exhausted");
         session["main_run"]["waiting_reason"] = json!("budget");
         assert_eq!(status_label(&session), "Run budget limit reached");
-        assert_eq!(super::super::wait::outcome(&session), Some("budget_exhausted"));
+        assert_eq!(
+            super::super::wait::outcome(&session),
+            Some("budget_exhausted")
+        );
         session["main_run"]["waiting_reason"] = json!("budget_group");
         session["main_run"]["error"]["code"] = json!("invalid_request");
         assert_eq!(status_label(&session), "Shared token limit reached");
         session["main_run"]["error"]["code"] = json!("budget_input_too_large");
-        assert_eq!(status_label(&session), "Estimated request exceeds the shared token allowance");
+        assert_eq!(
+            status_label(&session),
+            "Estimated request exceeds the shared token allowance"
+        );
         session["status"] = json!("waiting_for_condition");
-        assert_eq!(status_label(&session), "Waiting for the shared budget update");
+        assert_eq!(
+            status_label(&session),
+            "Waiting for the shared budget update"
+        );
         assert_eq!(super::super::wait::outcome(&session), None);
         session["status"] = json!("budget_exhausted");
         session["main_run"]["waiting_reason"] = json!("external_tools");
-        assert_eq!(status_label(&session), "Delegated request exceeds its token allowance");
+        assert_eq!(
+            status_label(&session),
+            "Delegated request exceeds its token allowance"
+        );
         session["main_run"]["waiting_reason"] = json!("budget_group");
         session["main_run"]["error"]["code"] = json!("authentication");
         assert_eq!(status_label(&session), "Research needs attention");
@@ -1237,7 +1678,10 @@ mod status_tests {
         let publication = json!({"kind":"decision_request","id":"m","actor":"SessionSpirit",
             "active_number":7, "content":[{"type":"text","text":"Which route?"}]});
         assert!(pending_message(&session, &publication));
-        assert!(!pending_message(&session, &json!({"kind":"decision_request","id":"old"})));
+        assert!(!pending_message(
+            &session,
+            &json!({"kind":"decision_request","id":"old"})
+        ));
         session["decisions"][0]["status"] = json!("pending");
         let updates = decision_updates(&session, &mut states, false, "qiushi");
         assert_eq!(updates.len(), 1);
@@ -1397,7 +1841,7 @@ mod status_tests {
         assert_eq!(session["status"], "running");
         session["status"] = json!("paused");
         assert_eq!(status_label(&session), "Execution status unavailable");
-        assert!(status(&json!({"status":"completed"})).contains("Research complete"));
+        assert!(status(&json!({"status":"completed"})).contains("Research loop ended"));
         assert_eq!(
             status_label(&json!({"status":"completed","stopped_by_message_id":"m"})),
             "Research stopped at your request"

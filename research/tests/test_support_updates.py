@@ -4,12 +4,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import call, patch
 
 from aros_research.continuation import _source
 from aros_research.core.dispatch import dispatch, prepare_run
 from aros_research.core.service import ResearchService
 from aros_research.database import connect
-from aros_research.support_results import deliver, register, report_ttcs, wait_notice
+from aros_research.support_results import deliver, observe, register, report_ttcs, wait_notice
 from aros_research.ttcs._runs import digest
 from aros_research.ttcs.results import changes_since, result_view, same_task_view, task_view
 
@@ -55,6 +56,30 @@ class SupportUpdates(TestCase):
             detail = json.loads(reply["content"][0]["text"])
             self.assertEqual(detail["error"], "not_found")
             self.assertIn(field, detail["message"])
+
+    def test_only_the_adopted_memories_supply_continuation_sources(self):
+        from aros_research.context.compiler import text_message
+        from aros_research.spirit.continuity import organized_inputs
+
+        run = self.spec["run_id"]
+        messages = []
+        with self.service.store.transaction(self.session):
+            for key, direction in (("first", "below"), ("second", "above"), ("last", "below")):
+                original = text_message(key, "user", f"Only {direction} the threshold.")
+                memory = {"covered_sources": [_source(run, [original])], "text": direction}
+                self.service.db.execute("""INSERT INTO research_context_requests
+                    (id,session_id,run_id,submission,control_epoch,state,job,created_at,updated_at)
+                    VALUES(:id,:session,:run,'{}',0,'resumed',:job,'now','now')""",
+                    dict(id=key, session=self.session, run=run, job=json.dumps({"status": "applied", "memory": memory})))
+                messages.append(text_message("continuation-memory-" + digest([key, memory]), "user", direction))
+
+        first, second, last = messages
+        with patch("aros_research.spirit.continuity.digest", wraps=digest) as identify:
+            self.assertEqual(organized_inputs(self.service, run, [last]), {"last"})
+            self.assertEqual(identify.call_count, 1)
+        self.assertEqual(organized_inputs(self.service, run, [first, second]), {"first", "second"})
+        edited = {**last, "content": second["content"]}
+        self.assertEqual(organized_inputs(self.service, run, [first, edited]), {"first"})
 
     def test_file_only_result_survives_wait_and_context_organization(self):
         task = {"task_id": "check", "terminal": False, "integration": {"status": "ready"},
@@ -144,6 +169,33 @@ class SupportUpdates(TestCase):
         self.messages.extend([{"role": "tool", "tool_call_id": "open", "content": []},
                               {"role": "assistant", "tool_calls": [{**wait, "tool_call_id": "next"}]}])
         self.assertIsNone(self.wait())
+
+    def test_branch_receipt_ignores_shell_data_and_unrelated_branch_directories(self):
+        register(self.service, "ttcs", "check", session_id=self.session, origin_run_id=self.spec["run_id"])
+        report = report_ttcs(self.service, "check", "review", "alternate", "note", "A distinct outcome.")
+        output = json.dumps({"measurements": [0.1, 0.4, 0.6]})
+        other = {"task_id": "unrelated", "branches": [{"branch_id": "v", "run_id": "v1"}]}
+        self.messages.extend([
+            {"role": "assistant", "message_id": "calls", "tool_calls": [
+                {"tool_call_id": "a", "name": "shell"}, {"tool_call_id": "b", "name": "ttcs"},
+                {"tool_call_id": "c", "name": "ttcs"}]},
+            {"role": "tool", "message_id": "data", "tool_call_id": "a",
+             "content": [{"type": "text", "text": output}]},
+            {"role": "tool", "message_id": "other", "tool_call_id": "b",
+             "content": [{"type": "text", "text": json.dumps({"result": other})}]},
+            {"role": "tool", "message_id": "report", "tool_call_id": "c",
+             "content": [{"type": "text", "text": json.dumps({"result": json.loads(report["result"])})}]}])
+        snapshot = {"spec": self.spec, "messages": self.messages}
+        received = set()
+        with (patch("aros_research.support_results.json.loads", wraps=json.loads) as decode,
+              patch("aros_research.support_results._ttcs_directories") as directories):
+            self.assertFalse(observe(self.service, snapshot, received=received))
+        self.assertNotIn(call(output), decode.call_args_list)
+        directories.assert_not_called()
+        self.assertEqual(received, {report["id"]})
+        self.messages.append({"role": "assistant", "message_id": "decision"})
+        self.assertEqual(observe(self.service, snapshot), received)
+        self.assertFalse(observe(self.service, snapshot))
 
     def test_archived_integration_keeps_its_run_without_repeating_its_text(self):
         ref = {"kind": "ttcs_run", "task_id": "t", "run_id": "joined", "revision": 4, "event_cursor": 5}

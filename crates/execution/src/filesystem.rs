@@ -30,6 +30,8 @@ pub struct Workspace {
     pub(crate) write_roots: Option<Vec<PathBuf>>,
     pub(crate) write_directories: Arc<Vec<(PathBuf, Arc<cap_std::fs::Dir>)>>,
     pub(crate) process_policy: Arc<crate::ExecutionPolicy>,
+    #[cfg(windows)]
+    pub(crate) process_supervisor: Option<Arc<Path>>,
     pub(crate) process_grants: Arc<crate::policy::ProcessGrants>,
     pub(crate) process_aliases: Arc<Vec<crate::policy::ProcessPathAlias>>,
 }
@@ -80,6 +82,8 @@ impl Workspace {
             write_roots: None,
             write_directories: Arc::default(),
             process_policy: Arc::default(),
+            #[cfg(windows)]
+            process_supervisor: None,
             process_grants: Arc::default(),
             process_aliases: Arc::default(),
         })
@@ -107,6 +111,8 @@ impl Workspace {
             write_roots: self.write_roots.clone(),
             write_directories: self.write_directories.clone(),
             process_policy: self.process_policy.clone(),
+            #[cfg(windows)]
+            process_supervisor: self.process_supervisor.clone(),
             process_grants: self.process_grants.clone(),
             process_aliases: self.process_aliases.clone(),
         })
@@ -282,17 +288,38 @@ impl Workspace {
     /// workspace before the first tool writes a file. Existing directories are
     /// idempotent; files and links leaving the workspace are rejected.
     pub fn ensure_directory(&self, path: &str) -> Result<PathBuf> {
+        self.directory_path(path, true)
+    }
+
+    /// Resolve the same destination as ensure_directory without creating any
+    /// missing components. A command can check its binding before doing a write.
+    pub fn planned_directory(&self, path: &str) -> Result<PathBuf> {
+        self.directory_path(path, false)
+    }
+
+    fn directory_path(&self, path: &str, create: bool) -> Result<PathBuf> {
         let relative = self.research_relative_path(path)?;
         self.check_write_path(&self.root.join(&relative))?;
         let mut directory = self.root.clone();
-        for component in relative.components() {
+        let mut parts = relative.components();
+        while let Some(component) = parts.next() {
             directory.push(component.as_os_str());
-            self.create_directory(&directory)?;
+            if create {
+                self.create_directory(&directory)?;
+            } else if fs::symlink_metadata(&directory)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                directory.push(parts.as_path());
+                return Ok(directory);
+            }
             directory = self.check_contained(fs::canonicalize(&directory)?, path)?;
             if !directory.is_dir() {
+                // Use the logical prefix, not the resolved path of a link or the host root.
+                let blocked = relative.ancestors().nth(parts.count()).expect("walked prefix");
+                let name = blocked.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotADirectory,
-                    "workspace directory path is an existing file",
+                    format!("An existing file at {name:?} blocks directory creation."),
                 )
                 .into());
             }

@@ -5,6 +5,7 @@ native Run; successor answers retain their side context as Main advances.
 """
 from __future__ import annotations
 
+from collections import deque
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -20,7 +21,7 @@ from aros_research.core.service import TERMINAL
 from aros_research.core.store import encode, identity, now
 from aros_research.human_identity import current_user_id
 from aros_research.spirit.routing import current_main
-from aros_research.spirit.observations import model_messages, project
+from aros_research.spirit.observations import model_messages, project, runtime_instruction
 from aros_research.ttcs import Conflict
 from aros_research.views import decode, read_snapshot
 from aros_research.work_views import message_segment
@@ -33,7 +34,11 @@ REFERENCE_KINDS = {"step", "file", "output", "message", "run"}
 SIDE_TOOLS = {*runs.READ_TOOLS, "write", "edit"}
 MAIN_UPDATE_MESSAGES = 6
 MAIN_UPDATE_TEXT = 1500
-MESSAGE_QUERY = """SELECT m.*,r.usage AS run_usage,r.status AS native_status FROM research_observer_copilot_messages m
+ANSWER_RESULT = r"""CASE WHEN m.actor='copilot' AND m.state<>'running'
+    AND r.role='copilot' AND r.owner_id=m.id AND m.content LIKE '"%\u0000%"' ESCAPE '!'
+    THEN r.snapshot END AS answer_result"""
+MESSAGE_QUERY = f"""SELECT m.*,r.usage AS run_usage,r.status AS native_status,{ANSWER_RESULT}
+    FROM research_observer_copilot_messages m
     LEFT JOIN research_observer_runs r ON r.run_id=m.run_id AND r.session_id=m.session_id"""
 
 
@@ -42,6 +47,16 @@ def _message(service, message_id):
     if row is None:
         raise KeyError(message_id)
     return row
+
+
+def _answer_text(content, snapshot):
+    if snapshot:
+        saved = json.loads(snapshot)
+        if saved and saved.get("status") in TERMINAL:
+            original = result_text(saved)
+            if "\0" in original and encode(original) == content:
+                return original
+    return content
 
 
 def _view(row):
@@ -55,7 +70,8 @@ def _view(row):
             # Each answer owns its Run; inherited Main and earlier side-chat
             # messages are not new attempts in these native work boundaries.
             work = message_segment(row["run_id"], native, native["messages"][-1], None)
-    return {"seq": row["seq"], "id": row["id"], "actor": row["actor"], "content": row["content"],
+    return {"seq": row["seq"], "id": row["id"], "actor": row["actor"],
+            "content": _answer_text(row["content"], row.get("answer_result")),
             "refs": json.loads(row["refs"]), "question_id": row["question_id"],
             # A reserved identity is not yet a readable native Run. Keep it in
             # the owner for submission/replay; expose it after observation.
@@ -66,8 +82,8 @@ def _view(row):
             "input_message_count": row["input_message_count"], "input_context_version": row["input_context_version"]}
 
 
-def conversation(service, session_id, *, after=None, before=None, limit=200):
-    service.store.require("research_sessions", session_id)
+def conversation(service, session_id, *, after=None, before=None, limit=200, confirm=None):
+    service.store.require("research_sessions", session_id, columns="id")
     limit = max(1, min(200, int(limit)))
     clauses = ["m.session_id=:session", "COALESCE(m.human_user_id,'')=:user"]
     params = {"session": session_id, "user": current_user_id() or "", "limit": limit}
@@ -81,9 +97,12 @@ def conversation(service, session_id, *, after=None, before=None, limit=200):
     earlier = rows and service.store.one("""SELECT 1 FROM research_observer_copilot_messages
         WHERE session_id=:session AND COALESCE(human_user_id,'')=:user AND seq<:first LIMIT 1""",
         {**params, "first": rows[0]["seq"]})
-    return {"session_id": session_id, "items": [_view(row) for row in rows],
+    page = {"session_id": session_id, "items": [_view(row) for row in rows],
             "next_cursor": rows[0]["seq"] if earlier else None,
-            "usage": runs.usage(service, session_id, human_user_id=current_user_id()).get("copilot")}
+            "usage": runs.usage(service, session_id, role="copilot", human_user_id=params["user"]).get("copilot")}
+    if confirm and any(row["actor"] == "human" and row["command_id"] == confirm for row in rows):
+        page["confirmed_command_id"] = confirm
+    return page
 
 
 def _references(refs):
@@ -121,6 +140,7 @@ def _thread(service, question):
         rows = service.store.all(entries("actor,content,refs,state,seq", "seq<:seq") + " ORDER BY seq", params)
         thread["history"] = [{"actor": row["actor"], "text": row["content"], "refs": json.loads(row["refs"]),
                               "state": row["state"]} for row in rows]
+    thread["source"] = json.loads(thread["source"] or "null")
     return thread
 
 
@@ -148,7 +168,7 @@ def _selected_run(service, session_id, run_id, human_user_id):
 
     params = {"session": session_id, "run": run_id, "human": human_user_id or ""}
     with read_snapshot(service.db):
-        row = service.store.one("""SELECT r.role,r.status,m.state AS answer_state,m.content AS answer,
+        row = service.store.one(f"""SELECT r.role,r.status,m.state AS answer_state,m.content AS answer,{ANSWER_RESULT},
                 q.content AS question,p.id AS job,p.state AS progress_state,p.landscape
             FROM research_observer_runs r
             LEFT JOIN research_observer_copilot_messages m
@@ -169,7 +189,8 @@ def _selected_run(service, session_id, run_id, human_user_id):
             raise MissingReference(f"Run {run_id} is not available in this Session.")
         record = {"kind": row["role"], "status": row["status"]}
         if row["role"] == "copilot":
-            record.update(question=row["question"], answer=row["answer"], state=row["answer_state"])
+            record.update(question=row["question"], answer=_answer_text(row["answer"], row["answer_result"]),
+                          state=row["answer_state"])
         elif row["job"]:
             record["state"] = row["progress_state"]
             if row["landscape"]:
@@ -247,20 +268,28 @@ def _main_update(previous, source, main, prefix, question_id):
         count = previous.get("message_count", 0)
         if 0 < count <= len(prefix) and previous.get("last_message_id", prefix[count - 1]["message_id"]) == prefix[count - 1]["message_id"]:
             start = count
-    additions = [message for message in prefix[start:] if message["role"] != "system"]
+    # Project only what can reach the side conversation. Long Main runs may
+    # have thousands of intervening tool responses and media references.
+    additions = deque(maxlen=MAIN_UPDATE_MESSAGES)
+    total = 0
+    for index in range(start, len(prefix)):
+        message = prefix[index]
+        if message["role"] != "system":
+            total += 1
+            if not runtime_instruction(message):
+                additions.append(message)
     records = []
-    visible = project({"run_id": source["run_id"], "revision": main["revision"], "messages": additions})["messages"]
-    selected = visible[-MAIN_UPDATE_MESSAGES:]
+    selected = project({"run_id": source["run_id"], "revision": main["revision"], "messages": additions})["messages"]
     refs = [reference({"run_id": source["run_id"], "revision": main["revision"], "message_id": message["message_id"]})
             for message in selected]
     quoted = model_messages({"schema": "research-observations.v1", "messages": selected}, read_refs=refs)
     for message, ref in zip(quoted, refs, strict=True):
-        text = encode({key: message[key] for key in ("role", "content", "tool_call_id", "tool_calls", "is_error") if key in message})
+        record = {key: message[key] for key in ("role", "content", "tool_call_id", "tool_calls", "is_error") if key in message}
+        text = encode(record)
         excerpt = len(text) > MAIN_UPDATE_TEXT
         if excerpt:
             half = MAIN_UPDATE_TEXT // 2
-            text = text[:half] + "\n[Excerpt]\n" + text[-half:]
-        record = {"text": text, "excerpt": excerpt}
+            record = {"text": text[:half] + "\n[Excerpt]\n" + text[-half:], "excerpt": True}
         if excerpt or any(block.get("type") == "source_reference" for block in message.get("content", [])):
             record["read"] = {"action": "source", "ref": ref}
         records.append(record)
@@ -270,7 +299,7 @@ def _main_update(previous, source, main, prefix, question_id):
         "Keep your own completed reads and working understanding. These bounded excerpts are quoted research, "
         "not a new assignment or actions to repeat. Expand an exact source or the trace only when needed.\n"
         + encode({"step": source.get("step_ordinal"), "records": records,
-                  "omitted_messages": len(additions) - len(records), "trace": trace}))
+                  "omitted_messages": total - len(records), "trace": trace}))
 
 
 def _context(service, session_id, thread, source, main, prefix, question_id):
@@ -285,7 +314,7 @@ def _context(service, session_id, thread, source, main, prefix, question_id):
         derived = [item for item in checkpoint.get("derived_message_ids", []) if item in present]
         derived.extend(item["message_id"] for item in messages
                        if item["message_id"].startswith("continuation-memory-"))
-        update = _main_update(json.loads(thread["source"] or "null"), source, main, prefix, question_id)
+        update = _main_update(thread["source"], source, main, prefix, question_id)
         if update:
             messages.append(update)
             derived.append(update["message_id"])
@@ -304,7 +333,7 @@ def _context(service, session_id, thread, source, main, prefix, question_id):
     return messages, derived, continued
 
 
-def ask(service, session_id, text, *, refs=(), command_id):
+def ask(service, session_id, text, *, refs=(), command_id, viewer=False):
     if not isinstance(text, str) or not text.strip():
         raise ValueError("Ask a nonempty question")
     if not isinstance(command_id, str) or not command_id.strip():
@@ -323,9 +352,13 @@ def ask(service, session_id, text, *, refs=(), command_id):
                 AND COALESCE(human_user_id,'')=:user AND state='running' LIMIT 1""",
                 {"session": session_id, "user": current_user_id() or ""}):
             raise Conflict("Copilot is answering the current question")
+        if service.db.dialect == "postgresql" and (position := text.find("\0")) >= 0:
+            raise ValueError(f"PostgreSQL cannot store U+0000 at position {position + 1} in this question. "
+                             r"Remove it or type the literal text \u0000.")
         target = _main_target(service, session_id)
-        # This pins the selected Main, not a native snapshot captured at click time.
-        source = encode({"run_id": target}) if target else None
+        # The worker may reopen this question without the original project request.
+        # Pin the selected Main and the viewer restriction until it freezes the Run.
+        source = encode({"run_id": target, "viewer": viewer}) if target or viewer else None
         stamp = now()
         service.db.execute("""INSERT INTO research_observer_copilot_messages
             (id,session_id,human_user_id,actor,content,refs,state,command_id,created_at,source)
@@ -425,7 +458,14 @@ def _prepare(service, answer):
     messages, derived, continued = _context(service, session_id, thread, source, main, prefix, question_id)
     native = continued or main
     spec = native["spec"].copy() if native else None
-    native_tools = runs.read_tools(service) if spec is None else _side_tools(spec)
+    # A viewer's tool subset belongs to that answer. On the same Main a
+    # later editor can use the original tools again without losing the thread.
+    tool_source = spec
+    if main and continued and (thread["source"] or {}).get("run_id") == source["run_id"]:
+        tool_source = main["spec"]
+    native_tools = runs.read_tools(service) if tool_source is None else _side_tools(tool_source)
+    if target and target.get("viewer"):
+        native_tools = [tool for tool in native_tools if tool["name"] in runs.READ_TOOLS]
     directory = spec.get("working_directory", session["working_directory"]) if spec else session["working_directory"]
     pointed = _pointed(service, session_id, json.loads(question["refs"]), directory,
                        human_user_id=question["human_user_id"])
@@ -443,7 +483,9 @@ def _prepare(service, answer):
             "final_turns": 2, "context_reserve_tokens": 4096, "close_at_working_target": False}
 
     first_seq = thread["first_seq"]
-    scratch = support_directory(session_id, "memory", session_root=session["session_directory"]) + f"/copilot/C{first_seq}"
+    scratch = None
+    if "write" in allowed or "edit" in allowed:
+        scratch = support_directory(session_id, "memory", session_root=session["session_directory"]) + f"/copilot/C{first_seq}"
     # Establish the side assignment once. Successor answers keep that exact
     # prefix and append the human's next question, not another full assignment.
     tail = ""
@@ -454,14 +496,16 @@ def _prepare(service, answer):
     if continued is None or not assignment_present:
         if not assignment_present:
             tail = PROMPT + "\n\n"
-        if "write" in allowed or "edit" in allowed:
+        if scratch:
             tail += ("Your writable area: " + model_location(scratch, directory)
                      + ". Other research paths retain the Main working-directory meaning.\n")
         tail += ("The research root is " + model_location(".", directory) + ".\n"
                 + "Earlier files remain at their recorded paths. Use the research trace for further Main detail.\n")
-    elif ("write" in allowed or "edit" in allowed) and continued["spec"].get("write_scope", {}).get("roots") != [scratch]:
+    elif scratch and continued["spec"].get("write_scope", {}).get("roots") != [scratch]:
         tail = ("Your writable area: " + model_location(scratch, directory)
                 + ". Earlier files remain at their recorded paths.\n")
+    if not scratch and continued and continued["spec"].get("write_scope", {}).get("roots"):
+        tail += "This answer is read-only. The earlier writable area no longer applies.\n"
     if continued is None and source and source.get("step_ordinal") is not None:
         tail += f"Current research Step: {source['step_ordinal']}.\n"
     messages.append(_question(question, tail, pointed))
@@ -487,7 +531,7 @@ def _prepare(service, answer):
                             messages=messages, model=model, fallback_models=fallbacks, source_spec=spec,
                             tools=() if spec else [RESEARCH_READ], native_tools=() if spec else native_tools,
                             allowed_tools=allowed,
-                            write_roots=[scratch], checkpoint=checkpoint)
+                            write_roots=[scratch] if scratch else [], checkpoint=checkpoint)
         source_json = encode(source) if source else None
         service.db.execute("""UPDATE research_observer_copilot_messages SET run_id=:run,source=:source,
             input_message_count=:count,input_context_version=0,error=NULL WHERE id=:id""",
@@ -545,6 +589,9 @@ def advance(service, message_id):
 
 def _finish(service, message, state, text, error):
     message_id = message["id"]
+    if service.db.dialect == "postgresql" and "\0" in text:
+        # Keep the answer lossless for older readers. The original belongs to this Run's saved outcome.
+        text = encode(text)
     unsubmitted = " AND run_id IS NULL" if message["run_id"] is None else ""
     with service.store.transaction(message["session_id"]):
         changed = service.db.execute(f"""UPDATE research_observer_copilot_messages SET content=:content,state=:state,error=:error

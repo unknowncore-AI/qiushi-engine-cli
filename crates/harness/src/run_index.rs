@@ -56,7 +56,13 @@ fn entry(row: aros_storage::Row) -> Result<RunIndexEntry> {
 }
 
 const SQLITE_MODEL: &str = "CASE WHEN COALESCE(json_extract(r.snapshot,'$.model_index'),0)=0 THEN '$.spec.model' ELSE '$.spec.fallback_models['||(json_extract(r.snapshot,'$.model_index')-1)||']' END";
-const POSTGRES_MODEL: &str = "CASE WHEN COALESCE((r.snapshot::jsonb->>'model_index')::integer,0)=0 THEN r.snapshot::jsonb#>'{spec,model}' ELSE (r.snapshot::jsonb#>'{spec,fallback_models}')->((r.snapshot::jsonb->>'model_index')::integer-1) END";
+
+// Project the directory from one parse of the snapshot. Keep predicates on r.snapshot
+// so PostgreSQL can use expression indexes for filtering and creation order.
+const POSTGRES_RUN: &str = "runs r CROSS JOIN LATERAL jsonb_to_record(r.snapshot::jsonb) AS s(
+    spec jsonb, status text, waiting_reason text, error text, revision bigint, turn_count bigint,
+    created_at text, updated_at text, context_version bigint, model_index integer, context_source_ref text)";
+const POSTGRES_MODEL: &str = "CASE WHEN COALESCE(s.model_index,0)=0 THEN s.spec->'model' ELSE (s.spec->'fallback_models')->(s.model_index-1) END";
 
 fn directory_queries() -> (String, String) {
     let sqlite = format!("SELECT r.run_id,json_extract(r.snapshot,'$.spec.scope'),json_extract(r.snapshot,'$.spec.domain'),\
@@ -66,13 +72,13 @@ fn directory_queries() -> (String, String) {
         COALESCE(json_extract(r.snapshot,'$.context_version'),0),json_extract(r.snapshot,({SQLITE_MODEL})||'.provider'),\
         json_extract(r.snapshot,({SQLITE_MODEL})||'.model'),d.title,b.owner \
         FROM runs r LEFT JOIN run_directory d ON d.run_id=r.run_id LEFT JOIN research_run_bindings b ON b.run_id=r.run_id WHERE 1=1");
-    let postgres = format!("SELECT r.run_id,(r.snapshot::jsonb->'spec'->'scope')::text,(r.snapshot::jsonb->'spec'->'domain')::text,\
-        r.snapshot::jsonb->>'status',r.snapshot::jsonb->>'waiting_reason',r.snapshot::jsonb->>'error',\
-        (r.snapshot::jsonb->>'revision')::bigint,(r.snapshot::jsonb->>'turn_count')::bigint,r.snapshot::jsonb->>'created_at',\
-        r.snapshot::jsonb->>'updated_at',(SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=r.run_id),\
-        COALESCE((r.snapshot::jsonb->>'context_version')::bigint,0),({POSTGRES_MODEL})->>'provider',\
+    let postgres = format!("SELECT r.run_id,(s.spec->'scope')::text,(s.spec->'domain')::text,\
+        s.status,s.waiting_reason,s.error,\
+        s.revision,s.turn_count,s.created_at,\
+        s.updated_at,(SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=r.run_id),\
+        COALESCE(s.context_version,0),({POSTGRES_MODEL})->>'provider',\
         ({POSTGRES_MODEL})->>'model',d.title,b.owner \
-        FROM runs r LEFT JOIN run_directory d ON d.run_id=r.run_id LEFT JOIN research_run_bindings b ON b.run_id=r.run_id WHERE 1=1");
+        FROM {POSTGRES_RUN} LEFT JOIN run_directory d ON d.run_id=r.run_id LEFT JOIN research_run_bindings b ON b.run_id=r.run_id WHERE 1=1");
     (sqlite, postgres)
 }
 

@@ -31,7 +31,8 @@ def publish_committed(service, session_id, memory):
                                      {"session": session_id, "revision": revision})
             loop = service.store.require("research_loops", step["loop_id"])
             runs = [decode(run, "spec", "snapshot", "usage") for run in service.store.all(
-                "SELECT * FROM research_runs WHERE step_id=:step AND kind!='auxiliary' ORDER BY created_at,id", {"step": step["id"]})]
+                """SELECT * FROM research_runs WHERE session_id=:session AND step_id=:step
+                AND kind!='auxiliary' ORDER BY created_at,id""", {"session": session_id, "step": step["id"]})]
             saved_step = json_text(service.db.dialect, "data", "step_id")
             cursor = service.db.execute(f"""SELECT COALESCE(MAX(seq),0) FROM research_events
                 WHERE session_id=:session AND kind='step_committed' AND {saved_step}=:step""",

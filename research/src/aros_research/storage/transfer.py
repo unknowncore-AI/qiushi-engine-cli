@@ -61,6 +61,13 @@ def _atomic_json(path, value):
             os.close(descriptor)
 
 
+def _source_table(connection, name):
+    # SQLite source reads need the original column order and types. Only
+    # the destination uses foreign keys and indexes to organize the import.
+    columns = sa.inspect(connection).get_columns(name)
+    return sa.table(name, *(sa.column(item["name"], item["type"]) for item in columns))
+
+
 def _source_signature(path):
     """Logical SQLite cut identity, unaffected by WAL checkpoint/file headers."""
     engine = sa.create_engine("sqlite+pysqlite://",
@@ -80,7 +87,7 @@ def _source_signature(path):
                 add(row)
             names = [row[0] for row in db.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
             for name in names:
-                table = sa.Table(name, sa.MetaData(), autoload_with=db)
+                table = _source_table(db, name)
                 add([name])
                 for row in db.execute(sa.select(table).order_by(*table.c)):
                     add(row)
@@ -148,7 +155,7 @@ def export_cut(data_dir: Path, config: StorageConfig):
                 tables = _tables(db, domain)
                 counts = {}
                 for name in tables:
-                    table = sa.Table(name, sa.MetaData(), autoload_with=db.connection)
+                    table = _source_table(db.connection, name)
                     counts[name] = db.execute(sa.select(sa.func.count()).select_from(table)).fetchone()[0]
                 sequences = {row[0]: row[1] for row in db.execute("SELECT name,seq FROM sqlite_sequence")} if "sqlite_sequence" in {
                     row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} else {}
@@ -206,8 +213,6 @@ def import_domain(config, cut, entry):
         if missing:
             raise ImportConflict("No declared PostgreSQL migration for source tables: " + ", ".join(sorted(missing)))
         with closing(connect(snapshot)) as source:
-            source_metadata = sa.MetaData()
-            source_metadata.reflect(source.connection, only=list(entry["tables"]))
             with destination.transaction(write=True, owner=("storage_import", entry["domain"])):
                 previous = _receipt(destination, cut["cut_id"])
                 if previous:
@@ -219,7 +224,7 @@ def import_domain(config, cut, entry):
                 for table in target_metadata.sorted_tables:
                     if table.name not in entry["tables"]:
                         continue
-                    old = source_metadata.tables[table.name]
+                    old = _source_table(source.connection, table.name)
                     legacy_dialogue = (table.name == "research_dialogue_captures"
                                        and "payload" in old.c and "payload" not in table.c)
                     unknown = set(old.c.keys()) - set(table.c.keys())

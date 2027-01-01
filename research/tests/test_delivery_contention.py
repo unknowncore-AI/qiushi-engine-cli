@@ -7,6 +7,47 @@ from aros_research.database import connect
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_create_receipt_reuses_only_the_exact_saved_run_spec(self):
+        import json
+        from aros_research.core.dispatch import _commit_delivery, admit_step
+        from aros_research.core.service import ResearchService
+        from aros_research.core.store import encode
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        db = connect(Path(root) / "research.sqlite")
+        self.addCleanup(db.close)
+        service = ResearchService(db, None)
+        sid = service.create_session(goal="Observe Δ only after repair.", scope={"user_id": "u", "workspace_id": "w"},
+            workspace_root=root, model={"model": "fixture"}, sync_instruction_files=False)["id"]
+        service.start_loop(sid, include_snapshot=False)
+        run = admit_step(service, sid, execution_allowed=True)
+        source = service.store.require("research_runs", run)["spec"]
+        spec = json.loads(source)
+        key = {"run": run}
+
+        def read():
+            return service.store.one("SELECT * FROM research_outbox WHERE run_id=:run AND operation='create'", key)
+
+        original = read()
+        self.assertEqual(original["payload"], source)
+        for saved in ({"spec": spec, "initial_context_refresh": True},
+                      {"spec": spec, "initial_job_deliveries": [{"delivery_id": "sample"}]},
+                      {**spec, "messages": []}):
+            with service.store.transaction(sid):
+                db.execute("UPDATE research_outbox SET payload=:payload, state='pending' WHERE run_id=:run",
+                           {**key, "payload": encode(saved)})
+            _commit_delivery(service, read(), saved, None)
+            self.assertEqual(read()["payload"], encode(saved))
+        with service.store.transaction(sid):
+            db.execute("UPDATE research_outbox SET payload=:payload, state='pending' WHERE run_id=:run",
+                       {**key, "payload": source})
+        _commit_delivery(service, original, spec, None)
+        _commit_delivery(service, original, spec, None)
+        saved = read()
+        self.assertEqual((saved["command_id"], saved["state"]), (original["command_id"], "done"))
+        self.assertEqual(json.loads(saved["payload"]), {"spec_ref": run})
+        self.assertEqual(service.store.require("research_runs", run)["spec"], source)
+
     def test_contention_preserves_retry_identity_and_later_errors_remain_visible(self):
         from unittest.mock import patch
         from aros_research.core.service import ResearchService

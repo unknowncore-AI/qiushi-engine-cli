@@ -236,19 +236,47 @@ class LongMemoryState:
                        {"changed": changed, "session": session_id})
         return {"added": added, "source_revision": state["source_revision"] + changed, "sources": refs}
 
-    def read_source(self, session_id, ref):
+    @staticmethod
+    def _source_ref(row, ref):
         from .model_view import reference, source_identity
 
-        with transaction(self.path) as db:
-            row = db.execute("SELECT * FROM long_memory_raw WHERE session_id=:session AND version_id=:version",
-                             {"session": session_id, "version": ref["version_id"]}).fetchone()
         if row is None:
             raise KeyError(ref["version_id"])
         saved_ref = json.loads(row["ref"])
         identity = source_identity(ref)
         if identity != saved_ref and identity != reference(saved_ref):
             raise Conflict("The requested original source identity/version changed")
+        return saved_ref
+
+    def read_source(self, session_id, ref):
+        with transaction(self.path) as db:
+            row = db.execute("SELECT record,coverage,ref FROM long_memory_raw WHERE session_id=:session AND version_id=:version",
+                             {"session": session_id, "version": ref["version_id"]}).fetchone()
+        saved_ref = self._source_ref(row, ref)
         return {"ref": saved_ref, "record": json.loads(row["record"]), "coverage": json.loads(row["coverage"])}
+
+    def read_source_bytes(self, session_id, ref, offset, limit):
+        # record_steps already stored the canonical UTF-8 JSON. Only a named
+        # reading view has a different representation from the original.
+        if "view" in ref:
+            from .model_view import record
+            value = record(self.read_source(session_id, ref)["record"], representation=ref["view"])
+            data = encode(value).encode()
+            return len(data), data[offset:offset + limit]
+        params = {"session": session_id, "version": ref["version_id"]}
+        with transaction(self.path) as db:
+            if db.dialect == "sqlite":
+                row = db.execute("""SELECT rowid,ref FROM long_memory_raw
+                    WHERE session_id=:session AND version_id=:version""", params).fetchone()
+                self._source_ref(row, ref)
+                return db.sqlite_cell_bytes("long_memory_raw", "record", row["rowid"], offset, limit)
+            row = db.execute("""SELECT ref,octet_length(record) AS size,
+                CASE WHEN octet_length(record)>:offset THEN
+                    substring(convert_to(record,'UTF8') FROM CAST(:offset AS integer)+1 FOR :limit)
+                END AS chunk FROM long_memory_raw WHERE session_id=:session AND version_id=:version""",
+                {**params, "offset": min(offset, 2**31 - 1 - limit), "limit": limit}).fetchone()
+            self._source_ref(row, ref)
+            return row["size"], bytes(row["chunk"] or b"")
 
     def prospect(self, session_id, query, *, limit=20):
         """Indexed original-trace retrieval; this never calls a model."""

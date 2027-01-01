@@ -1,5 +1,5 @@
 use crate::Result;
-use aros_protocol::{Message, RunEvent, ToolCall, ToolResult};
+use aros_protocol::{ContentBlock, Message, MessageRole, RunEvent, ToolCall, ToolResult};
 use aros_storage::{params, Connection, Sql};
 use serde_json::{json, Value};
 
@@ -36,17 +36,31 @@ pub(crate) fn message(value: &Message) -> Result<String> {
         }
     }));
     index["tool_call_count"] = json!(value.tool_calls.len());
+    // Only assistant text can appear in an observation. Mark the index
+    // complete when it retains every visible field, including both IDs.
+    if value.role != MessageRole::Assistant
+        && value.tool_calls.is_empty()
+        && index["message_id"].is_string()
+        && (value.tool_call_id.is_none() || index["tool_call_id"].is_string())
+        && value.content.iter().all(|part| matches!(part, ContentBlock::Text { .. }))
+    {
+        index["content"] = json!([]);
+    }
     if let Some(partial) = value.provider_extensions.get("_aros_output_continuation") {
         index["provider_extensions"]["_aros_output_continuation"] = json!({"progressed":partial["progressed"].as_bool()});
     }
     Ok(index.to_string())
 }
 
+pub(crate) fn stream_usage(data: &Value) -> Option<&Value> {
+    let raw = data.get("data")?;
+    [raw.get("usage"), raw.get("usageMetadata"), raw["message"].get("usage"),
+        raw["delta"].get("usage"), raw["response"].get("usage"), raw["metadata"].get("usage")]
+        .into_iter().flatten().find(|value| !value.is_null())
+}
+
 pub(crate) fn event(value: &RunEvent) -> Result<String> {
     let data = &value.data;
-    let usage = ["/data/usage", "/data/usageMetadata", "/data/message/usage", "/data/delta/usage",
-        "/data/response/usage", "/data/metadata/usage"].into_iter()
-        .find_map(|path| data.pointer(path).filter(|value| !value.is_null()));
     let mut fields = json!({
         "turn_id":text(&data["turn_id"]),
         "attempt_id":text(&data["attempt_id"])
@@ -64,18 +78,60 @@ pub(crate) fn event(value: &RunEvent) -> Result<String> {
         fields["import_source"] = json!({});
     }
     let mut indexed = json!({"kind": value.kind, "occurred_at": value.occurred_at, "data": fields});
-    if let Some(usage) = usage {
+    if let Some(usage) = stream_usage(data) {
         indexed["usage_json"] = Value::String(usage.to_string());
     }
     Ok(indexed.to_string())
 }
 
-pub(crate) fn tool(call: &ToolCall, result: Option<&ToolResult>) -> Result<String> {
-    tool_fields(&call.name, &call.arguments, result.map(|value| value.is_error),
-        result.map(|value| serde_json::to_string(&value.assets)).transpose()?)
+// The source tool counts characters, while the ledger addresses bytes.
+// Keep sparse positions inside the JSON string. For ASCII the two offsets
+// are identical, including every byte of an escaped control character.
+fn text_positions(text: &str) -> Vec<(usize, usize)> {
+    let mut stops = Vec::new();
+    if !text.is_ascii() {
+        let (mut chars, mut bytes, mut last) = (0, 0, 0);
+        for c in text.chars() {
+            let extra = match c {
+                '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 1,
+                '\0'..='\u{1f}' => 5,
+                _ => 0,
+            };
+            chars += 1 + extra;
+            bytes += c.len_utf8() + extra;
+            if bytes - last >= 32768 {
+                stops.push((chars, bytes));
+                last = bytes;
+            }
+        }
+        if bytes != last {
+            stops.push((chars, bytes));
+        }
+    }
+    stops
 }
 
-fn tool_fields(name: &str, arguments: &Value, is_error: Option<bool>, assets_json: Option<String>) -> Result<String> {
+pub(crate) fn tool(call: &ToolCall, result: Option<&ToolResult>) -> Result<String> {
+    let mut fields = tool_fields(&call.name, &call.arguments, result.map(|value| value.is_error),
+        result.map(|value| serde_json::to_string(&value.assets)).transpose()?)?;
+    // A single string has the same escaped bytes in compact and pretty JSON.
+    // Retain offsets and optional execution reference, no second body. Legacy
+    // records and compound results continue through the typed reader.
+    if let Some(value) = result {
+        if let [aros_protocol::ContentBlock::Text { text }] = value.content.as_slice() {
+            if text.len() > 32 * 1024 && value.assets.is_empty() && value.tool_call_id == call.tool_call_id {
+                fields["text_bytes"] = json!(text.len());
+                fields["text_positions"] = json!(text_positions(text));
+                if let Some(id) = &value.execution_id {
+                    fields["execution_json"] = json!(serde_json::to_string(id)?);
+                }
+            }
+        }
+    }
+    Ok(fields.to_string())
+}
+
+fn tool_fields(name: &str, arguments: &Value, is_error: Option<bool>, assets_json: Option<String>) -> Result<Value> {
     let title = ["/query", "/queries/0", "/question", "/request", "/title", "/path", "/url",
         "/sources/0", "/sources/0/url", "/sources/0/path"].into_iter()
         .find_map(|path| arguments.pointer(path).and_then(Value::as_str))
@@ -87,7 +143,7 @@ fn tool_fields(name: &str, arguments: &Value, is_error: Option<bool>, assets_jso
         "title_json":title.map(|value| serde_json::to_string(&value)).transpose()?,
         "is_error":is_error,
         "assets_json":assets_json
-    }).to_string())
+    }))
 }
 
 pub(crate) fn command(value: &Value) -> String {
@@ -203,7 +259,7 @@ fn project(table: &str, raw: &str, result: Option<&str>) -> Result<String> {
             let call: Value = serde_json::from_str(raw)?;
             let name = call["name"].as_str().ok_or_else(|| crate::HarnessError::Configuration("Saved tool call has no name".into()))?;
             tool_fields(name, &call["arguments"], result.as_ref().and_then(|value| value["is_error"].as_bool()),
-                result.as_ref().and_then(|value| value.get("assets")).map(Value::to_string))?
+                result.as_ref().and_then(|value| value.get("assets")).map(Value::to_string))?.to_string()
         }
         _ => return Err(crate::HarnessError::Configuration("unknown content index table".into())),
     })

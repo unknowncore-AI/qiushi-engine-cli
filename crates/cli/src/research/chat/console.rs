@@ -1,8 +1,15 @@
 mod browser;
 pub(super) mod demo;
+mod desk;
 mod menu;
 mod plot;
+pub(in crate::research) mod projects;
+mod publications;
+mod resources;
+mod side;
+mod status;
 mod study;
+pub(in crate::research) use study::Panel;
 mod trace;
 mod transcript;
 mod workspace;
@@ -13,8 +20,8 @@ use super::super::{display, Result};
 use crossterm::{
     cursor::{MoveTo, MoveToColumn, MoveUp},
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode,
+        KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute, queue,
     terminal::{self, Clear, ClearType, LeaveAlternateScreen},
@@ -25,10 +32,24 @@ use std::{
     thread,
     time::Duration,
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 pub(in crate::research) use welcome::Home;
 
-use super::super::terminal::{clip, paint, Tone};
+use super::super::terminal::{clip, grapheme_width, paint, Tone};
+
+// Button tracking includes the wheel without streaming every pointer movement
+// over SSH. Windows consoles need the native event mode.
+pub(in crate::research) fn mouse_capture() -> impl crossterm::Command {
+    #[cfg(not(windows))]
+    {
+        crossterm::style::Print("\x1b[?1000h\x1b[?1006h")
+    }
+    #[cfg(windows)]
+    {
+        event::EnableMouseCapture
+    }
+}
 
 pub(super) enum Input {
     Waiting,
@@ -43,12 +64,31 @@ fn cells(ch: char) -> usize {
     }
 }
 
-fn width_of(chars: &[char]) -> usize {
-    chars.iter().copied().map(cells).sum()
+// The buffers and saved drafts use char offsets. Measure whole graphemes,
+// keeping their original ranges for wrapping and cursor placement.
+fn for_each_cell(text: &[char], mut visit: impl FnMut(std::ops::Range<usize>, usize)) {
+    if text.iter().all(char::is_ascii) {
+        for (i, &ch) in text.iter().enumerate() {
+            visit(i..i + 1, cells(ch));
+        }
+        return;
+    }
+    let line: String = text.iter().collect();
+    let mut start = 0;
+    for g in line.graphemes(true) {
+        let end = start + g.chars().count();
+        visit(start..end, grapheme_width(g));
+        start = end;
+    }
 }
 
-fn advance(column: &mut usize, ch: char, cols: usize) -> bool {
-    let size = cells(ch);
+fn width_of(chars: &[char]) -> usize {
+    let mut width = 0;
+    for_each_cell(chars, |_, size| width += size);
+    width
+}
+
+fn advance(column: &mut usize, size: usize, cols: usize) -> bool {
     let wraps = *column > 0 && *column + size > cols;
     *column = if wraps { size } else { *column + size };
     wraps
@@ -69,38 +109,53 @@ struct View {
 }
 
 impl View {
+    fn notice(text: &str, width: usize, tone: Tone) -> Vec<String> {
+        let chars: Vec<char> = display::plain(text).replace('\t', "    ").chars().collect();
+        if chars.is_empty() {
+            return Vec::new();
+        }
+        let mut view = View::default();
+        view.layout(&chars, 0, width.max(1), 1);
+        view.rows
+            .into_iter()
+            .map(|r| paint(tone, clip(&chars[r].iter().collect::<String>(), width)))
+            .collect()
+    }
+
     fn layout(&mut self, text: &[char], cursor: usize, cols: usize, height: usize) {
         self.rows.clear();
         let (mut start, mut used) = (0, 0);
-        let mut boundary = 0;
-        for (i, &ch) in text.iter().enumerate() {
+        let (mut boundary, mut word_width) = (0, 0);
+        for_each_cell(text, |range, size| {
+            let i = range.start;
+            let ch = text[i];
             if ch == '\n' {
                 self.rows.push(start..i);
-                start = i + 1;
+                start = range.end;
                 used = 0;
             } else {
-                if advance(&mut used, ch, cols) {
+                word_width += size;
+                if advance(&mut used, size, cols) {
                     // Keep short words intact. Long paths and text without spaces still wrap by cell.
-                    let split =
-                        if boundary > start && !ch.is_whitespace() && i - boundary < cols / 2 {
-                            let word_width = width_of(&text[boundary..=i]);
-                            if word_width <= cols {
-                                used = word_width;
-                                boundary
-                            } else {
-                                i
-                            }
-                        } else {
-                            i
-                        };
+                    let split = if boundary > start
+                        && !ch.is_whitespace()
+                        && i - boundary < cols / 2
+                        && word_width <= cols.div_ceil(2)
+                    {
+                        used = word_width;
+                        boundary
+                    } else {
+                        i
+                    };
                     self.rows.push(start..split);
                     start = split;
                 }
-                if ch.is_whitespace() {
-                    boundary = i + 1;
-                }
             }
-        }
+            if ch.is_whitespace() {
+                boundary = range.end;
+                word_width = 0;
+            }
+        });
         self.rows.push(start..text.len());
         self.row = self.rows.partition_point(|r| r.start <= cursor) - 1;
         self.top = self
@@ -116,19 +171,28 @@ impl View {
         } else {
             self.row + 1
         };
-        let row = self.rows.get(target)?;
+        self.rows.get(target)?;
         let start = self.rows[self.row].start;
         let goal = *self
             .column
             .get_or_insert_with(|| width_of(&text[start..cursor]));
+        self.at_column(text, target, goal)
+    }
+
+    fn at_column(&self, text: &[char], target: usize, goal: usize) -> Option<usize> {
+        let row = self.rows.get(target)?;
         let mut used = 0;
         let mut next = row.start;
-        while next < row.end && used + cells(text[next]) <= goal {
-            used += cells(text[next]);
-            next += 1;
-        }
+        let mut last = next;
+        for_each_cell(&text[row.clone()], |range, size| {
+            used += size;
+            if used <= goal {
+                last = next;
+                next = row.start + range.end;
+            }
+        });
         if self.rows.get(target + 1).is_some_and(|r| r.start == next) {
-            next = previous(text, next);
+            next = last;
         }
         Some(next)
     }
@@ -143,9 +207,11 @@ impl View {
             let wraps = frame.indent.saturating_sub(1) / cols;
             let mut column = frame.indent - wraps * cols;
             frame.above += wraps;
-            for &ch in &text[row.start..row.end.min(cursor + 1)] {
-                frame.above += usize::from(advance(&mut column, ch, cols));
-            }
+            for_each_cell(&text[row.clone()], |range, size| {
+                if row.start + range.start <= cursor {
+                    frame.above += usize::from(advance(&mut column, size, cols));
+                }
+            });
         }
     }
 
@@ -161,20 +227,152 @@ impl View {
     }
 }
 
-fn previous(text: &[char], cursor: usize) -> usize {
-    let mut i = cursor.saturating_sub(1);
-    while i > 0 && cells(text[i]) == 0 {
-        i -= 1;
+fn grapheme_at(text: &[char], at: usize) -> std::ops::Range<usize> {
+    if at == text.len() {
+        return at..at;
+    }
+    if text[at].is_ascii()
+        && (at == 0 || text[at - 1].is_ascii())
+        && text.get(at + 1).is_none_or(char::is_ascii)
+    {
+        return at..at + 1;
+    }
+    let start = text[..at]
+        .iter()
+        .rposition(|&c| c == '\n')
+        .map_or(0, |i| i + 1);
+    let line = text[start..]
+        .split_inclusive(|&c| c == '\n')
+        .next()
+        .unwrap();
+    let mut found = at..at + 1;
+    for_each_cell(line, |range, _| {
+        if range.contains(&(at - start)) {
+            found = start + range.start..start + range.end;
+        }
+    });
+    found
+}
+
+// Inserting a joiner or removing a separator can merge the two sides.
+fn align_cursor(text: &[char], cursor: &mut usize) {
+    let at = *cursor;
+    if at > 0 && at < text.len() && !(text[at - 1].is_ascii() && text[at].is_ascii()) {
+        *cursor = grapheme_at(text, at - 1).end;
+    }
+}
+
+fn word(text: &[char], cursor: usize, backwards: bool) -> usize {
+    let mut i = cursor;
+    if backwards {
+        while i > 0 && text[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !text[i - 1].is_whitespace() {
+            i -= 1;
+        }
+    } else {
+        while i < text.len() && !text[i].is_whitespace() {
+            i += 1;
+        }
+        while i < text.len() && text[i].is_whitespace() {
+            i += 1;
+        }
     }
     i
 }
 
-fn following(text: &[char], cursor: usize) -> usize {
-    let mut i = (cursor + 1).min(text.len());
-    while i < text.len() && cells(text[i]) == 0 {
-        i += 1;
+fn paste_text(text: &mut Vec<char>, cursor: &mut usize, value: &str) {
+    let chars: Vec<_> = value
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(*ch, '\n' | '\t'))
+        .collect();
+    let count = chars.len();
+    text.splice(*cursor..*cursor, chars);
+    *cursor += count;
+    align_cursor(text, cursor);
+}
+
+fn line_break(key: KeyEvent) -> bool {
+    key.code == KeyCode::Enter
+        && key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)
+        || key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL
+}
+
+// Both composers store character indices. Selection, submission and history
+// belong to their respective views and never pass through this function.
+fn edit_text(text: &mut Vec<char>, cursor: &mut usize, key: KeyEvent) -> bool {
+    use KeyCode::*;
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let by_word = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let at = *cursor;
+    let line_start = || {
+        text[..at]
+            .iter()
+            .rposition(|&c| c == '\n')
+            .map_or(0, |i| i + 1)
+    };
+    let line_end = || {
+        text[at..]
+            .iter()
+            .position(|&c| c == '\n')
+            .map_or(text.len(), |i| at + i)
+    };
+    match key.code {
+        Left if by_word => *cursor = word(text, at, true),
+        Right if by_word => *cursor = word(text, at, false),
+        Left => *cursor = grapheme_at(text, at.saturating_sub(1)).start,
+        Right => *cursor = grapheme_at(text, at).end,
+        Home if ctrl => *cursor = 0,
+        End if ctrl => *cursor = text.len(),
+        Home => *cursor = line_start(),
+        End => *cursor = line_end(),
+        Char('a') if ctrl => *cursor = line_start(),
+        Char('e') if ctrl => *cursor = line_end(),
+        Char('u' | 'w') if ctrl => {
+            let start = if key.code == Char('u') {
+                line_start()
+            } else {
+                word(text, at, true)
+            };
+            text.drain(start..at);
+            *cursor = start;
+        }
+        Char('k') if ctrl => {
+            let end = line_end();
+            text.drain(at..end + usize::from(end == at && end < text.len()));
+        }
+        Backspace if at > 0 => {
+            let start = if by_word {
+                word(text, at, true)
+            } else {
+                grapheme_at(text, at - 1).start
+            };
+            text.drain(start..at);
+            *cursor = start;
+        }
+        Delete if at < text.len() => {
+            let end = if by_word {
+                word(text, at, false)
+            } else {
+                grapheme_at(text, at).end
+            };
+            text.drain(at..end);
+        }
+        Char(ch) if !ctrl && !ch.is_control() => {
+            text.insert(at, ch);
+            *cursor += 1;
+        }
+        _ => return false,
     }
-    i
+    align_cursor(text, cursor);
+    true
 }
 
 fn write_chunk(
@@ -201,16 +399,99 @@ fn write_chunk(
             '\n' => column = 0,
             '\t' => column = (column + 8 - column % 8).min(cols - 1),
             _ => {
-                advance(&mut column, ch, cols);
+                advance(&mut column, cells(ch), cols);
             }
         }
     }
     Ok(column)
 }
 
+#[derive(Default)]
 struct Recall {
-    index: usize,
-    draft: (Vec<char>, usize),
+    // None is the unsent draft. Only keep modified history entries while
+    // browsing, leaving the actual sent messages unchanged.
+    index: Option<usize>,
+    edits: std::collections::BTreeMap<Option<usize>, (Vec<char>, usize)>,
+}
+
+impl Recall {
+    fn navigate(
+        history: &[String],
+        position: &mut Option<Recall>,
+        text: &mut Vec<char>,
+        cursor: &mut usize,
+        older: bool,
+        messages_only: bool,
+    ) {
+        let current = position.as_ref().and_then(|recall| recall.index);
+        let include = |&i: &usize| {
+            let text = &history[i];
+            !messages_only || !text.starts_with('/') || text.starts_with("//")
+        };
+        let next = if older {
+            let Some(i) = (0..current.unwrap_or(history.len())).rev().find(include) else {
+                return;
+            };
+            Some(i)
+        } else if let Some(i) = current {
+            (i + 1..history.len()).find(include)
+        } else {
+            return;
+        };
+
+        let recall = position.get_or_insert_with(Self::default);
+        if current.is_none_or(|i| !history[i].chars().eq(text.iter().copied())) {
+            recall
+                .edits
+                .insert(current, (std::mem::take(text), *cursor));
+        }
+        recall.index = next;
+        if let Some(edit) = recall.edits.remove(&next) {
+            (*text, *cursor) = edit;
+        } else if let Some(i) = next {
+            text.clear();
+            text.extend(history[i].chars());
+            *cursor = text.len();
+        }
+        if next.is_none() && recall.edits.is_empty() {
+            *position = None;
+        }
+    }
+
+    // Only the input in the composer was submitted. Other edited history
+    // entries still belong to the original, unsent draft.
+    fn submitted(position: &mut Option<Self>) -> (Vec<char>, usize) {
+        let Some(recall) = position else {
+            return Default::default();
+        };
+        recall.index = None;
+        let draft = recall.edits.remove(&None).unwrap_or_default();
+        if recall.edits.is_empty() {
+            *position = None;
+        }
+        draft
+    }
+
+    fn limit(history: &mut Vec<String>, position: &mut Option<Self>) {
+        if history.len() > 100 {
+            history.remove(0);
+            if let Some(recall) = position {
+                recall.evict_oldest();
+                if recall.index.is_none() && recall.edits.is_empty() {
+                    *position = None;
+                }
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        self.index = self.index.map(|i| i.saturating_sub(1));
+        self.edits = std::mem::take(&mut self.edits)
+            .into_iter()
+            .filter(|(i, _)| *i != Some(0))
+            .map(|(i, edit)| (i.map(|n| n - 1), edit))
+            .collect();
+    }
 }
 
 #[derive(Default)]
@@ -221,6 +502,14 @@ struct SavedDraft {
     menu: menu::Menu,
 }
 
+pub(super) struct SessionDraft {
+    unread_errors: String,
+    observer: Option<desk::ObserverDraft>,
+    project: Option<desk::ProjectDraft>,
+    draft: SavedDraft,
+    history: Vec<String>,
+    to: Option<String>,
+}
 #[derive(Default)]
 pub(super) struct Console {
     interactive: bool,
@@ -230,7 +519,7 @@ pub(super) struct Console {
     prompt: String,
     status: String,
     dirty: bool,
-    history: Vec<Vec<char>>,
+    history: Vec<String>,
     recall: Option<Recall>,
     view: View,
     live: Option<(String, usize)>,
@@ -242,6 +531,7 @@ pub(super) struct Console {
     saved: Option<SavedDraft>,
     editing: Option<(u64, String)>,
     pub(super) form: Option<super::form::Form>,
+    unread_errors: String,
 }
 
 impl Console {
@@ -276,23 +566,69 @@ impl Console {
         session: &Value,
         resume: &str,
         result: Option<&str>,
+        state: std::path::PathBuf,
     ) -> Result<bool> {
         if !self.interactive || std::env::var("TERM").as_deref() == Ok("dumb") {
             return Ok(false);
         }
-        let mut workspace = Workspace::new(api, session, resume.to_owned());
+        let mut workspace = Workspace::new(api, session, resume.to_owned(), state);
         if let Some(path) = result {
             workspace.open_result(path);
         }
         self.workspace = Some(workspace);
-        execute!(io::stdout(), terminal::EnterAlternateScreen)?;
+        execute!(
+            io::stdout(),
+            terminal::EnterAlternateScreen,
+            mouse_capture()
+        )?;
         Ok(true)
     }
 
-    pub(super) fn detach(&mut self) -> Result<()> {
+    pub(super) fn suspend_workspace(&mut self) -> Result<()> {
+        execute!(
+            io::stdout(),
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            crossterm::cursor::Show,
+            LeaveAlternateScreen
+        )?;
+        terminal::disable_raw_mode()?;
+        self.interactive = false;
+        Ok(())
+    }
+    pub(super) fn resume_workspace(&mut self, error: Option<&str>) -> Result<()> {
+        terminal::enable_raw_mode()?;
+        self.interactive = true;
+        execute!(
+            io::stdout(),
+            EnableBracketedPaste,
+            terminal::EnterAlternateScreen,
+            mouse_capture()
+        )?;
+        if let Some(workspace) = &mut self.workspace {
+            workspace.resize();
+            if let Some(error) = error {
+                workspace.select(desk::Place::Chat);
+                workspace.transcript.inspect(&display::plain(error));
+            }
+        }
+        self.dirty = true;
+        Ok(())
+    }
+    pub(super) fn detach(&mut self, draft: &SessionDraft) -> Result<()> {
+        if self.workspace.is_some() {
+            execute!(
+                io::stdout(),
+                DisableMouseCapture,
+                crossterm::cursor::Show,
+                LeaveAlternateScreen
+            )?;
+        }
         if let Some(workspace) = self.workspace.take() {
-            execute!(io::stdout(), crossterm::cursor::Show, LeaveAlternateScreen)?;
             self.write(&format!("Detached. Return with {}", workspace.resume))?;
+            if !draft.unread_errors.is_empty() {
+                self.write(&draft.unread_errors)?;
+            }
         }
         Ok(())
     }
@@ -302,11 +638,110 @@ impl Console {
             self.dirty = true;
         }
     }
+    pub(super) fn navigation(&mut self, can_leave: bool) -> Option<super::Navigation> {
+        let work = self.workspace.as_mut()?;
+        let next = work.take_navigation(can_leave, &mut self.dirty)?;
+        if self.editing.is_some() || self.form.is_some() {
+            work.select(desk::Place::Chat);
+            work.transcript
+                .push("Finish editing or press Esc before changing studies.");
+            self.dirty = true;
+            return None;
+        }
+        Some(next)
+    }
+    pub(super) fn restore_session(&mut self, draft: SessionDraft, to: &mut Option<String>) {
+        self.history = draft.history;
+        self.unread_errors = draft.unread_errors;
+        self.saved = Some(draft.draft);
+        self.restore_draft();
+        *to = draft.to;
+        if let (Some(work), Some(observer)) = (&mut self.workspace, draft.observer) {
+            work.desk.restore_observer(observer);
+        }
+        if let (Some(work), Some(project)) = (&mut self.workspace, draft.project) {
+            work.desk.restore_project(project);
+        }
+    }
+    // Use the already loaded conversation on first open. A shared project can
+    // contain other researchers' prompts, so only recall local input there.
+    pub(super) fn seed_history(&mut self, session: &Value) {
+        let owner = &session["scope"]["user_id"];
+        let prompts = session["conversation"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter(|m| {
+                m["actor"] == "human"
+                    && matches!(
+                        m["kind"].as_str(),
+                        Some("communication" | "response" | "original_goal")
+                    )
+                    && (m["human_user_id"].is_null()
+                        || m["human_user_id"] == "local"
+                        || &m["human_user_id"] == owner)
+            })
+            .filter_map(|m| {
+                let [block] = m["content"].as_array()?.as_slice() else {
+                    return None;
+                };
+                if block["type"] != "text" {
+                    return None;
+                }
+                let mut text = display::plain(block["text"].as_str()?);
+                if text.trim().is_empty() {
+                    return None;
+                }
+                // A literal path must not turn into a command on Enter.
+                if text.starts_with('/') {
+                    text.insert(0, '/');
+                }
+                Some(text)
+            });
+        self.history = prompts.take(100).collect();
+        self.history.reverse();
+    }
+
+    pub(super) fn session_draft(&mut self, to: Option<String>) -> SessionDraft {
+        if self.saved.is_some() {
+            self.restore_draft();
+        }
+        SessionDraft {
+            unread_errors: std::mem::take(&mut self.unread_errors),
+            observer: self.workspace.as_mut().and_then(|w| w.desk.take_observer()),
+            project: self.workspace.as_mut().and_then(|w| w.desk.take_project()),
+            draft: SavedDraft {
+                text: std::mem::take(&mut self.text),
+                cursor: self.cursor,
+                recall: self.recall.take(),
+                menu: std::mem::take(&mut self.menu),
+            },
+            history: std::mem::take(&mut self.history),
+            to,
+        }
+    }
     pub(super) fn panel(&mut self, line: &str) -> bool {
         let handled = self.workspace.as_mut().is_some_and(|w| w.command(line));
         self.dirty |= handled;
         handled
     }
+    // A rejected edit is not retryable. Keep its text with the original session
+    // until Chat can actually show it, even if another view currently has focus.
+    pub(super) fn send_error(&mut self, text: &str) -> Result<()> {
+        let Some(work) = &mut self.workspace else {
+            return self.write(text);
+        };
+        let text = display::plain(text);
+        work.send_error(&text);
+        if !self.unread_errors.is_empty() {
+            self.unread_errors.push_str("\n\n");
+        }
+        self.unread_errors.push_str(&text);
+        self.dirty = true;
+        Ok(())
+    }
+
     pub(super) fn inspect_progress(&mut self, text: &str) -> Result<()> {
         // Full-screen inspection opens at the top. Inline terminals leave the tail in view.
         let width = usize::from(display::terminal_size().0.saturating_sub(1));
@@ -342,7 +777,7 @@ impl Console {
         write!(
             out,
             "\r\n  {}  {}   {}\r\n",
-            paint(Tone::Accent, "Q↗"),
+            paint(Tone::Title, crate::PRODUCT),
             paint(Tone::Title, id),
             paint(Tone::Accent, state)
         )?;
@@ -486,7 +921,7 @@ impl Console {
     fn menu_options(&self) -> Vec<menu::Entry> {
         if self.editing.is_some()
             || self.form.is_some()
-            || self.workspace.as_ref().is_some_and(|w| w.focused)
+            || self.workspace.as_ref().is_some_and(|w| w.focused())
         {
             return Vec::new();
         }
@@ -498,12 +933,17 @@ impl Console {
             "Enter the research objective"
         } else {
             self.form.as_ref().map_or(
-                "Send a message or type / for commands",
+                "Message the research team   / commands",
                 super::form::Form::hint,
             )
         };
         if let Some(w) = &mut self.workspace {
             self.dirty |= w.poll();
+            if !w.focused() && !self.unread_errors.is_empty() {
+                w.transcript.inspect(&self.unread_errors);
+                self.unread_errors = String::new();
+                self.dirty = true;
+            }
         }
         if !self.interactive || !self.dirty {
             return Ok(());
@@ -516,10 +956,11 @@ impl Console {
             self.menu.index = 0;
         }
         let footer = usize::from(lines >= 3 && width >= 10);
-        let rules = usize::from(lines >= 6 && width >= 18);
+        let compact = self.workspace.is_some() && lines < 15;
+        let rules = usize::from(lines >= 6 && width >= 18 && !compact);
         let available = lines - footer - (if home { 2 } else { 1 }) * rules;
         let body = if self.workspace.is_some() {
-            (lines / 3).min(4).min(available.saturating_sub(1))
+            (lines / 2).min(6).min(available.saturating_sub(1))
         } else {
             0
         };
@@ -531,9 +972,16 @@ impl Console {
             .home
             .as_ref()
             .map_or(0, |home| home.note.lines().count());
-        let height = (available - menu.len())
-            .saturating_sub(reserved)
-            .clamp(1, if home { 12 } else { 8 });
+        let height = (available - menu.len()).saturating_sub(reserved).clamp(
+            1,
+            if home {
+                12
+            } else if compact {
+                3
+            } else {
+                8
+            },
+        );
         let prompt = if self.editing.is_some() && width >= 16 {
             " Objective › "
         } else if self.prompt.chars().map(cells).sum::<usize>() + 2 < width {
@@ -554,10 +1002,15 @@ impl Console {
         );
         let end = (view.top + height).min(view.rows.len());
         let visible = end - view.top;
-        let rule = paint(Tone::Muted, "─".repeat(width));
         if let Some(workspace) = &mut self.workspace {
             let scrolled = workspace.transcript.scrolled();
+            let reading = workspace.reading();
             let mut bottom = menu;
+            let regular = bottom.is_empty()
+                && self.editing.is_none()
+                && self.form.is_none()
+                && self.saved.is_none()
+                && view.rows.len() == visible;
             let hint = if !bottom.is_empty() {
                 let keys = if width >= 58 {
                     "↑↓ select   Enter choose   Tab complete   Esc close"
@@ -565,47 +1018,49 @@ impl Console {
                     "↑↓  Enter  Tab  Esc"
                 };
                 format!("{}/{}  {keys}", self.menu.index + 1, options.len())
-            } else if self.editing.is_some() && !workspace.focused {
+            } else if self.editing.is_some() && !workspace.focused() {
                 "Enter save goal   Esc discard   Alt+Enter new line".to_owned()
-            } else if self.form.is_some() && !workspace.focused {
+            } else if self.form.is_some() && !workspace.focused() {
                 "/back  Esc discard".to_owned()
-            } else if self.saved.is_some() && !workspace.focused {
+            } else if self.saved.is_some() && !workspace.focused() {
                 "Esc back to draft".to_owned()
+            } else if regular && reading {
+                "↑↓ scroll   Esc edit   End latest".into()
+            } else if regular {
+                String::new()
             } else {
-                workspace.hint(width).to_owned()
+                "Enter send   Alt+Enter new line".to_owned()
             };
-            if rules != 0 {
-                bottom.push(rule);
+            if lines >= 14 && bottom.is_empty() {
+                // Keep the editor under the pointer when switching focus.
+                bottom.push(if reading && regular && !self.text.is_empty() {
+                    paint(Tone::Muted, clip(&format!("  {hint}"), width))
+                } else {
+                    String::new()
+                });
             }
-            let caret = bottom.len() + view.row - view.top;
+            let input_top = bottom.len();
+            let caret = input_top + view.row - view.top;
             let column = prefix + width_of(&self.text[view.rows[view.row].start..self.cursor]);
             for (i, row) in view.rows[view.top..end].iter().enumerate() {
-                let label = if i == 0 {
-                    paint(
-                        if workspace.focused {
-                            Tone::Muted
-                        } else {
-                            Tone::Accent
-                        },
-                        prompt,
-                    )
+                let indent = " ".repeat(prefix);
+                let label = if i == 0 { prompt } else { &indent };
+                let empty = self.text.is_empty();
+                let input = if empty && regular {
+                    workspace.prompt(width.saturating_sub(prefix))
+                } else if empty {
+                    placeholder.to_owned()
                 } else {
-                    " ".repeat(prefix)
+                    self.text[row.clone()]
+                        .iter()
+                        .collect::<String>()
+                        .replace('\t', "⇥")
                 };
-                let input = if self.text.is_empty() {
-                    paint(Tone::Muted, clip(placeholder, width.saturating_sub(prefix)))
-                } else {
-                    clip(
-                        &self.text[row.clone()]
-                            .iter()
-                            .collect::<String>()
-                            .replace('\t', "⇥"),
-                        width.saturating_sub(prefix),
-                    )
-                };
-                bottom.push(format!("{label}{input}"));
+                bottom.push(crate::research::terminal::composer(
+                    label, &input, width, empty,
+                ));
             }
-            if footer != 0 {
+            if footer != 0 && !regular {
                 let count = if view.rows.len() > visible {
                     format!("{}/{}  ", view.row + 1, view.rows.len())
                 } else {
@@ -619,10 +1074,12 @@ impl Console {
                 &self.status,
                 bottom,
                 (column.min(width), caret),
+                (input_top..input_top + visible, prefix),
             )?;
             self.dirty = scrolled != workspace.transcript.scrolled();
             return Ok(());
         }
+        let rule = paint(Tone::Muted, "─".repeat(width));
         if let Some(welcome) = &self.home {
             let start = available - menu.len() - visible;
             let notes = if menu.is_empty() {
@@ -691,10 +1148,10 @@ impl Console {
         }
         if self.text.is_empty() {
             let hint = if home {
-                if width < 58 {
-                    "Research goal"
+                if width < 33 {
+                    "New study goal"
                 } else {
-                    "Research goal: paste a brief or describe your objective"
+                    "Type or paste a research goal"
                 }
             } else {
                 placeholder
@@ -725,22 +1182,7 @@ impl Console {
                 };
                 format!("{}/{}  {keys}", self.menu.index + 1, options.len())
             } else if let Some(welcome) = &self.home {
-                let mut hints = vec![];
-                if !welcome.materials.is_empty() {
-                    hints.push(format!("{} attached", welcome.materials.len()));
-                }
-                if self.saved.is_some() {
-                    hints.push("Esc back to draft".into());
-                }
-                if self.text.is_empty() {
-                    hints.push("/ commands".into());
-                    hints.push("Ctrl+R resume".into());
-                } else if self.text.first() != Some(&'/') {
-                    hints.push("Ctrl+O commands".into());
-                }
-                hints.push("Enter submit".into());
-                hints.push("Alt+Enter newline".into());
-                hints.join("   ")
+                welcome.hint(width.saturating_sub(2), &self.text, self.saved.is_some())
             } else {
                 compact_inline_status(&self.status, width.saturating_sub(2))
             };
@@ -773,60 +1215,22 @@ impl Console {
     }
 
     fn history(&mut self, older: bool) {
+        self.recall_input(older, false);
+    }
+
+    fn recall_input(&mut self, older: bool, messages_only: bool) {
         if self.editing.is_some() || self.form.is_some() {
             return;
         }
-        let index = self.recall.as_ref().map_or(self.history.len(), |r| r.index);
-        if older && index == 0 || !older && self.recall.is_none() {
-            return;
-        }
-        let next = if older { index - 1 } else { index + 1 };
-        if let Some(entry) = self.history.get(next) {
-            let recall = self.recall.get_or_insert_with(|| Recall {
-                index: next,
-                draft: (std::mem::take(&mut self.text), self.cursor),
-            });
-            recall.index = next;
-            self.text.clone_from(entry);
-            self.cursor = self.text.len();
-        } else if let Some(recall) = self.recall.take() {
-            (self.text, self.cursor) = recall.draft;
-        }
+        Recall::navigate(
+            &self.history,
+            &mut self.recall,
+            &mut self.text,
+            &mut self.cursor,
+            older,
+            messages_only,
+        );
         self.view.column = None;
-    }
-
-    fn line_start(&self) -> usize {
-        self.text[..self.cursor]
-            .iter()
-            .rposition(|c| *c == '\n')
-            .map_or(0, |i| i + 1)
-    }
-
-    fn line_end(&self) -> usize {
-        self.text[self.cursor..]
-            .iter()
-            .position(|c| *c == '\n')
-            .map_or(self.text.len(), |i| self.cursor + i)
-    }
-
-    fn word(&self, backwards: bool) -> usize {
-        let mut i = self.cursor;
-        if backwards {
-            while i > 0 && self.text[i - 1].is_whitespace() {
-                i -= 1;
-            }
-            while i > 0 && !self.text[i - 1].is_whitespace() {
-                i -= 1;
-            }
-        } else {
-            while i < self.text.len() && !self.text[i].is_whitespace() {
-                i += 1;
-            }
-            while i < self.text.len() && self.text[i].is_whitespace() {
-                i += 1;
-            }
-        }
-        i
     }
 
     pub(super) fn open_form(&mut self, form: super::form::Form) -> Result<()> {
@@ -915,7 +1319,15 @@ impl Console {
 
     fn restore_draft(&mut self) {
         self.editing = None;
-        let draft = self.saved.take().unwrap_or_default();
+        let draft = self.saved.take().unwrap_or_else(|| {
+            let (text, cursor) = Recall::submitted(&mut self.recall);
+            SavedDraft {
+                text,
+                cursor,
+                recall: self.recall.take(),
+                ..SavedDraft::default()
+            }
+        });
         self.text = draft.text;
         self.cursor = draft.cursor;
         self.recall = draft.recall;
@@ -929,20 +1341,23 @@ impl Console {
             return Some(std::mem::take(&mut self.text).into_iter().collect());
         }
         let line: String = self.text.iter().collect();
-        if self.saved.is_some() && (!line.starts_with('/') || line.starts_with("//")) {
+        if self.saved.is_some()
+            && self.workspace.is_none()
+            && (!line.starts_with('/') || line.starts_with("//"))
+        {
             self.restore_draft();
             return None;
         }
         if !line.trim().is_empty() {
-            self.history.push(std::mem::take(&mut self.text));
+            if !line.starts_with('/') || line.starts_with("//") {
+                if let Some(w) = &mut self.workspace {
+                    w.transcript.latest();
+                }
+            }
+            self.history.push(line.clone());
         }
         self.restore_draft();
-        if self.history.len() > 100 {
-            self.history.remove(0);
-            if let Some(recall) = &mut self.recall {
-                recall.index = recall.index.saturating_sub(1);
-            }
-        }
+        Recall::limit(&mut self.history, &mut self.recall);
         Some(line)
     }
 
@@ -966,7 +1381,11 @@ impl Console {
         }))? {
             return Ok(Input::Waiting);
         }
-        match event::read()? {
+        self.handle(event::read()?)
+    }
+
+    fn handle(&mut self, event: Event) -> Result<Input> {
+        match event {
             Event::Resize(_, _) => {
                 if let Some(w) = &mut self.workspace {
                     w.resize();
@@ -980,21 +1399,37 @@ impl Console {
                 self.live = None;
                 self.dirty = true;
             }
+            Event::Mouse(mouse) => {
+                if let Some(w) = &mut self.workspace {
+                    let col = usize::from(mouse.column);
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => w.wheel(col, true),
+                        MouseEventKind::ScrollDown => w.wheel(col, false),
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            if let Some((row, column)) = w.click(usize::from(mouse.row), col) {
+                                if let Some(cursor) =
+                                    self.view.at_column(&self.text, self.view.top + row, column)
+                                {
+                                    self.cursor = cursor;
+                                }
+                            }
+                            self.view.column = None;
+                        }
+                        _ => return Ok(Input::Waiting),
+                    }
+                    self.dirty = true;
+                }
+            }
             Event::Paste(text) => {
                 if let Some(w) = &mut self.workspace {
-                    w.message_focus();
+                    if w.paste(&text) {
+                        self.dirty = true;
+                        return Ok(Input::Waiting);
+                    }
                 }
                 self.view.column = None;
                 self.menu = menu::Menu::default();
-                let chars: Vec<_> = text
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n")
-                    .chars()
-                    .filter(|ch| !ch.is_control() || matches!(*ch, '\n' | '\t'))
-                    .collect();
-                let count = chars.len();
-                self.text.splice(self.cursor..self.cursor, chars);
-                self.cursor += count;
+                paste_text(&mut self.text, &mut self.cursor, &text);
                 self.dirty = true;
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -1006,11 +1441,31 @@ impl Console {
                 self.dirty = true;
                 let options = self.menu_options();
                 if let Some(w) = &mut self.workspace {
-                    if w.key(key, !options.is_empty()) {
+                    if matches!(key.code, KeyCode::Char('t' | 'T'))
+                        && !control
+                        && !alt
+                        && self.saved.is_none()
+                    {
+                        if let Some(path) = w.turn_path() {
+                            let command = format!("/tool {path} ").chars().collect();
+                            w.select(desk::Place::Chat);
+                            self.save_draft(command);
+                            return Ok(Input::Waiting);
+                        }
+                    }
+                    if w.key(
+                        key,
+                        !options.is_empty() || !self.text.is_empty() && key.code != KeyCode::Tab,
+                    ) {
                         return Ok(Input::Waiting);
                     }
                 }
                 match key.code {
+                    KeyCode::Char('g')
+                        if control && self.home.is_some() && self.saved.is_none() =>
+                    {
+                        return Ok(Input::Line("/projects".into()));
+                    }
                     KeyCode::Char('o' | 'r')
                         if control
                             && (self.home.is_some()
@@ -1038,6 +1493,15 @@ impl Console {
                         self.menu.hidden = true;
                         return Ok(Input::Waiting);
                     }
+                    KeyCode::Esc
+                        if self
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|w| w.transcript.scrolled()) =>
+                    {
+                        self.workspace.as_mut().unwrap().transcript.latest();
+                        return Ok(Input::Waiting);
+                    }
                     KeyCode::Up | KeyCode::Down if !options.is_empty() => {
                         let delta = if key.code == KeyCode::Up {
                             options.len() - 1
@@ -1048,7 +1512,10 @@ impl Console {
                         return Ok(Input::Waiting);
                     }
                     KeyCode::Tab | KeyCode::Enter
-                        if !options.is_empty() && !alt && self.cursor == self.text.len() =>
+                        if !options.is_empty()
+                            && !alt
+                            && !key.modifiers.contains(KeyModifiers::SHIFT)
+                            && self.cursor == self.text.len() =>
                     {
                         let choice = options[self.menu.index].0;
                         let complete = choice.trim_end().chars().eq(self.text.iter().copied());
@@ -1077,7 +1544,7 @@ impl Console {
                     KeyCode::Char('d') if control && self.text.is_empty() => {
                         return Ok(Input::Exit)
                     }
-                    KeyCode::Enter if alt => {
+                    _ if line_break(key) => {
                         self.text.insert(self.cursor, '\n');
                         self.cursor += 1;
                     }
@@ -1093,49 +1560,6 @@ impl Console {
                         output.flush()?;
                         return Ok(Input::Line(line));
                     }
-                    KeyCode::Left | KeyCode::Right if control || alt => {
-                        self.cursor = self.word(key.code == KeyCode::Left)
-                    }
-                    KeyCode::Left => self.cursor = previous(&self.text, self.cursor),
-                    KeyCode::Right => self.cursor = following(&self.text, self.cursor),
-                    KeyCode::Home if control => self.cursor = 0,
-                    KeyCode::End if control => self.cursor = self.text.len(),
-                    KeyCode::Home => self.cursor = self.line_start(),
-                    KeyCode::End => self.cursor = self.line_end(),
-                    KeyCode::Char('a') if control => self.cursor = self.line_start(),
-                    KeyCode::Char('e') if control => self.cursor = self.line_end(),
-                    KeyCode::Char('u' | 'w') if control => {
-                        let start = if key.code == KeyCode::Char('u') {
-                            self.line_start()
-                        } else {
-                            self.word(true)
-                        };
-                        self.text.drain(start..self.cursor);
-                        self.cursor = start;
-                    }
-                    KeyCode::Char('k') if control => {
-                        let end = self.line_end();
-                        let drop_newline = end == self.cursor && end < self.text.len();
-                        self.text
-                            .drain(self.cursor..end + usize::from(drop_newline));
-                    }
-                    KeyCode::Backspace if self.cursor > 0 => {
-                        let start = if control || alt {
-                            self.word(true)
-                        } else {
-                            previous(&self.text, self.cursor)
-                        };
-                        self.text.drain(start..self.cursor);
-                        self.cursor = start;
-                    }
-                    KeyCode::Delete if self.cursor < self.text.len() => {
-                        let end = if control || alt {
-                            self.word(false)
-                        } else {
-                            following(&self.text, self.cursor)
-                        };
-                        self.text.drain(self.cursor..end);
-                    }
                     KeyCode::Char('p' | 'n') if control => {
                         self.history(key.code == KeyCode::Char('p'))
                     }
@@ -1144,14 +1568,12 @@ impl Console {
                         if let Some(cursor) = self.view.vertical(&self.text, self.cursor, up) {
                             self.cursor = cursor;
                         } else {
-                            self.history(up);
+                            self.recall_input(up, self.workspace.is_some() && self.saved.is_none());
                         }
                     }
-                    KeyCode::Char(ch) if !control && !ch.is_control() => {
-                        self.text.insert(self.cursor, ch);
-                        self.cursor += 1;
+                    _ => {
+                        edit_text(&mut self.text, &mut self.cursor, key);
                     }
-                    _ => {}
                 }
                 self.dirty = true;
             }
@@ -1165,6 +1587,9 @@ impl Drop for Console {
     fn drop(&mut self) {
         if self.interactive {
             let mut output = io::stdout().lock();
+            if self.workspace.is_some() {
+                let _ = execute!(output, DisableMouseCapture);
+            }
             if self.home.is_some() || self.workspace.is_some() {
                 let _ = execute!(output, crossterm::cursor::Show, LeaveAlternateScreen);
             } else {
@@ -1227,6 +1652,221 @@ fn compact_inline_status(status: &str, max_width: usize) -> String {
 mod tests {
     use super::*;
 
+    fn chat() -> Console {
+        let api = ResearchApi::new(
+            &reqwest::blocking::Client::new(),
+            &"http://localhost/".parse().unwrap(),
+        );
+        let mut console = Console::default();
+        console.workspace = Some(Workspace::new(
+            &api,
+            &Value::Null,
+            String::new(),
+            Default::default(),
+        ));
+        console
+    }
+
+    fn key(console: &mut Console, code: KeyCode) -> Input {
+        console.view.layout(&console.text, console.cursor, 24, 4);
+        console.handle(Event::Key(code.into())).unwrap()
+    }
+
+    #[test]
+    fn recalling_a_prompt_skips_commands_and_send_follows_the_latest() {
+        let mut c = chat();
+        c.seed_history(&serde_json::json!({"scope":{"user_id":"M"}, "conversation":[
+            {"actor":"human","kind":"communication","human_user_id":"M","content":[{"type":"text","text":"/trial"}]},
+            {"actor":"human","kind":"communication","human_user_id":"Q","content":[{"type":"text","text":"other"}]},
+            {"actor":"human","kind":"decision_reply","content":[{"type":"text","text":"yes"}]},
+            {"actor":"Agent1","kind":"response","content":[{"type":"text","text":"answer"}]}
+        ]}));
+        c.history.push("/help".into());
+        let log = &mut c.workspace.as_mut().unwrap().transcript;
+        log.push(&"long reply\n".repeat(40));
+        log.rows(40, 5);
+        key(&mut c, KeyCode::PageUp);
+        key(&mut c, KeyCode::Up);
+        assert_eq!(c.text.iter().collect::<String>(), "//trial");
+        assert!(c.workspace.as_ref().unwrap().transcript.scrolled());
+        key(&mut c, KeyCode::Char('2'));
+        assert!(matches!(key(&mut c, KeyCode::Enter), Input::Line(s) if s == "//trial2"));
+        assert!(!c.workspace.as_ref().unwrap().transcript.scrolled());
+        key(&mut c, KeyCode::Up);
+        assert_eq!(c.text.iter().collect::<String>(), "//trial2");
+    }
+
+    #[test]
+    fn a_rejected_edit_follows_its_draft_until_chat_can_show_it() {
+        let mut first = chat();
+        first.handle(Event::Paste("unsent".into())).unwrap();
+        key(&mut first, KeyCode::F(1));
+        first
+            .send_error("Goal changed\nUnapplied edit\n甲\n乙")
+            .unwrap();
+        first.redraw().unwrap();
+        let draft = first.session_draft(Some("Agent2".to_owned()));
+        let mut restored = chat();
+        let mut to = None;
+        restored.restore_session(draft, &mut to);
+        restored.redraw().unwrap();
+        assert_eq!(to.as_deref(), Some("Agent2"));
+        assert_eq!(restored.text.iter().collect::<String>(), "unsent");
+        let log = &mut restored.workspace.as_mut().unwrap().transcript;
+        assert_eq!(log.rows(40, 2), ["Goal changed", "Unapplied edit"]);
+        log.scroll(false, 2);
+        assert_eq!(log.rows(40, 2), ["甲", "乙"]);
+        assert!(restored.session_draft(to).unread_errors.is_empty());
+    }
+
+    #[test]
+    fn pasted_graphemes_stay_whole_when_editing_a_restored_draft() {
+        let mut first = chat();
+        first
+            .handle(Event::Paste("稿\r\n\t👩🏽‍🔬🇨🇳e\u{301}".into()))
+            .unwrap();
+        key(&mut first, KeyCode::Left);
+        key(&mut first, KeyCode::Left);
+        let mut restored = chat();
+        restored.restore_session(first.session_draft(None), &mut None);
+        key(&mut restored, KeyCode::Backspace);
+        assert_eq!(restored.text.iter().collect::<String>(), "稿\n\t🇨🇳e\u{301}");
+        key(&mut restored, KeyCode::Delete);
+        key(&mut restored, KeyCode::Right);
+        key(&mut restored, KeyCode::Char('!'));
+        assert!(
+            matches!(key(&mut restored, KeyCode::Enter), Input::Line(s) if s == "稿\n\te\u{301}!")
+        );
+    }
+
+    #[test]
+    fn composer_wrap_and_caret_use_the_same_grapheme_widths() {
+        let col = 2 + grapheme_width("👩‍🔬");
+        let text: Vec<_> = format!("甲👩‍🔬x\n{}", "1".repeat(col)).chars().collect();
+        let mut view = View::default();
+        view.layout(&text, text.len(), col + 1, 3);
+        assert_eq!(view.rows, [0..5, 6..6 + col]);
+        assert_eq!(view.vertical(&text, text.len(), true), Some(4));
+        assert_eq!(view.at_column(&text, 0, 3), Some(1));
+        assert_eq!(width_of(&text[..4]), col);
+        assert_eq!(width_of(&['标', '\t', '数']), 5);
+    }
+
+    #[test]
+    fn composer_clips_emoji_presentation_at_the_right_margin() {
+        let row = crate::research::terminal::composer("› ", "❤️", 3, false);
+        assert!(row.contains(if grapheme_width("❤️") == 1 {
+            "❤️"
+        } else {
+            "…"
+        }));
+    }
+
+    #[test]
+    fn recall_and_multiline_caret_survive_switching_sessions() {
+        let mut first = chat();
+        first.history.push("之前".into());
+        first.handle(Event::Paste("稿件\n图表".into())).unwrap();
+        key(&mut first, KeyCode::Up);
+        assert_eq!(first.cursor, 2);
+        key(&mut first, KeyCode::Up);
+        assert_eq!(first.text.iter().collect::<String>(), "之前");
+        let draft = first.session_draft(None);
+        let mut second = chat();
+        key(&mut second, KeyCode::Up);
+        assert!(second.text.is_empty());
+        first.restore_session(draft, &mut None);
+        key(&mut first, KeyCode::Down);
+        assert_eq!(first.text.iter().collect::<String>(), "稿件\n图表");
+        assert_eq!(first.cursor, 2);
+    }
+
+    #[test]
+    fn editing_an_earlier_prompt_keeps_the_edit_and_the_unsent_draft() {
+        let mut c = chat();
+        c.history.push("原问题".into());
+        c.handle(Event::Paste("草稿".into())).unwrap();
+        key(&mut c, KeyCode::Up);
+        c.handle(Event::Paste("\n补充".into())).unwrap();
+        key(&mut c, KeyCode::Left);
+        key(&mut c, KeyCode::Down);
+        assert_eq!(c.text.iter().collect::<String>(), "草稿");
+        key(&mut c, KeyCode::Up);
+        assert_eq!(c.text.iter().collect::<String>(), "原问题\n补充");
+        assert_eq!(c.cursor, 5);
+        assert_eq!(c.history[0], "原问题");
+    }
+
+    #[test]
+    fn sending_one_edit_preserves_the_other_history_edit_and_its_caret() {
+        let mut c = chat();
+        c.history = vec!["第一组".into(), "第二组".into()];
+        c.handle(Event::Paste("中文\n草稿".into())).unwrap();
+        c.history(true);
+        c.handle(Event::Paste("温度".into())).unwrap();
+        key(&mut c, KeyCode::Left);
+        c.history(true);
+        c.handle(Event::Paste("湿度".into())).unwrap();
+        assert_eq!(c.take_line().unwrap(), "第一组湿度");
+        assert_eq!(c.text.iter().collect::<String>(), "中文\n草稿");
+        c.history(true);
+        c.history(true);
+        assert_eq!(c.text.iter().collect::<String>(), "第二组温度");
+        assert_eq!(c.cursor, 4);
+        assert_eq!(c.history, ["第一组", "第二组", "第一组湿度"]);
+        assert_eq!(c.take_line().unwrap(), "第二组温度");
+        assert!(c.recall.is_none());
+        assert_eq!(c.text.iter().collect::<String>(), "中文\n草稿");
+    }
+
+    #[test]
+    fn submitting_recalled_input_keeps_the_unsent_edit() {
+        let mut c = chat();
+        c.history.push("/activity".into());
+        c.handle(Event::Paste("测量\n草稿".into())).unwrap();
+        key(&mut c, KeyCode::Left);
+        for clear in [false, true] {
+            c.history(true);
+            assert_eq!(c.text.iter().collect::<String>(), "/activity");
+            if clear {
+                c.handle(Event::Key(KeyEvent::new(
+                    KeyCode::Char('u'),
+                    KeyModifiers::CONTROL,
+                )))
+                .unwrap();
+            }
+            let Input::Line(line) = key(&mut c, KeyCode::Enter) else {
+                panic!("expected input");
+            };
+            assert_eq!(line, if clear { "" } else { "/activity" });
+            assert_eq!(c.text.iter().collect::<String>(), "测量\n草稿");
+            assert_eq!(c.cursor, 4);
+        }
+        c.history.push("//literal".into());
+        c.history(true);
+        assert!(matches!(key(&mut c, KeyCode::Enter), Input::Line(s) if s == "//literal"));
+        assert_eq!(c.cursor, 4);
+        assert!(matches!(key(&mut c, KeyCode::Enter), Input::Line(s) if s == "测量\n草稿"));
+        assert!(c.text.is_empty());
+    }
+
+    #[test]
+    fn sending_text_from_the_command_picker_restores_the_underlying_draft() {
+        let mut c = chat();
+        c.handle(Event::Paste("草稿".into())).unwrap();
+        c.open_commands();
+        key(&mut c, KeyCode::Backspace);
+        c.handle(Event::Paste("请发送\n代入明确条件".into()))
+            .unwrap();
+        assert!(
+            matches!(key(&mut c, KeyCode::Enter), Input::Line(s) if s == "请发送\n代入明确条件")
+        );
+        assert_eq!(c.text.iter().collect::<String>(), "草稿");
+        assert_eq!(c.cursor, 2);
+        key(&mut c, KeyCode::Up);
+        assert_eq!(c.text.iter().collect::<String>(), "请发送\n代入明确条件");
+    }
+
     #[test]
     fn objective_edits_preserve_a_draft_and_never_become_chat_or_resume() {
         let mut console = Console::default();
@@ -1240,7 +1880,9 @@ mod tests {
         console.restore_draft();
         assert!(!console.editing_goal());
         console.edit_goal(4, "原目标");
-        let mut command = console.finish_goal("s", "/data/新样品\n保留对照组").unwrap();
+        let mut command = console
+            .finish_goal("s", "/data/新样品\n保留对照组")
+            .unwrap();
         command.bind_continuation(Some(5), Some(7));
         assert_eq!(command.path, ["sessions", "s", "goals"]);
         assert_eq!(command.body["goal"], "/data/新样品\n保留对照组");
@@ -1254,7 +1896,7 @@ mod tests {
     #[test]
     fn command_recall_does_not_replace_the_draft_or_its_history_position() {
         let mut console = Console::default();
-        console.history.push("/status".chars().collect());
+        console.history.push("/status".into());
         console.text = "原稿 draft".chars().collect();
         console.cursor = 2;
         for in_history in [false, true] {
@@ -1279,7 +1921,12 @@ mod tests {
             &"http://localhost/".parse().unwrap(),
         );
         let mut console = Console::default();
-        console.workspace = Some(Workspace::new(&api, &Value::Null, String::new()));
+        console.workspace = Some(Workspace::new(
+            &api,
+            &Value::Null,
+            String::new(),
+            Default::default(),
+        ));
         console.text = "研究 draft".chars().collect();
         console.cursor = 2;
         console.open_commands();
@@ -1312,7 +1959,12 @@ mod tests {
             &"http://localhost/".parse().unwrap(),
         );
         let mut console = Console::default();
-        console.workspace = Some(Workspace::new(&api, &Value::Null, String::new()));
+        console.workspace = Some(Workspace::new(
+            &api,
+            &Value::Null,
+            String::new(),
+            Default::default(),
+        ));
         console.open_commands();
         console.menu.index = 2;
         let choice = console.menu_options()[console.menu.index];

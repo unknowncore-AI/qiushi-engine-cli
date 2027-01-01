@@ -327,6 +327,13 @@ fn loop_jobs_keep_ownership_and_pending_consumption_until_applied() {
         .unwrap();
     assert_eq!(pending.items.len(), 1);
     assert!(pending.items[0].delivery_pending);
+    // Older SQLite results can have the original payload without a projection.
+    aros_storage::Connection::open_sqlite(&root.path().join("harness.sqlite"))
+        .unwrap()
+        .execute(Sql::new("legacy result", "UPDATE job_results SET index_data=NULL WHERE execution_id='finished'", ""), [])
+        .unwrap();
+    let legacy = harness.jobs_for_run(&scope, "session", None, "owner", true, None, 1).unwrap();
+    assert_eq!(legacy.items, pending.items);
     harness.cancel("next-step").unwrap();
     harness
         .submit_run(spec(&executor, "recovery", "agent_loop-one", "project"))
@@ -395,10 +402,13 @@ fn preparation_results_reach_explicit_loop_recipients_without_moving_execution()
     assert!(harness.submit_command(foreign).is_err());
     let core = harness.submit_command(request.clone()).unwrap();
     assert_eq!(core.messages.iter().filter(|message| message.message_id == results[0].delivery_id).count(), 1);
-    assert_eq!(harness.submit_command(request).unwrap().spec, core.spec);
+    assert_eq!(harness.submit_command(request).unwrap(), core);
     harness.pause("first-core").unwrap();
     drop(harness);
     let reopened = Harness::open(&path, executor.clone()).unwrap();
+    let retained = reopened.get_run("first-core").unwrap();
+    assert_eq!(retained.spec.messages, core.spec.messages);
+    assert_eq!(retained.messages, core.messages);
     let delivery = JobDeliveryRequest { command_id: "late-preparation".into(), target_run_id: "first-core".into() };
     let received = reopened.deliver_job(&results[1].delivery_id, delivery.clone()).unwrap();
     assert_eq!(reopened.deliver_job(&results[1].delivery_id, delivery).unwrap(), received);
@@ -730,6 +740,12 @@ fn native_registration_precedes_launch_and_obeys_later_session_pause() {
     };
     let automatic = observer_work("automatic", Some(true));
     let manual = observer_work("manual", None);
+    let observer = harness.jobs_in_domain(&scope, "session", None, "manual", true, None, 1).unwrap();
+    assert_eq!(observer.active_executions.len(), 1);
+    assert_eq!(observer.active_executions[0].execution_id, "manual");
+    let other = Scope { project_id: Some("another-project".into()), ..scope.clone() };
+    let outside = harness.jobs_for_run(&other, "session", None, "manual", true, None, 1).unwrap();
+    assert!(outside.active_executions.is_empty());
     harness
         .control_domain(RunDomainControlRequest {
             command_id: "pause-after-native-admission".into(),
@@ -1093,6 +1109,27 @@ async fn lost_local_job_publishes_once_and_does_not_block_run_cancellation() {
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].control.state, JobControlState::Unknown);
         assert_eq!(page.items[0].delivery.as_ref().unwrap().delivery_id, saved.delivery_id);
+        let request = JobControlRequest {
+            command_id: "stop-lost-job".into(),
+            scope: scope.clone(),
+            session_id: "session".into(),
+            execution_ids: Some(vec![execution.into()]),
+            action: JobControlAction::Cancel,
+            ..Default::default()
+        };
+        let response = h.control_jobs(request.clone()).unwrap();
+        assert_eq!(response.active_executions.len(), 1);
+        let lost = &response.active_executions[0];
+        assert_eq!(lost.execution_id, execution);
+        assert_eq!(lost.control, response.items[0].control);
+        assert_eq!(lost.control.state, JobControlState::Unknown);
+        assert_eq!(lost.control.requested_action, Some(JobControlAction::Cancel));
+        assert!(lost.control.error.as_deref().unwrap().contains("no live supervisor"));
+        assert!(!lost.control.pause_supported);
+        drop(h);
+        let h = open();
+        assert_eq!(h.control_jobs(request).unwrap(), response);
+        assert!(h.jobs(&scope, "session", Some("loop"), true, None, 10).unwrap().active_executions.is_empty());
         assert_eq!(h.job_inbox(Some("session"), 0, 10).unwrap().items.len(), 1);
         assert_eq!(std::fs::read(executor.workspace().root().join("launches")).unwrap(), b"once\n");
     }

@@ -126,6 +126,15 @@ impl ProductPythonConfig {
     }
 
     pub fn migrate_workspace(&self, root: &Path, access: ExternalAccess) -> Result<Output> {
+        self.migrate_workspace_with_supervisor(root, access, None)
+    }
+
+    pub fn migrate_workspace_with_supervisor(
+        &self,
+        root: &Path,
+        access: ExternalAccess,
+        supervisor: Option<&Path>,
+    ) -> Result<Output> {
         let root = std::fs::canonicalize(root)?;
         let mut command = self.module_command("aros_extensions")?;
         command
@@ -137,6 +146,12 @@ impl ProductPythonConfig {
         #[cfg(windows)]
         command.arg("--defer-aliases");
         let mut workspace = Workspace::open(&root)?;
+        #[cfg(windows)]
+        {
+            workspace.process_supervisor = supervisor.map(Arc::from);
+        }
+        #[cfg(not(windows))]
+        let _ = supervisor;
         let mut read_only = Vec::new();
         let mut aliases = Vec::new();
         for target in self.software_read_roots()? {

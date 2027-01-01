@@ -7,15 +7,16 @@ from functools import cached_property
 import base64
 import json
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
+from aros_research.client import HarnessError
 from aros_research.context import ContextCompiler, MODES, ROLES
 from aros_research.context.compiler import text_message
 from aros_research.database import Connection
 from aros_research.storage.sql import json_text
 from aros_research.spirit.communication import validate_actor, tool_result
 from aros_research.workspace_layout import session_directory as standard_session_directory
-from aros_research.workspace_layout import initial_directories
+from aros_research.workspace_layout import initial_directories, workspace_directory
 from .session_ids import allocate_session_id
 from .context_policy import UNSET
 from .store import ResearchStore, encode, identity, now, validate_session_id
@@ -48,12 +49,23 @@ def nonempty(value, label):
     return value
 
 
+class SessionFilesError(HarnessError):
+    """The Session is committed even though its files are not ready."""
+
+    def __init__(self, session_id, cause):
+        super().__init__(cause.status, {
+            **cause.error,
+            "message": f"Session {session_id} was saved. File setup failed. {cause}",
+            "details": {**(cause.error.get("details") or {}), "session_id": session_id},
+        })
+
+
 class ResearchService:
     """One connection per worker. Reads never dispatch research or model work."""
 
     def __init__(self, database: Connection, gateway: RunGateway, *, shared_context=None, history_context=None,
                  knowledge_context=None, tool_catalog=None, support_work=None, support_control=None,
-                 bind_deferred_models=None):
+                 bind_deferred_models=None, scaling_receipts=None, before_control=None):
         self.store = ResearchStore(database)
         self.db = database
         self.gateway = gateway
@@ -64,6 +76,8 @@ class ResearchService:
         self.support_work = support_work
         self.support_control = support_control
         self.bind_deferred_models = bind_deferred_models
+        self.scaling_receipts = scaling_receipts
+        self.before_control = before_control
         from aros_research.lifecycle import ResearchLifecycle
         self.lifecycle = ResearchLifecycle(self)
         from aros_research.organization import ResearchOrganization
@@ -84,25 +98,28 @@ class ResearchService:
         instruction_files = refresh_instructions(self, session_id)
         with self.db.transaction():
             source_cursor = self.store.event_cursor(session_id)
-            session = decoded(self.store.require("research_sessions", session_id), "scope", "tools")
             state = self.context_state(session_id) if not task or self.history_context or for_admission else None
+            session = state if state is not None else decoded(
+                self.store.require("research_sessions", session_id, columns="scope,workspace_root"), "scope")
+            scope = deepcopy(session["scope"])
             admission_source = self.admission_context_source(state) if for_admission else None
             review = None
             if not task:
                 from aros_research.context.conversation import retrieval_input
                 from aros_research.context.meta_trace import research_relay
                 from aros_research.spirit.boundary import continuation
-                review = continuation(self, session_id)
+                review = (deepcopy(admission_source["completion_review"]) if for_admission
+                          else continuation(self, session_id))
                 previous = next((step for step in reversed(state["steps"])
                     if step["loop_id"] == state["current_loop"] and step["status"] == "committed"), None)
                 relay = research_relay(previous["meta_trace"]).get("rx_task", "") if previous else ""
                 text = retrieval_input(state["conversation"])
                 task = "\n".join(dict.fromkeys(item for item in (state["goal"], relay, text) if item))
-        entries = deepcopy(self.shared_context(session["scope"], task=task))
+        entries = deepcopy(self.shared_context(scope, task=task))
         history = {}
         if self.history_context:
             history = self.history_context(session_id, task=task, history_state=state) or {}
-        knowledge = self.knowledge_context(session["scope"], session_id, workspace_root=session["workspace_root"])
+        knowledge = self.knowledge_context(scope, session_id, workspace_root=session["workspace_root"])
         guidance = None
         if for_admission and run_id is not None:
             from aros_research.context.skills import writing_guidance
@@ -180,7 +197,8 @@ class ResearchService:
                        session_id=None, command_id=None, working_directory=None, tool_policy="fixed",
                        session_directory=None, sync_instruction_files=True, include_snapshot=True,
                        context_policy=UNSET, sources=None, source_validator=None, briefing_files=None,
-                       briefing_sha256=None, briefing_references=None, draft=False, execution_target=UNSET):
+                       briefing_sha256=None, briefing_references=None, draft=False, execution_target=UNSET,
+                       launch_queue=None):
         from .briefing import initial_goal, initial_message, normalize_files, normalize_references, normalize_sha256, reference_text
         from aros_research.knowledge.human_sources import normalize
         from aros_research.human_identity import current_user_id
@@ -196,16 +214,10 @@ class ResearchService:
             nonempty(goal, "goal")
         nonempty(workspace_root, "workspace_root")
         if working_directory is not None:
-            directory = PurePosixPath(nonempty(working_directory, "working_directory"))
-            if directory.is_absolute() or ".." in directory.parts or "\\" in working_directory:
-                raise ValueError("working_directory must be relative to the user workspace")
-        declared_root = None
+            working_directory = workspace_directory(working_directory, "working_directory", allow_root=True)
         if session_directory is not None:
-            parent = PurePosixPath(nonempty(session_directory, "session_directory"))
-            if parent.is_absolute() or not parent.parts or ".." in parent.parts or "\\" in session_directory:
-                raise ValueError("session_directory must be a non-root directory relative to the user workspace")
-            declared_root = parent.as_posix()
-            if working_directory is not None and not PurePosixPath(working_directory).is_relative_to(parent):
+            session_directory = workspace_directory(session_directory, "session_directory")
+            if working_directory is not None and not PurePosixPath(working_directory).is_relative_to(session_directory):
                 raise ValueError("working_directory must be inside session_directory")
         if mode not in MODES or (max_steps is not None and (type(max_steps) is not int or max_steps < 1)):
             raise ValueError("Select a supported research mode and a positive or unspecified Step budget")
@@ -243,7 +255,7 @@ class ResearchService:
         human_id = current_user_id()
         if human_id is not None:
             request["human_user_id"] = human_id
-        if working_directory not in (None, "."):
+        if working_directory is not None:
             request["working_directory"] = working_directory
         if session_directory is not None:
             request["session_directory"] = session_directory
@@ -261,11 +273,21 @@ class ResearchService:
         ident = None if session_id is None else validate_session_id(session_id)
         project = scope.get("project_id")
         replay_request = request
+        previous = None
         if command_id:
             previous = self.store.one("SELECT operation,request,result FROM research_commands WHERE id=:id", {"id": command_id})
             if previous and previous["operation"] == "create_session":
                 retained = json.loads(previous["request"])
                 prior = dict(retained)
+                for key in ("working_directory", "session_directory"):
+                    if prior.get(key):
+                        prior[key] = PurePosixPath(prior[key]).as_posix()
+                if working_directory == "." and "working_directory" not in prior:
+                    # Older receipts omitted "." and the default Session cwd alike.
+                    original = self.store.one("SELECT working_directory FROM research_sessions WHERE id=:id",
+                                              {"id": json.loads(previous["result"])["id"]})
+                    if original and original["working_directory"] == ".":
+                        prior["working_directory"] = "."
                 if default_steps and prior.get("max_steps") is None:
                     # Older creation commands did not distinguish omission from null.
                     prior.pop("max_steps", None)
@@ -286,10 +308,14 @@ class ResearchService:
             if source_validator is None:
                 raise ValueError("Goal sources require authenticated Universe validation")
             verified = source_validator({"scope": encode(scope)}, sources)
-        with self.store.transaction(ident, command_id=command_id,
-                                    owner=("session_create", identity("create")) if ident is None and not command_id else None,
-                                    owners=[("project", project)] if project else ()):
+        # An existing receipt must not wait behind fresh launches to finish
+        # directory work. Recheck identity and input inside the transaction.
+        opening = self.db.wait_for_turn(launch_queue) if launch_queue and not previous else nullcontext()
+        with opening, self.store.transaction(ident, command_id=command_id,
+                owner=("session_create", identity("create")) if ident is None and not command_id else None,
+                owners=[("project", project)] if project else ()):
             saved = self.store.replay(command_id, "create_session", replay_request)
+            goal_queued = False
             if saved:
                 ident = saved["id"]
             else:
@@ -304,8 +330,8 @@ class ResearchService:
                         ident = allocate_session_id(self.store)
                     if self.store.one("SELECT id FROM research_deleted_objects WHERE kind='session' AND id=:id", {"id": ident}):
                         raise ValueError("Session id is already retained by its lifecycle record")
-                    directory = working_directory if working_directory is not None else (declared_root or f"Sessions/{ident}") + "/workspace"
-                    parent = declared_root if declared_root is not None else standard_session_directory(ident, directory)
+                    directory = working_directory if working_directory is not None else (session_directory or f"Sessions/{ident}") + "/workspace"
+                    parent = session_directory or standard_session_directory(ident, directory)
                     original_goal = initial_goal(goal, directory, briefing_files)
                     inserted = self.db.execute("""INSERT INTO research_sessions
                         (id,original_goal,goal_revision,scope,workspace_root,model,tools,mode,
@@ -343,42 +369,56 @@ class ResearchService:
                 from aros_research.step_explanations import initialize as initialize_explanations
                 initialize_explanations(self, ident)
                 from aros_research.guidance_trace import enqueue_current
-                enqueue_current(self, ident)
+                goal_queued = bool(enqueue_current(self, ident))
                 saved = {"id": ident, "directories": initial_directories(directory, parent)}
                 if briefing_files:
                     briefing = (PurePosixPath(directory) / "briefing").as_posix()
                     if briefing not in saved["directories"]:
                         saved["directories"].append(briefing)
                 self.store.remember(command_id, "create_session", request, saved)
-        ensure_directory = getattr(self.gateway, "ensure_directory", None)
-        if ensure_directory:
-            # A retry completes the exact original layout after SQL was committed.
-            for directory in saved.get("directories", [self.store.require("research_sessions", ident)["working_directory"]]):
-                ensure_directory(directory)
-        if sync_instruction_files:
-            from aros_research.instruction_files import sync
-            sync(self, ident)
+        # Replay the committed layout in order, with all Host I/O outside SQL.
+        try:
+            directories = saved.get("directories")
+            ensure_directories = getattr(self.gateway, "ensure_directories", None)
+            if directories and ensure_directories:
+                ensure_directories(directories)
+            elif ensure_directory := getattr(self.gateway, "ensure_directory", None):
+                if directories is None:
+                    directories = [self.store.require("research_sessions", ident)["working_directory"]]
+                for directory in directories:
+                    ensure_directory(directory)
+            if sync_instruction_files:
+                from aros_research.instruction_files import sync_at_creation
+                sync_at_creation(self, ident, goal_queued=goal_queued)
+        except HarnessError as error:
+            raise SessionFilesError(ident, error) from error
         if include_snapshot:
             return self.snapshot(ident)
         return {"id": ident, "command_id": command_id}
 
     def start_loop(self, session_id, *, goal=None, mode=None, max_steps=UNSET, stage=None,
                     agent=None, phase=None, delivery=False, command_id=None, caller_run_id=None,
-                    expected_domain_revision=None, include_snapshot=True):
+                    expected_domain_revision=None, include_snapshot=True, launch_queue=None,
+                    observed_controls=None):
         from aros_research.loop_work import coordinate, refresh
+        from .execution_control import command_cursor
+        # A later cancellation must not turn an outstanding start into a restart.
+        if observed_controls is None:
+            observed_controls = command_cursor(self, session_id)
         with coordinate(self, session_id):
             if not self.db.in_transaction:
                 refresh(self, session_id)
             result = self._start_loop(session_id, goal=goal, mode=mode, max_steps=max_steps, stage=stage,
                                       agent=agent, phase=phase, delivery=delivery,
                                       command_id=command_id, caller_run_id=caller_run_id,
-                                      expected_domain_revision=expected_domain_revision)
+                                      expected_domain_revision=expected_domain_revision,
+                                      observed_controls=observed_controls, launch_queue=launch_queue)
             return self.snapshot(session_id) if include_snapshot else result
 
     def _start_loop(self, session_id, *, goal=None, mode=None, max_steps=UNSET, stage=None,
                     agent=None, phase=None, delivery=False, command_id=None, caller_run_id=None,
-                    expected_domain_revision=None):
-        from aros_research.loop_work import can_start, cancelled_handoff, check
+                    expected_domain_revision=None, observed_controls=None, launch_queue=None):
+        from aros_research.loop_work import can_start_session, cancelled_handoff, check
         from aros_research.client import HarnessError
         from .execution_control import command_cursor, dispatch_controls, read
         request = dict(session_id=session_id, goal=goal, mode=mode)
@@ -398,35 +438,44 @@ class ResearchService:
                 retained = start_fields(json.loads(previous["request"]))
                 if retained.get("max_steps") is None and {key: value for key, value in retained.items() if key != "max_steps"} == request:
                     request = retained
+        def check_controls():
+            if observed_controls is not None and command_cursor(self, session_id) != observed_controls:
+                raise HarnessError(409, {"code": "execution_control_conflict", "message": "Session control changed before this Loop could start"})
+
         domain_revision = None
-        observed_controls = None
         restarting = self.store.require("research_sessions", session_id)["cancelled"]
         if not self.store.replay(command_id, "start_loop", request) and (restarting or expected_domain_revision is not None):
+            check_controls()
             dispatch_controls(self, session_id)
             if self.store.one("""SELECT command_id FROM research_outbox WHERE session_id=:session
                     AND operation='domain_control' AND state='pending' LIMIT 1""", {"session": session_id}):
                 raise HarnessError(503, {"code": "execution_control_pending", "message": "The earlier Session control is still pending"})
-            observed_controls = command_cursor(self, session_id)
+            if observed_controls is None:
+                observed_controls = command_cursor(self, session_id)
             actual_revision = read(self, session_id)["revision"]
             if expected_domain_revision is not None and actual_revision != expected_domain_revision:
                 raise HarnessError(409, {"code": "execution_control_conflict", "message": "Session control changed before this Loop could start"})
             if restarting:
                 domain_revision = actual_revision
-        with self.store.transaction(session_id, command_id=command_id):
+        # Network observations and the per-Session lock must not hold up other launches.
+        # Keep a revision-sensitive restart adjacent to its Host observation.
+        queued = launch_queue is not None and not restarting and expected_domain_revision is None
+        opening = self.db.wait_for_turn(launch_queue) if queued else nullcontext()
+        with opening, self.store.transaction(session_id, command_id=command_id):
             check(self, session_id)
-            if not self.store.replay(command_id, "start_loop", request):
-                if observed_controls is not None and command_cursor(self, session_id) != observed_controls:
-                    raise HarnessError(409, {"code": "execution_control_conflict", "message": "Session control changed before this Loop could start"})
-                self.lifecycle.ensure_active("session", session_id)
-                session = self.store.require("research_sessions", session_id)
+            saved = self.store.replay(command_id, "start_loop", request)
+            if not saved:
+                check_controls()
+                session = self.lifecycle.ensure_active("session", session_id)
                 if self._pending_decisions(session_id):
                     raise ValueError("A consequential human decision is still pending")
                 if self.store.one("SELECT id FROM research_loops WHERE session_id=:session AND status='active'", {"session": session_id}):
                     raise ValueError("This Session already has an active Loop")
-                if not can_start(self, session_id, caller_run_id=caller_run_id):
+                if not can_start_session(self, session, caller_run_id=caller_run_id):
                     source = "previous Loop" if session["current_loop"] else "initial discussion"
                     raise ValueError(f"The {source} still owns unfinished work or unobserved results; let it settle before starting another Loop")
-                handoff = cancelled_handoff(self, session_id)
+                previous_loop = session["current_loop"] is not None
+                handoff = cancelled_handoff(self, session_id) if previous_loop or session["cancelled"] else None
                 if session["paused"]:
                     raise ValueError("Resume the explicitly paused Session before starting a Loop")
                 mode = mode or session["mode"]
@@ -440,19 +489,22 @@ class ResearchService:
                 current_goal = self.store.one("SELECT goal FROM research_goals WHERE session_id=:session AND revision=:revision",
                     {"session":session_id,"revision":session["goal_revision"]})["goal"]
                 nonempty(current_goal, "goal")
-                count = self._step_count(session_id)
-                available = None if session["max_steps"] is None else session["max_steps"] - count
                 from .loops import create, completed_handoff
                 next_stage = stage
                 if next_stage is None:
-                    prior_research = completed_handoff(self, session_id, research_only=True)
+                    prior_research = previous_loop and completed_handoff(self, session_id, research_only=True)
                     next_stage = "delivery" if prior_research else "research"
                     check_start_stage(next_stage, delivery)
-                limit = available if max_steps in (UNSET, None) else max_steps
-                if available is not None and (available <= 0 or limit > available):
-                    raise ValueError("Loop exceeds the remaining cumulative Step budget. "
-                                     f"This Session has used {count} of {session['max_steps']} Steps.")
-                handoff = completed_handoff(self, session_id) or handoff
+                limit = None if max_steps is UNSET else max_steps
+                if session["max_steps"] is not None:
+                    count = self._step_count(session_id)
+                    available = session["max_steps"] - count
+                    limit = available if limit is None else limit
+                    if available <= 0 or limit > available:
+                        raise ValueError("Loop exceeds the remaining cumulative Step budget. "
+                                         f"This Session has used {count} of {session['max_steps']} Steps.")
+                if previous_loop:
+                    handoff = completed_handoff(self, session_id) or handoff
                 ident = create(self, session, mode=mode, max_steps=limit, stage=next_stage,
                                agent=agent, phase=phase, delivery=delivery, handoff=handoff,
                                initiator_run_id=caller_run_id, expected_domain_revision=domain_revision)
@@ -461,8 +513,13 @@ class ResearchService:
                     transition["expected_domain_revision"] = domain_revision
                     transition["domain_command_id"] = f"loop-domain-resume:{ident}"
                 self.store.remember(command_id, "start_loop", request, {"id": ident, **transition})
+                current_loop = ident
+            else:
+                current_loop = saved["id"]
+                if current_loop != self.store.require("research_sessions", session_id)["current_loop"]:
+                    raise HarnessError(409, {"code": "loop_superseded", "message":
+                        "This command already started an earlier Loop. The Session has since moved on."})
             check(self, session_id)
-            current_loop = self.store.require("research_sessions", session_id)["current_loop"]
         return {"id": session_id, "current_loop": current_loop}
 
     def _revise_goal(self, session, goal, reason, source_message_id, *, actor="human", source_actor=None):
@@ -515,6 +572,11 @@ class ResearchService:
             {"session": session_id})
         return control_view(command) if command else None
 
+    def _known_tokens(self, session_id):
+        from .allowance import known_tokens_sql
+        query = known_tokens_sql(self.db.dialect, ":session")
+        return int(self.db.execute(query, {"session": session_id}).fetchone()[0])
+
     def _usage(self, session_id, *, runs=None):
         rows = runs if runs is not None else self.store.all(
             "SELECT id,usage FROM research_runs WHERE session_id=:session", {"session": session_id})
@@ -540,7 +602,8 @@ class ResearchService:
                 else:
                     cache_unknown[key] = None
             for key in totals:
-                known_totals[key] += usage.get("known_" + key, usage.get(key)) or 0
+                amount = usage.get("known_" + key)
+                known_totals[key] += amount if amount is not None else (usage.get(key) or 0)
                 if usage.get(key) is not None:
                     totals[key] += usage[key]
                 else:
@@ -577,9 +640,13 @@ class ResearchService:
         return self.store.one(f"SELECT {session_status_sql(self)} AS status FROM research_sessions s WHERE s.id=:session",
                               {"session": session_id})["status"]
 
-    def context_state(self, session_id):
-        """Context inputs only; do not recursively load historical Run payloads."""
-        session = decoded(self.store.require("research_sessions", session_id), "scope", "model", "tools", "execution_target")
+    def context_state(self, session_id, *, recheck: Literal["core", "dialogue", "branch"] | None = None):
+        """Load compiler inputs, or the fields needed to admit an already prepared request."""
+        return self.context_from_row(self.store.require("research_sessions", session_id), recheck=recheck)
+
+    def context_from_row(self, row, *, recheck):
+        session_id = row["id"]
+        session = decoded(row, "scope", "model", "tools", "execution_target")
         from .context_policy import configuration
         session["context_policy"] = configuration(self, session_id)["context_policy"]
         from aros_research.history import inherited
@@ -589,20 +656,56 @@ class ResearchService:
             WHERE g.session_id=:session AND g.revision=:revision""",
             {"session": session_id, "revision": session["goal_revision"]})
         session["goal"] = goal.pop("goal")
-        session["loops"] = self.store.all("SELECT * FROM research_loops WHERE session_id=:session ORDER BY ordinal", {"session": session_id})
-        session["steps"] = [decoded(row, "meta_trace", "artifacts") for row in self.store.all(
-            "SELECT id,loop_id,ordinal,role,phase,status,run_id,meta_trace,artifacts,created_at,committed_at FROM research_steps WHERE session_id=:session ORDER BY ordinal", {"session": session_id})]
-        session["conversation"] = [decoded(row, "content") for row in self.store.all(
-            "SELECT * FROM research_messages WHERE session_id=:session ORDER BY seq", {"session": session_id})]
+        params = {"session": session_id}
+        if recheck in {"core", "branch"}:
+            # The admission source compares the last sequence. Only goal_editor
+            # needs any message body, including when a later reply follows it.
+            messages = self.store.all("""SELECT seq,id,actor,kind,
+                CASE WHEN kind='goal_revision' THEN source_message_id END AS source_message_id,
+                CASE WHEN kind='goal_revision' THEN content END AS content
+                FROM research_messages WHERE session_id=:session AND seq IN (
+                    SELECT MAX(seq) FROM research_messages WHERE session_id=:session
+                    UNION ALL SELECT MAX(seq) FROM research_messages WHERE session_id=:session AND kind='goal_revision')
+                ORDER BY seq""", params)
+        elif recheck == "dialogue":
+            # Addressing and decision annotations are needed for the recheck.
+            # Only goal edits inspect the original blocks and attached sources.
+            columns = {name: name for name in ("seq", "id", "actor", "recipient", "kind")}
+            messages = self.store.history_rows(columns, "research_messages WHERE session_id=:session", "seq", params)
+            edits = {row["id"]: row for row in messages if row["kind"] == "goal_revision"}
+            if edits:
+                # A CASE in the ranked SQLite query still materializes large
+                # bodies before evaluating the projection. Fetch edits separately.
+                for edit in self.store.all("""SELECT id,content,sources,source_run_id,source_message_id
+                        FROM research_messages WHERE session_id=:session AND kind='goal_revision'""", params):
+                    edits[edit["id"]].update(edit)
+        else:
+            messages = self.store.all("SELECT * FROM research_messages WHERE session_id=:session ORDER BY seq", params)
+        session["conversation"] = [decoded(row, "content") for row in messages]
         from aros_research.context.conversation import goal_editor
         session["goal_source"] = goal_editor(session, goal)
-        from .decisions import annotate
-        annotate(self, session_id, session["conversation"], for_model=True)
+        if not recheck or session["max_total_tokens"] is not None:
+            # Compiler budgets need the amount, never individual attempt lists.
+            session["usage"] = {"known_total_tokens": self._known_tokens(session_id)}
+        if recheck == "branch":
+            return session
+        session["loops"] = self.store.all("SELECT * FROM research_loops WHERE session_id=:session ORDER BY ordinal", params)
+        if recheck:
+            session["steps"] = self.store.history_rows(
+                {name: name for name in ("id", "loop_id", "run_id", "status")},
+                "research_steps WHERE session_id=:session", "ordinal", params)
+        else:
+            session["steps"] = [decoded(row, "meta_trace", "artifacts") for row in self.store.all(
+                "SELECT id,loop_id,ordinal,role,phase,status,run_id,meta_trace,artifacts,created_at,committed_at FROM research_steps WHERE session_id=:session ORDER BY ordinal", params)]
+        if recheck != "core":
+            from .decisions import annotate
+            annotate(self, session_id, session["conversation"], for_model=True, complete=True)
         session["pending_human_message_ids"] = [row["message_id"] for row in self.store.all(
             "SELECT message_id FROM research_replies WHERE session_id=:session AND state IN ('pending','awaiting','needs_attention')",
             {"session": session_id})]
+        if recheck:
+            return session
         session["spirit_memory"] = decoded(self.store.one("SELECT * FROM research_spirit_memory WHERE session_id=:session ORDER BY revision DESC LIMIT 1", {"session": session_id}), "content", "artifacts", "source_cut")
-        session["usage"] = self._usage(session_id)
         session["budget"] = self._budget(session)
         return session
 
@@ -641,7 +744,7 @@ class ResearchService:
             session["lifecycle"] = self.lifecycle.get("session", session_id)
             session.update(deleted_at=session["lifecycle"]["deleted_at"], lifecycle_revision=session["lifecycle"]["revision"])
             from .modes import view as mode_view
-            session["mode_selection"] = mode_view(self, session_id)
+            session["mode_selection"] = mode_view(self, session_id, steps=steps)
             from aros_research.workspace_layout import context_locations
             session["file_locations"] = context_locations(session["working_directory"], session["session_directory"], session_id=session_id)
         from .execution_control import detail
@@ -685,7 +788,7 @@ class ResearchService:
           g.goal, s.max_steps, {LIST_COLUMNS}, ld.deleted_at, COALESCE(ld.revision,0) AS lifecycle_revision,
           (SELECT COUNT(*) FROM research_steps st WHERE st.session_id=s.id) AS steps_used,
           (SELECT COALESCE(MAX(seq),0) FROM research_events e WHERE e.session_id=s.id) AS last_event_seq,
-          {session_status_sql(self)} AS status
+          {session_status_sql(self, batch=True)} AS status
           FROM research_sessions s JOIN research_goals g ON g.session_id=s.id AND g.revision=s.goal_revision {LIST_JOIN}
           LEFT JOIN research_deleted_objects ld ON ld.kind='session' AND ld.id=s.id"""
         if conditions:
@@ -711,12 +814,17 @@ class ResearchService:
 
     def pending_sessions(self):
         from aros_research.spirit.boundary import awaiting_retry_sql
-        from .dispatch import PARKED_CORE_SQL
+        from .decisions import pending_sql
+        from .dispatch import parked_core_sql
         from .loops import handoff_spirit_sql, pending_handoff_sessions_sql
+        # Filter in the operation/state/sequence index before opening outbox rows.
+        # A backlog of trace files should not load their payloads on every poll.
+        outbox = """SELECT session_id AS id FROM research_outbox WHERE seq IN (
+            SELECT seq FROM research_outbox WHERE state='pending' AND operation!='trace_export')"""
+        if self.db.dialect != "sqlite":
+            outbox = "SELECT session_id AS id FROM research_outbox WHERE state='pending' AND operation!='trace_export'"
         return [row["id"] for row in self.store.all(f"""WITH {handoff_spirit_sql(self.db.dialect)}, pending AS (
-          SELECT s.id FROM research_sessions s WHERE EXISTS(
-            SELECT 1 FROM research_outbox o
-            WHERE o.session_id=s.id AND o.state='pending' AND o.operation!='trace_export')
+          {outbox}
           UNION
           SELECT b.session_id FROM research_budget_groups b WHERE b.revision>b.synced_revision
           UNION
@@ -725,32 +833,36 @@ class ResearchService:
           UNION
           SELECT r.session_id FROM research_runs r JOIN research_sessions s ON s.id=r.session_id
             WHERE s.paused=0 AND s.cancelled=0 AND r.kind!='auxiliary' AND r.consumed=0
-              AND NOT {PARKED_CORE_SQL}
+              AND NOT {parked_core_sql(batch=True)}
           UNION
           SELECT q.session_id FROM research_replies q JOIN research_sessions s ON s.id=q.session_id
             WHERE s.paused=0 AND s.cancelled=0 AND q.state IN ('pending','awaiting')
           UNION
-          SELECT session_id FROM handoff_spirit WHERE run_id IS NULL
+          SELECT id FROM handoff_spirit WHERE run_id IS NULL
           UNION
           {pending_handoff_sessions_sql(self.db.dialect)}
           UNION
           SELECT s.id FROM research_loops c JOIN research_sessions s ON s.id=c.session_id
             WHERE c.status='active' AND s.paused=0 AND s.cancelled=0
-            AND s.id NOT IN (SELECT h.session_id FROM handoff_spirit h
+            AND s.id NOT IN (SELECT h.id FROM handoff_spirit h
                 WHERE {awaiting_retry_sql(self.db.dialect, 'h.run_id')})
-            AND NOT EXISTS(SELECT 1 FROM research_decisions d WHERE d.session_id=s.id AND d.status='pending')
+            AND NOT {pending_sql('s.id', batch=True)}
             AND NOT EXISTS(SELECT 1 FROM research_steps t WHERE t.session_id=s.id AND t.status='needs_attention'))
           SELECT s.id FROM research_sessions s JOIN pending p ON p.id=s.id ORDER BY s.created_at,s.id""")]
 
     def events(self, session_id, after=0, limit=200):
+        rows = self._event_page(session_id, after, limit)
+        if not rows and not self.store.one("SELECT 1 FROM research_sessions WHERE id=:id", {"id": session_id}):
+            raise KeyError(session_id)
+        return rows
+
+    def _event_page(self, session_id, after, limit=200):
         from aros_research.loop_compat import EVENTS, metadata
-        if after < 0 or not 1 <= limit <= 1000:
+        if not 0 <= after < 2**63 or not 1 <= limit <= 1000:
             raise ValueError("Invalid cursor or page size")
         rows = self.store.all(
             "SELECT seq,kind,data,created_at FROM research_events WHERE session_id=:session AND seq>:after ORDER BY seq LIMIT :limit",
             {"session": session_id, "after": after, "limit": limit})
-        if not rows and not self.store.one("SELECT 1 FROM research_sessions WHERE id=:id", {"id": session_id}):
-            raise KeyError(session_id)
         return [{**row, "kind": EVENTS.get(row["kind"], row["kind"]), "data": metadata(json.loads(row["data"]))}
                 for row in rows]
 
@@ -904,7 +1016,7 @@ class ResearchService:
             else:
                 session = self.store.require("research_sessions", session_id)
                 if run_id:
-                    run = self.store.require("research_runs", run_id)
+                    run = self.store.require("research_runs", run_id, columns="session_id,actor,step_id")
                     if run["session_id"] != session_id or run["actor"] != actor:
                         raise ValueError("Decision actor and Session must match the owning Run")
                     step_id = step_id or run["step_id"]
@@ -1001,12 +1113,13 @@ class ResearchService:
         return withdraw(self, decision_id, reason=reason, command_id=command_id)
 
     def handle_active(self, session_id, arguments, *, actor, run_id, tool_call_id):
-        run = self.store.require("research_runs", run_id)
+        mode = arguments.get("mode")
+        is_question = mode in ("inquiry", "decision", "decision_request")
+        run = self.store.require("research_runs", run_id, columns="id,session_id,actor" if is_question else "*")
         if run["session_id"] != session_id or run["actor"] != actor:
             raise ValueError("Use the actual Run's actor and Session")
         from .active_numbers import numbers, short_ref
         command = f"active:{run_id}:{tool_call_id}"
-        mode = arguments.get("mode")
         if "inquiry_id" in arguments:
             from .decisions import require_inquiry
             if mode != "decision" or set(arguments) != {"mode", "inquiry_id"}:
@@ -1016,7 +1129,7 @@ class ResearchService:
             from aros_research.spirit.publication import publish_active
             message = publish_active(self, run, tool_call_id, arguments.get("message"),
                 has_choices=bool(arguments.get("questions") or arguments.get("options")))
-            ref = str(numbers(self, session_id).get(message["id"], message["id"]))
+            ref = str(numbers(self, session_id, [message["id"]]).get(message["id"], message["id"]))
             if run["kind"] == "spirit" and run["step_id"]:
                 from aros_research.spirit.boundary import _review
                 if (_review(self, run_id) or {}).get("routing"):
@@ -1036,7 +1149,7 @@ class ResearchService:
                     "Use message for new content. For file delivery, include references in artifacts even "
                     "when reusing this message. Workspace links alone open the current files. "
                     "Keep all required fields, including the full Meta-Trace for a Core Step."})}
-        if mode in ("inquiry", "decision", "decision_request"):
+        if is_question:
             decision = self.request_decision(session_id, arguments.get("message"), arguments.get("options", []),
                 actor=actor, questions=arguments.get("questions"), run_id=run_id,
                 tool_call_id=tool_call_id, command_id=command, inquiry=mode == "inquiry")
@@ -1048,10 +1161,10 @@ class ResearchService:
             return {"status": "waiting_for_human", "decision": decision}
         raise ValueError("active supports communication, inquiry or decision")
 
-    def handle_session(self, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None):
+    def handle_session(self, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None, link_wait_input=False):
         from aros_research.spirit.control import handle_session
         return handle_session(self, session_id, arguments, actor=actor, run_id=run_id,
-                              tool_call_id=tool_call_id, snapshot=snapshot)
+                              tool_call_id=tool_call_id, snapshot=snapshot, link_wait_input=link_wait_input)
 
     def advance(self, session_id, *, include_snapshot=True, observe_runs=True):
         from .dispatch import advance
@@ -1071,6 +1184,8 @@ class ResearchService:
         payload = {"scope": json.loads(session["scope"]), "action": action, "loop_id": session["current_loop"]}
         if expected_revision is not None:
             payload["expected_revision"] = expected_revision
+        if self.before_control:
+            self.before_control(self, session["id"])
         self.store.enqueue(session["id"], None, "domain_control",
                            payload, command_id)
 

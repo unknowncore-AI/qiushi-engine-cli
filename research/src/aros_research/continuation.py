@@ -157,12 +157,23 @@ class ContinuationService:
         finally:
             db.close()
 
-    def _row(self, job_id):
+    def _row(self, job_id, *, summary=False):
         with transaction(self.path) as db:
-            row = db.execute("SELECT * FROM continuation_jobs WHERE job_id=:job_id", {"job_id": job_id}).fetchone()
+            fields = "*"
+            if summary and db.dialect == "sqlite":
+                fields = """job_id,run_id,status,
+                    json_array_length(record,'$.snapshot.messages') AS message_count,
+                    json_remove(record,'$.snapshot.messages','$.snapshot.spec.messages','$.snapshot.spec.tools',
+                        '$.publication','$.command','$.selected_sources','$.memory','$.previous_message') AS record"""
+            row = db.execute(f"SELECT {fields} FROM continuation_jobs WHERE job_id=:job_id",
+                             {"job_id": job_id}).fetchone()
         if row is None:
             raise KeyError(job_id)
-        return {**dict(row), "request": json.loads(row["request"]), "record": json.loads(row["record"])}
+        result = dict(row)
+        result["record"] = json.loads(row["record"])
+        if "request" in row:
+            result["request"] = json.loads(row["request"])
+        return result
 
     def _measurement(self, model, messages, tools=()):
         value = self.count({"model": model, "messages": messages, "tools": list(tools)}) if self.count else None
@@ -269,12 +280,13 @@ class ContinuationService:
 
     def remaining_source_ids(self, snapshot, request):
         with transaction(self.path) as db:
-            previous = db.execute("""SELECT record FROM continuation_jobs
+            fields = "json_extract(record,'$.receipt') AS receipt" if db.dialect == "sqlite" else "record"
+            previous = db.execute(f"""SELECT {fields} FROM continuation_jobs
                 WHERE run_id=:run_id AND status='applied' ORDER BY rowid DESC LIMIT 1""",
                 {"run_id": snapshot["spec"]["run_id"]}).fetchone()
         if previous is None:
             return None
-        receipt = json.loads(previous["record"])["receipt"]
+        receipt = json.loads(previous["receipt"]) if "receipt" in previous else json.loads(previous["record"])["receipt"]
         if (snapshot.get("context_version", 0) != receipt["context_version"]
                 or snapshot["turn_count"] != receipt["turn_count"]):
             return None
@@ -603,11 +615,19 @@ class ContinuationService:
             if (receipt["spec"]["run_id"] != row["run_id"]
                     or receipt.get("context_source_ref") != row["record"]["source_ref"]):
                 raise Conflict("context update receipt does not identify this adoption")
+            # The published selection already records the exact message order.
+            # Keep full commands until adoption, then share unchanged bodies with the archive.
+            archived = {item["message_id"]: item for item in row["record"]["snapshot"]["messages"]}
+            additions = [item for item in row["record"]["command"]["messages"]
+                         if encode(archived.get(item["message_id"])) != encode(item)]
             with transaction(self.path, write=True, owner=("continuation", row["run_id"])) as db:
                 latest = db.execute("SELECT status,record FROM continuation_jobs WHERE job_id=:job_id", {"job_id": job_id}).fetchone()
                 record = json.loads(latest["record"])
                 if latest["status"] == "applying" and all(
                         record.get(key) == row["record"][key] for key in ("generation", "publication", "command")):
+                    del record["command"]["messages"]
+                    if additions:
+                        record["command"]["additional_messages"] = additions
                     record["receipt"] = {key: receipt.get(key) for key in
                         ("revision", "context_version", "context_source_ref", "turn_count", "status", "waiting_reason")}
                     record.pop("error", None)
@@ -616,7 +636,7 @@ class ContinuationService:
         return self.get(job_id)
 
     def get(self, job_id: str) -> dict:
-        row = self._row(job_id)
+        row = self._row(job_id, summary=True)
         record, source = row["record"], row["record"]["snapshot"]
         bindings = self._organizer_bindings(row)
         organizer = None
@@ -630,7 +650,8 @@ class ContinuationService:
             "ready_for_apply": row["status"] in {"ready", "publishing", "applying"},
             "retained_context": record.get("retained_context", False),
             "scope": deepcopy(source["spec"]["scope"]), "budget_group_id": source["spec"].get("budget_group_id"),
-            "source_cursor": {**context_position(source), "revision": source["revision"],
+            "source_cursor": {**context_position(source, message_count=row.get("message_count")),
+                              "revision": source["revision"],
                               "event_seq": source["last_event_seq"]},
             "organizer": organizer, "memory": deepcopy(record.get("draft")),
             "source_ref": record.get("source_ref"), "receipt": record.get("receipt"),

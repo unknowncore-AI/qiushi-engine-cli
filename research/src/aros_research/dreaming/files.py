@@ -11,7 +11,7 @@ from pathlib import Path
 import unicodedata
 from urllib.parse import quote, unquote
 
-from ..client import HarnessError
+from ..client import HarnessError, host_metadata
 from ..database import connect, local_path, migrate, transaction
 from ..knowledge.client import UniverseConflict, UniverseNotFound
 from ..knowledge.files import MaterialFiles, _filename
@@ -113,21 +113,13 @@ class DreamingFiles:
 
     def _queue_trace(self, job, index_path):
         from .trace import index
+        manifest = index(job)
+        new_runs = []
         with transaction(self.state_path, write=True, owner=("dreaming-trace", job["job_id"])) as db:
-            command = "dreaming-index:" + digest(job["job_id"])
-            payload = encode({"dreaming_job_id": job["job_id"], "index_path": index_path, "index": index(job)})
-            db.execute("""INSERT INTO auxiliary_commands(command_id,owner,branch_id,operation,payload)
-                VALUES(:id,:owner,'index','trace_export',:payload)
-                ON CONFLICT(command_id) DO UPDATE SET payload=excluded.payload,delivered=0
-                WHERE auxiliary_commands.payload!=excluded.payload""",
-                {"id": command, "owner": "dreaming:" + job["job_id"], "payload": payload})
             for ordinal, run in enumerate(job["trace"]["runs"], 1):
                 if not run.get("run_id"):
                     continue
-                binding = db.execute("SELECT owner,branch_id FROM auxiliary_runs WHERE run_id=:run",
-                                     {"run": run["run_id"]}).fetchone()
                 payload = {"dreaming_job_id": job["job_id"], "native_run_id": run["run_id"],
-                    "directory": index_path.removesuffix(".json") + f"/Run-{ordinal:06d}",
                     "through_event": (None if run.get("status") in {"completed", "failed", "cancelled"}
                                       and not run.get("events_complete") else run.get("event_cursor")),
                     "branch_id": run["branch_id"],
@@ -137,7 +129,8 @@ class DreamingFiles:
                 old = db.execute("SELECT payload FROM auxiliary_commands WHERE command_id=:id", {"id": command}).fetchone()
                 if old:
                     saved = json.loads(old["payload"])
-                    for field in ("projection", "legacy_source"):
+                    # A first write may have reached the workspace before its acknowledgement.
+                    for field in ("directory", "layout", "projection", "legacy_source"):
                         if field in saved:
                             payload[field] = saved[field]
                     if saved.get("through_event") is not None and payload["through_event"] is not None:
@@ -146,9 +139,31 @@ class DreamingFiles:
                         db.execute("UPDATE auxiliary_commands SET payload=:payload,delivered=0 WHERE command_id=:id",
                                    {"id": command, "payload": encode(payload)})
                 else:
-                    db.execute("""INSERT INTO auxiliary_commands(command_id,owner,branch_id,operation,payload)
-                        VALUES(:id,:owner,:branch,'trace_export',:payload)""", {"id": command, "owner": binding["owner"],
-                        "branch": binding["branch_id"], "payload": encode(payload)})
+                    folder = index_path.removesuffix(".json")
+                    # Embedded gateways without exact native readers still need
+                    # their original context files and linked tool results.
+                    if all(callable(getattr(self.gateway, name, None)) for name in ("read_tool_call", "context_archive")):
+                        payload.update(directory=f"{folder}/Run_{ordinal}", layout="compact")
+                    else:
+                        payload["directory"] = f"{folder}/Run-{ordinal:06d}"
+                    binding = db.execute("SELECT owner,branch_id FROM auxiliary_runs WHERE run_id=:run",
+                                         {"run": run["run_id"]}).fetchone()
+                    new_runs.append({"id": command, "owner": binding["owner"],
+                                     "branch": binding["branch_id"], "payload": encode(payload)})
+                if payload.get("layout") == "compact":
+                    # The job folder stays beside its index across the usr/universe alias.
+                    manifest["runs"][ordinal - 1]["directory"] = f"{Path(index_path).stem}/{Path(payload['directory']).name}"
+
+            command = "dreaming-index:" + digest(job["job_id"])
+            payload = encode({"dreaming_job_id": job["job_id"], "index_path": index_path, "index": manifest})
+            db.execute("""INSERT INTO auxiliary_commands(command_id,owner,branch_id,operation,payload)
+                VALUES(:id,:owner,'index','trace_export',:payload)
+                ON CONFLICT(command_id) DO UPDATE SET payload=excluded.payload,delivered=0
+                WHERE auxiliary_commands.payload!=excluded.payload""",
+                {"id": command, "owner": "dreaming:" + job["job_id"], "payload": payload})
+            for values in new_runs:
+                db.execute("""INSERT INTO auxiliary_commands(command_id,owner,branch_id,operation,payload)
+                    VALUES(:id,:owner,:branch,'trace_export',:payload)""", values)
 
     def trace_pending(self, job_id):
         with transaction(self.state_path) as db:
@@ -192,6 +207,7 @@ class DreamingFiles:
                 legacy = legacy_index(self.gateway, payload["directory"], payload["native_run_id"]) if previous is None else None
                 result = project(self.gateway, payload["directory"], payload["native_run_id"],
                     payload["through_event"], actor=payload["actor"], check=check,
+                    layout=payload.get("layout", "turns"),
                     previous=previous or (legacy["index"] if legacy else None), refresh_readme=bool(legacy),
                     source={"job_id": job["job_id"], "branch_id": payload["branch_id"],
                             "source_run_id": payload.get("source_run_id")})
@@ -222,7 +238,7 @@ class DreamingFiles:
 
     def publish(self, job, publication, ref):
         scope = job["scope"]
-        root = Path(self.gateway.capabilities()["workspace_root"]).resolve()
+        root = Path(host_metadata(self.gateway)["workspace_root"]).resolve()
         directory = self._directory(scope, root)
         with closing(connect(self.material_state_path)) as db:
             migrate(db, "knowledge_0004")

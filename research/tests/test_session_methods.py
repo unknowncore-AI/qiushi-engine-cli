@@ -26,6 +26,140 @@ class SessionMethodTests(unittest.TestCase):
                                              run_id=self.run, tool_call_id=key)
         return json.loads(result["result"]["content"][0]["text"])
 
+    def track_run_columns(self):
+        import sqlite3
+
+        columns = set()
+
+        def track(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and table == "research_runs":
+                columns.add(column)
+            return sqlite3.SQLITE_OK
+
+        driver = self.service.db.connection.connection.driver_connection
+        driver.set_authorizer(track)
+        self.addCleanup(driver.set_authorizer, None)
+        return columns
+
+    def test_start_checks_explicit_fields_before_acting_or_asking(self):
+        human = self.service.message(self.sid, "Start the measurement.")["id"]
+        for action in ("start_loop", "continue_research"):
+            for field, value in (("source_message_id", ""), ("decision_id", "  "),
+                                 ("decision_id", None), ("stage", None), ("mode", None)):
+                with self.subTest(action=action, field=field, value=value):
+                    args = {"source_message_id": human, field: value}
+                    with self.assertRaisesRegex(ValueError, field):
+                        self.invoke(f"{action}-{field}-{value}", action, **args)
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            self.invoke("bad-limit", "start_loop", source_message_id=human, loop_max_steps=True)
+        session = self.service.snapshot(self.sid)
+        self.assertEqual((session["loops"], session["decisions"]), ([], []))
+        args = dict(source_message_id=human, loop_max_steps=None)
+        first = self.invoke("accepted", "start_loop", **args)
+        self.assertEqual(self.invoke("accepted", "start_loop", **args), first)
+        self.assertEqual(len(self.service.snapshot(self.sid)["loops"]), 1)
+
+    def test_inquiry_and_wait_keep_the_same_published_question_without_reading_run_history(self):
+        from aros_research.views import conversation
+
+        columns = self.track_run_columns()
+        caller = {"actor": "SessionSpirit", "run_id": self.run}
+        question = {"mode": "inquiry", "message": "Use the original calibration?"}
+        receipt = self.service.handle_active(self.sid, question, **caller, tool_call_id="ask")
+        number = json.loads(receipt["result"]["content"][0]["text"])["inquiry_id"]
+        wait = {"mode": "decision", "inquiry_id": number}
+        pending = self.service.handle_active(self.sid, wait, **caller, tool_call_id="wait")
+        self.assertEqual(pending["status"], "waiting_for_human")
+        self.assertEqual(pending["decision"]["question"], question["message"])
+        self.assertEqual(self.service.handle_active(self.sid, question, **caller, tool_call_id="ask"), receipt)
+        self.assertNotIn("snapshot", columns)
+        last = conversation(self.service, self.sid, limit=1)
+        self.assertEqual(str(last["items"][0]["active_number"]), number)
+        earlier = conversation(self.service, self.sid, before=last["next_before"], limit=1)
+        self.assertEqual(earlier["items"][0]["kind"], "original_goal")
+
+    def test_session_read_checks_the_stored_caller_without_fetching_run_history(self):
+        from unittest.mock import Mock
+
+        self.service.gateway = Mock()
+        self.service.gateway.budget_group.return_value = {"usage": {"known_total_tokens": 0}}
+        columns = self.track_run_columns()
+        with self.assertRaisesRegex(ValueError, "actual Run actor"):
+            self.service.handle_session(self.sid, {"action": "read"}, actor="Agent1", run_id=self.run,
+                                        tool_call_id="wrong", snapshot={"actor": "Agent1"})
+        self.assertEqual(self.invoke("read", "read")["goal"], "Estimate the noise")
+        self.assertNotIn("snapshot", columns)
+
+    def test_session_read_shares_only_the_goal_on_its_own_page(self):
+        from unittest.mock import Mock
+        from aros_research.human_identity import human_request
+        from aros_research.spirit.session_read import read
+
+        correction = "Keep the sign. " + "Calibration varies with temperature. " * 120
+        for revision, actor in enumerate(("first", "second"), 1):
+            with human_request(actor):
+                self.service.revise_goal(self.sid, correction, reason="Calibration",
+                    expected_revision=revision, command_id=actor, include_snapshot=False)
+        self.service.gateway = Mock()
+        self.service.gateway.budget_group.return_value = {"usage": {"known_total_tokens": 0}}
+        run = self.service.store.require("research_runs", self.run)
+        plain = read(self.service, self.sid, {}, run)
+        latest = self.invoke("latest", "read", limit=1)
+        message, = latest["human_messages"]
+        self.assertEqual(message["id"], plain["human_messages"][-1]["id"])
+        self.assertEqual(message["human_user_id"], "second")
+        self.assertEqual(json.dumps(latest).count(correction), 1)
+        self.assertEqual(latest[message["goal_reference"]], correction)
+        self.assertNotIn("content", message)
+        original, earlier = self.invoke("older", "read", before=latest["next_before"])["human_messages"]
+        self.assertEqual(original["goal_reference"], "original_goal")
+        self.assertEqual(earlier, plain["human_messages"][1])
+        self.assertEqual(earlier["human_user_id"], "first")
+        self.assertEqual(plain["human_messages"][-1]["content"], earlier["content"])
+        self.assertEqual(read(self.service, self.sid, {}, run)["human_messages"], plain["human_messages"])
+        spec = json.loads(run["spec"])
+        tool = next(item for item in spec["tools"] if item["name"] == "session")
+        del tool["input_schema"]["properties"]["before"]
+        old = read(self.service, self.sid, {}, dict(run, spec=json.dumps(spec)), for_model=True)
+        self.assertEqual(old["human_messages"], plain["human_messages"])
+
+    def test_read_preserves_goal_messages_with_attached_materials(self):
+        from aros_research.spirit.session_read import read
+
+        scope = {"user_id": "u", "workspace_id": "w"}
+        selected = {"scope": scope, "ref": {"origin": "research", "object_id": "data", "version_id": "v2"}}
+        run = {"spec": self.service.store.require("research_runs", self.run)["spec"]}
+        root = self.service.store.require("research_sessions", self.sid)["workspace_root"]
+        for attachments in (dict(briefing_references=["notes.md"]),
+                            dict(sources=[selected], source_validator=lambda session, sources: sources)):
+            sid = self.service.create_session("Compare noise", workspace_root=root, scope=scope,
+                model={"model": "local"}, sync_instruction_files=False, **attachments)["id"]
+            original = read(self.service, sid, {}, run)["human_messages"]
+            self.assertIn("content", original[0])
+            if "sources" in attachments:
+                self.assertEqual(original[0]["sources"], attachments["sources"])
+            self.assertEqual(read(self.service, sid, {}, run, for_model=True)["human_messages"], original)
+
+    def test_read_pages_preserve_the_selected_versions_of_source_only_messages(self):
+        from unittest.mock import Mock
+
+        self.service.gateway = Mock()
+        self.service.gateway.budget_group.return_value = {"usage": {"known_total_tokens": 0}}
+        sent = []
+        for revision, offset in (("one", 3), ("two", 5)):
+            ref = {"origin": "research", "object_id": "data", "version_id": revision}
+            source = {"scope": {"user_id": "u", "workspace_id": "w"}, "ref": ref, "title": "Calibration",
+                      "location": {"ref": ref, "pointer": "/notes", "offset": offset}}
+            sent.append(self.service.message(self.sid, "", sources=[source], command_id=revision,
+                                             source_validator=lambda session, sources: sources))
+        page = self.invoke("latest", "read", limit=1)
+        for expected in reversed(sent):
+            row, = page["human_messages"]
+            for key in ("id", "content", "sources"):
+                self.assertEqual(row[key], expected[key])
+            page = self.invoke(expected["id"], "read", limit=1, before=page["next_before"])
+        self.assertNotIn("sources", page["human_messages"][0])
+
     def test_only_fresh_contexts_adopt_the_revision_for_their_role(self):
         self.assertTrue(instruction_files.path(self.service, self.sid, "core").endswith("/trace/AGENTS.md"))
         self.assertEqual(self.invoke("initial", "methods")["spirit"]["content"], "")

@@ -12,7 +12,7 @@ import sys
 import time
 
 from .api import ResearchApplication, ResearchHTTPServer
-from .client import HttpHarnessClient
+from .client import HttpHarnessClient, host_metadata
 from .maintenance import Maintenance, serve_until_shutdown
 from .process_protection import protect_current_process
 from .worker import ResearchWorker
@@ -141,7 +141,7 @@ def main(argv=None):
                                       universe_executable=args.universe, storage=storage)
     def initialize():
         from .extensions import prepare_defaults
-        prepare_defaults(application.gateway.capabilities()["workspace_root"], application.gateway)
+        prepare_defaults(host_metadata(application.gateway)["workspace_root"], application.gateway)
 
     maintenance = Maintenance()
     worker = ResearchWorker(application, workers=args.workers, background_workers=args.background_workers,

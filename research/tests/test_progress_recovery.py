@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import Mock, patch
 
 from aros_research import spectrum_sources
 from aros_research.core.dispatch import admit_step, prepare_run
@@ -11,7 +12,7 @@ from aros_research.core.store import encode
 from aros_research.database import connect
 from aros_research.observers import copilot, runs
 from aros_research.observers.lineage import lineage
-from aros_research.progress import context, sources, spectrum
+from aros_research.progress import context, service as progress, sources, spectrum
 
 
 class ProgressRecovery(TestCase):
@@ -22,6 +23,96 @@ class ProgressRecovery(TestCase):
         self.service = ResearchService(db, None)
         self.sid = self.service.create_session("Check the residuals.", scope={"user_id": "u", "workspace_id": "w"},
             workspace_root=str(root), model={"model": "fixture"}, sync_instruction_files=False)["id"]
+
+    def _progress_admission(self):
+        service = self.service
+        job = progress.admit(service, self.sid)
+        run = service.store.require("research_progress_jobs", job)["run_id"]
+        service.gateway = gateway = Mock()
+        gateway.pending_tools.return_value = []
+        gateway.usage.return_value = {}
+        gateway.create.side_effect = lambda spec, command: {
+            "spec": spec, "status": "ready", "revision": 1, "last_event_seq": 1, "messages": []}
+        return job, run, gateway
+
+    def test_first_explanation_rejoins_a_preview_without_promoting_failed_work(self):
+        def item(seq, kind, attempted=False):
+            return {"id": str(seq), "event_seq": seq, "kind": kind, "attempted": attempted}
+
+        queue = [item(5, "human_message"), item(6, "spirit_record"), item(8, "spirit_record"),
+                 item(1, "meta_trace", True), item(2, "meta_trace", True), item(3, "meta_trace", True)]
+        targets = [
+            {"source_id": "6", "source_ids": ["6", "2"], "previous_source_version": None},
+            {"source_id": "8", "source_ids": ["8", "1"], "previous_source_version": "retained"},
+        ]
+        progress._join_previews(queue, targets)
+        self.assertEqual([item["event_seq"] for item in queue], [5, 2, 6, 8, 1, 3])
+
+    def test_progress_admission_honors_pause_and_defers_live_runs(self):
+        service = self.service
+        job, run, gateway = self._progress_admission()
+        service.pause(self.sid, include_snapshot=False)
+        self.assertEqual(progress.advance(service, job)["state"], "running")
+        gateway.create.assert_not_called()
+        gateway.state.assert_not_called()
+        gateway.control_domain.return_value = {"session_id": self.sid}
+        service.resume(self.sid, expected_domain_revision=1, include_snapshot=False)
+        gateway.state.return_value = {"run_id": run, "status": "running", "revision": 2}
+        self.assertEqual(progress.advance(service, job)["state"], "running")
+        gateway.create.assert_called_once()
+        gateway.get.assert_not_called()
+        gateway.usage.assert_not_called()
+
+    def test_progress_collects_a_run_that_finished_while_admission_was_recorded(self):
+        service, sid = self.service, self.sid
+        job, run, gateway = self._progress_admission()
+
+        def finished(run_id):
+            saved = service.store.one("SELECT status FROM research_observer_runs WHERE run_id=:run", {"run": run_id})
+            self.assertEqual(saved["status"], "ready")
+            return {"run_id": run_id, "status": "completed", "revision": 6}
+
+        gateway.state.side_effect = finished
+        gateway.get.return_value = {
+            "spec": {"run_id": run, "domain": {"kind": "observer", "session_id": sid}, "model": {"model": "fixture"}},
+            "status": "completed", "revision": 6, "last_event_seq": 12, "messages": [],
+            "result": {"content": [{"type": "text", "text": encode({
+                "summary": "Check the residuals.", "focus": "", "phases": [], "next": []})}]}}
+        published = progress.advance(service, job)
+        self.assertEqual((published["state"], published["run_id"]), ("published", run))
+        self.assertEqual(progress.advance(service, job), published)
+        gateway.create.assert_called_once()
+        gateway.get.assert_called_once_with(run)
+        gateway.usage.assert_called_once_with(run)
+
+    def test_running_observer_advances_the_trace_only_when_new_events_arrive(self):
+        service = self.service
+        service.gateway = gateway = Mock()
+        with service.store.transaction(self.sid):
+            run_id = runs.create(service, self.sid, role="progress", owner_id="tracer", messages=[], model={"model": "test"})
+        state = {"run_id": run_id, "revision": 3, "status": "running", "last_event_seq": 4,
+                 "active_attempt_id": "request", "domain": {"kind": "observer", "session_id": self.sid}}
+        gateway.state.return_value = state
+        gateway.create.return_value = gateway.get.return_value = {
+            "spec": {"run_id": run_id, "domain": state["domain"], "model": {"model": "test"}},
+            "status": "running", "revision": 3, "last_event_seq": 4, "messages": []}
+        gateway.pending_tools.return_value = []
+        first = runs.advance(service, run_id, {})
+        with patch.object(service.store, "transaction", wraps=service.store.transaction) as transaction:
+            self.assertEqual(runs.advance(service, run_id, {}), first)
+            transaction.assert_not_called()
+        state["last_event_seq"] = 8
+        self.assertEqual(runs.advance(service, run_id, {}), first)
+        gateway.get.assert_not_called()
+        trace = service.store.one("SELECT payload FROM research_outbox WHERE command_id=:id",
+                                  {"id": f"trace-native:{self.sid}:{run_id}"})
+        self.assertEqual(json.loads(trace["payload"])["through_event"], 8)
+
+        gateway.pending_tools.return_value = [{"tool_call_id": "read-1"}]
+        gateway.get.side_effect = TimeoutError("Read interrupted")
+        with self.assertRaises(TimeoutError):
+            runs.advance(service, run_id, {})
+        gateway.get.assert_called_once_with(run_id)
 
     def test_superseded_review_cannot_hide_its_replacement(self):
         service, sid = self.service, self.sid

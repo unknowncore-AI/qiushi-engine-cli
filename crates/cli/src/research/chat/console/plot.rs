@@ -1,8 +1,16 @@
 //! Plot complete numeric tables in the file browser and the local optics study.
 //! Navigation always indexes the input table, independently of display resolution.
 use super::{clip, paint, Tone};
+use crate::research::terminal::colors_enabled;
 use crossterm::event::KeyCode;
 use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone)]
+pub(super) struct Selection {
+    axis: String,
+    series: String,
+    coordinate: f64,
+}
 
 pub(super) struct Plot {
     x: String,
@@ -13,6 +21,7 @@ pub(super) struct Plot {
     max: f64,
     cursor: usize,
     column: usize,
+    manual: bool,
     header: bool,
     grid: bool,
     pub(super) plain: bool,
@@ -145,6 +154,7 @@ impl Plot {
             max,
             cursor,
             column,
+            manual: false,
             header,
             grid,
             plain: false,
@@ -156,7 +166,7 @@ impl Plot {
         let (lo, hi) = (number(self.min), number(self.max));
         a != b
             && lo != hi
-            && height >= 10
+            && height >= 5
             && width >= 30.max(lo.len().max(hi.len()) + a.len() + b.len() + 7)
     }
 
@@ -181,6 +191,39 @@ impl Plot {
         self.labels.len() > 1
     }
 
+    fn series_index(&self, series: &str) -> Option<usize> {
+        let mut matched = self
+            .labels
+            .iter()
+            .enumerate()
+            .filter(|(_, label)| *label == series);
+        let (index, _) = matched.next()?;
+        matched.next().is_none().then_some(index)
+    }
+
+    pub(super) fn selection(&self) -> Option<Selection> {
+        let series = &self.labels[self.column];
+        (self.manual && self.series_index(series).is_some()).then(|| Selection {
+            axis: self.x.clone(),
+            series: series.clone(),
+            coordinate: self.coords[self.cursor],
+        })
+    }
+
+    pub(super) fn restore(&mut self, selected: &Selection) {
+        if self.x != selected.axis {
+            return;
+        }
+        let Some(column) = self.series_index(&selected.series) else {
+            return;
+        };
+        if let Some(row) = self.coords.iter().position(|&x| x == selected.coordinate) {
+            self.column = column;
+            self.cursor = row;
+            self.manual = true;
+        }
+    }
+
     pub(super) fn source_line(&self) -> usize {
         self.cursor + usize::from(self.header)
     }
@@ -190,7 +233,10 @@ impl Plot {
         let n = self.labels.len();
         let page = last.div_ceil(10);
         match key {
-            KeyCode::Char('b') => self.plain = !self.plain,
+            KeyCode::Char('b') => {
+                self.plain = !self.plain;
+                return true;
+            }
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = last,
             KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
@@ -201,11 +247,16 @@ impl Plot {
             KeyCode::Char(']') => self.column = (self.column + 1) % n,
             _ => return false,
         }
+        self.manual = true;
         true
     }
 
     pub(super) fn rows(&self, width: usize, height: usize) -> Vec<String> {
-        let mut rows = vec![String::new()];
+        let roomy = height >= 10;
+        let mut rows = Vec::with_capacity(height);
+        if roomy {
+            rows.push(String::new());
+        }
         let title = if self.grid {
             format!("Field   {} … {}", number(self.min), number(self.max))
         } else if self.labels.len() == 1 {
@@ -219,8 +270,10 @@ impl Plot {
             )
         };
         rows.push(paint(Tone::Accent, clip(&title, width)));
-        rows.extend(self.chart(width, height - 4));
-        rows.push(String::new());
+        rows.extend(self.chart(width, height - if roomy { 4 } else { 2 }));
+        if roomy {
+            rows.push(String::new());
+        }
         let count = format!("{}/{}", self.cursor + 1, self.coords.len());
         let point = self.readout(width - count.len() - 1);
         rows.push(format!(
@@ -244,9 +297,24 @@ impl Plot {
                 format!("x {label} y {u} → {value}")
             }
         } else {
-            format!("{} {u}    {} {value}", clip(&self.x, 12), clip(label, 12))
+            let full = format!("{} {u}    {} {value}", clip(&self.x, 12), clip(label, 12));
+            if full.width() <= width {
+                full
+            } else {
+                let room = width.saturating_sub(u.len() + value.len() + 3);
+                if room > 0 {
+                    format!("{u}  {} {value}", clip(label, room))
+                } else {
+                    format!("{u} → {value}")
+                }
+            }
         };
-        clip(&text, width)
+        if text.width() > width {
+            // Never cut off the exponent or sign of a measurement to fit its labels.
+            clip(&value, width)
+        } else {
+            text
+        }
     }
 
     pub(super) fn chart(&self, width: usize, height: usize) -> Vec<String> {
@@ -342,8 +410,7 @@ impl Plot {
     }
 
     fn field(&self, width: usize, height: usize) -> Vec<String> {
-        let colors = std::env::var_os("NO_COLOR").is_none()
-            && std::env::var("TERM").as_deref() != Ok("dumb");
+        let colors = colors_enabled();
         let rgb = matches!(
             std::env::var("COLORTERM").as_deref(),
             Ok("truecolor" | "24bit")
@@ -469,12 +536,21 @@ mod tests {
         let mut grid = Plot::parse("grid.csv", "y/x,-5.875,0\n-4.125,-0.224,0\n0,0,1").unwrap();
         grid.select(-4.125, -5.875);
         assert_eq!(grid.readout(30), "x -5.875 y -4.125 → -0.224");
+        let scan =
+            Plot::parse("scan.csv", "wavelength_nm,intensity\n1526,0\n1527,0.99986").unwrap();
+        assert!(scan.fits(30, 6));
+        let compact = scan.rows(30, 6);
+        assert_eq!(compact.len(), 6);
+        let point = compact.last().unwrap();
+        assert!(point.contains("1527") && point.contains("0.99986"));
     }
 
     #[test]
     fn selected_series_and_grid_cells_refer_to_the_source() {
         let mut p =
             Plot::parse("angular.csv", "θ,Bare,Shell\n-4,2,0.19\n-1,1,0.3\n2,3,0.1").unwrap();
+        assert!(p.fits(37, 5));
+        assert_eq!(p.rows(37, 5).len(), 5);
         p.navigate(KeyCode::Char(']'));
         p.navigate(KeyCode::Up);
         assert_eq!(p.point(), ("Shell", -1., Some(0.3)));

@@ -1,6 +1,7 @@
 """Verify local service discovery, session operations, SSE streaming, and tree downloads."""
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO, StringIO
 from pathlib import Path
 import tempfile
 import threading
@@ -83,6 +84,22 @@ class _MockHostHandler(BaseHTTPRequestHandler):
 
 
 class ArosSdkTests(unittest.TestCase):
+    def test_a_lost_creation_reply_exposes_the_original_command_without_resending(self):
+        from http.client import RemoteDisconnected
+
+        client = ArosClient()
+        with patch.object(client, "capabilities", return_value={"workspace_mode": "single", "workspace_root": "/study"}), \
+                patch.object(client.host, "_json", side_effect=[RemoteDisconnected(), {"id": "S1"}]) as send:
+            with self.assertRaises(RemoteDisconnected) as lost:
+                client.create_session("Measure")
+            send.assert_called_once()
+            original = send.call_args
+            command = original.args[1]["command_id"]
+            self.assertEqual(lost.exception.command_id, command)
+            self.assertEqual(" ".join(lost.exception.__notes__).count(command), 1)
+            self.assertEqual(client.create_session("Measure", command_id=command), {"id": "S1"})
+            self.assertEqual(send.call_args, original)
+
     def test_from_local_discovers_research_home_and_service_config(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root) / "home"
@@ -107,6 +124,14 @@ class ArosSdkTests(unittest.TestCase):
             cfg = discover_local_service(assoc)
             self.assertEqual(cfg.host_url, "http://127.0.0.1:18780")
             self.assertEqual(cfg.workspace, home / "Research")
+
+            copy = Path(root) / "backup"
+            (copy / "service").mkdir(parents=True)
+            (copy / "service/config.json").write_bytes((state / "service/config.json").read_bytes())
+            with patch.object(ArosClient, "health") as health:
+                with self.assertRaisesRegex(ValueError, "different data directory"):
+                    ArosClient.from_local(copy)
+                health.assert_not_called()
 
     def test_ambiguous_discovery_needs_an_explicit_directory(self):
         with tempfile.TemporaryDirectory() as root:
@@ -151,6 +176,84 @@ class ArosSdkTests(unittest.TestCase):
                     self.assertEqual(read.call_count, 2)
                     self.assertEqual(read.call_args.args[0], path + ("&previous_files=1" if number is None else ""))
 
+    def test_download_counts_snapshot_and_transfer_failures_without_retrying_missing_paths(self):
+        client = ArosClient(bearer_token="")
+        error = {"artifact_index": 0, "code": "missing", "path": "study/workspace/table.csv",
+                 "snapshot_id": "saved", "snapshot_path": "workspace/table.csv"}
+        saved = {"artifact_index": 1, "mode": "snapshot", "path": "study/table.csv",
+                 "snapshot_id": "saved", "snapshot_path": "table.csv"}
+        live = {"artifact_index": 2, "mode": "current", "path": "study/notes.md"}
+        publication = {"outputs": {"file_errors": [error], "files": [saved, live]}}
+        content = BytesIO(b"original")
+        content.status, content.headers = 200, {}
+        with tempfile.TemporaryDirectory() as root, patch("sys.stdout", new_callable=StringIO) as log, \
+                patch.object(client.results, "open_file", side_effect=[content, OSError("offline")]) as read:
+            dest = Path(root) / "downloads" / "mixed"
+            with patch.object(client.results, "step", return_value=publication):
+                self.assertEqual(client.download_step("S1", dest), 2)
+                with self.assertRaises(FileExistsError):
+                    client.download_step("S1", dest)
+            self.assertEqual([args.args[0] for args in read.call_args_list], [saved, live])
+            self.assertEqual(list(dest.iterdir()), [dest / "1-table.csv"])
+            self.assertEqual((dest / "1-table.csv").read_bytes(), b"original")
+            self.assertIn("artifacts[0] study/workspace/table.csv: missing in snapshot", log.getvalue().splitlines())
+            self.assertEqual(error["snapshot_id"], "saved")
+            self.assertIn("offline", log.getvalue())
+            failed = Path(root) / "failed"
+            publication["outputs"]["files"] = []
+            with patch.object(client.results, "message", return_value=publication):
+                self.assertEqual(client.download_publication("S1", "m1", failed, tree=True), 1)
+            self.assertFalse(failed.exists())
+            self.assertEqual(read.call_count, 2)
+
+    def test_tree_download_normalizes_windows_paths_and_rejects_external_roots(self):
+        client = ArosClient(bearer_token="")
+        file = {"artifact_index": 0, "mode": "current", "path": r"study\deliverables\报告.csv"}
+        content = b"wavelength,signal\n"
+        response = BytesIO(content)
+        response.status, response.headers = 200, {"Content-Length": str(len(content))}
+        with tempfile.TemporaryDirectory() as root, patch.object(client.results, "step", return_value={"outputs": {"files": [file]}}), \
+                patch.object(client.results, "open_file", return_value=response):
+            destination = Path(root) / "tree"
+            self.assertEqual(client.download_step("S1", destination, tree=True), 0)
+            self.assertEqual((destination / "study/deliverables/报告.csv").read_bytes(), content)
+
+        for invalid in (r"C:\temp\bad.csv", r"\rooted\bad.csv", r"..\outside.csv", "workspace:///outside.csv",
+                        "./C:/report.csv", r"study\D:report.csv", "study/C:/report.csv", "https://host/file", "a\0b"):
+            bad = {"artifact_index": 0, "mode": "current", "path": invalid}
+            with (
+                self.subTest(path=invalid),
+                tempfile.TemporaryDirectory() as root,
+                patch.object(client.results, "step", return_value={"outputs": {"files": [bad]}}),
+                patch.object(client.results, "open_file") as transfer,
+                patch("sys.stdout", new_callable=StringIO) as log,
+            ):
+                destination = Path(root) / "tree"
+                self.assertEqual(client.download_step("S1", destination, tree=True), 1)
+                self.assertIn("workspace-relative filename", log.getvalue())
+                transfer.assert_not_called()
+                self.assertEqual(list(destination.iterdir()), [])
+
+    def test_download_does_not_replace_a_file_created_during_the_transfer(self):
+        client = ArosClient(bearer_token="")
+        file = {"artifact_index": 2, "mode": "current", "path": "study/report.txt"}
+        step = {"outputs": {"files": [file]}}
+        with tempfile.TemporaryDirectory() as root, patch.object(client.results, "step", return_value=step):
+            for tree in (True, False):
+                dest = Path(root) / ("project" if tree else "indexed")
+                target = dest / ("study/report.txt" if tree else "2-report.txt")
+
+                def concurrent_write(_):
+                    target.write_bytes(b"new local file")
+                    response = BytesIO(b"download")
+                    response.status, response.headers = 200, {}
+                    return response
+
+                with patch.object(client.results, "open_file", side_effect=concurrent_write):
+                    self.assertEqual(client.download_step("S1", dest, tree=tree), 1)
+                self.assertEqual(target.read_bytes(), b"new local file")
+                self.assertEqual(list(target.parent.iterdir()), [target])
+
     def test_session_operations_sse_stream_and_tree_download(self):
         _MockHostHandler.recorded = []
         server = ThreadingHTTPServer(("127.0.0.1", 0), _MockHostHandler)
@@ -184,7 +287,7 @@ class ArosSdkTests(unittest.TestCase):
             events = list(client.stream_run_events("run-1", follow=False))
             self.assertEqual([e["seq"] for e in events], [1, 2])
             with tempfile.TemporaryDirectory() as tmp:
-                dest = Path(tmp) / "project"
+                dest = Path(tmp) / "new exports" / "project"
                 failures = client.download_publication("S1", "m1", dest, tree=True)
                 self.assertEqual(failures, 0)
                 self.assertTrue((dest / "Sessions/S1/workspace/paper/main.tex").is_file())
@@ -194,7 +297,7 @@ class ArosSdkTests(unittest.TestCase):
                 self.assertEqual((step_dir / "2-main.tex").read_bytes(), b"% manuscript content\n")
                 self.assertEqual(_MockHostHandler.recorded[-1][1],
                                  "/v1/files/content?path=workspace%2Fmain.tex&snapshot_id=saved")
-                cli_dir = Path(tmp) / "step3"
+                cli_dir = Path(tmp) / "steps" / "step3"
                 with patch("sys.argv", ["aros-fetch", url, "S1", "--step", "3", str(cli_dir), "--tree"]):
                     fetch_main()
                 self.assertEqual((cli_dir / "Sessions/S1/workspace/main.tex").read_bytes(), b"% manuscript content\n")

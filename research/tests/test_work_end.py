@@ -1,4 +1,5 @@
 """The last applicable Spirit response owns the transition out of a research Loop."""
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -47,10 +48,16 @@ class WorkEndTests(unittest.TestCase):
                 "goal_revision": session["goal_revision"], "delivery_goal_revision": loop["goal_revision"],
                 "human_seq": seq["seq"]}})
             service.db.execute("UPDATE research_runs SET status='completed',consumed=1 WHERE id=:id", {"id": run["id"]})
-        return {**run, "status": "completed", "snapshot": {}}
+        return {**run, "status": "completed", "snapshot": {"revision": 1, "spec": {"messages": []}}}
 
-    def finish(self, run, *, stop=None, **handoff):
+    def finish(self, run, *, stop=None, message=None, published_message_id=None, artifacts=None, **handoff):
         record = {"Method": "Spirit-Response", "handoff": {"state": "End", **handoff}, "understanding": "Compared."}
+        if message is not None:
+            record["message"] = message
+        if published_message_id is not None:
+            record["published_message_id"] = published_message_id
+        if artifacts is not None:
+            record["artifacts"] = artifacts
         if stop:
             record.update(completion="stop", source_message_id=stop)
         loop_work.refresh(self.service, self.sid)
@@ -71,6 +78,69 @@ class WorkEndTests(unittest.TestCase):
             invalid = {**response, "handoff": {**route, "understanding": missing}}
             self.assertIsNotNone(boundary._handoff_error({"routing": True}, boundary.handoff_response(invalid)))
 
+    def test_misplaced_fields_are_corrected_without_adopting_a_nested_decision(self):
+        reason = {"result": "The two measurements agree.", "scope": ["blue", "red"]}
+        route = {"state": "End"}
+        response = {"Method": "Spirit-Response"}
+        for field, container, value in (("handoff", "understanding", route),
+                                        ("understanding", "handoff", reason)):
+            enclosing = route if container == "handoff" else reason
+            nested = {**response, container: {**enclosing, field: value}}
+            error = boundary._handoff_error({"routing": True}, boundary.handoff_response(nested))
+            self.assertIn(f"{container}.{field}", error)
+            self.assertIn("top level", error)
+            self.assertNotIn("measurements", error)
+        corrected = {**response, "handoff": route, "understanding": reason}
+        self.assertIsNone(boundary._handoff_error({"routing": True}, corrected))
+
+    def test_closing_publication_is_explicit_and_separate_from_routing(self):
+        route = {"state": "End"}
+        corrected = {"Method": "Spirit-Response", "understanding": "Finished.", "handoff": route}
+        review = {"routing": True}
+        internal = {"message": "Check the source.", "files": ["private/curve.csv"]}
+        for handoff in ({"state": "Continue", "agent": "Agent1", "phase": "Explore"},
+                        {**route, "next_loop": {"stage": "delivery", "mode": "writing"}},
+                        {**route, "delivery": "pending"}):
+            self.assertIsNone(boundary._handoff_error(review, {**corrected, "handoff": {**handoff, **internal}}))
+        ambiguous = {**corrected, "handoff": {**route, **internal}}
+        error = boundary._handoff_error(review, ambiguous)
+        self.assertIn("handoff.message", error)
+        self.assertIn("handoff.files", error)
+        self.assertNotIn("Check the source", error)
+        self.assertIsNone(boundary._handoff_error(review, {**ambiguous, "message": "Done",
+                                                         "artifacts": [{"path": "spectrum.csv"}]}))
+        self.assertIsNone(boundary._handoff_error(review, {**ambiguous, "completion": "stop"}))
+        self.assertIsNone(boundary._handoff_error({**review, "delivery_goal_revision": 1, "goal_revision": 1},
+                                                 ambiguous))
+        for field, secret in (("message", "Confidential spectral fit"),
+                              ("published_message_id", 1),
+                              ("artifacts", [{"path": "private/curve.csv"}]),
+                              ("deliverables", ["private/curve.csv"]),
+                              ("files", ["private/curve.csv"]),
+                              ("outputs", {"files": ["private/curve.csv"]})):
+            nested = {**corrected, "handoff": {**route, field: secret}}
+            error = boundary._handoff_error({"routing": True}, nested)
+            self.assertIn(f"handoff.{field}", error)
+            self.assertIn("top level", error)
+            self.assertNotIn("private", error)
+            self.assertNotIn("Confidential", error)
+        for alias in ("deliverables", "files"):
+            misnamed = {**corrected, alias: [{"path": "private/curve.csv"}]}
+            error = boundary._handoff_error({"routing": True}, misnamed)
+            self.assertIn(alias, error)
+            self.assertIn("artifacts", error)
+            self.assertNotIn("private", error)
+        for bad_artifacts in (["private/curve.csv"], "private/curve.csv", [None]):
+            error = boundary._handoff_error({"routing": True}, {**corrected, "artifacts": bad_artifacts})
+            self.assertIn("artifacts", error)
+            self.assertNotIn("private", error)
+        self.assertIn("message", boundary._handoff_error({"routing": True}, {**corrected, "message": ["not a string"]}))
+        empty_nested = {**corrected, "handoff": {**route, "message": "  ", "artifacts": [], "deliverables": []}}
+        self.assertIsNone(boundary._handoff_error({"routing": True}, empty_nested))
+        valid_refs = {**corrected, "artifacts": [{"path": "../deliverables/curve.csv"},
+                                                 {"ref": {"object_id": "protocol", "version_id": "v1"}}]}
+        self.assertIsNone(boundary._handoff_error({"routing": True}, valid_refs))
+
     def test_stop_is_bound_to_the_current_loop_and_expires_with_its_goal(self):
         current = self.instruction()
         old = self.review()
@@ -89,10 +159,79 @@ class WorkEndTests(unittest.TestCase):
         with self.service.store.transaction(self.sid):
             self.service.db.execute("UPDATE research_runs SET created_at='2020-01-01' WHERE id=:id", {"id": retry["id"]})
         self.assertEqual(self.finish(old, delivery="pending"), "superseded")
-        self.assertEqual(self.finish(retry, delivery="fulfilled"), "complete")
+        self.assertEqual(self.finish(retry, delivery="fulfilled"), "protocol_correction")
+        retry = self.review(retry["id"])
+        self.assertEqual(self.finish(retry, delivery="fulfilled", message="The comparison is complete."), "complete")
         self.assertIsNone(self.service.snapshot(self.sid)["handoff_status"])
         loops.continue_handoff(self.service, self.sid)
         self.assertEqual(len(self.service.snapshot(self.sid)["loops"]), 1)
+
+    def test_fulfilled_delivery_cannot_finish_without_a_publication(self):
+        run = self.review()
+        self.assertEqual(self.finish(run, delivery="fulfilled"), "protocol_correction")
+        outcome = boundary._outcome(self.service, run["id"])
+        self.assertIn("no user-facing publication", outcome["error"])
+
+        run = self.review(run["id"])
+        self.assertEqual(self.finish(run, delivery="fulfilled", artifacts=[]), "protocol_correction")
+
+    def test_empty_paths_do_not_stand_in_for_an_external_delivery(self):
+        run = self.review()
+        self.assertEqual(self.finish(run, delivery="fulfilled", artifacts=[{"path": ""}, {"uri": "   "}]),
+                         "protocol_correction")
+        external = [{"note": "Results are in the shared instrument archive, collection 81."},
+                    {"uri": "https://example.org/archive/81"}]
+        self.assertEqual(self.finish(self.review(run["id"]), delivery="fulfilled", artifacts=external), "complete")
+        reply, = [m for m in self.service.snapshot(self.sid)["conversation"] if m["kind"] == "response"]
+        self.assertEqual(reply["outputs"]["artifacts"], external)
+
+    def test_fulfilled_delivery_keeps_the_current_core_answer_without_republishing_it(self):
+        from aros_research.views import conversation
+
+        with self.service.store.transaction(self.sid):
+            original = self.service.store.message(self.sid, self.step["role"], [{"type": "text", "text": "Fit β"}],
+                kind="response", step_id=self.step["id"], source_run_id=self.step["run_id"])
+        self.assertEqual(self.finish(self.review(), delivery="fulfilled"), "complete")
+        answer, = conversation(self.service, self.sid, response_step_id=self.step["id"])["items"]
+        self.assertEqual(answer["id"], original)
+
+    def test_fulfilled_delivery_only_counts_files_bound_to_this_goal_and_step(self):
+        checkpoint = json.loads(self.step["checkpoint"])
+        checkpoint["outputs"] = {"source_run_id": self.step["run_id"],
+                                 "files": [{"path": "fit.csv", "mode": "snapshot"}]}
+        def write_capture(run):
+            checkpoint["workspace_capture"] = {"command_id": "step-files:" + run}
+            with self.service.store.transaction(self.sid):
+                self.service.db.execute("UPDATE research_steps SET checkpoint=:value WHERE id=:step",
+                    {"value": json.dumps(checkpoint), "step": self.step["id"]})
+
+        write_capture("superseded")
+        review = self.review()
+        self.assertEqual(self.finish(review, delivery="fulfilled"), "protocol_correction")
+        write_capture(self.step["run_id"])
+        self.assertEqual(self.finish(self.review(review["id"]), delivery="fulfilled"), "complete")
+
+    def test_a_failed_file_does_not_hide_an_independent_core_reference(self):
+        outputs = {"source_run_id": self.step["run_id"], "artifacts": [{"path": "missing.csv"}],
+                   "files": [], "file_errors": [{"artifact_index": 0, "code": "missing"}]}
+        def publish():
+            with self.service.store.transaction(self.sid):
+                self.service.db.execute("UPDATE research_steps SET trace_record=:value WHERE id=:step",
+                    {"value": json.dumps({"outputs": outputs}), "step": self.step["id"]})
+
+        publish()
+        review = self.review()
+        self.assertEqual(self.finish(review, delivery="fulfilled"), "protocol_correction")
+        outputs["artifacts"].append({"uri": "https://example.org/archive/81"})
+        publish()
+        self.assertEqual(self.finish(self.review(review["id"]), delivery="fulfilled"), "complete")
+
+    def test_old_answer_does_not_fulfil_a_revised_goal(self):
+        with self.service.store.transaction(self.sid):
+            self.service.store.message(self.sid, self.step["role"], [{"type": "text", "text": "Fit α"}],
+                kind="response", step_id=self.step["id"], source_run_id=self.step["run_id"])
+        self.service.revise_goal(self.sid, "Apply the correction.", reason="New conditions", expected_revision=1)
+        self.assertEqual(self.finish(self.review(), delivery="fulfilled"), "protocol_correction")
 
     def test_changed_goal_does_not_silently_cancel_a_delivery(self):
         self.service.revise_goal(self.sid, "Include uncertainty.", reason="clarification", expected_revision=1)

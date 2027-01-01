@@ -27,6 +27,7 @@ pub(crate) fn routes() -> Router<Host> {
         .route("/v1/run-domains/states", post(domain_states))
         .route("/v1/run-domains/interruption", post(domain_interruption))
         .route("/v1/runs/{id}", get(snapshot))
+        .route("/v1/runs/{id}/initial-messages", get(initial_messages))
         .route("/v1/runs/{id}/state", get(run_state))
         .route("/v1/runs/{id}/observation", get(observation))
         .route("/v1/runs/{id}/history", get(history))
@@ -59,10 +60,52 @@ async fn tool_statistics(
     blocking_json(move || host.harness.tool_statistics(&query)).await
 }
 
+mod tool_page;
+
+#[derive(Deserialize)]
+struct ToolRead {
+    display_offset: Option<usize>,
+    source_offset: Option<usize>,
+    source_limit: Option<usize>,
+    #[serde(default)]
+    summary: bool,
+}
+
 async fn read_tool_call(
     State(host): State<Host>, Path((run_id, tool_call_id)): Path<(String, String)>,
+    Query(query): Query<ToolRead>,
 ) -> Result<Response, ApiError> {
-    blocking_json(move || host.harness.read_tool_call(&run_id, &tool_call_id)).await
+    blocking(move || {
+        let limit = query.source_limit.unwrap_or(8192).clamp(1, 32768);
+        if query.display_offset.is_some() || query.source_offset.is_some() || query.summary {
+            let page = host.harness.project_tool_text(&run_id, &tool_call_id, |record, size, len, positions, read| {
+                if let Some(offset) = query.display_offset {
+                    Ok(tool_page::read_text(&record, offset, len, read)?.map(|p| Json(p).into_response()))
+                } else if let Some(offset) = query.source_offset {
+                    let Some(stops) = positions else { return Ok(None) };
+                    Ok(tool_page::source_page(&record, offset, limit, len, stops, read)?.map(|p| Json(p).into_response()))
+                } else {
+                    Ok(tool_page::text_summary(record, size, len, read)?.map(|p| Json(p).into_response()))
+                }
+            })?;
+            if let Some(response) = page {
+                return Ok(response);
+            }
+        }
+        let record = host.harness.read_tool_call(&run_id, &tool_call_id)?;
+        if let Some(offset) = query.display_offset {
+            if let Some(page) = tool_page::read(&record, offset)? {
+                return Ok(Json(page).into_response());
+            }
+        } else if let Some(offset) = query.source_offset {
+            if let Some(page) = tool_page::source_record(&record, offset, limit) {
+                return Ok(Json(page).into_response());
+            }
+        } else if query.summary {
+            return Ok(Json(tool_page::summary(record)).into_response());
+        }
+        Ok(Json(record).into_response())
+    }).await
 }
 
 async fn model_attempt(
@@ -208,12 +251,20 @@ async fn pending_tools(
     blocking_json(move || host.harness.pending_tools(&id)).await
 }
 
+#[derive(Deserialize)]
+struct ToolReply {
+    #[serde(default)]
+    ack: bool,
+}
+
 async fn tool_result(
     State(host): State<Host>,
     Path(id): Path<String>,
+    Query(reply): Query<ToolReply>,
     RequestJson(request): RequestJson<ToolResultRequest>,
 ) -> Result<Response, ApiError> {
-    reconciliation::record_result(host, id, request, false).await
+    let mode = if reply.ack { reconciliation::Delivery::Acknowledge } else { reconciliation::Delivery::Complete };
+    reconciliation::record_result(host, id, request, mode).await
 }
 
 async fn update_model(
@@ -279,6 +330,11 @@ async fn list(
     Query(query): Query<ListQuery>,
 ) -> Result<Response, ApiError> {
     blocking_json(move || host.harness.list_runs(query.limit.unwrap_or(50).min(1_000))).await
+}
+
+async fn initial_messages(State(host): State<Host>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let body = blocking(move || host.harness.initial_messages_json(&id)).await?;
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 async fn snapshot(State(host): State<Host>, Path(id): Path<String>) -> Result<Response, ApiError> {

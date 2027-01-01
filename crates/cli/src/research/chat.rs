@@ -4,7 +4,7 @@ mod streams;
 use streams::Streams;
 mod actions;
 use actions::{Action, Actions, Completion};
-mod console;
+pub(super) mod console;
 pub(crate) use console::demo::demo;
 mod outbox;
 mod overview;
@@ -25,15 +25,15 @@ use uuid::Uuid;
 
 const HELP: &str = "Sessions   /new  /switch  /exit   (other studies keep running)
 Study      /study  /goal  /revise  /progress  /status  /budget  /steps [count]  /decisions
-Parallel   /branches [cursor]  /branch <number>
-Files      /files [directory]  /results [directory]  /outputs [step [file number [current]]]
+Views      /views  /observe  /sessions  /projects  /knowledge  /extensions  /env  /schedules
+Files      /files [directory]  /results [directory]  /outputs [step [file number [current] [--offset N]]]
 Chat       /history [before]  /answer <number> <text>  /choose <number>  /to <recipient>
 Research   /start [steps]  /pause  /resume  /cancel  /retry-step
 Commands   /jobs lists executions   /pause and /cancel affect the whole study
 Delivery   /retry (reply)  /pending  /retry-send [id]  /discard-send <id>
 Recipients Agent1, Agent2, Agent3, Agent4, Spirit or all
 
-Panel      Tab focus   F2 study   F3 files   F4 results   Esc return\nPlots      ↑↓ point   PgUp / PgDn jump   p data or plot\nReading    PgUp / PgDn scroll   End follow   Ctrl+B sidebar\nActivity   F5 fold successes   F6 inspect calls   Enter details   Esc back\nTrace      /trace [before]   /tool <number>\nType / for commands. Use ↑↓ to select, Tab to complete or Esc to close.\nEnter sends. Alt+Enter adds a line.
+Views      F1 views   ← → switch   F2 trajectory   F7 Observer   F3 files   F4 results   Esc return\nPlots      ↑↓ point   PgUp / PgDn jump   p data or plot\nReading    Click chat for ↑↓ scroll   Wheel or PgUp / PgDn page   End follow\nDrafts     ↑↓ edit lines or recall messages   Ctrl+P / Ctrl+N include commands   Ctrl+O commands\nActivity   F5 tools and files   F6 inspect calls   Enter details   Esc back\nTrace      /trace [before]   /tool <number> [--raw | --offset N]   /tool <Turn file> <call number>\nTurn file  F3 open a Turn, then T and its call number. Example  /tool Step_2/Knowledge_1/Turn_1.md 1\nType / for common commands or keep typing to find any command. Use ↑↓ to select, Tab to complete or Esc to close.\nEnter sends. Alt+Enter adds a line.
 Sending a message in a paused workspace also requests continuation.
 Use // to send a leading slash. /exit or Ctrl+C detaches.";
 
@@ -88,7 +88,7 @@ impl ToolState {
 }
 
 enum Observation {
-    Workspace(Value, String),
+    Workspace(Value, Option<String>, Vec<String>),
     Status(String),
     Text(Vec<String>),
     Error(String),
@@ -107,6 +107,7 @@ enum Observation {
 }
 struct Poller {
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     thread: thread::JoinHandle<()>,
 }
 impl Drop for Poller {
@@ -270,51 +271,156 @@ impl Pending {
 }
 
 enum Navigation {
-    New(super::Scope),
-    Switch,
+    New(super::Scope, Option<String>),
+    Open(Box<Opened>),
     Exit,
+}
+
+// A switch is ready only after both the workspace and the account's pending
+// commands have been read. Neither read should dismantle the current chat.
+pub(super) struct Opened {
+    snapshot: Value,
+    state: std::path::PathBuf,
+    outbox: Outbox,
+    pending: usize,
+}
+
+impl Opened {
+    fn read(
+        api: &ResearchApi,
+        id: &str,
+        state: &std::path::Path,
+        from_list: bool,
+    ) -> Result<Box<Self>> {
+        let snapshot = api.chat_workspace(id)?;
+        if snapshot["id"] != id {
+            return Err("The service returned a different session.".into());
+        }
+        if from_list && !snapshot["deleted_at"].is_null() {
+            return Err("This study has moved to the trash.".into());
+        }
+        number(&snapshot, "last_event_seq")?;
+        let outbox = Outbox::open(api, &snapshot, state)?;
+        let pending = outbox.pending()?.len();
+        Ok(Box::new(Self {
+            snapshot,
+            state: state.to_owned(),
+            outbox,
+            pending,
+        }))
+    }
+
+    fn direct(
+        api: &ResearchApi,
+        id: &str,
+        state: &std::path::Path,
+        data_dir: Option<&std::path::Path>,
+    ) -> Result<Box<Self>> {
+        Self::read(api, id, state, false).map_err(|error| {
+            let (_, message) = reply::request_failure(error.as_ref());
+            let resume = api.resume_command(id, data_dir);
+            format!(
+                "Could not open session {}. {message}\nReturn with {resume}",
+                display::plain(id)
+            )
+            .into()
+        })
+    }
+
+    pub(super) fn selected(
+        api: &ResearchApi,
+        id: &str,
+        state: &std::path::Path,
+    ) -> Result<Box<Self>> {
+        Self::read(api, id, state, true).map_err(|error| {
+            let (_, message) = reply::request_failure(error.as_ref());
+            format!("Could not open {}. {message}", display::plain(id)).into()
+        })
+    }
+
+    pub(super) fn join(
+        self: Box<Self>,
+        api: ResearchApi,
+        data_dir: Option<&std::path::Path>,
+        drafts: &mut Drafts,
+    ) -> Result<()> {
+        let args = super::chat_args(field(&self.snapshot, "id"));
+        run(api, args, data_dir, drafts, Some(self))
+    }
+}
+
+// Temporary visits from the objective editor share the same terminal and drafts.
+#[derive(Default)]
+pub(super) struct Drafts {
+    sessions: std::collections::HashMap<String, console::SessionDraft>,
 }
 
 pub(super) fn run(
     api: ResearchApi,
     mut args: ChatArgs,
     data_dir: Option<&std::path::Path>,
+    drafts: &mut Drafts,
+    initial: Option<Box<Opened>>,
 ) -> Result<()> {
     let data_dir = data_dir.map(std::path::absolute).transpose()?;
     let data_dir = data_dir.as_deref();
-    let state = crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?;
-    loop {
-        let selected = match conversation(&api, &mut args, data_dir, &state)? {
-            Navigation::Exit => return Ok(()),
-            Navigation::Switch => super::picker::select(&api)?,
-            Navigation::New(scope) => {
-                let mut task = super::Goal {
-                    user: Some(scope.user_id),
-                    workspace: Some(scope.workspace_id),
-                    project: scope.project_id,
-                    mode: "discovery".into(),
-                    ..Default::default()
-                };
-                match super::home::read(&api, &mut task.input)? {
-                    super::home::Choice::Start(goal) => {
-                        task.input.goal = Some(goal);
-                        Some(super::prepare_study(&api, task)?)
-                    }
-                    super::home::Choice::Resume(id) => Some(id),
-                    super::home::Choice::Exit => None,
-                }
-            }
-        };
-        if let Some(id) = selected {
-            args.session = id;
-            args.result = None;
-            args.to = None;
+    let mut current = match initial {
+        Some(session) => session,
+        None => {
+            let state = crate::service::client_state_dir(api.managed.as_deref().or(data_dir))?;
+            Opened::direct(&api, &args.session, &state, data_dir)?
         }
+    };
+    while let Some(next) = conversation(&api, &mut args, data_dir, drafts, *current)? {
+        args.session = field(&next.snapshot, "id").to_owned();
+        args.result = None;
+        args.to = None;
+        current = next;
+    }
+    Ok(())
+}
+
+fn new_study(
+    api: &ResearchApi,
+    scope: super::Scope,
+    project_label: Option<String>,
+    data_dir: Option<&std::path::Path>,
+    state: &std::path::Path,
+    drafts: &mut Drafts,
+) -> Result<Option<Box<Opened>>> {
+    let mut task = super::Goal {
+        user: Some(scope.user_id),
+        workspace: Some(scope.workspace_id),
+        project: scope.project_id,
+        mode: "discovery".into(),
+        ..Default::default()
+    };
+    match super::home::read(
+        api,
+        &mut task,
+        data_dir,
+        project_label,
+        drafts,
+        super::Entry::Prepare,
+    )? {
+        super::home::Choice::Start(goal) => {
+            task.input.goal = Some(goal);
+            let id = super::prepare_study(api, task)
+                .map_err(|error| format!("Could not start the new study. {error}"))?;
+            Opened::direct(api, &id, state, data_dir).map(Some)
+        }
+        super::home::Choice::Resume(next) => Ok(Some(next)),
+        super::home::Choice::Exit => Ok(None),
     }
 }
 
 struct Study {
     event: u64,
+    scope: Value,
+    messages: u64,
+    execution_revision: Option<u64>,
+    main_id: Option<String>,
+    main_revision: Option<u64>,
     goal: (Option<u64>, Value),
     continuation: Option<u64>,
     execution: Option<Value>,
@@ -322,15 +428,66 @@ struct Study {
 }
 
 impl Study {
-    // A poll and a write can finish in either order. Their snapshots use
-    // the same session event sequence, independent of the message cursor.
-    fn accepts(&self, snapshot: &Value) -> Result<bool> {
-        Ok(number(snapshot, "last_event_seq")? >= self.event)
+    // Control is read separately from the session. A new event may arrive
+    // with an older control, and a replacement Run starts its own revisions.
+    fn reconcile(&self, snapshot: &mut Value) -> Result<bool> {
+        let event = number(snapshot, "last_event_seq")?;
+        if event < self.event {
+            return Ok(false);
+        }
+        let main = &snapshot["main_run"];
+        let control = snapshot.get("execution_control");
+        let unavailable = control.is_some_and(Value::is_null);
+        let behind = snapshot["execution_control"]["revision"].as_u64() < self.execution_revision;
+        if event == self.event {
+            let messages = super::last_message_seq(snapshot);
+            let same_run = main["id"].as_str() == self.main_id.as_deref();
+            if messages < self.messages
+                || snapshot["goal_revision"].as_u64() < self.goal.0
+                || (same_run && main["revision"].as_u64() < self.main_revision)
+                || (self.main_id.is_some() && main["id"].is_null())
+            {
+                return Ok(false);
+            }
+            if behind
+                && !unavailable
+                && messages == self.messages
+                && same_run
+                && main["revision"].as_u64() == self.main_revision
+                && snapshot["goal_revision"].as_u64() == self.goal.0
+            {
+                return Ok(false);
+            }
+        }
+        if !unavailable && (behind || control.is_none()) {
+            if let Some(known) = &self.execution {
+                snapshot["execution_control"] = known.clone();
+            }
+        }
+        Ok(true)
     }
 
-    fn take(snapshot: &mut Value) -> Result<Self> {
+    fn apply(&mut self, snapshot: &mut Value, console: &mut Console) -> Result<Option<String>> {
+        if !self.reconcile(snapshot)? {
+            return Ok(None);
+        }
+        let summary = display::status(snapshot);
+        console.update(snapshot);
+        console.status(views::status_line(snapshot, &summary));
+        *self = Self::take(snapshot, self.execution_revision)?;
+        Ok(Some(summary))
+    }
+
+    fn take(snapshot: &mut Value, confirmed: Option<u64>) -> Result<Self> {
         Ok(Self {
             event: number(snapshot, "last_event_seq")?,
+            scope: snapshot["scope"].take(),
+            messages: super::last_message_seq(snapshot),
+            execution_revision: snapshot["execution_control"]["revision"]
+                .as_u64()
+                .or(confirmed),
+            main_id: snapshot["main_run"]["id"].as_str().map(str::to_owned),
+            main_revision: snapshot["main_run"]["revision"].as_u64(),
             continuation: resume_revision(snapshot),
             execution: snapshot.get_mut("execution_control").map(Value::take),
             goal: (snapshot["goal_revision"].as_u64(), snapshot["goal"].take()),
@@ -343,11 +500,15 @@ fn conversation(
     api: &ResearchApi,
     args: &mut ChatArgs,
     data_dir: Option<&std::path::Path>,
-    state: &std::path::Path,
-) -> Result<Navigation> {
-    let mut snapshot = api.workspace(&args.session)?;
-    let scope = snapshot["scope"].clone();
-    let outbox = Outbox::open(api, &snapshot, state)?;
+    drafts: &mut Drafts,
+    opened: Opened,
+) -> Result<Option<Box<Opened>>> {
+    let Opened {
+        mut snapshot,
+        state,
+        outbox,
+        pending,
+    } = opened;
     let status = api.conversation_status(&snapshot);
     let mut cursor = Cursor {
         events: number(&snapshot, "last_event_seq")?,
@@ -359,6 +520,7 @@ fn conversation(
     let (updates, receiver) = mpsc::sync_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let signal = stop.clone();
+    let paused = Arc::new(AtomicBool::new(false));
     let poll_api = api.clone();
     let poll_ms = args.poll_ms;
     let session_id = args.session.clone();
@@ -368,13 +530,26 @@ fn conversation(
     if cfg!(windows) && super::routing::needs_powershell(&resume) {
         resume.insert_str(0, "PowerShell: ");
     }
-    let full =
-        !args.inline && console.workspace(api, &snapshot, &resume, args.result.as_deref())?;
+    let full = !args.inline
+        && console.workspace(
+            api,
+            &snapshot,
+            &resume,
+            args.result.as_deref(),
+            state.clone(),
+        )?;
     if args.result.is_some() && !full {
-        return Err("Opening a result in the side panel requires an interactive terminal.".into());
+        return Err(
+            "Opening a result in the results view requires an interactive terminal.".into(),
+        );
+    }
+    if let Some(draft) = drafts.sessions.remove(&args.session) {
+        console.restore_session(draft, &mut args.to);
+    } else if full && api.shared.is_none() {
+        console.seed_history(&snapshot);
     }
     console.status(status_line);
-    cursor.panel = full;
+    cursor.panel = full.then(|| Arc::new(console::Panel::new(&snapshot)));
     if !full {
         console.opening(&display::opening(&snapshot, &status, &api.command_prefix()))?;
         console.write(&format!(
@@ -391,38 +566,47 @@ fn conversation(
             console.write("In research trash")?;
         }
     }
-    let mut study = Study::take(&mut snapshot)?;
+    let mut study = Study::take(&mut snapshot, None)?;
     let initial = snapshot;
     let poller = Poller {
         stop,
+        paused: paused.clone(),
         thread: thread::spawn(move || {
             let mut cursor = cursor;
             let mut streams = Streams::new(poll_api.clone(), signal.clone(), updates.clone());
-            streams.observe(&initial);
+            streams.observe(&initial, cursor.messages);
+            drop(initial);
             let mut last_error = String::new();
             while !signal.load(Ordering::Acquire) {
+                if paused.load(Ordering::Acquire) {
+                    thread::park();
+                    continue;
+                }
                 let mut next = cursor.clone();
                 match poll_api.poll_update(&session_id, &mut next, !last_error.is_empty()) {
                     Ok(update) => {
                         let mut lines: Vec<String> = update
                             .messages
                             .iter()
-                            .filter_map(|message| streams.message(message, update.decisions()))
+                            .filter_map(|message| {
+                                streams.message(message, update.decisions(), !full)
+                            })
                             .collect();
-                        for line in update.lines {
-                            if full && line == next.status {
-                                if let Some((_, detail)) = line.split_once('\n') {
-                                    lines.push(detail.to_owned());
-                                }
-                            } else {
-                                lines.push(line);
-                            }
-                        }
                         if let Some(snapshot) = update.snapshot {
-                            streams.observe(&snapshot);
-                            let status = views::status_line(&snapshot, &next.status);
+                            streams.observe(&snapshot, next.messages);
+                            let mut lines = update.lines;
+                            let detail = if lines.first() == Some(&next.status) {
+                                let status = lines.remove(0);
+                                Some(
+                                    status
+                                        .split_once('\n')
+                                        .map_or(String::new(), |(_, text)| text.to_owned()),
+                                )
+                            } else {
+                                None
+                            };
                             if updates
-                                .send(Observation::Workspace(snapshot, status))
+                                .send(Observation::Workspace(snapshot, detail, lines))
                                 .is_err()
                             {
                                 break;
@@ -438,7 +622,7 @@ fn conversation(
                         cursor = next;
                     }
                     Err(error) => {
-                        let message = error.to_string();
+                        let (_, message) = reply::request_failure(error.as_ref());
                         if message != last_error {
                             if updates
                                 .send(Observation::Status("Reconnecting…".into()))
@@ -447,7 +631,9 @@ fn conversation(
                                 break;
                             }
                             if updates
-                                .send(Observation::Error(reply::observation_error(error.as_ref())))
+                                .send(Observation::Error(format!(
+                                    "Could not update session {session_id}. {message}\nExisting conversation and reading position are retained."
+                                )))
                                 .is_err()
                             {
                                 break;
@@ -456,7 +642,7 @@ fn conversation(
                         }
                     }
                 }
-                if !cursor.more_events && !cursor.more_messages {
+                if !last_error.is_empty() || (!cursor.more_events && !cursor.more_messages) {
                     thread::park_timeout(Duration::from_millis(poll_ms));
                 }
             }
@@ -464,19 +650,28 @@ fn conversation(
     };
     let recipient = &mut args.to;
     let mut actions = Actions::start(api.clone(), args.session.clone(), outbox.clone());
-    let pending = outbox.pending()?.len();
     if pending > 0 {
         console.write(&format!("{pending} unconfirmed commands retained on this device. /pending lists them; /retry-send repeats the original command identity."))?;
     }
     let mut closing = None;
-    loop {
+    let next_session = loop {
         for update in receiver.try_iter().take(64) {
             match update {
-                Observation::Workspace(mut snapshot, status) => {
-                    if study.accepts(&snapshot)? {
-                        console.update(&snapshot);
-                        console.status(status);
-                        study = Study::take(&mut snapshot)?;
+                Observation::Workspace(mut snapshot, detail, lines) => {
+                    // Keep status and decision notices with their snapshot.
+                    // Chat messages have their own cursor and arrive separately.
+                    if let Some(summary) = study.apply(&mut snapshot, &mut console)? {
+                        if let Some(detail) = detail {
+                            if !full {
+                                console.write(&summary)?;
+                            }
+                            if !detail.is_empty() {
+                                console.write(&detail)?;
+                            }
+                        }
+                        for line in lines {
+                            console.write(&line)?;
+                        }
                     }
                 }
                 Observation::Status(text) => console.status(text),
@@ -503,15 +698,12 @@ fn conversation(
                 Completion::Text(text) => console.inspect(&text)?,
                 Completion::Progress(text) => console.inspect_progress(&text)?,
                 Completion::Sent(request, mut value) => {
-                    let summary = display::status(&value);
-                    if value["id"] == args.session
-                        && value.get("goal_revision").is_some()
-                        && study.accepts(&value)?
-                    {
-                        console.update(&value);
-                        console.status(views::status_line(&value, &summary));
-                        study = Study::take(&mut value)?;
-                    }
+                    let summary =
+                        if value["id"] == args.session && value.get("goal_revision").is_some() {
+                            study.apply(&mut value, &mut console)?
+                        } else {
+                            Some(display::status(&value))
+                        };
                     if request.reply.is_some() {
                         console.write("Continuing the current reply.")?;
                     } else if request.answer_id().is_some() {
@@ -520,28 +712,59 @@ fn conversation(
                             display::question_ref(&value)
                         ))?;
                     } else if request.path.last().is_some_and(|part| part != "messages") {
-                        console.write(&summary)?;
+                        if let Some(summary) = summary {
+                            console.write(&summary)?;
+                        }
                     }
                     poller.thread.thread().unpark();
                 }
                 Completion::Rejected(error) => {
-                    console.write(&error)?;
+                    console.send_error(&error)?;
                     poller.thread.thread().unpark();
                 }
                 Completion::Failed(request, error) => {
-                    console.write(&format!(
+                    console.send_error(&format!(
                         "{error}\nUse /retry-send {} to retry with the original command ID.",
                         field(&request.body, "command_id")
                     ))?;
                 }
             }
         }
-        if closing.is_some() {
-            if actions.can_leave(full) {
-                break;
+        if let Some(next) = closing.take() {
+            if !actions.can_leave(full) {
+                closing = Some(next);
+                thread::sleep(Duration::from_millis(30));
+                continue;
             }
-            thread::sleep(Duration::from_millis(30));
-            continue;
+            match next {
+                Navigation::Exit => break None,
+                Navigation::Open(session) => break Some(session),
+                Navigation::New(scope, project) => {
+                    // An objective editor may temporarily revisit this conversation.
+                    // Share the drafts, but retain the original view and observation cursor.
+                    drafts.sessions.insert(
+                        args.session.clone(),
+                        console.session_draft(recipient.clone()),
+                    );
+                    poller.paused.store(true, Ordering::Release);
+                    console.suspend_workspace()?;
+                    let (next, error) =
+                        match new_study(api, scope, project, data_dir, &state, drafts) {
+                            Ok(next) => (next, None),
+                            Err(error) => (None, Some(error.to_string())),
+                        };
+                    console.resume_workspace(error.as_deref())?;
+                    if let Some(draft) = drafts.sessions.remove(&args.session) {
+                        console.restore_session(draft, recipient);
+                    }
+                    if next.is_some() {
+                        break next;
+                    }
+                    poller.paused.store(false, Ordering::Release);
+                    poller.thread.thread().unpark();
+                    continue;
+                }
+            }
         }
         let label = recipient
             .as_deref()
@@ -556,7 +779,12 @@ fn conversation(
         } else {
             format!(" {label} › ")
         };
-        let line = match console.read(&prompt)? {
+        let input = console.read(&prompt)?;
+        if let Some(next) = console.navigation(actions.can_leave(full)) {
+            closing = Some(next);
+            continue;
+        }
+        let line = match input {
             Input::Waiting => continue,
             Input::Exit => {
                 closing = Some(Navigation::Exit);
@@ -601,12 +829,12 @@ fn conversation(
             {
                 console.write("Omit --shared-session to change studies.")?;
             } else if line == "/switch" {
-                closing = Some(Navigation::Switch);
+                console.panel("/sessions");
             } else if api.shared.is_some() {
                 console.write(&api.start_hint())?;
             } else {
-                match super::scope::from_record(&scope) {
-                    Ok(scope) => closing = Some(Navigation::New(scope)),
+                match super::scope::from_record(&study.scope) {
+                    Ok(scope) => closing = Some(Navigation::New(scope, None)),
                     Err(error) => console.write(&error.to_string())?,
                 }
             }
@@ -745,11 +973,14 @@ fn conversation(
             }
         };
         actions.submit(Action::Send(request))?;
-    }
-    let navigation = closing.unwrap_or(Navigation::Exit);
+    };
     let retained = outbox.pending()?;
-    if matches!(navigation, Navigation::Exit) || !retained.is_empty() {
-        console.detach()?;
+    if full {
+        let draft = console.session_draft(args.to.clone());
+        if next_session.is_none() || !retained.is_empty() {
+            console.detach(&draft)?;
+        }
+        drafts.sessions.insert(args.session.clone(), draft);
     }
     if !retained.is_empty() {
         console.write(&format!("{} unconfirmed commands saved locally. Reopen this conversation and use /pending or /retry-send.", retained.len()))?;
@@ -758,7 +989,7 @@ fn conversation(
     if !full {
         console.write("Detached. Research remains in its current state.")?;
     }
-    Ok(navigation)
+    Ok(next_session)
 }
 
 fn command(
@@ -832,22 +1063,73 @@ mod answer_tests {
     #[test]
     fn late_polls_and_late_receipts_cannot_undo_newer_edits_or_controls() {
         let mut paused = serde_json::json!({"last_event_seq":9, "goal_revision":3,
-            "goal":"revised", "execution_control":{"state":"paused","revision":7}});
-        let study = super::Study::take(&mut paused).unwrap();
+            "scope":{"project_id":"moved"}, "goal":"revised", "execution_control":{"state":"paused","revision":7},
+            "main_run":{"revision":4}, "conversation":[{"seq":12}]});
+        let study = super::Study::take(&mut paused, None).unwrap();
         assert_eq!(study.goal.0, Some(3));
+        assert_eq!(study.scope["project_id"], "moved");
         assert_eq!(study.continuation, Some(7));
         assert!(!study
-            .accepts(&serde_json::json!({"last_event_seq":8}))
+            .reconcile(&mut serde_json::json!({"last_event_seq":8}))
+            .unwrap());
+        assert!(!study
+            .reconcile(
+                &mut serde_json::json!({"last_event_seq":9, "goal_revision":3,
+                "execution_control":{"revision":6}, "main_run":{"revision":4},
+                "conversation":[{"seq":12}]})
+            )
+            .unwrap());
+        assert!(!study
+            .reconcile(
+                &mut serde_json::json!({"last_event_seq":9, "goal_revision":3,
+                "execution_control":{"revision":7}, "main_run":{"revision":4},
+                "conversation":[{"seq":11}]})
+            )
+            .unwrap());
+        assert!(!study
+            .reconcile(
+                &mut serde_json::json!({"last_event_seq":9, "goal_revision":3,
+                "execution_control":{"revision":7}, "main_run":{"revision":3},
+                "conversation":[{"seq":12}]})
+            )
             .unwrap());
         assert!(study
-            .accepts(&serde_json::json!({"last_event_seq":9}))
+            .reconcile(
+                &mut serde_json::json!({"last_event_seq":9, "goal_revision":3,
+                "execution_control":{"revision":7}, "main_run":{"revision":4},
+                "conversation":[{"seq":12}]})
+            )
             .unwrap());
         assert!(study
-            .accepts(&serde_json::json!({"last_event_seq":10}))
+            .reconcile(&mut serde_json::json!({"last_event_seq":10}))
             .unwrap());
     }
 
     use super::*;
+
+    #[test]
+    fn new_work_keeps_confirmed_pause_but_unavailable_control_cannot_resume() {
+        let mut first = json!({"last_event_seq":9, "main_run":{"id":"spirit","revision":17},
+            "execution_control":{"state":"paused","revision":7}});
+        let study = super::Study::take(&mut first, None).unwrap();
+        let mut next = json!({"last_event_seq":9, "main_run":{"id":"core","revision":1},
+            "execution_control":{"state":"running","revision":6}});
+        assert!(study.reconcile(&mut next).unwrap());
+        assert_eq!(super::resume_revision(&next), Some(7));
+        next["last_event_seq"] = json!(10);
+        next["execution_control"] = json!({"state":"running","revision":5});
+        assert!(study.reconcile(&mut next).unwrap());
+        assert_eq!(super::resume_revision(&next), Some(7));
+
+        next["execution_control"] = serde_json::Value::Null;
+        assert!(study.reconcile(&mut next).unwrap());
+        let offline = super::Study::take(&mut next, study.execution_revision).unwrap();
+        assert_eq!(offline.continuation, None);
+        next["execution_control"] = json!({"state":"paused","revision":6});
+        assert!(!offline.reconcile(&mut next).unwrap());
+        next["execution_control"] = json!({"state":"running","revision":8});
+        assert!(offline.reconcile(&mut next).unwrap());
+    }
 
     #[test]
     fn continuation_belongs_to_the_message_and_original_pause() {

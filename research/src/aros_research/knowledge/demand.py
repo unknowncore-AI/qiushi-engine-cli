@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import json
 
+from ..client import host_metadata
 from ..storage.sql import json_text
 from ._storage import identity, normalize_scope
 from .work import _prune_positions, _records, _scope_page, _sequence_cut
@@ -38,7 +39,8 @@ class DemandDiscovery:
     def _mains(self, research):
         db = research.db
         table = "research_runs r JOIN research_sessions s ON s.id=r.session_id"
-        pending = ("r.consumed=0 AND r.status='waiting' AND r.kind IN ('core','dialogue','spirit') "
+        # A live reply branch inherits Main's tools and can wait on its own material.
+        pending = ("r.consumed=0 AND r.status='waiting' AND r.kind IN ('core','dialogue','spirit','branch') "
                    "AND s.paused=0 AND s.cancelled=0")
         _prune_positions(db, self.run_after, table, "r.session_id", pending, self.capacity)
         for positions in (self.call_after, self.task_after, self.paths, self.branch_after):
@@ -307,7 +309,7 @@ class DemandDiscovery:
         roots = self._mains(research)
         if roots and self.native is None:
             method = getattr(gateway, "model_dependencies", None)
-            self.native = bool(callable(method) and gateway.capabilities().get("model_dependencies", False))
+            self.native = bool(callable(method) and host_metadata(gateway).get("model_dependencies", False))
         definitions = {source.name: source for source in sources(knowledge.db.dialect)}
         allowance = max(1, self.capacity // max(1, len(roots)))
         for root in roots:

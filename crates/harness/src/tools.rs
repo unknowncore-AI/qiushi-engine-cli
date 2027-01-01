@@ -287,7 +287,7 @@ impl Harness {
         }
         if call.arguments.get("_invalid_json_arguments").is_some() {
             return Err(HarnessError::InvalidRequest(
-                "tool arguments were not valid JSON".into(),
+                "tool arguments were not valid JSON; pass one JSON object matching the tool schema (e.g. {} when all fields are optional)".into(),
             ));
         }
         let (reader, defer) = context.reader_route(call);

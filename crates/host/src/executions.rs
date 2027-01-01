@@ -202,11 +202,27 @@ pub async fn snapshot(
     headers: HeaderMap,
     Json(request): Json<aros_protocol::WorkspaceSnapshotRequest>,
 ) -> Result<Response, ApiError> {
-    let root = host.executor.workspace().root().join(&request.relative_path);
     snapshot_response(headers, "snapshot", async move {
-        host.file_transfers.run(crate::files::Transfer::Snapshot(root), move || {
-            host.executor.snapshot(&request)
-        }).await
+        Ok(capture(host, request, Vec::new()).await?.snapshot)
+    }).await
+}
+
+pub async fn inspect_snapshot(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    Json(request): Json<aros_protocol::SnapshotInspectionRequest>,
+) -> Result<Response, ApiError> {
+    snapshot_response(headers, "snapshot", capture(host, request.snapshot, request.paths)).await
+}
+
+async fn capture(
+    host: Host,
+    request: aros_protocol::WorkspaceSnapshotRequest,
+    paths: Vec<String>,
+) -> Result<aros_protocol::SnapshotInspection, ApiError> {
+    let root = host.executor.workspace().root().join(&request.relative_path);
+    host.file_transfers.run(crate::files::Transfer::Snapshot(root), move || {
+        host.executor.inspect_snapshot(&request, paths)
     }).await
 }
 
@@ -253,7 +269,7 @@ pub async fn restore_snapshot(
         };
         let relative=target.strip_prefix(root).map_err(|_|ExecutionError::InvalidPath("restore target must belong to this workspace".into()))?;
         if relative.components().any(|c|!matches!(c,std::path::Component::Normal(_))) {return Err(ExecutionError::InvalidPath("restore target must be a workspace-relative new directory".into()));}
-        let parent = host.executor.workspace().ensure_directory(
+        let parent = host.executor.workspace().planned_directory(
             &relative.parent().unwrap_or(std::path::Path::new("")).to_string_lossy(),
         )?;
         let name = target.file_name().ok_or_else(|| {

@@ -2,7 +2,7 @@
 import json
 
 from aros_research.context.compiler import native_observations
-from aros_research.context.native_source import bind_content_refs, reference, snapshots
+from aros_research.context.native_source import bind_content_refs, iter_snapshots, reference
 from aros_research.core.store import encode
 from aros_research.source_tools import available, name as reader_name
 from .observations import project
@@ -15,32 +15,41 @@ def inherited_prefix(service, branch):
 
 
 def observations(service, run, branch, prefix):
+    from .response_recovery import recovery_attempts
     snapshot = run["snapshot"] or {}
+    corrections = recovery_attempts(service, run["id"])
+    organized = snapshot.get("context_version") or corrections
     result = project({"branch_id": branch["id"], "source_snapshot": branch["snapshot_id"],
         "run_id": run["id"], "revision": snapshot.get("revision"), "status": run["status"],
-        "messages": native_observations(snapshot, prefix=prefix),
+        "messages": [] if organized else native_observations(snapshot, prefix=prefix),
         "result": snapshot.get("result"), "error": snapshot.get("error")})
-    saved = service.store.one("SELECT checkpoint FROM research_run_contexts WHERE run_id=:run", {"run": run["id"]})
-    corrections = json.loads(saved["checkpoint"]).get("response_recovery", []) if saved else []
-    if not snapshot.get("context_version") and not corrections:
+    if not organized:
         return _delivery(service, result, run, branch, {}), {}
 
     # Reuse saved native cuts, not the organizer's interpretation of tool results.
-    owners = [service.store.require("research_runs", attempt["run_id"]) for attempt in corrections]
-    owners.append(run)
-    sources = ((owner, origin, source) for owner in owners
-               for origin, source in snapshots(service, owner, run["session_id"]))
-    messages, refs = [], {}
+    def owners():
+        for attempt in corrections:
+            yield service.store.require("research_runs", attempt["run_id"])
+        yield run
+
+    messages, refs = result["messages"], {}
+    inherited = {item["message_id"] for item in prefix}
+    sources = ((owner, origin, source) for owner in owners()
+               for origin, source in iter_snapshots(service, owner, run["session_id"]))
     for owner, origin, source in sources:
-        projected = project({"run_id": owner["id"], "revision": source["revision"],
-                             "messages": native_observations(source, prefix=prefix)})
+        # Captures are cumulative. Only project additions, keeping the first
+        # actual observation (including its media references) for each ID.
+        additions = [item for item in source.get("messages", [])
+                     if item["message_id"] not in inherited and item["message_id"] not in refs]
+        if not additions:
+            continue
+        projected = project({"run_id": owner["id"], "revision": source["revision"], "messages": additions})
         for message in projected["messages"]:
             mid = message["message_id"]
             if mid in refs:
                 continue
             refs[mid] = reference({**origin, "run_id": owner["id"], "revision": source["revision"], "message_id": mid})
             messages.append(message)
-    result["messages"] = messages
     return _delivery(service, result, run, branch, refs), refs
 
 
@@ -60,6 +69,25 @@ def source_view(service, branch, observations, refs):
             message = {**message, **received[mid], "selection": "reference_only", "read_ref": ref, "content": []}
         messages.append(message)
     return {**observations, "messages": messages}
+
+
+def _json_room(value, remaining):
+    """Subtract a lower bound before encoding a large observation under the merge lock."""
+    if isinstance(value, str):
+        return remaining - len(value)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            remaining -= len(key) + 3  # Quoted key and colon.
+            if remaining < 0:
+                break
+            remaining = _json_room(item, remaining)
+    elif isinstance(value, list):
+        remaining -= len(value)
+        for item in value:
+            if remaining < 0:
+                break
+            remaining = _json_room(item, remaining)
+    return remaining
 
 
 def _delivery(service, result, run, branch, refs):
@@ -89,15 +117,23 @@ def _delivery(service, result, run, branch, refs):
 
     # Keep the answer and most recent observations in line. Oversized tool
     # bodies and arguments remain readable at the exact cut that produced them.
+    reader = reader_name(run["spec"])
     remaining = 16_384
-    for message in reversed(messages):
-        size = len(encode(message))
-        if size <= remaining:
-            remaining -= size
-            continue
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        if _json_room(message, remaining) >= 0:
+            size = len(encode(message))
+            if size <= remaining:
+                remaining -= size
+                continue
         mid = message["message_id"]
         ref = refs.get(mid) or reference({**result["native_ref"], "message_id": mid})
-        message["content"] = [{"type": "text", "text": f"Full observation via {reader_name(run['spec'])}: " + encode({"ref": ref})}]
-        for call in message.get("tool_calls", []):
-            call.pop("arguments", None)
+        messages[index] = compact_observation(message, reader, ref)
+    return result
+
+
+def compact_observation(message, reader, ref):
+    result = dict(message, content=[{"type": "text", "text": f"Full observation via {reader}: " + encode({"ref": ref})}])
+    if message.get("tool_calls"):
+        result["tool_calls"] = [{k: v for k, v in call.items() if k != "arguments"} for call in message["tool_calls"]]
     return result

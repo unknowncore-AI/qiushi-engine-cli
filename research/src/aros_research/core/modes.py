@@ -2,7 +2,7 @@
 import json
 
 from aros_research.ttcs import Conflict
-from aros_research.storage.sql import json_text
+from aros_research.storage.sql import json_text, read_json_metadata
 from .store import encode, now
 
 
@@ -32,13 +32,21 @@ def read(service, session_id, revision=None):
             "source": {"kind": "session_creation"}, "command_id": None, "created_at": session["created_at"]}
 
 
-def view(service, session_id, revision=None):
+def view(service, session_id, revision=None, *, steps=None):
     record = read(service, session_id, revision)
-    step = service.store.one(f"""SELECT id,ordinal,{json_text(service.db.dialect, 'checkpoint', 'mode')} AS mode
-        FROM research_steps WHERE session_id=:session AND status NOT IN ('committed','cancelled')
-        ORDER BY ordinal DESC LIMIT 1""", {"session": session_id})
-    return {**record, "current_step_id": step["id"] if step else None,
-            "current_step_mode": step["mode"] if step else None}
+
+    def active(checkpoint):
+        return service.store.one(f"""SELECT id,{json_text(service.db.dialect, checkpoint, 'mode')} AS mode
+            FROM research_steps WHERE session_id=:session AND status NOT IN ('committed','cancelled')
+            ORDER BY ordinal DESC LIMIT 1""", {"session": session_id})
+
+    if steps is None:
+        step = read_json_metadata(service.db, active, "checkpoint")
+        mode = step["mode"] if step else None
+    else:
+        step = next((s for s in reversed(steps) if s["status"] not in ("committed", "cancelled")), None)
+        mode = (step["checkpoint"] or {}).get("mode") if step else None
+    return {**record, "current_step_id": step["id"] if step else None, "current_step_mode": mode}
 
 
 def _insert(service, record):

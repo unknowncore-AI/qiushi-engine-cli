@@ -67,7 +67,12 @@ qiushi --goal-file study/cloaking.md --briefing study/baseline
 
 You can edit the brief before launch and add your LaTeX templates with `--briefing ./templates`. For your own study, run `qiushi` and paste the objective. **Alt+Enter** adds a line and **Enter** submits. Use `/goal-file goal.md` to read a file into the editor.
 
-In the interactive terminal, Spirit opens **Step 0** with your objective and materials. You can discuss the problem while Spirit prepares the study. Spirit can start the research loop when ready. The first Core step is **Step 1**. To launch the loop directly from an agent or script, use [`qiushi run`](#run-from-a-script).
+On a personal Host, **Workspace** shows where research files live. **Launch** shows the directory where you started the terminal command. For example, `--briefing ./templates` reads from Launch and copies the templates into the study in Workspace.
+
+| How you start | What happens first |
+| --- | --- |
+| `qiushi` or `qiushi --goal-file goal.md` in a terminal | **Step 0 · Spirit** reads your objective and materials. You can discuss the problem while Spirit prepares the study and starts the research loop. |
+| [`qiushi run`](#run-from-a-script), `--wait` or noninteractive input | **Step 1 · Direct** starts the first Core step. There is no preparation step to replay. |
 
 Type `/` for commands, use ↑ and ↓ to choose, **Tab** to complete and **Esc** to return to the draft. From the shell, `qiushi -h` gives a short guide and `qiushi --help` lists every command.
 
@@ -128,20 +133,48 @@ qiushi resume --pick
 | `/new` · `/switch` | Start another study or open the study picker. The previous session keeps its state. |
 | `/to ` | Select Spirit, a Core agent or the default route with ↑ ↓ and Enter |
 | `/trace` · `/tool N` | List saved calls across runs and inspect one outcome, including after reconnecting |
-| **F5** · `/activity` | Expand or fold earlier successful tool calls in the live conversation |
-| **F2** · **F3** · **F4** | View the study, browse files or inspect results |
-| **Tab** · **Esc** | Focus the panel or return to the draft |
-| **Ctrl+B** | Hide or reopen the panel |
-| **↑** **↓** · **Enter** | Select a directory or preview the first 64 KiB of a text file |
+| **F6** | Inspect saved tool calls, arguments and results |
+| **F5** · `/activity` | Expand or fold completed calls and file lists |
+| **F2** · **F3** · **F4** | Open Trajectory, Files or Results |
+| **0** in Trajectory | Revisit Spirit’s preparation when available. **Home** returns to the top of the trajectory. |
+| **F1** or **Tab** · **Esc** | Find any view or return to the conversation |
+| **←** **→** | Move between conversation, trajectory, observer, progress, files and results when the input is empty |
+| **F7** · **F8** | Ask Copilot in a separate conversation or read research progress |
+| **Ctrl+N** in Projects or Sessions | Create a project or start a study in the selected scope |
+| **↑** **↓** · **Enter** | Select a directory or read a text file |
 | **Backspace** · **r** | Go up a directory or refresh the view |
-| **PgUp** · **PgDn** · **End** | Scroll the conversation or return to live updates |
+| **PgUp** · **PgDn** · **End** | Page through the conversation or return to live updates |
 | **Ctrl+O** | Open commands without clearing the draft |
 
 Open a result directly with `qiushi chat --session "$ID" --result scattering.csv`. Paths are relative to the study’s results directory.
 
-**Files** and **Results** plot complete CSV and TSV tables up to 64 KiB. For curves, put increasing x values in the first column and a series in each remaining column. For a field map, put `y/x` in the first cell and evenly spaced coordinates along the top and left edges. Leave masked cells empty. Press **[ ]** to change columns and **p** to switch between the plot and the corresponding data row. Press **b** for curves in fonts without Braille characters. Larger files and small panes open as text.
+In Files and Results, use PgDn at the bottom of a page to continue reading a large text file. PgUp at the top goes back. The terminal fetches up to 64 KiB per page and remembers byte offsets. If the file changes, press r to read it again from the beginning.
 
-The conversation shows live tool activity alongside replies. A running call (›) updates in place with its outcome. F5 expands grouped successes (✓). Failures (!) and waits (…) stay separate. The study panel shows active runs and waits, the objective and revisions, open questions, recent steps and results. At 100 columns or more it sits beside the conversation. In narrower terminals it opens over the conversation.
+**Files** and **Results** plot complete CSV and TSV tables up to 64 KiB. For curves, put increasing x values in the first column and a series in each remaining column. For a field map, put `y/x` in the first cell and evenly spaced coordinates along the top and left edges. Leave masked cells empty. Press **[ ]** to select a series and **p** to see the data at the selected point. Press **b** for curves in fonts without Braille characters.
+
+For CSV and TSV files, t switches between a table and the original text. Use [ and ] to scroll across columns. When a plot is available, p switches between the plot and its data. A truncated preview skips the last incomplete record in the table. Open the text to see the entire preview.
+
+New trace folders use names like `Step_2` and `Spirit_3`. Open `Turn_1.md` to read a turn, F6 for tool details and F8 for progress. The current summary stays in `memory/Progress.md`. The service keeps earlier progress and the original inputs. Existing files stay at their old paths.
+
+Chat shows the study ID and goal at the top. The bottom line keeps the current step and agent in view when space allows. Use /goal for the full objective and F2 for decisions, steps and exact usage. A plus sign marks a partial count. A dash means the service did not report that value.
+
+Scroll with the wheel or PgUp and PgDn. At the top, scrolling further loads earlier messages. End returns to live updates. Complete paragraphs, code blocks and tables take shape as the reply arrives. Your own input stays literal.
+
+A running call (›) updates in place. F5 expands groups of successful calls (✓) from the same run. Failures (!) and waits (…) stay visible. In F6, select a call and press Enter for its summary or I for the original arguments and result. Use ← and → for pages when available.
+
+Press F1 or Tab, filter views in English or Chinese and press Enter. Esc takes you back. Each study keeps its main draft, recipient and Copilot draft while this client stays open.
+
+Use F7 to ask Copilot a question separately from the main conversation. Ctrl+T stops only the current Copilot reply. You can type the next question while Copilot is sending. If delivery is uncertain, Ctrl+P in Observer switches between the unconfirmed question and the new draft. Retry the original unchanged to reuse its request ID. F8 shows the saved progress report. Press Enter there to ask a follow-up in Observer.
+
+In Results, press s for files listed by committed steps. Use [ and ] to change steps, then Enter to open a file. For a snapshot, c switches between the saved version and the file at its current location. A missing snapshot stays missing even if the folder contains a file with the same name. Esc returns to the list, then to the folder.
+
+On the welcome screen, use Ctrl+G for projects or Ctrl+R for recent studies. You can filter the list while it loads or press Esc to return to your draft. In a session, open Projects or Sessions from F1. Select a project before starting a study there. In All projects, Ctrl+N starts a study without a project. Creating projects and studies is available in personal workspaces.
+
+In Chat and Copilot, ↑ and ↓ move between draft lines. At the first or last line they recall a previous input or restore your draft. Click the conversation to scroll it with ↑ and ↓. Click the editor, type or press Esc to resume editing.
+
+Home and End move within the current line. Ctrl+Home and Ctrl+End move across the whole draft. Ctrl+W deletes the previous word. Ctrl+U and Ctrl+K delete up to the start or end of the line.
+
+Open Knowledge or Extensions with F1. In Knowledge, prefix a search with `?` to find a passage. In personal studies you can also inspect Environments and Schedules. These views are read-only. At the last row press PgDn for more results. At the first row PgUp returns to the previous selection. Schedule filters apply to the displayed page, so you can continue even when it has no matches.
 
 <details>
 <summary>Inspect progress and answer questions</summary>
@@ -153,8 +186,6 @@ The conversation shows live tool activity alongside replies. A running call (›
 | Questions awaiting your input | `/decisions`, `/answer ID text` |
 | Study files and deliverables | `/files`, `/results` |
 | Read the saved progress overview and next steps | `/progress` |
-| See the fork origin, active branches and delegated results | `/branches` |
-| Open result 1 on the last displayed page, including branch directories and reports | `/branch 1` |
 | Files declared by the latest completed step or step 2 | `/outputs`, `/outputs 2` |
 | Preview the first file listed for step 2, using the published snapshot when available | `/outputs 2 1` |
 | Read the current file at the same session path, where available | `/outputs 2 1 current` |
@@ -180,7 +211,7 @@ JSON
 
 Use a file path instead of `-` to read the array from disk. Plain-text answers stay plain text, including when they contain JSON.
 
-**Ctrl+P** and **Ctrl+N** recall earlier inputs. Start a message with `//` to send a literal leading slash. For terminal scrollback, use `qiushi chat --session ID --inline`.
+In Chat and Copilot, ↑ and ↓ move within a multiline draft. At its first or last line they recall earlier messages or restore the draft. Ctrl+P and Ctrl+N include commands in Chat. Click the conversation to scroll with ↑ and ↓. Click the prompt, press Esc or start typing to edit again. The wheel and PgUp/PgDn work without changing the draft. End returns to the latest message. In Chat, start with `//` to send a literal leading slash. F5 expands grouped tools and long file lists. Type `/` for common commands, keep typing to filter and press Tab to complete. Use `/help` for the full list. For native terminal selection and scrollback, use `qiushi chat --session ID --inline`.
 
 </details>
 
@@ -220,6 +251,8 @@ If you have several connections, add `--connection lab`. Choose one command per 
 qiushi session wait "$ID" --jsonl --after "$SEQ"
 ```
 
+If a read fails while following a study, the command exits with a nonzero status. With `--jsonl` or `--json`, stderr carries a single `read_error` JSON object with the session `id`, `code`, `message`, `http_status` when available, and a `resume` command. Only `run` can confirm `start_accepted: true`. `session wait` leaves it null. For JSON Lines, `after` is the last event written, or the starting cursor if no event was written. Use your last processed sequence if it differs. An open chat reconnects automatically from its saved position.
+
 To download a result as published, use `snapshot_id` and `snapshot_path` from the **same** entry in the final record's `outputs.files`. Set `SNAPSHOT_ID` and `SNAPSHOT_PATH` to those values.
 
 ```bash
@@ -247,9 +280,13 @@ Use `--print` only to extract closing text. Without that text it exits nonzero a
 
 If the selected step lists no files, `/outputs` can point to the nearest earlier step that did. For instance, enter `/outputs 3` to list Step 3 and `/outputs 3 1` to preview its first file. When the study finishes without a closing answer or outputs, `session wait --json` can return `previous_files_step`. The files stay with the original step. Older services omit this hint.
 
+When a step saves files, the service checks each declared path inside the snapshot. A missing entry, a directory or an unreadable file appears separately in `/outputs`. The remaining files keep their own download links. File numbers start at 1. For example, if the first declaration failed, `/outputs 1 1` can open the second declaration from Step 1. Files marked **current** are read from the live workspace. Older snapshots keep their original records.
+
+In JSON, `outputs.files` and `outputs.file_errors` refer to the original `artifacts` list by zero-based `artifact_index`. A history client reading the messages endpoint can request `file_errors=1` to include these errors. Older services may omit them.
+
 If `session wait --json` reports `needs_attention` with `error.code=handoff_error`, inspect `error.message`, `error.details.step_id` and `run_id`. Open the same session with the supplied `chat_command` and enter `/retry-step` to retry the handoff. The committed step stays in place. A new handoff can call the model and use tools again.
 
-If the final step delivers files without an answer, `session wait --json` keeps `answer` null. When available, `last_communication` gives the latest public update from that same run, including its text and conversation sequence number. It may describe work in progress. Only a published answer goes to `--print`. A handoff that explicitly attaches files to a prior message returns that message as the answer with its own files.
+If the final step has no published answer, `session wait --json` keeps `answer` null. When available, `last_communication` gives the latest public update from that step’s Core or latest Spirit review, with its original message number. This can describe work in progress. Only a published answer goes to `--print`. If there is only an update, the error includes a command to read it from history. A handoff that explicitly attaches files to a prior message returns that message as the answer with its own files.
 
 If the latest public message shares files outside a research step, `session wait --json` includes its `latest_publication.message_id` and `latest_publication.outputs`. Use that message ID to retrieve the files. This leaves the last completed answer and its own outputs together. A discussion can share files before research starts.
 
@@ -275,7 +312,7 @@ Changing directories affects relative filenames you supply to the CLI. It does n
 
 ### Choose storage
 
-The installed executable and Python environment stay in the installation prefix. Data defaults to `$XDG_STATE_HOME/origo-cli` when `XDG_STATE_HOME` is absolute, otherwise `~/.local/state/origo-cli`. New installations store research files in `Research/` inside Data. Upgrades keep existing storage, including `workspace/` and explicit paths. Run `qiushi service status` to find the active location.
+The installed executable and Python environment stay in the installation prefix. Data defaults to `$XDG_STATE_HOME/origo-cli` when `XDG_STATE_HOME` is absolute, otherwise `~/.local/state/origo-cli`. New installations store files in `Research/` inside Data, or in `workspace/` on case-insensitive volumes to keep them separate from the service's `research/` directory. Upgrades keep existing storage and explicit paths. Run `qiushi service status` to find the active location.
 
 ```text
 Research/

@@ -1,15 +1,20 @@
 use super::{
-    display, field, json, number, print, Cursor, Duration, Output, ResearchApi, Result, Value,
+    display, field, json, number, print, reply, Cursor, Duration, Output, ResearchApi, Result,
+    Value,
 };
 use std::io::{self, IsTerminal, Write};
 
 pub(super) fn unresolved_tool(session: &Value) -> Option<&Value> {
     let main = &session["main_run"];
-    let pending = |run: &Value| run["status"] == "waiting" && run["waiting_reason"] == "uncertain_tool";
+    let pending =
+        |run: &Value| run["status"] == "waiting" && run["waiting_reason"] == "uncertain_tool";
     if !main.is_null() {
         return pending(main).then_some(main);
     }
-    session["pending_work"]["runs"].as_array()?.iter().find(|run| pending(run))
+    session["pending_work"]["runs"]
+        .as_array()?
+        .iter()
+        .find(|run| pending(run))
 }
 
 // A session outlives its work. A completed research loop can still have a
@@ -78,7 +83,7 @@ fn prose(message: &Value) -> Option<String> {
 }
 
 fn has_outputs(outputs: &Value) -> bool {
-    ["artifacts", "files"].iter().any(|key| {
+    ["artifacts", "files", "file_errors"].iter().any(|key| {
         outputs[*key]
             .as_array()
             .is_some_and(|items| !items.is_empty())
@@ -104,16 +109,21 @@ fn attached_publication(message: &Value, step: &Value) -> bool {
 }
 
 fn handoff_owner(step: &Value, owner: &str) -> bool {
-    !owner.is_empty() && step["trace"]["runs"].as_array().is_some_and(|runs| {
-        runs.iter().any(|r| r["kind"] == "spirit" && r["step_id"] == step["id"] && r["id"] == owner)
-    })
+    !owner.is_empty()
+        && step["trace"]["runs"].as_array().is_some_and(|runs| {
+            runs.iter()
+                .any(|r| r["kind"] == "spirit" && r["step_id"] == step["id"] && r["id"] == owner)
+        })
 }
 
 fn publication_page(api: &ResearchApi, sid: &str, run: &str, reference: &str) -> Result<Value> {
-    api.request(
-        &["sessions", sid, "messages"],
-        &[("publication_run_id", run.into()), ("message_ids", reference.into())],
-        None,
+    api.messages(
+        sid,
+        vec![
+            ("include_work", "false".into()),
+            ("publication_run_id", run.into()),
+            ("message_ids", reference.into()),
+        ],
     )
 }
 
@@ -122,6 +132,26 @@ fn select_message(result: &mut Value, id: &Value, text: Option<String>) {
     if id.is_string() {
         result["publication_message_id"] = id.clone();
     }
+}
+
+// A file-only handoff can follow a separate answer or update. Keep the
+// selected publication intact and point to the actual earlier message.
+fn earlier_step_message<'a>(items: &'a [Value], step: &Value, before: u64) -> Option<&'a Value> {
+    let run = step["run_id"].as_str()?;
+    let role = step["role"].as_str()?;
+    items.iter().rev().find(|m| {
+        m["step_id"] == step["id"]
+            && m["actor"] == role
+            && m["source_run_id"] == run
+            && m["recipient"].is_null()
+            && (m["kind"] == "response" || m["kind"] == "communication")
+            && m["seq"].as_u64().is_some_and(|n| n > 0 && n < before)
+            && m["content"].as_array().is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|b| b["type"] == "text" && !field(b, "text").trim().is_empty())
+            })
+    })
 }
 
 fn closing_message(messages: &Value, step: &Value, result: &mut Value) -> bool {
@@ -159,6 +189,16 @@ fn closing_message(messages: &Value, step: &Value, result: &mut Value) -> bool {
         }
         if message.get("outputs").is_some() || message["source_run_id"] != step["run_id"] {
             set_outputs(result, &message["outputs"]);
+        }
+        if text.is_none() && result["outcome"] == "completed" {
+            if let Some(earlier) = message["seq"]
+                .as_u64()
+                .and_then(|seq| earlier_step_message(items, step, seq))
+            {
+                result["earlier_step_message"] = json!({
+                    "id": earlier["id"], "seq": earlier["seq"], "kind": earlier["kind"]
+                });
+            }
         }
         select_message(result, &message["id"], text);
         return true;
@@ -209,7 +249,11 @@ fn core_source(item: &Value, record: &Value) -> bool {
     false
 }
 
-fn legacy_publication(messages: &Value, record: &Value, reference: &str) -> Option<(Value, String)> {
+fn legacy_publication(
+    messages: &Value,
+    record: &Value,
+    reference: &str,
+) -> Option<(Value, String)> {
     let item = messages
         .as_array()?
         .iter()
@@ -226,7 +270,9 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
     // A handoff can select a public update even when Core wrote a later response.
     let needs_owner = session["conversation_has_more"] == true
         || recent.as_array().is_some_and(|items| {
-            items.iter().any(|m| m["step_id"] == id && m["kind"] == "communication")
+            items
+                .iter()
+                .any(|m| m["step_id"] == id && m["kind"] == "communication")
         });
     if !needs_owner && closing_message(recent, step, result) {
         return Ok(());
@@ -245,13 +291,18 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
         let owner = field(reuse, "run_id");
         let message = field(reuse, "published_message_id");
         if message.is_empty() || !handoff_owner(record, owner) {
-            return Err("The closing publication does not identify a handoff for this step.".into());
+            return Err(
+                "The closing publication does not identify a handoff for this step.".into(),
+            );
         }
         let page = publication_page(api, sid, owner, message)?;
         let item = &page["items"][0];
-        if page["publication_run_id"] != owner || item["id"] != message
-            || item["session_id"] != sid || item["step_id"] != id
-            || item["kind"] != "communication" || !item["recipient"].is_null()
+        if page["publication_run_id"] != owner
+            || item["id"] != message
+            || item["session_id"] != sid
+            || item["step_id"] != id
+            || item["kind"] != "communication"
+            || !item["recipient"].is_null()
             || (item["actor"] != "SessionSpirit" && item["actor"] != record["role"])
         {
             result["unresolved_publication"] = json!(message);
@@ -276,14 +327,14 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
     let mut more = session["conversation_has_more"] != false;
     while more && legacy.is_none() {
         let Some(seq) = before else { break };
-        let page = api.request(
-            &["sessions", sid, "messages"],
-            &[
+        let page = api.messages(
+            sid,
+            vec![
                 ("response_step_id", id.into()),
+                ("include_work", "false".into()),
                 ("before", seq.to_string()),
                 ("limit", "80".into()),
             ],
-            None,
         )?;
         if closing_message(&page["items"], record, result) {
             return Ok(());
@@ -312,7 +363,7 @@ fn read_result(api: &ResearchApi, session: &Value, step: &Value, result: &mut Va
     } else if let Some(note) = record["trace"].get("last_communication") {
         result["last_communication"] = note.clone();
     }
-    if result["answer"].is_null() && !has_outputs(&result["outputs"]) {
+    if result["answer"].is_null() && !has_files(result) {
         if let Some(previous) = display::previous_files_step(record) {
             result["previous_files_step"] = json!(previous);
         }
@@ -332,9 +383,15 @@ pub(super) fn adjustment_error(session: &Value) -> Option<&Value> {
         field(error, "code"),
     ) {
         ("needs_attention", "external_tools", "budget_closing_conflict")
-            if !error["details"]["closing_reservation_run_id"].is_null() => closing_conflict(session),
+            if !error["details"]["closing_reservation_run_id"].is_null() =>
+        {
+            closing_conflict(session)
+        }
         ("budget_exhausted", "external_tools", "budget_input_too_large")
-            if error["details"]["run_id"] == run["id"] => None,
+            if error["details"]["run_id"] == run["id"] =>
+        {
+            None
+        }
         ("needs_attention", "context_limit" | "context_refresh", "needs_capacity")
         | ("needs_attention", "external_tools", "budget_closing_conflict")
         | (
@@ -387,12 +444,17 @@ pub(super) fn handoff_error(session: &Value) -> Option<&Value> {
 
 fn retry_chat(api: &ResearchApi, session: &Value) -> Option<String> {
     let id = field(session, "id");
-    if id.is_empty() || !session["deleted_at"].is_null()
+    if id.is_empty()
+        || !session["deleted_at"].is_null()
         || super::reply::current(session)?["id"] != session["main_run"]["id"]
     {
         return None;
     }
-    Some(format!("{} chat --session {}", api.command_prefix(), super::routing::shell_arg(id)))
+    Some(format!(
+        "{} chat --session {}",
+        api.command_prefix(),
+        super::routing::shell_arg(id)
+    ))
 }
 
 fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
@@ -469,8 +531,10 @@ fn summary(api: &ResearchApi, session: &Value) -> Result<Value> {
         if error["code"] == "needs_capacity" {
             data["error"]["job_id"] = details["job_id"].clone();
         } else {
-            if matches!(field(main, "waiting_reason"), "external_tools" | "context_limit" | "context_refresh")
-                && details["run_id"].is_string()
+            if matches!(
+                field(main, "waiting_reason"),
+                "external_tools" | "context_limit" | "context_refresh"
+            ) && details["run_id"].is_string()
             {
                 data["error"]["waiting_on_run_id"] = details["run_id"].clone();
             }
@@ -586,24 +650,171 @@ fn start_recovery(
     )
 }
 
-pub(super) fn start(api: &ResearchApi, id: &str, command_id: &str, jsonl: bool) -> Result<Value> {
+pub(super) enum StartConflict {
+    Superseded,
+    ControlChanged,
+}
+
+pub(super) fn start_conflict(error: &(dyn std::error::Error + 'static)) -> Option<StartConflict> {
+    let failure = error.downcast_ref::<crate::ApiFailure>()?;
+    if failure.status != reqwest::StatusCode::CONFLICT {
+        return None;
+    }
+    match failure.code.as_deref()? {
+        "loop_superseded" => Some(StartConflict::Superseded),
+        "execution_control_conflict" => Some(StartConflict::ControlChanged),
+        _ => None,
+    }
+}
+
+// Continue only when Research is still processing this exact operation.
+// Never repeat a Loop start or treat an unrelated 503 as a pending receipt.
+pub(super) fn await_receipt(request: impl Fn() -> Result<Value>) -> Result<Value> {
+    loop {
+        let result = request();
+        let pending = result.as_ref().is_err_and(|error| {
+            error.downcast_ref::<crate::ApiFailure>().is_some_and(|e| {
+                e.status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    && e.code.as_deref() == Some("launch_pending")
+            })
+        });
+        if !pending {
+            return result;
+        }
+    }
+}
+
+fn confirmed_launch(api: &ResearchApi, id: &str, start_id: &str, receipt: bool) -> Option<Value> {
+    let saved = await_receipt(|| {
+        api.request(
+            &["sessions", id],
+            &[
+                ("view", "loop_receipt".into()),
+                ("command_id", start_id.into()),
+            ],
+            None,
+        )
+    })
+    .ok()?;
+    // A session view from an older service cannot identify the accepted command.
+    if saved["id"] != id
+        || saved["command_id"] != start_id
+        || !saved["current_loop"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    if receipt {
+        return Some(saved);
+    }
+    // A one-shot launch must still print a complete Session. A later Loop
+    // may have replaced the confirmed one between the two reads.
+    let session = api.session(id).ok()?;
+    (session["id"] == id && session["current_loop"] == saved["current_loop"]).then_some(session)
+}
+
+pub(super) fn start(
+    api: &ResearchApi,
+    id: &str,
+    command_id: &str,
+    jsonl: bool,
+    receipt: bool,
+) -> Result<Value> {
     // A closed output pipe must not prevent the accepted study from starting.
     let announced = if jsonl { session_line(id, 0) } else { Ok(()) };
     let start_id = format!("{command_id}:start");
+    let compact = receipt && api.shared.is_none();
+    let query = [("view", "receipt".into())];
     let session = api
         .request(
             &["sessions", id, "loops"],
-            &[],
+            if compact { &query } else { &[] },
             Some(&json!({"command_id": start_id})),
         )
-        .map_err(|error| {
+        .or_else(|error| {
+            let uncertain = error.is::<reqwest::Error>()
+                || error
+                    .downcast_ref::<crate::ApiFailure>()
+                    .is_some_and(|failure| failure.status.is_server_error());
+            if uncertain {
+                if let Some(saved) = confirmed_launch(api, id, &start_id, receipt) {
+                    return Ok(saved);
+                }
+            }
+            if let Some(conflict) = start_conflict(error.as_ref()) {
+                let prefix = api.command_prefix();
+                let session = super::routing::shell_arg(id);
+                return Err(match conflict {
+                    StartConflict::Superseded => format!(
+                        "Session {id} has moved on since this command started research. See {prefix} session history {session}."
+                    ),
+                    StartConflict::ControlChanged => format!(
+                        "Session {id} was created. Start rejected because session control changed. Check {prefix} status {session}."
+                    ),
+                });
+            }
             let recovery = start_recovery(api, id, command_id, &start_id, jsonl);
-            format!(
+            let (_, error) = reply::request_failure(error.as_ref());
+            Err(format!(
                 "Session {id} was created. Could not confirm research start. {error}\n{recovery}"
-            )
+            ))
         })?;
     announced?;
     Ok(session)
+}
+
+fn has_files(data: &Value) -> bool {
+    data["outputs"]["files"]
+        .as_array()
+        .is_some_and(|files| !files.is_empty())
+}
+
+fn earlier_message_hint(data: &Value, command: &str, id: &str) -> Option<String> {
+    let item = &data["earlier_step_message"];
+    let after = item["seq"].as_u64()?.checked_sub(1)?;
+    let kind = if item["kind"] == "response" {
+        "answer"
+    } else {
+        "update"
+    };
+    Some(format!(
+        "\nRead the earlier step {kind} with {command} session history {id} --after {after} --limit 1"
+    ))
+}
+
+fn missing_answer(data: &Value, command: &str, id: &str) -> String {
+    if data["unresolved_publication"].is_string() {
+        return format!(
+            "The closing message could not be resolved. Inspect {command} session history {id}."
+        );
+    }
+    let mut hint = String::from("No closing text was recorded.");
+    if let Some(earlier) = earlier_message_hint(data, command, id) {
+        hint.push_str(&earlier);
+    } else if let Some(seq) = data["last_communication"]["seq"]
+        .as_u64()
+        .filter(|n| *n > 0)
+    {
+        hint.push_str(&format!(
+            "\nRead the last step update with {command} session history {id} --after {} --limit 1",
+            seq - 1
+        ));
+    } else {
+        hint.push_str(&format!(" Inspect {command} session history {id}."));
+    }
+    if has_outputs(&data["outputs"]) {
+        hint.push_str(&format!(
+            "\nInspect output details with {command} session wait {id} --json"
+        ));
+    }
+    if !has_files(data) {
+        append_previous_files(&mut hint, data, command, id);
+        if let Some(path) = data["working_directory"].as_str() {
+            hint.push_str(&format!("\nWorking files: {}", display::plain(path)));
+        }
+    }
+    hint
 }
 
 fn append_previous_files(text: &mut String, data: &Value, command: &str, id: &str) {
@@ -631,6 +842,7 @@ pub(super) fn finish(
     }
     let followed = follow(api, id, json, &output, &mut cursor, initial);
     let command = api.command_prefix();
+    let session_id = id;
     let id = super::routing::shell_arg(id);
     // Reading an older page for the closing answer can fail after the last event.
     let resume = |error: Box<dyn std::error::Error>| {
@@ -646,7 +858,26 @@ pub(super) fn finish(
         } else {
             String::new()
         };
-        format!("{error}\nResume with {command} session wait {id}{mode}").into()
+        let resume = format!("{command} session wait {id}{mode}");
+        let (code, message) = reply::request_failure(error.as_ref());
+        if output.jsonl || json {
+            // Keep stdout limited to events and results. Only run has a launch receipt.
+            let status = error
+                .downcast_ref::<crate::ApiFailure>()
+                .map(|e| e.status.as_u16());
+            let detail = json!({
+                "type": "read_error", "id": session_id, "code": code, "message": message,
+                "http_status": status, "start_accepted": initial.map(|_| true),
+                "after": output.jsonl.then_some(cursor.events), "resume": resume,
+            });
+            return detail.to_string().into();
+        }
+        let accepted = if initial.is_some() {
+            "Research start accepted. "
+        } else {
+            ""
+        };
+        format!("{accepted}Could not read session {id}. {message}\nResume with {resume}").into()
     };
     let (session, result) = followed.map_err(resume)?;
     if output.jsonl {
@@ -656,25 +887,9 @@ pub(super) fn finish(
     } else if output.print {
         if result == "completed" {
             let data = summary(api, &session).map_err(resume)?;
-            let text = data["answer"].as_str().ok_or_else(|| {
-                if data["unresolved_publication"].is_string() {
-                    format!("The closing message could not be resolved. Inspect {command} session history {id}.")
-                } else if has_outputs(&data["outputs"]) {
-                    format!(
-                        "No closing text was recorded. Inspect the published outputs with {command} session wait {id} --json \
-                         or read the conversation with {command} session history {id}."
-                    )
-                } else {
-                    let mut hint = format!(
-                        "No closing text was recorded. Inspect {command} session history {id}."
-                    );
-                    append_previous_files(&mut hint, &data, &command, &id);
-                    if let Some(path) = data["working_directory"].as_str() {
-                        hint.push_str(&format!("\nWorking files: {}", display::plain(path)));
-                    }
-                    hint
-                }
-            })?;
+            let text = data["answer"]
+                .as_str()
+                .ok_or_else(|| missing_answer(&data, &command, &id))?;
             writeln!(io::stdout().lock(), "{}", display::plain(text))?;
         }
     } else {
@@ -745,15 +960,28 @@ fn follow(
     initial: Option<&Value>,
 ) -> Result<(Value, &'static str)> {
     let mut previous = String::new();
-    let mut compact = initial.is_some_and(|s| s.get("handoff_status").is_some());
+    let mut compact = initial.is_some_and(|s| {
+        s.get("handoff_status").is_some()
+            || (s.get("current_loop").is_some() && s.get("status").is_none())
+    });
     loop {
-        let mut progress = if compact {
+        let mut progress = if compact && output.jsonl {
+            api.request(
+                &["sessions", id],
+                &[
+                    ("view", "progress".into()),
+                    ("events_after", cursor.events.to_string()),
+                ],
+                None,
+            )
+        } else if compact {
             api.progress(id)
         } else {
-            api.workspace(id)
+            api.chat_workspace(id)
         }?;
+        let mut events = progress.get_mut("event_page").map(Value::take);
         if compact && outcome(&progress).is_some() {
-            progress = api.workspace(id)?;
+            progress = api.chat_workspace(id)?;
         }
         compact = progress.get("handoff_status").is_some();
         let stopped = outcome(&progress);
@@ -763,10 +991,19 @@ fn follow(
             } else {
                 u64::MAX
             };
+            // The closing workspace can include events committed after the
+            // progress read. Drain through its own cursor, including when the
+            // bundled page was empty or an older service omitted it.
             while cursor.events < end {
-                api.event_page(id, cursor, end, |event| {
-                    line(&json!({"type":"event","event":event}))
-                })?;
+                let emit = |event: &Value| line(&json!({"type":"event","event":event}));
+                if let Some(page) = events.take() {
+                    if stopped.is_some() && page.as_array().is_some_and(Vec::is_empty) {
+                        continue;
+                    }
+                    ResearchApi::emit_events(&page, cursor, end, emit)?;
+                } else {
+                    api.event_page(id, cursor, end, emit)?;
+                }
                 if !cursor.more_events || stopped.is_none() {
                     break;
                 }
@@ -810,14 +1047,21 @@ pub(super) fn report(
                 if data["unresolved_publication"].is_string() {
                     text.push_str("\n\nThe closing message could not be resolved.");
                 } else if data["answer"].is_null() {
-                    text.push_str(if has_outputs(&data["outputs"]) {
-                        "\n\nOutputs recorded without a closing answer."
+                    text.push_str(if has_files(&data) {
+                        "\n\nNo closing text."
+                    } else if display::file_errors(&data).next().is_some() {
+                        "\n\nNo closing answer. None of the declared files were available in the snapshot."
+                    } else if has_outputs(&data["outputs"]) {
+                        "\n\nNo closing text. No workspace files were attached."
                     } else {
                         "\n\nNo closing answer or outputs recorded for this step."
                     });
+                    if let Some(earlier) = earlier_message_hint(&data, &command, &id) {
+                        text.push_str(&earlier);
+                    }
                 }
                 append_previous_files(&mut text, &data, &command, &id);
-                if !has_outputs(&data["outputs"]) {
+                if !has_files(&data) {
                     text.push_str("\nBrowse current files in chat with /files");
                     if display::results_directory(s).is_some() || api.shared.is_some() {
                         text.push_str(" or /results");
@@ -848,6 +1092,232 @@ pub(super) fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_launch_replies_never_resend_or_follow_another_command() -> Result<()> {
+        use axum::{
+            extract::Query,
+            http::StatusCode,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::{
+            collections::HashMap,
+            sync::{Arc, Mutex},
+        };
+
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let listener = server.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let base = format!("http://{}/", listener.local_addr()?).parse()?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let writes = seen.clone();
+        let reads = seen.clone();
+        let app = Router::new()
+            .route(
+                "/v1/research/sessions/S/loops",
+                post(move |Json(body): Json<Value>| async move {
+                    let id = field(&body, "command_id");
+                    writes.lock().unwrap().push(format!("POST {id}"));
+                    match id {
+                        "ok:start" => (StatusCode::OK, Json(json!({"id":"S","current_loop":"A"}))),
+                        "earlier:start" => (
+                            StatusCode::CONFLICT,
+                            Json(json!({"code":"loop_superseded","message":"An earlier Loop."})),
+                        ),
+                        "changed:start" => (
+                            StatusCode::CONFLICT,
+                            Json(json!({"code":"execution_control_conflict","message":"Control changed."})),
+                        ),
+                        "deny:start" => (StatusCode::CONFLICT, Json(json!({"message":"Rejected"}))),
+                        _ => (
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({"message":"Reply lost"})),
+                        ),
+                    }
+                }),
+            )
+            .route(
+                "/v1/research/sessions/S",
+                get(move |Query(q): Query<HashMap<String, String>>| async move {
+                    use axum::response::IntoResponse;
+                    if q.is_empty() {
+                        reads.lock().unwrap().push("GET session".into());
+                        return Json(
+                            json!({"id":"S","current_loop":"A","original_goal":"Measure"}),
+                        )
+                        .into_response();
+                    }
+                    assert_eq!(q["view"], "loop_receipt");
+                    let id = &q["command_id"];
+                    let mut seen = reads.lock().unwrap();
+                    seen.push(format!("GET {id}"));
+                    if id == "queued:start"
+                        && seen.iter().filter(|it| *it == "GET queued:start").count() < 3
+                    {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"code":"launch_pending"})),
+                        )
+                            .into_response();
+                    }
+                    if id == "busy:start" {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"code":"database_busy"})),
+                        )
+                            .into_response();
+                    }
+                    Json(match id.as_str() {
+                        "moved:start" => {
+                            json!({"id":"S","command_id":id,"current_loop":"previous"})
+                        }
+                        "wrong:start" => json!({"id":"another","command_id":id,"current_loop":"A"}),
+                        "legacy:start" => json!({"id":"S","current_loop":"A"}),
+                        "other:start" => {
+                            json!({"id":"S","command_id":"different","current_loop":"A"})
+                        }
+                        _ => json!({"id":"S","command_id":id,"current_loop":"A"}),
+                    })
+                    .into_response()
+                }),
+            );
+        server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
+        for key in ["ok", "lost #1", "queued"] {
+            assert_eq!(start(&api, "S", key, false, true)?["current_loop"], "A");
+        }
+        assert_eq!(
+            start(&api, "S", "one", false, false)?["original_goal"],
+            "Measure"
+        );
+        assert!(start(&api, "S", "moved", false, false).is_err());
+        let earlier = start(&api, "S", "earlier", false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(earlier.contains("session history S"));
+        assert!(!earlier.contains("--command-id"));
+        let direct = api
+            .command(
+                &["sessions", "S", "loops"],
+                json!({}),
+                Some("earlier:start".into()),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            start_conflict(direct.as_ref()),
+            Some(StartConflict::Superseded)
+        ));
+        assert!(!direct.to_string().contains("retrying"));
+        let changed = start(&api, "S", "changed", false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(changed.contains("status S"));
+        assert!(!changed.contains("--command-id") && !changed.contains("Retry"));
+        let direct = api
+            .command(
+                &["sessions", "S", "loops"],
+                json!({}),
+                Some("changed:start".into()),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            start_conflict(direct.as_ref()),
+            Some(StartConflict::ControlChanged)
+        ));
+        assert!(!direct.to_string().contains("retrying"));
+        for key in ["deny", "wrong", "legacy", "other", "busy"] {
+            let error = start(&api, "S", key, false, true).unwrap_err().to_string();
+            assert!(error.contains(if key == "deny" {
+                "Rejected"
+            } else {
+                "Reply lost"
+            }));
+            assert!(error.contains(&format!("--command-id {key}:start")));
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "POST ok:start",
+                "POST lost #1:start",
+                "GET lost #1:start",
+                "POST queued:start",
+                "GET queued:start",
+                "GET queued:start",
+                "GET queued:start",
+                "POST one:start",
+                "GET one:start",
+                "GET session",
+                "POST moved:start",
+                "GET moved:start",
+                "GET session",
+                "POST earlier:start",
+                "POST earlier:start",
+                "POST changed:start",
+                "POST changed:start",
+                "POST deny:start",
+                "POST wrong:start",
+                "GET wrong:start",
+                "POST legacy:start",
+                "GET legacy:start",
+                "POST other:start",
+                "GET other:start",
+                "POST busy:start",
+                "GET busy:start",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_errors_identify_the_session_without_claiming_a_new_start() -> Result<()> {
+        use axum::{http::StatusCode, routing::get, Router};
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let listener = server.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let base = format!("http://{}/?token=private-value", listener.local_addr()?).parse()?;
+        let app = Router::new()
+            .route(
+                "/v1/research/sessions/S",
+                get(|| async { (StatusCode::TOO_MANY_REQUESTS, "Read limit") }),
+            )
+            .route("/v1/research/sessions/T", get(|| async { "{broken" }));
+        server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = ResearchApi::new(&reqwest::blocking::Client::new(), &base);
+        let receipt = json!({"id":"S","current_loop":"A"});
+        let stream = Output {
+            jsonl: true,
+            print: false,
+        };
+        let error = finish(&api, "S", false, stream, 7, Some(&receipt))
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("private-value"));
+        let detail: Value = serde_json::from_str(&error)?;
+        assert_eq!(detail["type"], "read_error");
+        assert_eq!(detail["id"], "S");
+        assert_eq!(detail["http_status"], 429);
+        assert_eq!(detail["start_accepted"], true);
+        assert_eq!(detail["after"], 7);
+        assert!(field(&detail, "resume").ends_with(" session wait S --jsonl --after 7"));
+
+        let summary = Output {
+            jsonl: false,
+            print: false,
+        };
+        let error = finish(&api, "T", true, summary, 0, None)
+            .unwrap_err()
+            .to_string();
+        let detail: Value = serde_json::from_str(&error)?;
+        assert_eq!(detail["code"], "invalid_json");
+        assert!(detail["start_accepted"].is_null() && detail["after"].is_null());
+        assert!(field(&detail, "resume").ends_with(" session wait T --json"));
+        Ok(())
+    }
 
     #[test]
     fn completion_does_not_publish_a_file_mentioned_in_a_progress_message() {
@@ -1051,21 +1521,34 @@ mod tests {
         }});
         let result = summary(&api, &session).unwrap();
         assert_eq!(result["run_id"], "current");
-        assert_eq!(result["error"], json!({
-            "code":"configuration_incomplete","message":"Select a model service"
-        }));
+        assert_eq!(
+            result["error"],
+            json!({
+                "code":"configuration_incomplete","message":"Select a model service"
+            })
+        );
         assert!(result.get("retry_command").is_none());
 
         session["id"] = json!("session1");
-        session["runs"] = json!([{"id":"current","kind":"core","actor":"Agent1","status":"waiting"}]);
+        session["runs"] =
+            json!([{"id":"current","kind":"core","actor":"Agent1","status":"waiting"}]);
         session["main_run"]["error"]["details"]["missing_connection_id"] = json!("lab");
         let result = summary(&api, &session).unwrap();
-        assert_eq!(result["error"]["details"], json!({"missing_connection_id":"lab"}));
+        assert_eq!(
+            result["error"]["details"],
+            json!({"missing_connection_id":"lab"})
+        );
         assert_eq!(result["retry_command"], "/retry");
-        assert_eq!(result["chat_command"], format!("{} chat --session session1", api.command_prefix()));
+        assert_eq!(
+            result["chat_command"],
+            format!("{} chat --session session1", api.command_prefix())
+        );
 
         session["runs"][0]["id"] = json!("newer");
-        assert!(summary(&api, &session).unwrap().get("retry_command").is_none());
+        assert!(summary(&api, &session)
+            .unwrap()
+            .get("retry_command")
+            .is_none());
         session["execution_control"] = json!({"state":"paused"});
         assert!(summary(&api, &session).unwrap().get("error").is_none());
         session["execution_control"] = Value::Null;
@@ -1213,6 +1696,98 @@ mod tests {
     }
 
     #[test]
+    fn step_update_is_labeled_once_and_stays_separate_from_later_replies() {
+        let result = json!({"step": 3,"answer":null,"last_communication":{
+            "id":"original","seq":17,"text":"Read at 5 K","actor":"SessionSpirit"},
+            "outputs":{"files":[],"file_errors":[{"artifact_index":1,"path":"lost.csv","code":"missing"}]}});
+        let later = json!({"id":"later","actor":"SessionSpirit","kind":"response",
+                          "content":[{"type":"text","text":"Later reply"}]});
+        let original = json!({"id":"original","actor":"SessionSpirit","kind":"communication",
+                             "content":[{"type":"text","text":"Read at 5 K"}]});
+        for messages in [json!([later]), json!([original, later])] {
+            let text = display::session_text(
+                &json!({"conversation":messages}),
+                "Complete",
+                false,
+                "cli",
+                Some(&result),
+            );
+            assert_eq!(text.matches("Read at 5 K").count(), 1);
+            assert!(text.contains("Step 3 update · Message 17"));
+            assert!(!text.contains("Closing publication"));
+            assert!(text.contains(
+                "\n\nFiles from Step 3 · artifacts[n]\n[1] Missing from snapshot: lost.csv"
+            ));
+        }
+        let help = missing_answer(&result, "cli", "study");
+        assert!(help.contains("session history study --after 16 --limit 1"));
+        assert!(!help.contains("Read at 5 K"));
+        assert!(!has_files(&result));
+    }
+
+    #[test]
+    fn closing_file_errors_survive_history_and_wait_without_repeating_the_message() {
+        let step = json!({"id":"s","role":"Agent1","run_id":"core"});
+        let messages = json!([{"id":"m","step_id":"s","actor":"Agent1","source_run_id":"core",
+            "kind":"response","content":[{"type":"text","text":"Fit complete"}],
+            "outputs":{"files":[],"file_errors":[{"artifact_index":0,"path":"study/fit.csv",
+                "snapshot_id":"saved","snapshot_path":"fit.csv","code":"missing"}]}}]);
+        let mut result = json!({});
+        assert!(closing_message(&messages, &step, &mut result));
+        result["step"] = json!(1);
+        assert_eq!(result["answer"], "Fit complete");
+        assert_eq!(result["outputs"], messages[0]["outputs"]);
+        assert!(display::message(&messages[0]).contains("Missing from snapshot: study/fit.csv"));
+        for session in [json!({"conversation":messages}), json!({})] {
+            let text = display::session_text(&session, "Complete", false, "cli", Some(&result));
+            assert!(!text.contains("Files from Step 1"));
+            if session.get("conversation").is_none() {
+                assert!(text.contains("Closing publication files"));
+            }
+            assert_eq!(
+                text.matches("Missing from snapshot: study/fit.csv").count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_only_closing_points_to_earlier_prose_without_merging_publications() {
+        let step = json!({"id":"s","role":"Agent1","run_id":"core"});
+        for (kind, label) in [("response", "answer"), ("communication", "update")] {
+            let mut messages = json!([
+                {"id":"first","seq":8,"step_id":"s","actor":"Agent1","source_run_id":"core",
+                 "kind":kind,"content":[{"type":"text","text":"Earlier explanation"}],
+                 "outputs":{"files":[{"path":"earlier.md"}]}},
+                {"id":"last","seq":12,"step_id":"s","kind":"response","actor":"SessionSpirit",
+                 "content":[],"outputs":{"files":[{"path":"only.csv"}]}}
+            ]);
+            let mut data = json!({"outcome":"completed"});
+            assert!(closing_message(&messages, &step, &mut data));
+            assert!(data["answer"].is_null());
+            assert_eq!(data["publication_message_id"], "last");
+            assert_eq!(data["outputs"], messages[1]["outputs"]);
+            assert_eq!(data["earlier_step_message"]["id"], "first");
+            assert!(missing_answer(&data, "cli", "S").contains(&format!(
+                "earlier step {label} with cli session history S --after 7 --limit 1"
+            )));
+            for (key, invalid) in [
+                ("recipient", "Agent2"),
+                ("source_run_id", "side"),
+                ("step_id", "prior"),
+                ("actor", "human"),
+            ] {
+                let original = messages[0][key].take();
+                messages[0][key] = json!(invalid);
+                let mut result = json!({"outcome":"completed"});
+                assert!(closing_message(&messages, &step, &mut result));
+                assert!(result.get("earlier_step_message").is_none());
+                messages[0][key] = original;
+            }
+        }
+    }
+
+    #[test]
     fn closing_message_skips_empty_handoffs_without_crossing_steps() {
         let step = json!({"id": "final","run_id":"core"});
         let mut result = json!({"outputs":{"files":[{"path":"prior.csv"}]}});
@@ -1319,7 +1894,10 @@ mod tests {
                 area: None,
             }),
         );
-        let prefix = format!("{} --project-owner=alice --shared-project=lab --host https://example.test:8800/team", crate::command_name());
+        let prefix = format!(
+            "{} --project-owner=alice --shared-project=lab --host https://example.test:8800/team",
+            crate::command_name()
+        );
         let q = if cfg!(windows) { '"' } else { '\'' };
         assert_eq!(api.command_prefix(), prefix);
         assert_eq!(
@@ -1374,7 +1952,10 @@ mod tests {
             "status":"waiting","waiting_reason":"budget_group",
             "error":{"code":"budget_input_too_large","message":"Request needs 201 tokens, 200 available."}
         }});
-        assert_eq!(summary(&api, &session).unwrap()["error"], session["main_run"]["error"]);
+        assert_eq!(
+            summary(&api, &session).unwrap()["error"],
+            session["main_run"]["error"]
+        );
         session["status"] = json!("waiting_for_condition");
         assert!(summary(&api, &session).unwrap().get("error").is_none());
     }
@@ -1393,10 +1974,13 @@ mod tests {
         let result = summary(&api, &session).unwrap();
         assert_eq!(result["outcome"], "budget_exhausted");
         assert_eq!(result["run_id"], "parent");
-        assert_eq!(result["error"], json!({
-            "code":"budget_input_too_large","message":"Request needs 201 tokens.",
-            "waiting_on_run_id":"child","budget_scope":"run"
-        }));
+        assert_eq!(
+            result["error"],
+            json!({
+                "code":"budget_input_too_large","message":"Request needs 201 tokens.",
+                "waiting_on_run_id":"child","budget_scope":"run"
+            })
+        );
         session["main_run"]["error"]["details"] = json!({"run_id":"child"});
         let group = summary(&api, &session).unwrap();
         assert_eq!(group["error"]["waiting_on_run_id"], "child");

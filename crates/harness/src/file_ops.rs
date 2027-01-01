@@ -195,6 +195,9 @@ fn invoke_in_workspace(executor: &LocalExecutor, workspace: &aros_execution::Wor
 pub(crate) fn operation_view(receipt: &FileOperationReceipt) -> Value {
     let mut value = json!({"operation":receipt.operation,"path":receipt.path,"kind":receipt.kind});
     if let Some(source) = &receipt.source_path { value["source_path"] = json!(source); }
+    if receipt.operation == aros_protocol::FileOperation::Move && receipt.kind == EntryKind::File {
+        value["uri"] = json!(aros_execution::workspace_uri(&receipt.path));
+    }
     value
 }
 
@@ -562,7 +565,7 @@ mod tests {
         let result = invoke_in_workspace(&executor, executor.workspace(), &call).unwrap();
         let ContentBlock::Text { text } = &result.content[0] else { panic!("operation result") };
         assert_eq!(serde_json::from_str::<Value>(text).unwrap(),
-            json!({"operation":"move","path":"result.bin","source_path":"source.bin","kind":"file"}));
+            json!({"operation":"move","path":"result.bin","source_path":"source.bin","kind":"file","uri":"workspace:///result.bin"}));
         let full = executor.move_file(&FileMoveRequest { command_id:Some("tool-move-science".into()),
             source:"source.bin".into(), destination:"result.bin".into(), expected_sha256:Some(receipt.sha256.clone()) }).unwrap();
         assert_eq!(full.sha256.as_deref(), Some(receipt.sha256.as_str()));

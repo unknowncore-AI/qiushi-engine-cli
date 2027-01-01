@@ -49,7 +49,7 @@ def read(service, session_id, *, target, revision=None):
     _target(target)
     if revision is not None:
         _revision(revision)
-    session = service.store.require("research_sessions", session_id)
+    session = service.store.require("research_sessions", session_id, columns="instructions,created_at")
     query = "SELECT * FROM research_instruction_versions WHERE session_id=:session AND target=:target"
     parameters = {"session": session_id, "target": target}
     if revision is not None:
@@ -93,8 +93,6 @@ def revise(service, session_id, *, target, content, expected_revision, reason, s
     transaction or performing gateway I/O. Exceptions roll back all writes;
     successful command replays never invoke it again.
     """
-    from aros_research.guidance_trace import enqueue_instruction
-
     _target(target)
     _revision(expected_revision)
     if not isinstance(content, str):
@@ -120,12 +118,10 @@ def revise(service, session_id, *, target, content, expected_revision, reason, s
             raise RevisionConflict(target, expected_revision, previous["revision"])
         if previous["revision"] == 0:
             _insert(service.db, previous)
-            enqueue_instruction(service, session_id, target, 0)
         result = {"session_id": session_id, "target": target,
                   "revision": previous["revision"] + 1, "content": content,
                   "reason": reason, "source": source, "command_id": command_id, "created_at": now()}
         _insert(service.db, result)
-        enqueue_instruction(service, session_id, target, result["revision"])
         service.store.event(session_id, "instructions_revised", {
             "target": target, "revision": result["revision"],
             "previous_revision": previous["revision"], "command_id": command_id,

@@ -184,9 +184,10 @@ def handoff_contract():
         "A genuinely new objective or increased investment needs the human's substantive choice. "
         "Pause, cancellation and exhausted resources are runtime events, "
         "not scientific completion. Preserve meaningful uncertainty without inventing extra work. "
-        "Only when all requested work ends, deliver any unpublished answer or correction in message in the person's "
-        "requested language. For file deliveries, check which version the person can open "
-        "and include the intended files in artifacts. "
+        "Only when all requested work ends, put any unpublished answer or correction in the top-level message "
+        "in the person's requested language. For file deliveries, check which version the person can open "
+        'and list each file in the top-level artifacts array as {"path": "relative/path"} or {"uri": "workspace:///..."}. '
+        "Nesting either field in handoff does not publish it. "
         "When a human choice is necessary, ask through the existing decision interface. Do not promise "
         "ongoing work unless the handoff actually schedules it; optional ideas need no automatic new Loop."
     )

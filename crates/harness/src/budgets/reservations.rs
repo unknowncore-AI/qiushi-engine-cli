@@ -697,6 +697,40 @@ mod tests {
     }
 
     #[test]
+    fn restart_replaces_a_settled_reservation_with_the_exhausted_group_wait() {
+        assert_exhausted_after_restart(Default::default());
+    }
+
+    fn assert_exhausted_after_restart(storage: aros_storage::StoreConfig) {
+        let fixture = Fixture::with_storage(Some(1_000), storage.clone());
+        fixture.run("holder");
+        let (turn, attempt) = fixture.admit("holder", None, &forecast(700, 0, 0)).unwrap();
+        fixture.run("earlier-waiter");
+        assert!(fixture.admit("earlier-waiter", None, &forecast(400, 0, 0)).is_none());
+        let waiter = fixture.harness.get_run("earlier-waiter").unwrap();
+        assert_eq!(waiter.error.unwrap().code, "budget_headroom_reserved");
+
+        // The final usage arrived, but the stream did not close before shutdown.
+        fixture.harness.inner.store.append_model_delta("holder", json!({
+            "turn_id":turn, "attempt_id":attempt, "event_type":"message",
+            "data":{"choices":[], "usage":{"prompt_tokens":700,"completion_tokens":300,"total_tokens":1000}}
+        })).unwrap();
+        let path = fixture.root.path().join("harness.sqlite");
+        drop(fixture.harness);
+        let harness = Harness::open_with_storage(&path, fixture.executor.clone(), Default::default(), storage.clone()).unwrap();
+        let after = harness.get_run("earlier-waiter").unwrap();
+        assert_eq!(harness.budget_group("group").unwrap().usage.total_tokens, Some(1_000));
+        assert_eq!(after.status, RunStatus::Waiting);
+        assert_eq!(after.waiting_reason.as_deref(), Some("budget_group"));
+        assert_eq!(after.error, Some(HarnessError::InvalidRequest("shared model token budget reached".into()).info()));
+        assert_eq!(after.turn_count, 0);
+        assert_eq!(after.last_event_seq, waiter.last_event_seq + 1);
+        drop(harness);
+        let reopened = Harness::open_with_storage(path, fixture.executor, Default::default(), storage).unwrap();
+        assert_eq!(reopened.get_run("earlier-waiter").unwrap(), after);
+    }
+
+    #[test]
     fn restart_reattaches_reserved_waits_without_releasing_human_waits() {
         let mut fixture = Fixture::new(Some(10_000));
         fixture.run("holder");
@@ -856,11 +890,61 @@ mod tests {
         }) };
         assert_single_closing_owner(storage.domain("owner"));
         assert_unreported_settlement(storage.domain("missing"));
+        assert_interrupted_stream(storage.domain("stream"));
+        assert_exhausted_after_restart(storage.domain("exhausted"));
         assert_historical_usage(storage.domain("history"));
         assert_later_input(storage.domain("later"));
         let fixture = Fixture::with_storage(Some(10_000), storage);
         let retained = prepare_release_waiters(&fixture);
         assert_released_waiters(&fixture, &retained);
+    }
+
+    #[test]
+    fn interrupted_stream_requires_all_choices_to_finish_across_pages() {
+        assert_interrupted_stream(Default::default());
+    }
+
+    fn assert_interrupted_stream(storage: aros_storage::StoreConfig) {
+        let fixture = Fixture::with_storage(Some(10_000), storage);
+        let harness = &fixture.harness;
+        for (id, expected) in [("partial", None), ("final", Some(38))] {
+            fixture.run(id);
+            let (turn, attempt) = fixture.admit(id, None, &forecast(800, 1500, 1500)).unwrap();
+            let delta = |data| json!({"turn_id":turn,"attempt_id":attempt,"event_type":"message","data":data});
+            let store = &harness.inner.store;
+            store.append_model_delta(id, delta(json!({
+                "choices":[{"index":0,"finish_reason":null}],
+                "usage":{"prompt_tokens_details":{"cached_tokens":9,"audio_tokens":2}}
+            }))).unwrap();
+            let fragments = vec![delta(json!({"choices":[{"index":1,"delta":{"content":"Δ"}}]})); 128];
+            for _ in 0..3 {
+                store.append_model_deltas(id, &fragments).unwrap();
+            }
+            let mut choices = vec![json!({"index":1,"finish_reason":"stop"})];
+            if id == "final" {
+                choices.push(json!({"index":0,"finish_reason":"stop"}));
+            }
+            store.append_model_delta(id, delta(json!({"choices":choices,
+                "usage":{"prompt_tokens":31,"completion_tokens":7,"total_tokens":38,
+                    "prompt_tokens_details":{"audio_tokens":3}}}))).unwrap();
+            let error = HarnessError::Provider("Stream closed before DONE".into());
+            harness.record_attempt_error(id, &turn, &attempt, &error, "failed").unwrap();
+            assert_eq!(harness.run_usage_summary(id).unwrap().total_tokens, expected);
+            let db = store.connection.lock().unwrap();
+            let saved = || db.query_row(Sql::new("saved interrupted cost",
+                "SELECT projection,reference_usage FROM attempt_costs WHERE attempt_id=?1",
+                "SELECT projection,reference_usage FROM attempt_costs WHERE attempt_id=$1"),
+                [&attempt], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?))).unwrap();
+            let initial = saved();
+            let raw: Value = serde_json::from_str(&initial.1).unwrap();
+            if expected.is_some() {
+                assert_eq!(raw["usage"]["prompt_tokens_details"], json!({"cached_tokens":9,"audio_tokens":3}));
+            } else {
+                assert!(raw.is_null());
+            }
+            crate::costs::record(&db, &attempt).unwrap();
+            assert_eq!(saved(), initial, "repricing from durable events must reproduce the live counters");
+        }
     }
 
     #[test]

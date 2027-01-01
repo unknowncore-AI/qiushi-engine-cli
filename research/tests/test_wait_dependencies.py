@@ -39,9 +39,9 @@ class WaitDependencies(TestCase):
         self.runs[run_id] = {"status": "waiting", "waiting_reason": "external_tools", "spec": spec}
         return run
 
-    def wait(self, run, call="watch", **condition):
+    def wait(self, run, call="watch", *, link_wait_input=False, **condition):
         reply = self.service.handle_session(run["session_id"], {"action": "wait_for", "condition": condition},
-                         actor=run["actor"], run_id=run["id"], tool_call_id=call)
+                         actor=run["actor"], run_id=run["id"], tool_call_id=call, link_wait_input=link_wait_input)
         if reply["status"] == "completed":
             return json.loads(reply["result"]["content"][0]["text"])
         return reply
@@ -100,6 +100,47 @@ class WaitDependencies(TestCase):
         self.assertEqual(result["status"], "human_input")
         self.assertEqual(result["human_message"]["id"], message["id"])
 
+    def test_mixed_waits_release_the_current_turn_in_either_order(self):
+        from aros_research.core.dispatch import observe
+        from aros_research.support_results import wait_notice
+
+        peer = self.observe(self.session())
+        snapshot = self.runs[peer["id"]]
+        condition = {"not_before": 4000000000}
+        watch = {"name": "session", "tool_call_id": "watch",
+                 "arguments": {"action": "wait_for", "condition": condition}}
+        lookup = {"name": "knowledge", "tool_call_id": "lookup",
+                  "arguments": {"request": "Identify independent measurements."}}
+        request = {"message_id": "request", "role": "assistant", "tool_calls": [watch, lookup]}
+        snapshot.update(messages=[request], revision=1)
+        observe(self.service, snapshot)
+        self.assertEqual(self.wait(peer, **condition)["status"], "waiting_for_condition")
+        receipt = {"message_id": "response", "role": "tool", "tool_call_id": "lookup"}
+        snapshot.update(messages=[request, receipt], revision=2)
+        observe(self.service, snapshot)
+        yielded = self.wait(peer, **condition)
+        self.assertEqual(yielded["status"], "support_update")
+        self.assertEqual(yielded["reason"], "another_wait_returned")
+        self.assertLess(yielded["observed"]["time"], condition["not_before"])
+        self.assertEqual(self.wait(peer, **condition), yielded)
+        self.assertEqual(self.wait(peer, "later", **condition)["status"], "waiting_for_condition")
+
+        for kind in ("ttcs", "knowledge"):
+            other = dict(lookup, name=kind, arguments={"action": "wait", "task_id": "study"})
+            snapshot["messages"] = [dict(request, tool_calls=[other, watch]),
+                                    dict(receipt, tool_call_id="watch")]
+            notice = wait_notice(self.service, snapshot["spec"], kind, "study", snapshot=snapshot)
+            self.assertEqual(notice, {"task_id": "study", "terminal": False, "status": "support_update",
+                                      "reason": "another_wait_returned"})
+
+    def test_one_wait_preserves_all_of_its_conditions(self):
+        peer = self.observe(self.session())
+        first, second = (self.observe(self.session())["id"] for _ in range(2))
+        self.runs[first]["status"] = "completed"
+        self.assertEqual(self.wait(peer, run_ids=[first, second])["status"], "waiting_for_condition")
+        self.runs[second]["status"] = "completed"
+        self.assertEqual(self.wait(peer, run_ids=[first, second])["status"], "ready")
+
     def test_wait_distinguishes_a_goal_edit_from_a_message_with_the_same_text(self):
         from aros_research.human_identity import human_request
 
@@ -128,7 +169,67 @@ class WaitDependencies(TestCase):
                                  include_snapshot=False)
         self.assertEqual(self.wait(peer, not_before=until), result)
 
+    def test_wait_recognizes_original_and_reassigned_input_ids_without_rereading_seen_bodies(self):
+        from unittest.mock import patch
+
+        session = self.session()
+        run = self.observe(session)
+        text = "Reference\0Exclude the upper face."
+        first, reassigned, unread = [self.service.message(session, text, recipient=run["actor"]) for _ in range(3)]
+        self.service.message(session, text, recipient="Agent3")
+        prefix = f"input:{run['id']}:"
+        alias = "earlier-reply"
+        with self.service.store.transaction(session):
+            key = {"command": prefix + reassigned["id"]}
+            query = "SELECT payload FROM research_outbox WHERE command_id=:command"
+            payload = json.loads(self.service.store.one(query, key)["payload"])
+            payload["message_id"] = alias
+            self.service.db.execute("UPDATE research_outbox SET payload=:payload WHERE command_id=:command",
+                                    {**key, "payload": json.dumps(payload)})
+        messages = [{"role": "user", "message_id": mid} for mid in
+                    (first["id"] + ":" + run["id"], alias, unread["id"] + ":another-run")]
+        messages.append({"role": "assistant", "tool_calls": [{"tool_call_id": "watch"}]})
+        snapshot = {**self.runs[run["id"]], "revision": run["revision"], "messages": messages}
+        kwargs = dict(actor=run["actor"], run_id=run["id"], tool_call_id="watch", snapshot=snapshot)
+        arguments = {"action": "wait_for", "condition": {"not_before": 4000000000}}
+        reads = []
+        select = self.service.store.all
+
+        def record(sql, params=None):
+            rows = select(sql, params)
+            reads.extend(row["id"] for row in rows if "content" in row and "id" in row)
+            return rows
+
+        with patch.object(self.service.store, "all", record):
+            reply = self.service.handle_session(session, arguments, **kwargs)
+        body = json.loads(reply["result"]["content"][0]["text"])
+        self.assertEqual([item["id"] for item in body["human_messages"]], [unread["id"]])
+        self.assertEqual(body["human_message"]["content"], [{"type": "text", "text": text}])
+        self.assertEqual(reads, [unread["id"]])
+        self.assertEqual(self.service.handle_session(session, arguments, **kwargs), reply)
+
+    def test_wait_links_only_the_latest_message_and_replays_the_original_shape(self):
+        session = self.session()
+        run = self.observe(session)
+        condition = {"not_before": 4000000000}
+        self.wait(run, **condition)
+        same = "Use the lower limit."
+        first = self.service.message(session, same)
+        latest = self.service.message(session, same, recipient=run["actor"])
+        receipt = self.wait(run, link_wait_input=True, **condition)
+        older, link = receipt["human_messages"]
+        self.assertEqual((older["id"], older["content"]), (first["id"], first["content"]))
+        self.assertEqual(link, {"id": latest["id"], "content_reference": "human_message"})
+        self.assertEqual(receipt["human_message"]["content"], latest["content"])
+        self.assertEqual(receipt["human_message"]["recipient"], run["actor"])
+        self.assertEqual(self.wait(run, **condition), receipt)
+
     def test_only_a_complete_wait_receipt_before_the_answer_covers_that_goal_edit(self):
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                self._check_wait_observation(linked)
+
+    def _check_wait_observation(self, linked):
         from aros_research.core.continuation_context import received_conversation_id
         from aros_research.spirit.communication import tool_result
 
@@ -140,7 +241,9 @@ class WaitDependencies(TestCase):
         self.assertEqual(self.wait(run, not_before=until)["status"], "waiting_for_condition")
         text = "Exclude uncalibrated values below 3 degrees."
         self.service.revise_goal(session, text, reason="New limit", expected_revision=1, include_snapshot=False)
-        receipt = self.wait(run, not_before=until)
+        receipt = self.wait(run, not_before=until, link_wait_input=linked)
+        self.assertEqual(self.wait(run, not_before=until, link_wait_input=not linked), receipt)
+        self.assertEqual(json.dumps(receipt).count(text), 1 if linked else 2)
         source = receipt["human_message"]["id"]
         request = {"message_id": "request", "role": "assistant", "tool_calls": [
             {"tool_call_id": "watch", "name": "session", "arguments": {"action": "wait_for"}}]}

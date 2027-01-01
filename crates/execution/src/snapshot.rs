@@ -9,7 +9,7 @@ pub(crate) use purge::SnapshotPurgePlan;
 use crate::{process::now, storage, ExecutionError, LocalExecutor, Result, Workspace};
 use cap_std::fs::{Dir, Metadata, OpenOptions};
 use aros_protocol::{
-    WorkspaceSnapshot, WorkspaceSnapshotRequest, WorkspaceSnapshotRestore,
+    SnapshotInspection, WorkspaceSnapshot, WorkspaceSnapshotRequest, WorkspaceSnapshotRestore,
     WorkspaceSnapshotRestoreRequest,
 };
 use serde::{Deserialize, Serialize};
@@ -99,13 +99,24 @@ impl LocalExecutor {
     /// read fail the capture; this is not a filesystem-wide freeze operation.
     /// Exclusions are explicit glob patterns relative to the captured directory.
     pub fn snapshot(&self, request: &WorkspaceSnapshotRequest) -> Result<WorkspaceSnapshot> {
+        Ok(self.inspect_snapshot(request, Vec::new())?.snapshot)
+    }
+
+    /// The requested paths are a view of a capture, not part of its identity.
+    /// A replay can inspect different paths without capturing the live tree again.
+    pub fn inspect_snapshot(
+        &self,
+        request: &WorkspaceSnapshotRequest,
+        paths: Vec<String>,
+    ) -> Result<SnapshotInspection> {
         let command = self.snapshot_command("capture", request.command_id.as_deref(), request)?;
         if let Some((path, _, _)) = &command {
             if let Some(record) = read_record::<WorkspaceSnapshot>(path)? {
-                return Ok(record.result);
+                let files = self.inspect_saved(&record.result.snapshot_id, paths);
+                return Ok(SnapshotInspection { snapshot: record.result, files });
             }
         }
-        let result = self.capture_snapshot(request)?;
+        let result = self.capture_snapshot(request, paths)?;
         if let Some((path, _command_lock, hash)) = command {
             storage::write_json(
                 &path,
@@ -113,13 +124,17 @@ impl LocalExecutor {
                     payload: hash,
                     published: true,
                     publication_identity: None,
-                    result: result.clone(),
+                    result: &result.snapshot,
                 },
             )?;
         }
         Ok(result)
     }
-    fn capture_snapshot(&self, request: &WorkspaceSnapshotRequest) -> Result<WorkspaceSnapshot> {
+    fn capture_snapshot(
+        &self,
+        request: &WorkspaceSnapshotRequest,
+        paths: Vec<String>,
+    ) -> Result<SnapshotInspection> {
         let _store_lock = self.snapshot_store_lock(false)?;
         let scope = self.workspace.resolve_existing(&request.relative_path)?;
         let directory = self.workspace.open_directory(&scope)?;
@@ -188,7 +203,11 @@ impl LocalExecutor {
             &result,
         )?;
         candidates.remember(&snapshot_id);
-        Ok(result)
+        let files = view::inspect_files(&store, paths, |name| {
+            manifest.entries.binary_search_by(|entry| entry.path.as_str().cmp(name))
+                .ok().map(|index| &manifest.entries[index])
+        });
+        Ok(SnapshotInspection { snapshot: result, files })
     }
 
     /// Verify every retained blob before publishing a new tree. Links retain
@@ -200,13 +219,18 @@ impl LocalExecutor {
         target: impl AsRef<Path>,
     ) -> Result<WorkspaceSnapshotRestore> {
         let _store_lock = self.snapshot_store_lock(false)?;
-        self.restore_inner(id, target.as_ref(), None)
+        self.restore_inner(id, target.as_ref(), None, None)
     }
     pub fn restore_snapshot_command(
         &self,
         request: &WorkspaceSnapshotRestoreRequest,
     ) -> Result<WorkspaceSnapshotRestore> {
         let command = self.snapshot_command("restore", request.command_id.as_deref(), request)?;
+        let target = Path::new(&request.target_root);
+        let missing_parent = match target.parent() {
+            Some(parent) if parent.starts_with(self.workspace.root()) && !parent.try_exists()? => Some(parent),
+            _ => None,
+        };
         let _store_lock = self.snapshot_store_lock(false)?;
         if let Some((path, _, _)) = &command {
             if let Some(mut record) = read_record::<WorkspaceSnapshotRestore>(path)? {
@@ -215,23 +239,26 @@ impl LocalExecutor {
                 }
                 // Rename can succeed before its receipt update. Only recover a
                 // matching published tree; never replace an existing target.
-                let target = self.restore_target(Path::new(&record.result.workspace_root))?;
-                if target.metadata()?.is_some() {
-                    if record.publication_identity.as_deref()
-                        != Some(target.identity()?.as_str())
-                    {
-                        return Err(invalid("restore target identity differs from this command's prepared directory"));
+                if missing_parent.is_none() {
+                    let target = self.restore_target(Path::new(&record.result.workspace_root))?;
+                    if target.metadata()?.is_some() {
+                        if record.publication_identity.as_deref()
+                            != Some(target.identity()?.as_str())
+                        {
+                            return Err(invalid("restore target identity differs from this command's prepared directory"));
+                        }
+                        self.verify_restored(&request.snapshot_id, &target)?;
+                        record.published = true;
+                        storage::write_json(path, &record)?;
+                        return Ok(record.result);
                     }
-                    self.verify_restored(&request.snapshot_id, &target)?;
-                    record.published = true;
-                    storage::write_json(path, &record)?;
-                    return Ok(record.result);
                 }
             }
         }
         self.restore_inner(
             &request.snapshot_id,
-            Path::new(&request.target_root),
+            target,
+            missing_parent,
             command.as_ref().map(|(p, _, h)| (p.as_path(), h.as_str())),
         )
     }
@@ -239,6 +266,7 @@ impl LocalExecutor {
         &self,
         id: &str,
         target: &Path,
+        missing_parent: Option<&Path>,
         command: Option<(&Path, &str)>,
     ) -> Result<WorkspaceSnapshotRestore> {
         if !valid_digest(id) {
@@ -253,6 +281,13 @@ impl LocalExecutor {
         let manifest: Manifest = serde_json::from_slice(&encoded)?;
         if !matches!(manifest.version, 1 | 2) {
             return Err(invalid("unsupported snapshot version"));
+        }
+        if let Some(parent) = missing_parent {
+            let relative = self.workspace.root_relative(parent)?;
+            let prepared = self.workspace.ensure_directory(&relative.to_string_lossy())?;
+            if prepared != parent {
+                return Err(invalid("restore parent changed before preparation"));
+            }
         }
         let target = self.restore_target(target)?;
         if target.metadata()?.is_some() {

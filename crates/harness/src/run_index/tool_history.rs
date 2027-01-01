@@ -13,17 +13,28 @@ fn text_field(postgres: bool, field: &str) -> String {
     format!("CASE WHEN {kind} THEN SUBSTR({value},1,240) END")
 }
 
+const SQLITE_TOOL_ERROR: &str =
+    "COALESCE(json_extract(t.index_data,'$.is_error'),json_extract(t.result,'$.is_error'))";
+
 fn projection(postgres: bool, sequence: &str) -> String {
-    let name = if postgres { "t.index_data::jsonb->>'name_json'" } else { "json_extract(t.call,'$.name')" };
+    // SQLite keeps old rows without an index. Only those rows need the
+    // original call and result. A missing title is normal on indexed calls.
+    let name = if postgres { "t.index_data::jsonb->>'name_json'" } else {
+        "COALESCE(json_extract(t.index_data,'$.name'),json_extract(t.call,'$.name'))"
+    };
     let title = if postgres { "t.index_data::jsonb->>'title_json'".into() } else {
         let fields = ["query", "queries[0]", "question", "request", "title", "path", "url", "sources[0]", "sources[0].url", "sources[0].path"]
             .iter().map(|key| text_field(false, &format!("arguments.{key}"))).collect::<Vec<_>>().join(",");
-        format!("COALESCE({fields})")
+        format!("CASE WHEN json_type(t.index_data,'$.title_json') IS NULL THEN COALESCE({fields}) \
+            ELSE json_extract(json_extract(t.index_data,'$.title_json'),'$') END")
     };
     let error = if postgres { "(t.index_data::jsonb->>'is_error')::boolean" }
-        else { "json_extract(t.result,'$.is_error')" };
-    format!("{sequence},t.run_id,t.turn_id,t.tool_call_id,{name},{},{title},t.status,{error}",
-        text_field(postgres, "arguments.action"))
+        else { SQLITE_TOOL_ERROR };
+    let action = if postgres { text_field(true, "arguments.action") } else {
+        format!("CASE WHEN json_type(t.index_data,'$.arguments.action') IS NULL THEN {} \
+            ELSE SUBSTR(json_extract(t.index_data,'$.arguments.action'),1,240) END", text_field(false, "arguments.action"))
+    };
+    format!("{sequence},t.run_id,t.turn_id,t.tool_call_id,{name},{action},{title},t.status,{error}")
 }
 
 fn entries(rows: Vec<Row>, postgres: bool) -> Result<Vec<RunToolHistoryEntry>> {
@@ -93,11 +104,11 @@ fn statistics(postgres: bool, named: bool, exclude_observers: bool) -> String {
     let scoped = format!("SELECT r.run_id FROM runs r WHERE {}={} AND {}={} AND {}={}{observers}",
         field("scope.user_id"), parameter(1), field("scope.workspace_id"), parameter(2),
         field("domain.session_id"), parameter(3));
-    let tools = if postgres { "tool_calls t" } else { "tool_calls t INDEXED BY tools_statistics" };
-    let error = if postgres { "(t.index_data::jsonb->>'is_error')::boolean=true" }
-        else { "json_extract(t.result,'$.is_error')=1" };
-    // Keep the error expression in an index predicate, not an aggregate over
-    // result bodies. Both counts use only the compact statistics index.
+    let tools = if !postgres && named { "tool_calls t INDEXED BY tools_statistics" } else { "tool_calls t" };
+    // A GROUP BY aggregate can spool the whole result before testing the
+    // error flag. Filter first using the same compact field as the list.
+    let error = if postgres { "(t.index_data::jsonb->>'is_error')::boolean=true".into() }
+        else { format!("{SQLITE_TOOL_ERROR}=1") };
     let counts = |extra: &str| format!("SELECT t.run_id,t.status,COUNT(*) AS count \
         FROM scoped s JOIN {tools} ON t.run_id=s.run_id WHERE 1=1{filter}{extra} GROUP BY t.run_id,t.status");
     format!("WITH scoped AS ({scoped}), totals AS ({}), errors AS ({}) \
@@ -170,4 +181,102 @@ impl Harness {
             call: serde_json::from_str(&row.2)?, result: row.3.map(|s| serde_json::from_str(&s)).transpose()?,
             working_directory: row.4.unwrap_or_else(|| ".".into()) })
     }
+}
+
+impl Harness {
+    /// Project a canonical one-block result without loading its text. The
+    /// callback sees an empty string in its place and can read any interval
+    /// of the original JSON string (escaped bytes, excluding its quotes).
+    /// None asks the caller to use the existing complete-record reader.
+    pub fn project_tool_text<T>(
+        &self,
+        run_id: &str,
+        call_id: &str,
+        project: impl FnOnce(RunToolRecord, usize, usize, Option<&[(usize, usize)]>, &dyn Fn(usize, usize) -> Result<Vec<u8>>) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let mut db = self.inner.store.reader()?;
+        let tx = db.snapshot_transaction()?;
+        let meta = tx.query_row(Sql::new("indexed text tool",
+            "SELECT t.rowid,t.turn_id,t.status,t.call,t.index_data,octet_length(t.result),
+                    json_extract(r.snapshot,'$.spec.working_directory')
+             FROM tool_calls t JOIN runs r ON r.run_id=t.run_id
+             WHERE t.run_id=?1 AND t.tool_call_id=?2 AND json_extract(t.index_data,'$.text_bytes') IS NOT NULL",
+            "SELECT t.row_order,t.turn_id,t.status,t.call,t.index_data,octet_length(t.result),
+                    r.snapshot::jsonb#>>'{spec,working_directory}'
+             FROM tool_calls t JOIN runs r ON r.run_id=t.run_id
+             WHERE t.run_id=$1 AND t.tool_call_id=$2 AND t.index_data::jsonb ? 'text_bytes'"),
+            params![run_id, call_id], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?,
+                r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, usize>(5)?,
+                r.get::<_, Option<String>>(6)?))).optional()?;
+        let Some((row, turn_id, status, call, index, size, directory)) = meta else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        #[derive(Deserialize)]
+        struct TextIndex {
+            text_bytes: usize,
+            text_positions: Option<Vec<(usize, usize)>>,
+            is_error: bool,
+            execution_json: Option<String>,
+        }
+        let index: TextIndex = serde_json::from_str(&index)?;
+        let result = ToolResult {
+            tool_call_id: call_id.into(),
+            content: vec![ContentBlock::Text { text: String::new() }],
+            is_error: index.is_error,
+            execution_id: index.execution_json.as_deref().map(serde_json::from_str).transpose()?,
+            assets: vec![],
+        };
+        let template = serde_json::to_string(&result)?;
+        let Some((prefix, _)) = template.split_once(r#""text":"""#) else { return Ok(None) };
+        let start = prefix.len() + r#""text":""#.len();
+        let Some(encoded) = size.checked_sub(template.len()).filter(|n| *n >= index.text_bytes)
+            else { return Ok(None) };
+        let record = RunToolRecord {
+            run_id: run_id.into(), turn_id, status, call: serde_json::from_str(&call)?,
+            result: Some(result), working_directory: directory.unwrap_or_else(|| ".".into()),
+        };
+        let out = project(record, index.text_bytes, encoded, index.text_positions.as_deref(), &|offset, count| {
+            if offset > encoded || count > encoded - offset {
+                return Err(HarnessError::InvalidRequest("Outside the saved result".into()));
+            }
+            if tx.is_postgres() {
+                Ok(tx.query_row(Sql::new("saved result bytes", "",
+                    "SELECT substring(convert_to(result,'UTF8') FROM $3 FOR $4)
+                     FROM tool_calls WHERE run_id=$1 AND tool_call_id=$2"),
+                    params![run_id, call_id, start + offset + 1, count], |r| r.get(0))?)
+            } else {
+                Ok(tx.sqlite_cell_bytes("tool_calls", "result", row, start + offset, count)?)
+            }
+        })?;
+        tx.commit()?;
+        Ok(out)
+    }
+}
+
+#[test]
+fn sqlite_counts_indexed_and_legacy_errors_in_their_original_status() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(crate::store::queries::BASE_SCHEMA).unwrap();
+    db.execute_batch(Sql::new("fixture tools", r#"
+        INSERT INTO runs(run_id,snapshot) VALUES('r',
+            '{"spec":{"scope":{"user_id":"u","workspace_id":"w"},"domain":{"session_id":"s"}}}');
+        INSERT INTO turns(turn_id,run_id,ordinal,status,request) VALUES('t','r',1,'tools','{}');
+        INSERT INTO tool_calls(tool_call_id,run_id,turn_id,position,call,status,result,index_data) VALUES
+            ('a','r','t',0,'{"name":"read"}','completed','{"is_error":true}',NULL),
+            ('b','r','t',1,'{"name":"read"}','completed','{"is_error":false}','{"is_error":false}'),
+            ('c','r','t',2,'{"name":"write"}','completed','{"is_error":true}','{"is_error":true}'),
+            ('d','r','t',3,'{"name":"read"}','external',NULL,'{"is_error":null}');
+    "#, "")).unwrap();
+    let counts = |args: &[&str]| {
+        let sql = statistics(false, args.len() == 4, true);
+        db.query(Sql::new("tool counts", &sql, ""), args.iter().map(|v| Cell::Text((*v).into())).collect::<Vec<_>>()).unwrap()
+            .into_iter().map(|r| (
+                r.get::<_, String>(1).unwrap(), r.get::<_, u64>(2).unwrap(), r.get::<_, u64>(3).unwrap(),
+            )).collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(counts(&["u", "w", "s"]),
+        [("completed".into(), 3, 2), ("external".into(), 1, 0)].into());
+    assert_eq!(counts(&["u", "w", "s", "read"]),
+        [("completed".into(), 2, 1), ("external".into(), 1, 0)].into());
 }

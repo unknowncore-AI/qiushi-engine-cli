@@ -218,7 +218,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(phase = "controls", elapsed_ms = started.elapsed().as_millis(), "Preparing local Host");
     host = host.with_controls(args.data_dir.join("control.sqlite"), scope, profiles)?;
     tracing::info!(phase = "listener", elapsed_ms = started.elapsed().as_millis(), "Preparing local Host");
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    let listener = aros_host::bind_http(args.listen)?;
     let origin = args.public_origin.unwrap_or_else(|| {
         format!(
             "http://{}",
@@ -234,7 +234,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown = host.clone();
     #[cfg(feature = "licensing")]
     let _license_refresh = host.start_license_refresh();
-    axum::serve(aros_host::http_listener(listener), host.router())
+    axum::serve(aros_host::http_listener(listener), host.router().into_make_service())
         .with_graceful_shutdown(async move {
             if let Err(error) = shutdown_signal().await {
                 tracing::error!(%error,"Shutdown signal listener failed");

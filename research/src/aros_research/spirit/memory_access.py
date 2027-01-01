@@ -43,24 +43,35 @@ def sync_files(application, service, session_id):
     from ..database import migrate
     from ..long_memory.files import synchronize
     from ..workspace_layout import support_directory
-    from .memory import latest
+    import json
     from .memory_feedback import reference
 
     if not callable(getattr(service.gateway, "read_text", None)):
         return []
     migrate(service.db, "research_0018")
-    session = service.store.require("research_sessions", session_id)
+    session = service.store.one("""SELECT s.session_directory, (SELECT job_id FROM research_spirit_memory
+        WHERE session_id=s.id ORDER BY revision DESC LIMIT 1) AS latest_job
+        FROM research_sessions s WHERE s.id=:id""", {"id": session_id})
+    if session is None:
+        raise KeyError(session_id)
     path = support_directory(session_id, "memory", session_root=session["session_directory"]) + "/Spirit.md"
-    memory = owner(application, service)
+    # Until first publication there is no file to reconcile. A concurrent
+    # publication schedules its own sync, including after worker restart.
+    if not session["latest_job"]:
+        return [{"path": path, "status": "unpublished"}]
 
     def current():
-        saved = latest(service, session_id)
-        if not saved or not saved.get("job_id") or "memory" not in saved["content"]:
+        saved = service.store.one("""SELECT job_id,revision,content FROM research_spirit_memory
+            WHERE session_id=:id ORDER BY revision DESC LIMIT 1""", {"id": session_id})
+        if not saved or not saved["job_id"]:
             return None
-        return {"ref": reference(session_id, saved["job_id"], saved["revision"]), "content": saved["content"]["memory"]}
+        content = json.loads(saved["content"]).get("memory")
+        if not isinstance(content, str):
+            return None
+        return {"ref": reference(session_id, saved["job_id"], saved["revision"]), "content": content}
 
     def adopt(text, ref):
-        result = memory.revise(session_id, content=text, expected_revision=ref["revision"],
+        result = owner(application, service).revise(session_id, content=text, expected_revision=ref["revision"],
             command_id="spirit-memory-file:" + sha256((session_id + ":" + str(ref["revision"]) + ":" + text).encode()).hexdigest(),
             source={"kind": "file", "path": path})
         return {"ref": reference(session_id, result["job_id"], result["revision"])}

@@ -14,7 +14,6 @@ fn fixture() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(queries::BASE_SCHEMA).unwrap();
     db.execute_batch(queries::BUDGET_SCHEMA).unwrap();
-    db.execute_batch(Sql::new("fixture event projection", "ALTER TABLE events ADD COLUMN index_data TEXT", "")).unwrap();
     db.execute(
         Sql::new(
             "fixture run",
@@ -165,6 +164,29 @@ fn running_time_excludes_waits_and_pauses_and_answers_include_physical_retries()
         (1, 1)
     );
     assert_eq!(second.known_total_tokens - first.known_total_tokens, 11);
+}
+
+#[test]
+fn mixed_event_projections_retain_the_same_reply_boundaries() {
+    let db = fixture();
+    event(&db, 0, "created", json!({}));
+    event(&db, 1, "status_changed", json!({"status":"running"}));
+    attempt(&db, 1, "a", "completed", (Some(5), Some(3), Some(8)), Some(2));
+    message(&db, 3, 1, "first");
+    event(&db, 4, "message_added", json!({"turn_id":"turn-1",
+        "message":{"message_id":"data","role":"tool","content":[{"text":"光谱".repeat(200_000)}]}}));
+    attempt(&db, 2, "b", "completed", (Some(6), Some(2), Some(8)), Some(5));
+    message(&db, 6, 2, "second");
+    let expected = project(&db, "run", &at(7)).unwrap();
+    assert_eq!(expected.messages.len(), 2);
+    assert_eq!(expected.messages[1].known_total_tokens, 16);
+    db.execute_batch(Sql::new(
+        "old and compact events",
+        "UPDATE events SET index_data=CASE WHEN seq<=4 THEN NULL
+            ELSE json_remove(event,'$.data.message.content') END",
+        "",
+    )).unwrap();
+    assert_eq!(project(&db, "run", &at(7)).unwrap(), expected);
 }
 
 #[test]

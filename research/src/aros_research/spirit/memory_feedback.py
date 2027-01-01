@@ -76,9 +76,8 @@ def append_current(service, session_id, messages, *, tools=None):
 
 def publish(service, session_id, job_id, revision, through_event):
     """Called in the publication transaction; no model/Host I/O or new Run."""
-    from aros_research.trace_files import enqueue_memory
-
-    enqueue_memory(service, session_id, revision)
+    # The editable copy lives at memory/Spirit.md. Earlier texts remain
+    # addressable by job and revision without another file per publication.
     session = service.store.require("research_sessions", session_id)
     if session["cancelled"]:
         return

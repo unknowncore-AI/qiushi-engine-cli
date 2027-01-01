@@ -7,6 +7,7 @@ import json
 import uuid
 
 from aros_research.database import Connection, migrate
+from aros_research.loop_compat import OPERATIONS, command_request, metadata
 from aros_research.storage.heads import HEADS
 
 
@@ -56,8 +57,48 @@ class ResearchStore:
     def all(self, sql, parameters=None):
         return [dict(row) for row in self.db.execute(sql, parameters).fetchall()]
 
-    def require(self, table, identifier):
-        row = self.one(f"SELECT * FROM {table} WHERE id=:id", {"id": identifier})
+    def input_rows(self, query, parameters):
+        """Project the native input ID from the caller's scoped outbox rows."""
+        from sqlalchemy.exc import DataError
+        from aros_research.storage.sql import json_text
+
+        # PostgreSQL rejects an escaped NUL anywhere in an envelope. Avoid
+        # the cast inside a transaction, where an error would abort its owner.
+        if self.db.dialect != "postgresql" or not self.db.in_transaction:
+            field = json_text(self.db.dialect, "o.payload", "message_id")
+            try:
+                return self.all(query.format(input_id=field), parameters)
+            except DataError as error:
+                if getattr(error.orig, "sqlstate", None) != "22P05":
+                    raise
+        rows = self.all(query.format(input_id="o.payload"), parameters)
+        for row in rows:
+            row["input_id"] = json.loads(row["input_id"]).get("message_id")
+        return rows
+
+    def history_rows(self, columns, source, order, parameters):
+        """Read an ordered projection of scalar fields from a Session history."""
+        fields = ",".join(f"{expr} AS {key}" for key, expr in columns.items())
+        if self.db.dialect != "sqlite":
+            return self.all(f"SELECT {fields} FROM {source} ORDER BY {order}", parameters)
+
+        # sqlite3 releases and reacquires the GIL on every step. With several
+        # readers, return small groups in one step instead of one Run at a time.
+        # Keep the SQL rank since aggregate input order is not guaranteed.
+        groups = self.db.execute(f"""WITH ordered AS (
+                SELECT ROW_NUMBER() OVER (ORDER BY {order}) - 1 AS pos, {fields}
+                FROM {source})
+            SELECT json_group_array(json_array(pos,{','.join(columns)})) FROM ordered
+            GROUP BY pos / 256 ORDER BY pos / 256""", parameters)
+        rows = []
+        for group in groups:
+            batch = json.loads(group[0])
+            batch.sort(key=lambda item: item[0])
+            rows.extend(dict(zip(columns, values[1:])) for values in batch)
+        return rows
+
+    def require(self, table, identifier, *, columns="*"):
+        row = self.one(f"SELECT {columns} FROM {table} WHERE id=:id", {"id": identifier})
         if row is None:
             raise KeyError(identifier)
         return row
@@ -108,7 +149,6 @@ class ResearchStore:
         row = self.one("SELECT * FROM research_commands WHERE id=:id", {"id": command_id})
         if row is None:
             return None
-        from aros_research.loop_compat import command_request, metadata, OPERATIONS
         saved_operation = OPERATIONS.get(row["operation"], row["operation"])
         if (saved_operation != operation or
                 encode(command_request(operation, json.loads(row["request"]))) != encode(command_request(operation, request))):
@@ -116,12 +156,21 @@ class ResearchStore:
         return metadata(json.loads(row["result"]))
 
     def remember(self, command_id, operation, request, result):
-        if command_id:
-            self.db.execute("""INSERT INTO research_commands(id,operation,request,result)
-                VALUES(:id,:operation,:request,:result) ON CONFLICT(id) DO NOTHING""",
-                {"id": command_id, "operation": operation, "request": encode(request), "result": encode(result)})
-            if self.replay(command_id, operation, request) != result:
-                raise ValueError("Command identity already has a different result")
+        if not command_id:
+            return
+
+        encoded = encode(result)
+        inserted = self.db.execute("""INSERT INTO research_commands(id,operation,request,result)
+            VALUES(:id,:operation,:request,:result) ON CONFLICT(id) DO NOTHING""",
+            {"id": command_id, "operation": operation, "request": encode(request), "result": encoded})
+        # A fresh insert owns the exact request. Only a prior receipt or a
+        # legacy operation needs its saved request loaded and compared.
+        if inserted.rowcount == 1 and operation not in OPERATIONS:
+            saved = metadata(json.loads(encoded))
+        else:
+            saved = self.replay(command_id, operation, request)
+        if saved != result:
+            raise ValueError("Command identity already has a different result")
 
     def enqueue(self, session_id, run_id, operation, payload, command_id, *, serialized=None):
         self.db.execute("""INSERT INTO research_outbox

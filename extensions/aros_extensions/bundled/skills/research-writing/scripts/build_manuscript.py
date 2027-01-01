@@ -22,16 +22,17 @@ import subprocess
 import tempfile
 
 
-def _pdf_target(dependencies: Path) -> Path | None:
+def _pdf_target(dependencies: Path, project: Path) -> Path | None:
     # A project can set $jobname in .latexmkrc. Read the Make target emitted
     # for this run, even when latexmk reused an up-to-date PDF.
     with dependencies.open("rb") as stream:
         for line in stream:
             match = re.match(rb"^([^#\s].*?\.pdf)\s*:", line)
             if match:
-                path = Path(os.fsdecode(match[1]).replace("\\ ", " "))
-                if path.parent == dependencies.parent:
-                    return path
+                # latexmk can shorten an absolute -outdir under its working directory.
+                path = project / Path(os.fsdecode(match[1]).replace("\\ ", " "))
+                if path.parent.resolve() == dependencies.parent:
+                    return dependencies.parent / path.name
     return None
 
 
@@ -81,7 +82,7 @@ def build_manuscript(
             command, cwd=source.parent, env=env, stdout=stream,
             stderr=subprocess.STDOUT, check=False,
         )
-    pdf = _pdf_target(dependencies)
+    pdf = _pdf_target(dependencies, source.parent)
     log = pdf.with_suffix(".log") if pdf else build / f"{source.stem}.log"
     result: dict[str, object] = {
         "status": "failed", "returncode": completed.returncode,

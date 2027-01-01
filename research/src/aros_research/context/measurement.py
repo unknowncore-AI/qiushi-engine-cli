@@ -85,6 +85,27 @@ def summary_counter():
     return text_size if _encoding() is not None else None
 
 
+_PROSE_GROUP, _DIGIT_GROUP = 4, 3
+
+
+@lru_cache(maxsize=1)
+def _token_widths(encoding):
+    if encoding is None:
+        return _PROSE_GROUP, _DIGIT_GROUP
+    tokens = encoding.token_byte_values()
+    return max(map(len, tokens)), max(len(t) - len(t.translate(None, b"0123456789")) for t in tokens)
+
+
+def history_exceeds(text, budget):
+    """Reject only impossible fits. JSON escaping cannot remove characters or ASCII digits."""
+    if len(text) <= budget:
+        return False
+    width, digits = _token_widths(_encoding())
+    if len(text) > width * budget:
+        return True
+    return len(text) > digits * budget and sum(map(text.count, "0123456789")) > digits * budget
+
+
 def history_size(text):
     """Estimate optional history only. Byte limits and summary counts stay independent."""
     if _encoding() is not None:
@@ -98,7 +119,7 @@ def history_size(text):
         first = text[match.start()]
         size -= width
         if first.isascii():
-            group = 3 if first.isdigit() else 4
+            group = _DIGIT_GROUP if first.isdigit() else _PROSE_GROUP
             size += (width + group - 1) // group
     return size
 

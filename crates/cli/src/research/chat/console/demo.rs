@@ -1,5 +1,6 @@
 use super::{clip, paint, plot::Plot, Console, Result, Tone, View};
 use crate::research::routing::{needs_powershell, shell_arg};
+use crate::research::terminal::colors_enabled;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -453,7 +454,12 @@ impl Study {
         if chart.fits(cw, available - 1) {
             if available >= 16 {
                 right.push(if self.tab == 1 || self.tab == 2 {
-                    paint(Tone::Muted, "Blue −  Orange +  ·  x,y in λ")
+                    let key = if colors_enabled() {
+                        "Blue −  Orange +  ·  x,y in λ"
+                    } else {
+                        "░▒ <0  ▓█ ≥0  ·  x,y in λ"
+                    };
+                    paint(Tone::Muted, key)
                 } else {
                     String::new()
                 });

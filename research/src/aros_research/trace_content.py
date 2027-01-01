@@ -107,9 +107,10 @@ def reasoning_delta(data):
     return ""
 
 
-def input_text(messages, version):
+def input_text(messages, version, *, byte_limit=None):
     lines = [f"# Context {version}", ""]
     tools = {}
+    used, first = -1, 0  # Count one newline per line except the last.
     for ordinal, message in enumerate(messages, 1):
         role = message.get("role", "message").title()
         if message.get("tool_call_id") in tools:
@@ -125,4 +126,12 @@ def input_text(messages, version):
             tools[call["tool_call_id"]] = call["name"]
             lines.extend([f"### {call['name']}", "", "```json",
                           json.dumps(call["arguments"], ensure_ascii=False, indent=2), "```", ""])
+        if byte_limit is not None:
+            for part in lines[first:]:
+                if len(part) > byte_limit - used:
+                    return None
+                used += len(part.encode("utf-8")) + 1
+                if used > byte_limit:
+                    return None
+            first = len(lines)
     return "\n".join(lines)

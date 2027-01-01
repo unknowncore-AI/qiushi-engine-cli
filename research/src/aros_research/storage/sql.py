@@ -6,6 +6,31 @@ queries to translate. Callers choose the scalar type of each operation.
 
 from __future__ import annotations
 
+from sqlalchemy.exc import DataError
+
+
+def read_json_metadata(db, read, *columns):
+    """Read counts, IDs or enum values from JSON that may also contain arbitrary text."""
+    if db.dialect != "postgresql" or not db.in_transaction:
+        try:
+            return read(*columns)
+        except DataError as error:
+            if getattr(error.orig, "sqlstate", None) != "22P05":
+                raise
+    # jsonb rejects NUL even in unrelated fields. Preserve literal backslashes
+    # before masking NUL in this projection. Never use this to read source text.
+    return read(*(rf"replace(replace({column},'\\','\u005c'),'\u0000','\ufffd')" for column in columns))
+
+
+def legacy_json_field(dialect, name, original, projection, *, when):
+    """Return one field from an old record, keeping unprojectable originals lossless."""
+    if dialect != "postgresql":
+        return f"CASE WHEN {when} THEN {projection} END AS {name}"
+    # Authored content must not be changed even if jsonb rejects an escaped NUL.
+    raw = rf"strpos({original},'\u0000')>0"
+    return (f"CASE WHEN {when} AND {raw} THEN {original} END AS original_{name},"
+            f"CASE WHEN {when} AND NOT ({raw}) THEN {projection} END AS {name}")
+
 
 def _paths(keys: tuple[str, ...]) -> tuple[str, str]:
     if any(not key.isidentifier() for key in keys):

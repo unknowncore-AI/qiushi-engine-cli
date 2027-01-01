@@ -132,6 +132,37 @@ def writer_turn(connection):
                     del _writers[key]
 
 
+class SQLiteQueue:
+    """Pass a place directly to the oldest waiter so new requests cannot overtake it."""
+
+    def __init__(self, capacity):
+        self._available = capacity
+        self._waiting = deque()
+        self._lock = Lock()
+
+    @contextmanager
+    def turn(self):
+        with self._lock:
+            if self._available:
+                self._available -= 1
+                ready = None
+            else:
+                ready = Event()
+                self._waiting.append(ready)
+        try:
+            if ready is not None:
+                ready.wait()
+            yield
+        finally:
+            with self._lock:
+                if ready is not None and not ready.is_set():
+                    self._waiting.remove(ready)
+                elif self._waiting:
+                    self._waiting.popleft().set()
+                else:
+                    self._available += 1
+
+
 class SQLiteConnections:
     def __init__(self, root):
         self.root = Path(root).absolute()

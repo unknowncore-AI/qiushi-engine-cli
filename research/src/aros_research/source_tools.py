@@ -3,6 +3,10 @@ from copy import deepcopy
 import json
 
 
+TRACE_READ = (" Session tool I/O: {kind:trace_tool,path:Turn file,call:1-based position}, character offsets."
+              " Original input: {kind:trace_input,path:first Turn or Inputs file}, byte offsets, character limit.")
+
+
 READ_SOURCE_TOOL = {
     "name": "read_source",
     "description": (
@@ -17,7 +21,7 @@ READ_SOURCE_TOOL = {
                 "Copy the exact ref. Sources use origin/object_id/version_id or "
                 "kind=native_observation, session_spirit_memory, long_memory_raw. Directory refs "
                 "use kind=knowledge_result with task_id/source_run_id/section, "
-                "kind=knowledge_map with map_kind/cursor, or kind=knowledge_task with task_id."
+                "kind=knowledge_map with map_kind/cursor, or kind=knowledge_task with task_id." + TRACE_READ
             )},
             "offset": {"type": "integer", "minimum": 0, "default": 0},
             "limit": {"type": "integer", "minimum": 1, "description": (
@@ -26,7 +30,7 @@ READ_SOURCE_TOOL = {
             )},
             "pointer": {"type": "string", "description": "JSON Pointer within an exact Universe source."},
             "query": {"type": "string", "minLength": 1, "description": (
-                "Find the first literal in a native_observation at or after offset. "
+                "Find the first literal in native_observation or trace_tool at or after offset. "
                 "match_offset is null if absent. Continue at next_offset without query."
             )},
             "original": {"type": "boolean", "description": "Return the saved image or inline audio/video selected by ref.content_index."},
@@ -69,7 +73,7 @@ def session_reader():
     tool["description"] = "Read a saved Session observation or memory by exact ref. Continue at next_offset."
     fields = tool["input_schema"]["properties"]
     del fields["pointer"]
-    fields["ref"]["description"] = "Copy the supplied ref for " + ", ".join(SESSION_SOURCES) + "."
+    fields["ref"]["description"] = "Copy the supplied ref for " + ", ".join(SESSION_SOURCES) + "." + TRACE_READ
     fields["limit"]["description"] = "Characters for observations and Spirit memory, bytes for raw memory."
     return tool
 
@@ -89,7 +93,7 @@ def add_sources(tools, *, knowledge=True):
             fields["ref"]["description"] = (
                 "Copy ref instead of path. Resume at next_offset. For ref, offset/limit count characters for observations and Spirit, bytes for raw memory"
                 + (" and sources, items for results and maps. Maps return the next ref. Task status takes ref alone."
-                   if knowledge else "."))
+                   if knowledge else ".") + TRACE_READ)
             tools[index] = reader
             return
     tools.append(deepcopy(READ_SOURCE_TOOL) if knowledge else session_reader())
@@ -220,6 +224,13 @@ def handle(research_tools, run, call):
     if call["arguments"].keys() - READ_SOURCE_TOOL["input_schema"]["properties"].keys():
         raise ValueError("A retained read accepts ref, offset, limit, query, pointer and original")
     request = knowledge_arguments(call["arguments"])
+    kind = request.get("ref", {}).get("kind")
+    if kind in {"trace_tool", "trace_input", "published_file"}:
+        from .tools import tool_result
+        from .trace_tools import read_source
+        from .outputs import read_published
+        reader = read_published if kind == "published_file" else read_source
+        return tool_result(call, reader(research_tools.research, run["spec"], call["arguments"]))
     result = research_tools._knowledge(run, {**call, "arguments": request})
     if request["action"] == "map":
         # A map's continuation and source links remain deterministic reads.

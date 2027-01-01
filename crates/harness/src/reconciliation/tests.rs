@@ -91,6 +91,59 @@ fn confirmation(call: &ToolCall) -> ToolResultRequest {
         },
     }
 }
+#[test]
+fn worker_ack_preserves_the_message_across_lost_response_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let h = open(root.path());
+    let call = seed(&h, "worker", "write_file", None);
+    let request = confirmation(&call);
+    let status = h.acknowledge_tool_command("worker", request.clone()).unwrap();
+    let before = h.get_run("worker").unwrap();
+    assert_eq!(before.status, status);
+    assert_eq!(before.messages.last().unwrap().tool_call_id.as_deref(), Some("call-worker"));
+    let receipt: String = h.inner.store.reader().unwrap()
+        .query_row(queries::COMMAND_RECEIPT, [request.command_id.as_str()], |row| row.get(1)).unwrap();
+    assert!(!receipt.contains("Confirmed from the original"));
+    drop(h);
+    let h = open(root.path());
+    assert_eq!(h.acknowledge_tool_command("worker", request.clone()).unwrap(), status);
+    assert_eq!(h.get_run("worker").unwrap().messages, before.messages);
+    assert!(matches!(h.complete_tool_command("worker", request.clone()), Err(HarnessError::Conflict(_))));
+    let mut changed = request;
+    changed.result.is_error = true;
+    assert!(matches!(h.acknowledge_tool_command("worker", changed), Err(HarnessError::Conflict(_))));
+}
+
+#[test]
+fn observing_a_tool_keeps_its_identity_and_files_while_omitting_text() {
+    let root = tempfile::tempdir().unwrap();
+    let h = open(root.path());
+    let file = ContentBlock::File {
+        source: AssetRef { asset_id: "report".into(), uri: "workspace:report.txt".into(),
+            media_type: "text/plain".into(), ..Default::default() },
+    };
+    for (id, visible) in [("text", vec![]), ("mixed", vec![file])] {
+        let call = seed(&h, id, "read", None);
+        let mut request = confirmation(&call);
+        request.result.content.extend(visible.clone());
+        h.acknowledge_tool_command(id, request.clone()).unwrap();
+        let raw = h.get_run(id).unwrap().messages.pop().unwrap();
+        assert!(raw.content.ends_with(&request.result.content));
+        assert_eq!(h.read_tool_call(id, &call.tool_call_id).unwrap().result, Some(request.result));
+        let observed = h.read_observation(id).unwrap();
+        let last = observed.messages.last().unwrap();
+        assert_eq!(last.message_id, raw.message_id);
+        assert_eq!(last.tool_call_id.as_ref(), Some(&call.tool_call_id));
+        assert_eq!(last.content, visible);
+        // A row saved before projections were available must remain readable.
+        h.inner.store.connection.lock().unwrap().execute(
+            Sql::new("legacy message", "UPDATE run_messages SET index_data=NULL WHERE run_id=?1", ""),
+            [id],
+        ).unwrap();
+        assert_eq!(h.read_observation(id).unwrap(), observed);
+    }
+}
+
 fn configure(h: &Harness, root: &Path) {
     h.save_mcp_server(McpServerConfig {
         server_id: "fixture".into(),

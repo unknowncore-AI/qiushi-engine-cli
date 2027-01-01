@@ -44,7 +44,7 @@ def update_budget(service, session_id, *, max_steps=UNSET, max_total_tokens=UNSE
     with service.store.transaction(session_id, command_id=command_id):
         if not service.store.replay(command_id, "update_budget", request):
             current = service.store.require("research_sessions", session_id)
-            used = service._usage(session_id)["known_total_tokens"]
+            used = service._known_tokens(session_id)
             step_count = service._step_count(session_id)
             total = current["max_total_tokens"] if max_total_tokens is UNSET else max_total_tokens
             steps = current["max_steps"] if max_steps is UNSET else max_steps

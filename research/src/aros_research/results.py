@@ -21,6 +21,7 @@ class ResearchResults:
         return "/v1/research/sessions/" + quote(session_id, safe="")
 
     def _page(self, session_id: str, **query) -> dict:
+        query["file_errors"] = 1
         return self._host._json(self._session_path(session_id) + "/messages?" + urlencode(query))
 
     def step(self, session_id: str, number: int | None = None, *, previous_files: bool = False) -> dict:

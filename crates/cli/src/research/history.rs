@@ -24,6 +24,7 @@ pub(super) fn run(api: &ResearchApi, args: HistoryArgs) -> Result<()> {
     let mut query = vec![("limit", args.limit.to_string())];
     if !args.json {
         query.push(("include_selections", "true".into()));
+        query.push(("include_work", "false".into()));
     }
     for (name, cursor) in [("before", args.before), ("after", args.after)] {
         if let Some(cursor) = cursor {
@@ -33,7 +34,7 @@ pub(super) fn run(api: &ResearchApi, args: HistoryArgs) -> Result<()> {
     if let Some(text) = args.query {
         query.push(("query", text));
     }
-    let value = api.request(&["sessions", &args.session_id, "messages"], &query, None)?;
+    let value = api.messages(&args.session_id, query)?;
     let page: ResearchMessagePage = serde_json::from_value(value.clone())?;
     print(&value, args.json, |value| {
         let mut text = value["items"]

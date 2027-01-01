@@ -4,7 +4,7 @@ import json
 
 from aros_protocol import ModelConfig
 
-from ..client import HarnessError
+from ..client import HarnessError, host_metadata
 from ..core.models import validate_model
 from ..core.store import now
 from ..database import local_path
@@ -229,5 +229,5 @@ class UserKnowledgeConfig:
                 "model": config["model"], "fallback_models": config["fallback_models"],
                 "budget": config["budget"], "budget_group_id": self._group_id(_owner(scope)),
                 **run_policy({}, config["model"]),
-                "messages": [], "tools": [], "workspace_root": self.gateway.capabilities()["workspace_root"],
+                "messages": [], "tools": [], "workspace_root": host_metadata(self.gateway)["workspace_root"],
                 "working_directory": "."}

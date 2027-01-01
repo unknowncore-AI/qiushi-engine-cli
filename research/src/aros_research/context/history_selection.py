@@ -33,16 +33,20 @@ def history_step_record(step: Mapping) -> dict:
     checkpoints are excluded. Imported status/relay/source rows are historical
     evidence; current execution status is not part of the content digest.
     """
+    return deepcopy(_step_fields(step))
+
+
+def _step_fields(step):
     from aros_research.loop_compat import metadata
     step = metadata(step)
-    record = {name: deepcopy(step[name]) for name in STEP_FIELDS}
+    record = {name: step[name] for name in STEP_FIELDS}
     if type(record["ordinal"]) is not int or record["ordinal"] <= 0:
         raise ValueError("Historical Step ordinal must be positive")
     if not record["id"] or not isinstance(record["artifacts"], list):
         raise ValueError("Historical Step identity and artifact array are required")
-    record.update({name: deepcopy(step[name]) for name in STEP_REFERENCES if name in step})
+    record.update({name: step[name] for name in STEP_REFERENCES if name in step})
     if any(name in step for name in LEGACY_FIELDS):
-        record.update({name: deepcopy(step[name]) for name in (*LEGACY_FIELDS, "status") if name in step})
+        record.update({name: step[name] for name in (*LEGACY_FIELDS, "status") if name in step})
     return record
 
 
@@ -52,7 +56,8 @@ def history_step_digest(step: Mapping) -> str:
 Provenance is matched separately. Optional source references are part of the
 projection, so adding or changing one requires updated publication coverage.
 """
-    record = history_step_record(step)
+    # Only the outer keys change. Serialize the original bodies in place.
+    record = _step_fields(step)
     # v1 coverage identifies the original research projection. A program field
     # rename must not invalidate published memory or reintroduce covered Steps.
     if "loop_id" in record:
@@ -104,7 +109,7 @@ class HistoryCapacityError(ValueError):
 
     def __init__(self, selection: HistorySelection, max_chars: int):
         self.selection = selection
-        self.required_chars = len(selection.render())
+        self.required_chars = selection.checkpoint["required_chars"]
         self.max_chars = max_chars
         super().__init__(f"Required research history uses {self.required_chars} characters; "
                          f"allocation is {max_chars}. Publish missing coverage or increase the "
@@ -350,6 +355,12 @@ def _inherited_claim(source, original, claim, bundle, lineage):
 
 
 def select_history(session: Mapping, *, actor: str, policy: HistoryPolicy | Mapping | None = None) -> HistorySelection:
+    """Return the selected records and their coverage, without retaining a second copy as text."""
+    return select_reading(session, actor=actor, policy=policy)[0]
+
+
+def select_reading(session: Mapping, *, actor: str, policy: HistoryPolicy | Mapping | None = None,
+                   tools=None) -> tuple[HistorySelection, str]:
     """Select published interpretation plus every gap and the newest full Steps.
 
 `shared_context` is intentionally not an input: user/project Dreaming does not
@@ -375,8 +386,8 @@ already-published bundle and frozen fork payload, without external I/O here.
     used_bundles = {i for i, (bundle, _, edits) in enumerate(inherited_bundles)
                     if edits and not bundle["coverage"]}
     visible_bundles = used_bundles.copy()
-    recent = {index for index, record in enumerate(records) if history_step_is_complete(record)}
-    recent = set(sorted(recent)[-policy.recent_full_steps:])
+    completed = [history_step_is_complete(record) for record in records]
+    recent = set([index for index, done in enumerate(completed) if done][-policy.recent_full_steps:])
     kept, represented, retained = [], [], []
     for index, record in enumerate(records):
         key = _json(record["source"])
@@ -385,7 +396,7 @@ already-published bundle and frozen fork payload, without external I/O here.
         matches = claim == {"ordinal": record["ordinal"], "sha256": digest}
         identity = {"source": deepcopy(record["source"]), "step_id": record["id"],
                     "ordinal": record["ordinal"], "sha256": digest}
-        complete = history_step_is_complete(record)
+        complete = completed[index]
         if not matches and complete and index < len(inherited):
             expected = {"ordinal": record["ordinal"], "sha256": digest}
             source_key = (record["source"]["session_id"], record["id"])
@@ -439,7 +450,8 @@ already-published bundle and frozen fork payload, without external I/O here.
         checkpoint["inherited_publications"] = [deepcopy(inherited_bundles[index][0]) for index in sorted(used_bundles)]
     selection = HistorySelection(payload, checkpoint,
                                  [deepcopy(ref) for record in records for ref in record["artifacts"]])
-    checkpoint["required_chars"] = len(selection.render())
+    text = selection.render(tools=tools)
+    checkpoint["required_chars"] = len(text)
     if policy.max_chars is not None and checkpoint["required_chars"] > policy.max_chars:
         raise HistoryCapacityError(selection, policy.max_chars)
-    return selection
+    return selection, text

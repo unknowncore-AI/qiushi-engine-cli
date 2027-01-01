@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 use super::{ModelClient, Provider};
 
-/// `deltas` contains this one attempt's ordered `model_delta.data` envelopes:
+/// Fold one attempt's ordered `model_delta.data` envelopes:
 /// `{ "event_type": ..., "data": <native provider event>, ... }`. The caller
 /// owns attempt selection; complete Event records and bare native chunks are
 /// deliberately not interpreted as this envelope.
@@ -20,19 +20,34 @@ use super::{ModelClient, Provider};
 /// arithmetic/cache semantics remain owned by ModelClient::usage. Repeated
 /// snapshots update known fields, never add; changing a known component without
 /// a new total invalidates the previous total instead of retaining a stale sum.
-pub(crate) fn reported_usage<'a>(
-    provider: &str,
-    deltas: impl IntoIterator<Item = &'a Value>,
-) -> Option<Usage> {
-    let kind = Provider::resolve(provider).ok()?;
-    let mut reported = None;
-    let mut finished_candidates = BTreeMap::new();
-    let mut anthropic_usage: Option<Map<String, Value>> = None;
-    let mut anthropic_delta = false;
-    let mut bedrock_stopped = false;
-    for envelope in deltas {
+pub(crate) struct StreamUsage<'a> {
+    provider: &'a str,
+    kind: Option<Provider>,
+    reported: Option<Usage>,
+    finished_candidates: BTreeMap<u64, bool>,
+    anthropic_usage: Option<Map<String, Value>>,
+    anthropic_delta: bool,
+    bedrock_stopped: bool,
+}
+
+impl<'a> StreamUsage<'a> {
+    pub(crate) fn new(provider: &'a str) -> Self {
+        Self {
+            provider,
+            kind: Provider::resolve(provider).ok(),
+            reported: None,
+            finished_candidates: BTreeMap::new(),
+            anthropic_usage: None,
+            anthropic_delta: false,
+            bedrock_stopped: false,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, envelope: &Value) {
+        let Some(kind) = self.kind else { return };
+        let provider = self.provider;
         let Some(raw) = envelope.get("data") else {
-            continue;
+            return;
         };
         let event_type = envelope["event_type"].as_str().unwrap_or("");
         if event_type == "response" {
@@ -46,32 +61,32 @@ pub(crate) fn reported_usage<'a>(
                 _ => true,
             };
             if terminal {
-                retain_usage(&mut reported, provider, raw);
+                retain_usage(&mut self.reported, provider, raw);
             }
-            continue;
+            return;
         }
         match kind {
             Provider::Bedrock => {
                 if event_type == "messageStop"
                     && raw["stopReason"].as_str().is_some_and(|v| !v.is_empty())
                 {
-                    bedrock_stopped = true;
+                    self.bedrock_stopped = true;
                 }
-                if bedrock_stopped && event_type == "metadata" && raw["usage"].is_object() {
-                    retain_usage(&mut reported, provider, raw);
+                if self.bedrock_stopped && event_type == "metadata" && raw["usage"].is_object() {
+                    retain_usage(&mut self.reported, provider, raw);
                 }
             }
             Provider::OpenAi => {
                 let finished = update_finished(
                     raw.get("choices"),
                     "finish_reason",
-                    &mut finished_candidates,
+                    &mut self.finished_candidates,
                 );
                 // include_usage's final chunk has an empty choices array. It
                 // is itself an explicit final usage report, before [DONE].
                 let final_usage_chunk = raw["choices"].as_array().is_some_and(Vec::is_empty);
                 if (finished || final_usage_chunk) && raw["usage"].is_object() {
-                    retain_usage(&mut reported, provider, raw);
+                    retain_usage(&mut self.reported, provider, raw);
                 }
             }
             Provider::Anthropic => {
@@ -79,8 +94,10 @@ pub(crate) fn reported_usage<'a>(
                 match event_type {
                     "message_start" => {
                         // Never join counters from two message identities.
-                        if anthropic_usage.is_some() || !raw["message"].is_object() {
-                            return None;
+                        if self.anthropic_usage.is_some() || !raw["message"].is_object() {
+                            self.kind = None;
+                            self.reported = None;
+                            return;
                         }
                         let mut usage = raw["message"]["usage"]
                             .as_object()
@@ -89,20 +106,20 @@ pub(crate) fn reported_usage<'a>(
                         // message_start's output count is only an initial
                         // snapshot. Only message_delta can supply final output.
                         usage.remove("output_tokens");
-                        anthropic_usage = Some(usage);
+                        self.anthropic_usage = Some(usage);
                     }
                     "message_delta" => {
-                        if let Some(usage) = anthropic_usage.as_mut() {
-                            anthropic_delta = true;
+                        if let Some(usage) = self.anthropic_usage.as_mut() {
+                            self.anthropic_delta = true;
                             if let Some(delta) = raw["usage"].as_object() {
                                 usage.extend(delta.clone());
                             }
                         }
                     }
-                    "message_stop" if anthropic_delta => {
-                        if let Some(usage) = anthropic_usage.as_ref() {
+                    "message_stop" if self.anthropic_delta => {
+                        if let Some(usage) = self.anthropic_usage.as_ref() {
                             retain_usage(
-                                &mut reported,
+                                &mut self.reported,
                                 provider,
                                 &serde_json::json!({"usage": usage}),
                             );
@@ -115,10 +132,10 @@ pub(crate) fn reported_usage<'a>(
                 let finished = update_finished(
                     raw.get("candidates"),
                     "finishReason",
-                    &mut finished_candidates,
+                    &mut self.finished_candidates,
                 );
                 if finished && raw["usageMetadata"].is_object() {
-                    retain_usage(&mut reported, provider, raw);
+                    retain_usage(&mut self.reported, provider, raw);
                 }
             }
             Provider::Responses => {
@@ -126,25 +143,40 @@ pub(crate) fn reported_usage<'a>(
                 let expected = match event_type {
                     "response.completed" => "completed",
                     "response.incomplete" => "incomplete",
-                    _ => continue,
+                    _ => return,
                 };
                 if raw["response"]["status"] == expected {
-                    retain_usage(&mut reported, provider, &raw["response"]);
+                    retain_usage(&mut self.reported, provider, &raw["response"]);
                 }
             }
             Provider::Ollama => {
                 if raw["done"] == true {
-                    retain_usage(&mut reported, provider, raw);
+                    retain_usage(&mut self.reported, provider, raw);
                 }
             }
             Provider::Cohere => {
                 if raw["type"] == "message-end" {
-                    retain_usage(&mut reported, provider, &raw["delta"]);
+                    retain_usage(&mut self.reported, provider, &raw["delta"]);
                 }
             }
         }
     }
-    reported
+
+    pub(crate) fn finish(self) -> Option<Usage> {
+        self.reported
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reported_usage<'a>(
+    provider: &str,
+    deltas: impl IntoIterator<Item = &'a Value>,
+) -> Option<Usage> {
+    let mut stream = StreamUsage::new(provider);
+    for envelope in deltas {
+        stream.observe(envelope);
+    }
+    stream.finish()
 }
 
 fn retain_usage(reported: &mut Option<Usage>, provider: &str, raw: &Value) {

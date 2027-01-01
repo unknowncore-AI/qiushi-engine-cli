@@ -35,7 +35,7 @@ class ManuscriptBuildTests(unittest.TestCase):
         self.build = self.root / "separate build"
         self.output = self.root / "deliverables/paper.pdf"
 
-    def compile(self, returncode=0, pdf=True, target="main"):
+    def compile(self, returncode=0, pdf=True, target="main", reported=None):
         def run(command, *, cwd, env, stdout, **kwargs):
             self.assertEqual(cwd, self.project)
             self.assertEqual(env["PATH"].split(os.pathsep)[0], str(Path(sys.executable).parent))
@@ -45,7 +45,7 @@ class ManuscriptBuildTests(unittest.TestCase):
             deps = next(arg.split("=", 1)[1] for arg in command if arg.startswith("-deps-out="))
             if target:
                 path = self.build / f"{target}.pdf"
-                Path(deps).write_text(f"# Dependencies\n{path.as_posix()} :\\\n    ./main.tex\n")
+                Path(deps).write_text(f"# Dependencies\n{reported or path.as_posix()} :\\\n    ./main.tex\n")
                 (self.build / f"{target}.log").write_text("retained TeX log", encoding="utf-8")
             (self.build / "main.aux").write_text("intermediate", encoding="utf-8")
             if pdf and target:
@@ -69,6 +69,22 @@ class ManuscriptBuildTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b"%PDF-test")
         self.assertEqual(Path(result["log"]).read_text(), "retained TeX log")
         self.assertIn("retained compiler output", Path(result["transcript"]).read_text())
+
+    def test_project_relative_target_names_the_actual_job_in_the_default_build(self):
+        self.build = self.project / "build"
+        run = self.compile(target="proof", reported="build/proof.pdf")
+        with patch.object(BUILDER.subprocess, "run", side_effect=run):
+            result = self.build_with()
+        self.assertEqual(result["status"], "built")
+        self.assertEqual(Path(result["log"]), self.build / "proof.log")
+        self.assertEqual(self.output.read_bytes(), b"%PDF-test")
+
+        self.output.write_bytes(b"previous delivery")
+        run = self.compile(target="proof", reported="archive/proof.pdf")
+        with patch.object(BUILDER.subprocess, "run", side_effect=run):
+            result = self.build_with()
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(self.output.read_bytes(), b"previous delivery")
 
     def test_failure_retains_diagnostics_without_republishing_stale_pdf(self):
         self.output.parent.mkdir()
@@ -210,6 +226,19 @@ class ManuscriptCompilationTests(unittest.TestCase):
     def test_xelatex_chinese_template(self):
         self.build("xelatex_paper_zh", (SKILL / "templates/template_paper_zh.tex").read_bytes(),
                    engine="xelatex")
+
+    @unittest.skipUnless(shutil.which("lualatex"), "LuaLaTeX must be installed")
+    def test_default_build_directory_on_repeated_compilation(self):
+        project = self.root / "existing project"
+        project.mkdir(parents=True, exist_ok=True)
+        main = project / "main.tex"
+        main.write_bytes(br"\documentclass{article}\begin{document}Current\end{document}")
+        (project / ".latexmkrc").write_text("$jobname = 'proof';\n")
+        for _ in range(2):
+            result = BUILDER.build_manuscript(main)
+            self.assertEqual(result["status"], "built", result)
+            self.assertEqual(Path(result["log"]), project / "build/proof.log")
+            self.assertEqual(main.with_suffix(".pdf").read_bytes(), (project / "build/proof.pdf").read_bytes())
 
     @unittest.skipUnless(shutil.which("lualatex"), "LuaLaTeX must be installed")
     def test_existing_project_changed_its_pdf_name(self):

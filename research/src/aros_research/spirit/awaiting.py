@@ -10,7 +10,7 @@ from aros_research.core.run_identity import registered, same_scope
 TOOL_DESCRIPTION = (
     " wait_for checkpoints this conversation until all supplied conditions hold: a finished Step "
     "(step_id or ordinal), terminal run_ids/task_ids, loop_status, or not_before (Unix seconds). "
-    "A model blocker, branch finding or repeated-call notice for selected work can return control before completion. "
+    "A model blocker, branch finding, repeated-call notice or sibling wait result can return control before completion. "
     "Independent Core work continues during ordinary Spirit observation. A Step handoff waits "
     "for its decision before the next Core starts; no model calls are made to poll. "
     "New human input returns control to this Main. Do independent work first, then wait_for alone."
@@ -249,8 +249,7 @@ def _observe(service, session_id, condition, run, budget_waits, scope):
     return bool(satisfied), observed
 
 
-def _human_inputs(service, run, tool_call_id, after, native):
-    from aros_research.storage.sql import json_text
+def _human_input_ids(service, run, tool_call_id, after, native):
     call_index = next((i for i, message in enumerate(native)
         if any(call["tool_call_id"] == tool_call_id for call in message.get("tool_calls", []))), len(native))
     # Inputs can arrive after the model issued wait_for but before its durable
@@ -265,8 +264,7 @@ def _human_inputs(service, run, tool_call_id, after, native):
               "run": run["id"], "prefix": "input:" + run["id"] + ":"}
     params.update({f"input{index}": identifier for index, identifier in enumerate(sorted(identifiers))})
     unread = " OR m.id IN (" + ",".join(":" + key for key in params if key.startswith("input")) + ")" if identifiers else ""
-    input_id = json_text(service.db.dialect, "o.payload", "message_id")
-    humans = service.store.all(f"""SELECT m.id,m.seq,{input_id} AS input_id FROM research_messages m
+    humans = service.store.all(f"""SELECT m.id,m.seq FROM research_messages m
         LEFT JOIN research_outbox o ON o.run_id=:run AND o.operation='input' AND o.command_id=:prefix || m.id
         WHERE m.session_id=:session AND m.actor='human' AND m.kind!='mode_revision'
         AND (m.recipient IS NULL OR m.recipient=:actor)
@@ -280,8 +278,29 @@ def _human_inputs(service, run, tool_call_id, after, native):
     # An accepted input receipt alone cannot establish that this model read it.
     # Only input routed to this Main interrupts its wait; Session history is
     # inherited separately at the next research/context boundary.
-    selected = [human["id"] for human in humans if human["seq"] > after or human["id"] in identifiers
-                or (human["input_id"] and human["input_id"] not in visible and human["id"] not in visible)]
+    selected, unresolved = [], {}
+    for human in humans:
+        mid = human["id"]
+        if human["seq"] > after or mid in identifiers:
+            selected.append(mid)
+        elif mid not in visible and mid + suffix not in visible:
+            unresolved[params["prefix"] + mid] = mid
+    if unresolved:
+        # A reassigned reply can retain its original input ID. Decode only
+        # unmatched deliveries. PostgreSQL jsonb rejects NUL in unrelated text.
+        keys = ("SELECT jsonb_array_elements_text(CAST(:commands AS jsonb))" if service.db.dialect == "postgresql"
+                else "SELECT value FROM json_each(:commands)")
+        for row in service.db.execute(f"""SELECT command_id,payload FROM research_outbox
+                WHERE run_id=:run AND operation='input' AND command_id IN ({keys})""",
+                {"run": run["id"], "commands": encode(list(unresolved))}):
+            alias = json.loads(row["payload"]).get("message_id")
+            if alias and alias not in visible:
+                selected.append(unresolved[row["command_id"]])
+    return selected
+
+
+def _human_inputs(service, run, tool_call_id, after, native):
+    selected = _human_input_ids(service, run, tool_call_id, after, native)
     if not selected:
         return []
     params = {f"message{index}": identifier for index, identifier in enumerate(selected)}
@@ -303,7 +322,21 @@ def _pending_notice(service, run_id, condition):
     return any(row["task_id"] in tasks or json.loads(row["result"])["run_id"] in runs for row in rows)
 
 
-def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None):
+def _latest_input(message):
+    return {"id": message["id"], "content_reference": "human_message"}
+
+
+def wait_inputs(result):
+    """Read the exact batch from either a linked or a full wait receipt."""
+    messages = result.get("human_messages", [])
+    latest = result.get("human_message")
+    if messages and latest and messages[-1] == _latest_input(latest):
+        return [*messages[:-1], latest]
+    return messages
+
+
+def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None, link_wait_input=False):
+    from ..support_results import partial_wait_group
     from .communication import MAIN_ACTORS, tool_result
     condition = _condition(arguments.get("condition"))
     # A worker may have read this revision before it acquired the tool call.
@@ -334,7 +367,7 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, 
     native = snapshot.get("messages", [])
     budget_waits = set()
     owner = None
-    if _human_inputs(service, run, tool_call_id, after, native):
+    if _human_input_ids(service, run, tool_call_id, after, native):
         satisfied = False
         observed = {"time": time.time(), "loop_status": _loop(service, session_id)}
     else:
@@ -362,6 +395,9 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, 
         humans = _human_inputs(service, run, tool_call_id, saved["human_seq"], native)
         status = ("human_input" if humans else "ready" if satisfied else
                   "dependency_blocked" if observed.get("blocked") else None)
+        sibling = status is None and partial_wait_group(native, tool_call_id=tool_call_id)
+        if sibling:
+            status = "support_update"
         if status is None and _pending_notice(service, run_id, condition):
             status = "support_update"
         if (status is None and observed["loop_status"] in {"completed", "cancelled", "budget_exhausted"}
@@ -379,9 +415,11 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, 
                 record_budget_wait(service, session_id, run_id, run["revision"], budget_waits)
             return {"status": "waiting_for_condition", "wait_id": identifier}
         result = {"status": status, "condition": condition, "observed": observed}
+        if sibling:
+            result["reason"] = "another_wait_returned"
         if status == "human_input":
-            from ..core.decisions import annotate
-            annotate(service, session_id, humans, for_model=True)
+            from .session_read import prepare_human_messages
+            prepare_human_messages(service, session_id, humans)
             if any(item["kind"] == "goal_revision" for item in humans):
                 current = service.store.one("""SELECT m.id,s.goal_revision FROM research_sessions s
                     JOIN research_messages m ON m.session_id=s.id
@@ -390,13 +428,12 @@ def handle_wait(service, session_id, arguments, *, actor, run_id, tool_call_id, 
                 for item in humans:
                     if current and item["id"] == current["id"]:
                         item["goal_revision"] = current["goal_revision"]
-            for human in humans:
-                human["content"] = json.loads(human["content"])
-                sources = json.loads(human.pop("sources"))
-                if sources:
-                    human["sources"] = sources
-            result["human_messages"] = humans
+            # Keep the complete latest input at its original address. Freeze this
+            # choice with the receipt, so retries see the same bytes across upgrades.
             result["human_message"] = humans[-1]
+            if link_wait_input:
+                humans[-1] = _latest_input(humans[-1])
+            result["human_messages"] = humans
         service.db.execute("UPDATE research_waits SET status=:status,result=:result,resolved_at=:time WHERE id=:id",
                            {"status": status, "result": encode(result), "time": now(), "id": identifier})
         service.store.event(session_id, "wait_resolved", {"run_id": run_id, "tool_call_id": tool_call_id, "status": status})

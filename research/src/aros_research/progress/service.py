@@ -41,8 +41,12 @@ def pending(service, *, limit=100, positions=None):
     overview = json_bool(service.db.dialect, "j.request", "overview_only")
     explanation = json_bool(service.db.dialect, "j.request", "explanations_only")
     follow = json_bool(service.db.dialect, "j.request", "follow_session_control")
+    running = "j.state='running'"
+    if service.db.dialect == "sqlite":
+        # Read the session/state index before loading any saved requests.
+        running = "j.rowid IN (SELECT rowid FROM research_progress_jobs WHERE state='running')"
     jobs = page(service, "progress_job", f"""SELECT j.id,j.created_at FROM research_progress_jobs j
-        WHERE j.state='running' AND NOT EXISTS (
+        WHERE {running} AND NOT EXISTS (
             SELECT 1 FROM research_sessions s JOIN research_observer_runs r ON r.session_id=s.id
             WHERE s.id=j.session_id AND r.run_id=j.run_id AND r.status='pending_create'
               AND s.paused=1 AND NOT COALESCE({overview},FALSE)
@@ -262,6 +266,21 @@ def _prepare(service, session_id):
                 "name_session": _name_session(service, session_id, queued)}
 
 
+def _join_previews(queued, targets):
+    # A Core preview has already updated the overview, but its first Step
+    # explanation still needs it alongside the review, before the batch cut.
+    previews = {item["id"] for item in queued if item.get("attempted") and item["kind"] == "meta_trace"}
+    if not previews:
+        return
+    order = {item["id"]: index for index, item in enumerate(queued)}
+    for target in targets:
+        first = order[target["source_id"]]
+        if target["previous_source_version"] is None and not queued[first].get("attempted"):
+            for ident in previews.intersection(target["source_ids"]):
+                order[ident] = first
+    queued.sort(key=lambda item: (order[item["id"]], item["event_seq"]))
+
+
 def admit(service, session_id):
     """Freeze one update; discover model metadata outside the writer lock."""
     prepared = _prepare(service, session_id)
@@ -288,6 +307,7 @@ def admit(service, session_id):
         return [item for item in items if item["id"] not in prepared["previews"]]
 
     targets = spectrum_sources.targets(service, session_id, step_sources(queued), config)
+    _join_previews(queued, targets)
     tools = [*native_tools, RESEARCH_READ]
     output_tokens = models.explanation_output_tokens(model, *fallbacks)
     trace_capacity = models.trace_capacity(model, *fallbacks, selection=selection)
@@ -551,6 +571,11 @@ def advance(service, job_id):
                 outcome = runs.outcome(snapshot)
         else:
             outcome = runs.advance(service, job["run_id"], handlers)
+            # A create receipt describes admission. The Run can finish while
+            # recording that receipt, before another page of jobs is scheduled.
+            if (row["status"] == "pending_create" and outcome["status"] == "ready"
+                    and service.gateway.state(job["run_id"])["status"] == "completed"):
+                outcome = runs.advance(service, job["run_id"], handlers)
         if not held and models.recover(service, job, outcome):
             job = service.store.require("research_progress_jobs", job_id)
             outcome = runs.advance(service, job["run_id"], handlers)

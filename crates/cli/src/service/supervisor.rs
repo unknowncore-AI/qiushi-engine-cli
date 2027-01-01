@@ -6,11 +6,12 @@ use super::{
 };
 use aros_protocol::{ServiceProcess, ServiceReceipt};
 use reqwest::blocking::Client;
+use socket2::{Domain, Socket, Type};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -187,8 +188,9 @@ pub(super) fn initial(config: &Config) -> ServiceReceipt {
         data_dir: config.data_dir.to_string_lossy().into_owned(),
         workspace_root: config.workspace.to_string_lossy().into_owned(),
         instance_id: Some(config.instance_id.clone()),
-        host_url: Some(format!("http://127.0.0.1:{}", config.host_port)),
-        research_url: Some(format!("http://127.0.0.1:{}", config.research_port)),
+        host_url: (config.host_port != 0).then(|| format!("http://127.0.0.1:{}", config.host_port)),
+        research_url: (config.research_port != 0)
+            .then(|| format!("http://127.0.0.1:{}", config.research_port)),
         web_root: config
             .served_web_root()
             .map(|path| path.to_string_lossy().into_owned()),
@@ -464,9 +466,28 @@ fn request(
         "status" | "shutdown" => {}
         _ => return Ok(None),
     }
-    serde_json::to_writer(&mut stream, receipt)?;
-    stream.write_all(b"\n")?;
+    store::write_frame(&mut stream, receipt)?;
     Ok((command.operation == "shutdown").then_some(command.force))
+}
+
+fn startup_listeners(host: u16, research: u16) -> Result<(TcpListener, TcpListener, TcpListener)> {
+    let (host, research) = if host == 0 && research != 0 {
+        let research = config::bind_port("Research", research)?;
+        (config::bind_port("Host", host)?, research)
+    } else {
+        (
+            config::bind_port("Host", host)?,
+            config::bind_port("Research", research)?,
+        )
+    };
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    socket.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())?;
+    const BACKLOG: i32 = 4096;
+    let somaxconn_hint = if cfg!(windows) { -BACKLOG } else { BACKLOG };
+    socket.listen(somaxconn_hint)?;
+    let listener = TcpListener::from(socket);
+    listener.set_nonblocking(true)?;
+    Ok((host, research, listener))
 }
 
 pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
@@ -474,7 +495,7 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
     let _owner = store
         .owner_lock()?
         .ok_or("A service supervisor already owns this data directory")?;
-    let config = store.config()?.ok_or("Missing service configuration")?;
+    let mut config = store.config()?.ok_or("Missing service configuration")?;
     let _runtime_lease = config.lease_runtime()?;
     if config.instance_id != instance_id {
         return Err("Service startup identity changed".into());
@@ -497,8 +518,26 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
             return Err(error);
         }
     };
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    listener.set_nonblocking(true)?;
+    let (host_port, research_port, listener) =
+        match startup_listeners(config.host_port, config.research_port) {
+            Ok(ports) => ports,
+            Err(cause) => {
+                receipt.state = "failed".into();
+                receipt.error = Some(error("service_port", cause.to_string()));
+                store.write("receipt.json", &receipt)?;
+                return Err(cause);
+            }
+        };
+    if config.host_port == 0 || config.research_port == 0 {
+        let host = host_port.local_addr()?;
+        let research = research_port.local_addr()?;
+        config.host_port = host.port();
+        config.research_port = research.port();
+        store.write("config.json", &config)?;
+        receipt.host_url = Some(format!("http://{host}"));
+        receipt.research_url = Some(format!("http://{research}"));
+    }
+    let mut research_port = Some(research_port);
     let control = Control {
         instance_id: instance_id.into(),
         address: listener.local_addr()?,
@@ -516,6 +555,7 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
     let mut startup = StartupClock::new(started);
     let startup_timeout = Duration::from_secs(config.startup_timeout_secs);
     let mut universe_read = None;
+    drop(host_port);
     match spawn(&config, &store, "host", &control) {
         Ok(child) => children.push(child),
         Err(failure) => {
@@ -588,7 +628,7 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
             .iter()
             .map(|child| child.receipt(receipt.state == "ready"))
             .collect();
-        match listener.accept() {
+        let idle = match listener.accept() {
             Ok((stream, peer)) if peer.ip().is_loopback() => {
                 let migration = receipt.migration.clone();
                 let host_pid = children
@@ -617,11 +657,12 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
                     Err(error) => eprintln!("Service control request failed: {error}"),
                 }
                 changed |= migration != receipt.migration;
+                false
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
             Err(error) => return Err(error.into()),
-        }
+        };
         if !stopping
             && receipt.state == "starting"
             && receipt.migration.is_none()
@@ -640,10 +681,8 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
             };
             let host_ready = host_readiness.is_ok();
             // Research reads Host capabilities before it can serve requests.
-            if host_ready
-                && !children.iter().any(|child| child.name == "research")
-                && startup.elapsed() < startup_timeout
-            {
+            if host_ready && research_port.is_some() && startup.elapsed() < startup_timeout {
+                drop(research_port.take());
                 match spawn(&config, &store, "research", &control) {
                     Ok(child) => children.push(child),
                     Err(failure) => {
@@ -780,7 +819,11 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
                 .collect();
             store.write("receipt.json", &receipt)?;
         }
-        std::thread::sleep(Duration::from_millis(40));
+        // Recheck the children between requests, but don't charge the idle
+        // poll interval to every client in a burst.
+        if idle {
+            std::thread::sleep(Duration::from_millis(40));
+        }
     }
     Ok(())
 }
@@ -788,6 +831,21 @@ pub(super) fn run(data_dir: &Path, instance_id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_reserves_both_service_ports_while_binding_control() {
+        let (host, research, control) = startup_listeners(0, 0).unwrap();
+        let h = host.local_addr().unwrap();
+        let r = research.local_addr().unwrap();
+        let c = control.local_addr().unwrap();
+        assert_ne!(h, r);
+        assert_ne!(h, c);
+        assert_ne!(r, c);
+        let error = startup_listeners(h.port(), 0).unwrap_err().to_string();
+        assert!(error.contains(&format!("Host at {h}")), "{error}");
+        let error = startup_listeners(0, r.port()).unwrap_err().to_string();
+        assert!(error.contains(&format!("Research at {r}")), "{error}");
+    }
 
     #[test]
     fn accepted_nonblocking_control_socket_receives_a_split_command() {

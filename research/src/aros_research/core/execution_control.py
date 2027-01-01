@@ -18,19 +18,28 @@ def read(service, session_id, *, scope=None):
         raise RuntimeError("Execution-domain I/O must run outside a Research transaction")
     if scope is None:
         scope = json.loads(service.store.require("research_sessions", session_id)["scope"])
-    state = service.gateway.domain_state(scope, session_id)
+    return _state(service.gateway, scope, session_id)
+
+
+def _state(gateway, scope, session_id):
+    state = gateway.domain_state(scope, session_id)
     if not isinstance(state, dict) or not {"scope", "session_id", "state", "revision", "interruption"} <= state.keys():
         raise RuntimeError("The Harness did not return execution-domain state")
     return state
 
 
 def detail(service, session):
-    session["execution_control"] = None
-    if not service.db.in_transaction:
-        try:
-            session["execution_control"] = read(service, session["id"], scope=session["scope"])
-        except Exception:
-            pass
+    if service.db.in_transaction:
+        session["execution_control"] = None
+        return session
+    return attach_control(service.gateway, session)
+
+
+def attach_control(gateway, session):
+    try:
+        session["execution_control"] = _state(gateway, session["scope"], session["id"])
+    except Exception:
+        session["execution_control"] = None
     return session
 
 
@@ -39,8 +48,12 @@ def details(service, sessions):
         session["execution_control"] = None
     if not sessions or service.db.in_transaction:
         return sessions
+    return attach_controls(service.gateway, sessions)
+
+
+def attach_controls(gateway, sessions):
     try:
-        states = service.gateway.domain_states([
+        states = gateway.domain_states([
             {**session["scope"], "session_id": session["id"]} for session in sessions])
         by_session = {(state["scope"]["user_id"], state["scope"]["workspace_id"], state["session_id"]): state
                       for state in states
@@ -89,6 +102,8 @@ def interrupt_continuation(service, session_id, *, code, message, work):
         service.store.event(session_id, "execution_interrupted", {"code": code, "message": message, "work": work})
         source = {"kind": "session", "session_id": session_id,
                   "event_seq": service.store.event_cursor(session_id)}
+        if service.before_control:
+            service.before_control(service, session_id)
         service.store.enqueue(session_id, None, "domain_interruption", {
             "scope": state["scope"], "expected_revision": state["revision"],
             "interruption": {"code": code, "message": message, "detected_at": detected_at, "source": source}},

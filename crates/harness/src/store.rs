@@ -772,6 +772,27 @@ mod stream_tests {
             None
         );
 
+        for text in [Some("interrupted"), None] {
+            let run = harness.get_run("stream-position").unwrap();
+            let (_, retry) = harness
+                .begin_attempt("stream-position", run.revision, Some(turn.clone()), &json!({}), &model)
+                .unwrap()
+                .unwrap();
+            let check = |cursor| {
+                assert_eq!(harness.get_run("stream-position").unwrap().stream_after_seq, cursor);
+                assert_eq!(harness.run_control_state("stream-position").unwrap().stream_after_seq, cursor);
+                assert_eq!(harness.read_observation("stream-position").unwrap().stream_after_seq, cursor);
+            };
+            check(Some(run.last_event_seq));
+            if let Some(text) = text {
+                harness.inner.store.append_model_delta("stream-position",
+                    json!({"turn_id":turn,"attempt_id":retry,"text_delta":text})).unwrap();
+            }
+            harness.record_attempt_error("stream-position", &turn, &retry,
+                &crate::HarnessError::Provider("interrupted".into()), "interrupted").unwrap();
+            check(text.map(|_| run.last_event_seq));
+        }
+
         let (_, final_attempt) = harness
             .begin_attempt("stream-position", harness.run_control_state("stream-position").unwrap().revision, Some(turn.clone()), &json!({}), &model)
             .unwrap()

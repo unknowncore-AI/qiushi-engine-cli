@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from email.message import Message as HeaderMessage
+from http.client import IncompleteRead
 import json
 import os
 from ipaddress import ip_address
@@ -87,6 +88,13 @@ def _sse_frames(stream: BinaryIO) -> Iterator[tuple[dict[str, Any], int]]:
 def sse_events(stream: BinaryIO) -> Iterator[dict[str, Any]]:
     for event, _ in _sse_frames(stream):
         yield event
+
+
+def host_metadata(gateway) -> HostCapabilities:
+    """Skip tool definitions on HTTP reads without changing in-process gateways."""
+    if isinstance(gateway, HttpHarnessClient):
+        return gateway.capabilities(include_tools=False)
+    return gateway.capabilities()
 
 
 class HttpHarnessClient:
@@ -175,6 +183,15 @@ class HttpHarnessClient:
     def ensure_directory(self, path):
         return self._json("/v1/files/directory", {"path": path})
 
+    def ensure_directories(self, paths):
+        try:
+            return self._json("/v1/files/directories", [{"path": path} for path in paths])
+        except HarnessError as exc:
+            # An old Host has no batch route. A file error may follow a partial write.
+            if exc.status not in (404, 405) or exc.error.get("code") != "http_error":
+                raise
+            return [self.ensure_directory(path) for path in paths]
+
     def read_text(self, path):
         with self.open_file(path) as response:
             return response.read().decode("utf-8")
@@ -184,6 +201,10 @@ class HttpHarnessClient:
         if snapshot_id is not None:
             query["snapshot_id"] = snapshot_id
         return self._open("/v1/files/content?" + urlencode(query))
+
+    def snapshot_text(self, snapshot_id, path, *, offset, limit):
+        return self._json("/v1/files/text?" + urlencode({
+            "snapshot_id": snapshot_id, "path": path, "offset": offset, "max_bytes": limit}))
 
     def file_stat(self, path):
         return self._json("/v1/files/stat?" + urlencode({"path": path}))
@@ -257,15 +278,42 @@ class HttpHarnessClient:
         return self._workspace_snapshot("/v1/workspace/snapshots",
                                         {"relative_path": relative_path, "command_id": command_id})
 
-    def _workspace_snapshot(self, path, payload):
+    def inspect_workspace_snapshot(self, relative_path, command_id, paths):
+        request = {"snapshot": {"relative_path": relative_path, "command_id": command_id}, "paths": paths}
+        path = "/v1/workspace/snapshots/inspect"
+        try:
+            response = self._open(path, request, stream=True)
+        except HarnessError as exc:
+            # Only the initial open can establish that an older Host lacks
+            # inspection. Never change routes after admission.
+            if exc.status not in (404, 405) or exc.error.get("code") != "http_error":
+                raise
+            return self.snapshot_workspace(relative_path, command_id), None
+        result = self._workspace_snapshot(path, request, response=response)
+        return result["snapshot"], result["files"]
+
+    def _workspace_snapshot(self, path, payload, *, response=None):
+        """Recover a lost SSE receipt only through the original command."""
         from .loop_compat import metadata
-        with self._open(path, payload, stream=True) as response:
-            if not response.headers.get("Content-Type", "").startswith("text/event-stream"):
-                return metadata(json.load(response))
-            for reference in sse_events(response):
-                return metadata(reference)
+
+        command_id = payload.get("snapshot", payload).get("command_id")
+        for _ in range(2 if command_id else 1):
+            if response is None:
+                response = self._open(path, payload, stream=True)
+            cause = None
+            with response:
+                if not response.headers.get("Content-Type", "").startswith("text/event-stream"):
+                    return metadata(json.load(response))
+                try:
+                    for reference in sse_events(response):
+                        return metadata(reference)
+                except (IncompleteRead, ConnectionError, TimeoutError) as error:
+                    cause = error
+            # The Host serializes identical requests by command ID. Reopen
+            # after EOF or transport loss, never after an explicit stream error.
+            response = None
         raise HarnessError(502, {"code": "snapshot_interrupted", "retryable": True,
-                                "message": "Workspace snapshot connection ended before its saved receipt arrived"})
+                                "message": "Workspace snapshot connection ended before its saved receipt arrived"}) from cause
 
     def preview_purge_runs(self, scope, run_ids, session_id=None):
         payload = {"scope": scope, "run_ids": run_ids}
@@ -310,7 +358,7 @@ class HttpHarnessClient:
 
     def job_inbox(self, session_id, *, after=0, limit=100):
         if self._job_result_inbox is None:
-            self.capabilities()
+            self.capabilities(include_tools=False)
         if not self._job_result_inbox:
             return {"items": [], "has_more": False, "next_after": after}
         return self._json("/v1/jobs/inbox?" + urlencode({"session_id": session_id, "after": after, "limit": limit}))
@@ -461,8 +509,26 @@ class HttpHarnessClient:
         query.update({key: value for key, value in (("name", name), ("before", before)) if value is not None})
         return self._json("/v1/runs/tool-history?" + urlencode(query))
 
+    def read_input_page(self, run_id, *, event=None, offset=0, limit=8192):
+        query = {"offset": offset, "limit": limit}
+        if event is not None:
+            query["event"] = event
+        return self._json(self._run_path(run_id) + "/input-page?" + urlencode(query))
+
     def read_tool_call(self, run_id, tool_call_id):
         return self._json(self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe=""))
+
+    def read_tool_summary(self, run_id, tool_call_id):
+        path = self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe="")
+        return self._json(path + "?summary=true")
+
+    def read_tool_source(self, run_id, tool_call_id, offset, limit):
+        path = self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe="")
+        return self._json(path + "?" + urlencode({"source_offset": offset, "source_limit": limit}))
+
+    def read_tool_page(self, run_id, tool_call_id, offset):
+        path = self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe="")
+        return self._json(path + "?" + urlencode({"display_offset": offset}))
 
     def tool_statistics(self, scope, session_id, *, name=None, exclude_observers=False):
         query = {"user_id": scope["user_id"], "workspace_id": scope["workspace_id"],
@@ -495,6 +561,11 @@ class HttpHarnessClient:
 
     def tool_result(self, run_id: str, result: ToolResult, command_id: str) -> RunSnapshot:
         return self._json(self._run_path(run_id) + "/tool-results", {
+            "command_id": command_id, "result": result,
+        })
+
+    def deliver_tool_result(self, run_id: str, result: ToolResult, command_id: str) -> None:
+        self._json(self._run_path(run_id) + "/tool-results?ack=true", {
             "command_id": command_id, "result": result,
         })
 

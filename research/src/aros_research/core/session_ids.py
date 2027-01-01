@@ -44,12 +44,21 @@ def allocate_session_id(store, *, current=None):
     current = current or datetime.now().astimezone()
     day = current.date().isoformat()
     prefix = f"S{current.month:02d}{current.day:02d}{encode_year(current.year)}"
-    inserted = store.db.execute("""INSERT INTO research_session_sequences(day,next_ordinal)
-        VALUES(:day,'1') ON CONFLICT(day) DO NOTHING RETURNING day""", {"day": day}).fetchone()
-    row = store.db.execute("""UPDATE research_session_sequences SET next_ordinal=next_ordinal
-        WHERE day=:day RETURNING next_ordinal""", {"day": day}).fetchone()
-    ordinal = int(row[0])
-    if inserted:
+    # SQLite already owns the writer. PostgreSQL needs only this day's row.
+    select = "SELECT next_ordinal FROM research_session_sequences WHERE day=:day"
+    if store.db.dialect == "postgresql":
+        select += " FOR UPDATE"
+    row = store.db.execute(select, {"day": day}).fetchone()
+    if row is None:
+        inserted = store.db.execute("""INSERT INTO research_session_sequences(day,next_ordinal)
+            VALUES(:day,'1') ON CONFLICT(day) DO NOTHING RETURNING day""", {"day": day}).fetchone()
+        if inserted is None:
+            # Another PostgreSQL transaction seeded the day while we waited.
+            row = store.db.execute(select, {"day": day}).fetchone()
+    if row is not None:
+        ordinal = int(row[0])
+    else:
+        ordinal = 1
         for reserved in _reserved(store, prefix):
             suffix = reserved["id"][len(prefix):]
             if len(suffix) >= 2 and all(char in ALPHABET for char in suffix):
@@ -57,10 +66,10 @@ def allocate_session_id(store, *, current=None):
     while True:
         candidate = prefix + encode_ordinal(ordinal)
         ordinal += 1
-        if not store.one("""SELECT id FROM research_sessions WHERE id=:id
-            UNION SELECT id FROM research_deleted_objects WHERE kind='session' AND id=:id
-            UNION SELECT session_id FROM research_forks WHERE session_id=:id
-            UNION SELECT session_id FROM research_legacy_imports WHERE session_id=:id""", {"id": candidate}):
+        if not store.one("""SELECT 1 FROM research_sessions WHERE id=:id
+            UNION ALL SELECT 1 FROM research_deleted_objects WHERE kind='session' AND id=:id
+            UNION ALL SELECT 1 FROM research_forks WHERE session_id=:id
+            UNION ALL SELECT 1 FROM research_legacy_imports WHERE session_id=:id LIMIT 1""", {"id": candidate}):
             store.db.execute("UPDATE research_session_sequences SET next_ordinal=:next WHERE day=:day",
                              {"day": day, "next": str(ordinal)})
             return candidate

@@ -6,16 +6,18 @@ from pathlib import PurePosixPath
 
 from sqlalchemy.exc import DataError
 
-from .client import HarnessError
-from .context.meta_trace import parse_meta_trace, result_text
+from .client import HarnessError, host_metadata
+from .context.meta_trace import result_text
+from .core.closure import read_record
 from .core.decisions import freeze_answers
 from .core.store import encode, identity, now, validate_session_id
 from .core.session_ids import allocate_session_id
 from .database import migrate
-from .outputs import capture_matches
+from .outputs import capture_matches, capture as capture_outputs
 from .storage.locks import OperationBusy
-from .storage.sql import json_int, json_text
+from .storage.sql import json_int, json_text, legacy_json_field
 from .trace_files import file_lock
+from .workspace_layout import workspace_directory
 
 
 def initialize(db):
@@ -87,15 +89,15 @@ def capture_run(service, run):
     if service._pending_decisions(run["session_id"]):
         return
     try:
-        parse_meta_trace(result_text(run["snapshot"]), step_id=step["ordinal"], actor=step["role"])
+        record = read_record(service, step, run, result_text(run["snapshot"]))
     except ValueError:
         return
     capture_execution_environments(service, run, step)
     if service.store.one("SELECT step_id FROM research_workspace_snapshots WHERE step_id=:step AND run_id=:run",
                          {"step": step["id"], "run": run["id"]}):
         return
-    capabilities = getattr(service.gateway, "capabilities", None)
-    if capabilities is None or not capabilities().get("workspace_snapshots", False):
+    if (getattr(service.gateway, "capabilities", None) is None
+            or not host_metadata(service.gateway).get("workspace_snapshots", False)):
         return
     with service.store.transaction(run["session_id"]):
         step = _capture_step(service, run)
@@ -120,7 +122,7 @@ def capture_run(service, run):
         with ExitStack() as capture:
             with suppress(OperationBusy):
                 capture.enter_context(file_lock(service, run["session_id"], blocking=False))
-            reference = service.gateway.snapshot_workspace(request["relative_path"], request["command_id"])
+            reference = capture_outputs(service.gateway, run, record, request)
     except HarnessError as exc:
         if exc.error.get("code") != "snapshot_source_changed":
             raise
@@ -286,6 +288,8 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
     if ((max_steps is not None and (type(max_steps) is not int or max_steps < 1)) or
             (max_total_tokens is not None and (type(max_total_tokens) is not int or max_total_tokens < 1))):
         raise ValueError("Select positive or unspecified Step and token budgets")
+    if target_directory is not None:
+        target_directory = workspace_directory(target_directory, "target_directory")
     request = dict(source_session=source_session, step_id=step_id, max_steps=max_steps,
                    max_total_tokens=max_total_tokens, session_id=session_id, target_directory=target_directory, model=model)
     with service.store.transaction(owner=("fork", command_id), command_id=command_id):
@@ -295,6 +299,9 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
         resolved_cwd = saved_request.pop("_resolved_working_directory", None)
         declared_root_saved = "_resolved_session_directory" in saved_request
         resolved_root = saved_request.pop("_resolved_session_directory", None)
+        saved_target = saved_request.get("target_directory")
+        if saved_target:
+            saved_request["target_directory"] = PurePosixPath(saved_target).as_posix()
         if existing and encode(saved_request) != encode(request):
             raise ValueError("Fork command already identifies a different request")
         if existing and existing["state"] == "completed":
@@ -309,10 +316,8 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
             if service.store.one("SELECT id FROM research_sessions WHERE id=:session", {"session": destination}):
                 raise ValueError("Fork destination Session already exists")
             target = target_directory or (f"Sessions/{destination}" if whole_session else f"Sessions/{destination}/workspace")
-            _validate_target(target)
-            working_directory = str(PurePosixPath(target) / inside)
+            working_directory = workspace_directory(str(PurePosixPath(target) / inside), "working_directory")
             restored_session_directory = target if whole_session else None
-            _validate_target(working_directory)
             service.db.execute("""INSERT INTO research_forks(command_id,request,session_id,state)
                 VALUES(:command,:request,:session,'pending')""",
                 {"command": command_id, "request": encode({**request, "_resolved_target_directory": target,
@@ -321,7 +326,7 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
         else:
             # Old pending commands may already have restored this legacy path.
             # Continue that exact side effect instead of changing its destination.
-            target = resolved_target or target_directory or "Sessions/" + destination
+            target = resolved_target or saved_target or "Sessions/" + destination
             working_directory = resolved_cwd or target
             restored_session_directory = (resolved_root if declared_root_saved else
                 target if whole_session and resolved_cwd is not None else None)
@@ -376,15 +381,26 @@ def _fork(service, source_session, step_id, *, command_id, max_steps=None, max_t
             selected_goal["fork_revision"] = service._revise_goal(session, selected_goal["goal"],
                 "Continue the goal at the selected historical Step", None,
                 actor=selected_goal["actor"], source_actor=selected_goal.get("source_actor"))
+        # Only the committed checkpoint establishes what a Step recorded. A capture
+        # can exist separately even when an older checkpoint has no environment.
+        dialect = service.db.dialect
+        earlier = legacy_json_field(dialect, "environments", "checkpoint",
+            json_text(dialect, "checkpoint", "execution_environments"), when="id<>:selected")
         history = [dict(row) for row in service.db.execute(
-            f"""SELECT id,loop_id,run_id,ordinal,role,phase,status,meta_trace,artifacts,
-                {json_text(service.db.dialect, 'checkpoint', 'execution_environments')} AS execution_environments
+            f"""SELECT id,loop_id,run_id,ordinal,role,phase,status,meta_trace,artifacts,{earlier}
                 FROM research_steps WHERE session_id=:session AND ordinal<=:ordinal AND status='committed' ORDER BY ordinal""",
-            {"session": source_session, "ordinal": step["ordinal"]})]
+            {"session": source_session, "ordinal": step["ordinal"], "selected": step_id})]
         for item in history:
-            frozen = item.pop("execution_environments")
-            if frozen is not None:
-                item["execution_environments"] = json.loads(frozen)
+            projected = item.pop("environments")
+            original = item.pop("original_environments", None)
+            if item["id"] == step_id:
+                environments = checkpoint.get("execution_environments")
+            elif original is not None:
+                environments = json.loads(original).get("execution_environments")
+            else:
+                environments = json.loads(projected) if projected is not None else None
+            if environments is not None:
+                item["execution_environments"] = environments
             item.update(meta_trace=json.loads(item["meta_trace"]), artifacts=json.loads(item["artifacts"]), source_session_id=source_session)
         prior = inherited(service, source_session)
         native_id = checkpoint["completed_run_snapshot"]["id"]

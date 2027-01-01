@@ -222,7 +222,14 @@ pub(crate) fn argv(
         .map(PathBuf::from)
         .ok_or_else(|| invalid("SystemRoot is required for Windows process isolation"))?;
     reads.push(std::fs::canonicalize(system)?);
-    crate::write_scope::windows_argv(&reads, &writes, &workspace.process_policy.private_paths, command, terminal)
+    crate::write_scope::windows_argv(
+        workspace.process_supervisor.as_deref(),
+        &reads,
+        &writes,
+        &workspace.process_policy.private_paths,
+        command,
+        terminal,
+    )
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

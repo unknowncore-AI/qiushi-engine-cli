@@ -22,9 +22,12 @@ async fn first_request_after_creation_depends_on_the_entry_point() {
                 "/v1/capabilities" => Json(json!({"protocol":1,"workspace_root":"workspace",
                     "workspace_mode":"single","tools":[],"model_providers":[]}))
                 .into_response(),
-                "/v1/research/sessions" => Json(json!({"id":"study"})).into_response(),
+                "/v1/research/sessions" => {
+                    observed.lock().unwrap().push(request.uri().to_string());
+                    Json(json!({"id":"study"})).into_response()
+                }
                 path if path.starts_with("/v1/research/sessions/study/") => {
-                    observed.lock().unwrap().push(path.to_owned());
+                    observed.lock().unwrap().push(request.uri().to_string());
                     // End the request before joining the live workspace. A failed
                     // Spirit handoff must not fall through to a second launch.
                     StatusCode::CONFLICT.into_response()
@@ -59,9 +62,13 @@ async fn first_request_after_creation_depends_on_the_entry_point() {
             .stdout(tty)
             .output()
             .unwrap();
+        let query = if route == "loops" { "?view=receipt" } else { "" };
         assert_eq!(
             std::mem::take(&mut *starts.lock().unwrap()),
-            [format!("/v1/research/sessions/study/{route}")],
+            [
+                format!("/v1/research/sessions{query}"),
+                format!("/v1/research/sessions/study/{route}{query}"),
+            ],
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );

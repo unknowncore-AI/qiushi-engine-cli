@@ -4,9 +4,30 @@ from __future__ import annotations
 import json
 
 from aros_research.human_identity import current_user_id
-from aros_research.storage.sql import json_text
+from aros_research.storage.sql import json_array_length, json_text, read_json_metadata
 from . import copilot
 from .lineage import lineage
+
+
+def _observer_rows(service, session_id):
+    dialect = service.db.dialect
+    parameters = {"session": session_id, "human": current_user_id() or ""}
+    query = """SELECT r.run_id,r.role,r.status,r.created_at,
+        m.question_id,m.source,q.content AS question,COALESCE(m.input_message_count,{message_count}) AS input_message_count,
+        {targets} AS explanation_targets
+        FROM research_observer_runs r
+        LEFT JOIN research_observer_copilot_messages m ON m.run_id=r.run_id
+        LEFT JOIN research_observer_copilot_messages q ON q.id=m.question_id
+        LEFT JOIN research_progress_jobs p ON p.run_id=r.run_id
+        WHERE r.session_id=:session AND (r.role='progress' OR
+            (r.role='copilot' AND COALESCE(m.human_user_id,'')=:human))
+        ORDER BY r.created_at,r.run_id"""
+
+    def read(spec, request):
+        return service.store.all(query.format(message_count=json_array_length(dialect, spec, "messages"),
+            targets=json_text(dialect, request, "step_explanations")), parameters)
+
+    return read_json_metadata(service.db, read, "r.spec", "p.request")
 
 
 def trajectory(service, session_id, query):
@@ -15,19 +36,7 @@ def trajectory(service, session_id, query):
     if query.get("since", [None])[0] == cursor:
         return {"session_id": session_id, "unchanged": True, "cursor": cursor}
     observers = []
-    dialect = service.db.dialect
-    message_count = ("jsonb_array_length(CAST(r.spec AS jsonb)->'messages')" if dialect == "postgresql"
-                     else "json_array_length(r.spec,'$.messages')")
-    for row in service.store.all(f"""SELECT r.run_id,r.role,r.status,r.created_at,
-        m.question_id,m.source,q.content AS question,COALESCE(m.input_message_count,{message_count}) AS input_message_count,
-        {json_text(dialect, 'p.request', 'step_explanations')} AS explanation_targets
-        FROM research_observer_runs r
-        LEFT JOIN research_observer_copilot_messages m ON m.run_id=r.run_id
-        LEFT JOIN research_observer_copilot_messages q ON q.id=m.question_id
-        LEFT JOIN research_progress_jobs p ON p.run_id=r.run_id
-        WHERE r.session_id=:session AND (r.role='progress' OR
-            (r.role='copilot' AND COALESCE(m.human_user_id,'')=:human))
-        ORDER BY r.created_at,r.run_id""", {"session": session_id, "human": current_user_id() or ""}):
+    for row in _observer_rows(service, session_id):
         targets = sorted({item["ordinal"] for item in json.loads(row["explanation_targets"] or "[]")})
         title = " ".join((row["question"] or "").split())
         if len(title) > 120:
@@ -50,7 +59,7 @@ def source(service, session_id, payload):
         offset=payload.get("offset", 0), limit=payload.get("limit", 65536))
 
 
-def dispatch(application, service, method, session_id, rest, query, payload, command_id):
+def dispatch(application, service, method, session_id, rest, query, payload, command_id, *, viewer=False):
     if rest == ["trajectory"] and method == "GET":
         return trajectory(service, session_id, query)
     if rest == ["progress"] and method == "GET":
@@ -65,9 +74,10 @@ def dispatch(application, service, method, session_id, rest, query, payload, com
         return source(service, session_id, payload)
     if rest == ["copilot"] and method == "GET":
         cursors = {key: int(query[key][0]) for key in ("after", "before", "limit") if key in query}
-        return copilot.conversation(service, session_id, **cursors)
+        return copilot.conversation(service, session_id, confirm=query.get("confirm", [None])[0], **cursors)
     if rest == ["copilot"] and method == "POST":
-        result = copilot.ask(service, session_id, payload.get("text"), refs=payload.get("refs", []), command_id=command_id)
+        result = copilot.ask(service, session_id, payload.get("text"), refs=payload.get("refs", []),
+                             command_id=command_id, viewer=viewer)
         application.wake(None)
         return result
     if len(rest) == 3 and rest[0] == "copilot" and rest[2] == "stop" and method == "POST":

@@ -262,7 +262,9 @@ def _freeze(service, session, step):
     goal = service.store.one("SELECT * FROM research_goals WHERE session_id=:session AND revision=:revision",
                              {"session": session["id"], "revision": checkpoint["goal_revision"]})
     native_refs = []
-    for run in service.store.all("SELECT id,snapshot FROM research_runs WHERE step_id=:step AND kind!='auxiliary' ORDER BY created_at,id", {"step": step["id"]}):
+    for run in service.store.all("""SELECT id,snapshot FROM research_runs
+            WHERE session_id=:session AND step_id=:step AND kind!='auxiliary' ORDER BY created_at,id""",
+            {"session": session["id"], "step": step["id"]}):
         snapshot = json.loads(run["snapshot"]) if run["snapshot"] else None
         if snapshot is None:
             native_refs.append({"run_id": run["id"], "availability": "unknown"})

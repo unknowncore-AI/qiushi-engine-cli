@@ -40,3 +40,20 @@ class GoalHistoryTests(unittest.TestCase):
         self.assertNotIn("content", view["human_messages"][0])
         self.assertEqual(view["human_messages"][1:], receipt["human_messages"][1:])
         self.assertEqual(json.loads(event["content"][0]["text"]), receipt)
+
+    def test_session_read_links_follow_the_exact_goal_when_history_is_selected(self):
+        receipt = {"goal": "Only after repair", "original_goal": "Calibrate both paths", "goal_revision": 2,
+                   "human_messages": [{"id": "h1", "kind": "original_goal", "goal_reference": "original_goal"},
+                                      {"id": "h2", "kind": "goal_revision", "goal_reference": "goal"}]}
+        original = json.dumps(receipt)
+        for revision, goal in ((2, receipt["goal"]), (3, receipt["goal"]), (3, "Changed")):
+            view = {"content": [{"type": "text", "text": original}]}
+            _session_read_view(view, {"goal": goal, "goal_revision": revision}, {})
+            saved = json.loads(view["content"][0]["text"])
+            first, revised = saved["human_messages"]
+            self.assertEqual(saved[first["goal_reference"]], receipt["original_goal"])
+            if revision == 2:
+                self.assertNotIn("goal", saved)
+                self.assertEqual(revised["goal_reference"], "current goal above")
+            else:
+                self.assertEqual(saved[revised["goal_reference"]], receipt["goal"])

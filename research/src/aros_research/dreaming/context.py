@@ -9,8 +9,8 @@ from .sources import _scope
 _CANDIDATES = 20
 _BODY_BYTES = 65536
 _NOTICE = "Published user/project understanding; preserve its conditions and source references:\n"
-_REFERENCE = ('Publication body is not included in this context. Use '
-              'knowledge(action="read", ref=...) with this exact ref to read the complete saved version.')
+_REFERENCE = ("The publication text is omitted here. Use this exact ref with the available source reader. "
+              "Continue at next_offset for subsequent pages.")
 
 
 def _selections(service, scope, task, topic):

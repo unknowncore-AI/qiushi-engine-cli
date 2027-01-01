@@ -66,6 +66,19 @@ use error::{blocking, blocking_json, json_response};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::{TcpListener, TcpStream};
 
+pub fn bind_http(address: SocketAddr) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    // A burst of clients can fill the default queue before accept runs. Winsock
+    // uses SOMAXCONN_HINT(n) = -n to request more than the provider default.
+    socket.listen(if cfg!(windows) { -4096 } else { 4096 })?;
+    TcpListener::from_std(socket.into())
+}
+
 pub fn http_listener(listener: TcpListener) -> impl Listener<Io = TcpStream, Addr = SocketAddr> {
     listener.tap_io(|connection| {
         if let Err(error) = connection.set_nodelay(true) {
@@ -250,6 +263,7 @@ impl Host {
             .route("/v1/account/usage", get(budgets::account_usage))
             .route("/v1/runs/{id}/costs", get(budgets::costs))
             .route("/v1/runs/{id}/context", post(context::update))
+            .route("/v1/runs/{id}/input-page", get(context::input))
             .route("/v1/runs/{id}/context-policy", post(context::policy))
             .route("/v1/runs/{id}/context/{version}", get(context::archive))
             .route(
@@ -287,6 +301,7 @@ impl Host {
             .route("/v1/files/capture", get(files_capture::capture))
             .route("/v1/files/observations", post(files::observations))
             .route("/v1/files/directory", post(files::directory))
+            .route("/v1/files/directories", post(files::directories))
             .route("/v1/files/extract", post(files::extract))
             .route("/v1/files/read", get(files::read))
             .route("/v1/files/text", get(files::text))
@@ -329,6 +344,7 @@ impl Host {
                 post(executions::start).get(executions::list),
             )
             .route("/v1/workspace/snapshots", post(executions::snapshot))
+            .route("/v1/workspace/snapshots/inspect", post(executions::inspect_snapshot))
             .route(
                 "/v1/workspace/snapshots/{id}/restore",
                 post(executions::restore_snapshot),

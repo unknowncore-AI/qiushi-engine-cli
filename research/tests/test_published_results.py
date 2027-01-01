@@ -26,8 +26,10 @@ class PublishedResultsTests(unittest.TestCase):
         targets = [urlsplit(call.args[0]) for call in request.call_args_list]
         self.assertEqual({target.path for target in targets}, {"/v1/research/sessions/s/messages"})
         self.assertEqual([parse_qs(t.query) for t in targets], [
-            {"after": ["0"], "limit": ["1"]}, {"after": ["2"], "limit": ["1"]},
-            {"message_ids": ["message+1"]}, {"message_ids": ["missing"]}])
+            {"after": ["0"], "limit": ["1"], "file_errors": ["1"]},
+            {"after": ["2"], "limit": ["1"], "file_errors": ["1"]},
+            {"message_ids": ["message+1"], "file_errors": ["1"]},
+            {"message_ids": ["missing"], "file_errors": ["1"]}])
 
     def test_step_is_selected_by_number_and_run_before_downloading(self):
         first = {"ordinal": 1, "id": "st/1", "run_id": "r1", "status": "committed"}

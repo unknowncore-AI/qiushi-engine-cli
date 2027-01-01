@@ -208,6 +208,18 @@ Browsing maps reads saved tasks and results, not a fresh full-library scan.
 
 ## Harness Integration
 
+An independent Knowledge task writes its readable turns to
+`Knowledge/trace/Run_1/Turn_1.md` (numbers follow the task and turn).
+Context organizers use `Context_1/` inside that run. A task attached to a
+session uses the session's record only. Follow the saved directory for
+existing tasks, including a write whose acknowledgement is still pending.
+
+The turn lists each tool and outcome. To inspect the original input or a
+tool result in the backend, use the native run ID from
+`KnowledgeService.get_task(task_id)`. The run's specification holds the
+input messages. Its events pair the tool arguments and results by call ID.
+These records stay with the run when the working directory is closed.
+
 User Knowledge keeps one allowance for the user/workspace while each task keeps
 its actual project scope. The Harness can bind project Runs to their parent
 user/workspace group; a project-owned group covers only its own project.

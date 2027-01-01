@@ -30,10 +30,28 @@ def recover_selection(service, run_id):
     the previous Copilot's route into a new Run. Later future-only choices do
     not change existing work. No new intent or control command is invented.
     """
-    row = service.store.one("SELECT * FROM research_observer_runs WHERE run_id=:run", {"run": run_id})
-    if row["status"] not in ACTIVE:
+    candidate = _missing_selection(service, run_id)
+    if candidate is None:
         return
-    with service.store.transaction(row["session_id"]):
+    session_id, command_id, selected = candidate
+    with service.store.transaction(session_id):
+        # A concurrent update or delivery may have resolved the stale choice.
+        if _missing_selection(service, run_id) != candidate:
+            return
+        service.store.enqueue(session_id, run_id, "model", {
+            "model": selected["model"], "fallback_models": selected.get("fallback_models", [])}, command_id)
+        service.store.event(session_id, "outbox_delivery_changed", {
+            "command_id": command_id, "run_id": run_id, "operation": "model", "error": None})
+
+
+def _missing_selection(service, run_id):
+    with service.db.session():
+        row = service.store.one("""SELECT session_id,status,created_at,snapshot FROM research_observer_runs r
+            WHERE run_id=:run AND role='copilot'
+              AND EXISTS (SELECT 1 FROM research_role_models m WHERE m.session_id=r.session_id
+                          AND m.actor IN ('default','Copilot'))""", {"run": run_id})
+        if not row or row["status"] not in ACTIVE:
+            return
         if service.store.one("SELECT 1 FROM research_outbox WHERE run_id=:run AND operation='model' LIMIT 1", {"run": run_id}):
             return
         choices = models.configuration(service, row["session_id"])
@@ -61,12 +79,12 @@ def recover_selection(service, run_id):
         if not before_creation and request.get("apply_to_waiting") is not True:
             return
         selected = choices["roles"].get(source, choices["default"])
-        native = json.loads(row["snapshot"] or "null") or {}
-        spec = native.get("spec", json.loads(row["spec"]))
-        if before_creation and models.same_choice(spec["model"], spec.get("fallback_models", []), selected):
-            return
-        command_id = f"{command['id']}:{run_id}"
-        service.store.enqueue(row["session_id"], run_id, "model", {
-            "model": selected["model"], "fallback_models": selected.get("fallback_models", [])}, command_id)
-        service.store.event(row["session_id"], "outbox_delivery_changed", {
-            "command_id": command_id, "run_id": run_id, "operation": "model", "error": None})
+        if before_creation:
+            native = json.loads(row["snapshot"] or "null") or {}
+            spec = native.get("spec")
+            if spec is None:
+                frozen = service.store.one("SELECT spec FROM research_observer_runs WHERE run_id=:run", {"run": run_id})
+                spec = json.loads(frozen["spec"])
+            if models.same_choice(spec["model"], spec.get("fallback_models", []), selected):
+                return
+        return row["session_id"], f"{command['id']}:{run_id}", selected

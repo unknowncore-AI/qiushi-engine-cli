@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from http.client import HTTPException
 import json
 import os
 import sys
@@ -100,6 +101,9 @@ def discover_local_service(data_dir: str | Path | None = None) -> LocalServiceCo
         raise ValueError("Multiple local services found. Pass data_dir explicitly.")
     root, = found
     cfg = json.loads((root / "service/config.json").read_text(encoding="utf-8"))
+    owner = cfg.get("data_dir")
+    if owner is not None and not root.samefile(owner):
+        raise ValueError(f"Service configuration at {root} belongs to a different data directory: {owner}")
     return LocalServiceConfig(
         data_dir=root,
         workspace=Path(cfg["workspace"]),
@@ -203,7 +207,16 @@ class ArosClient:
             payload["max_total_tokens"] = max_total_tokens
         if working_directory is not None:
             payload["working_directory"] = working_directory
-        return self.host._json("/v1/research/sessions", payload)
+        try:
+            return self.host._json("/v1/research/sessions", payload)
+        except (HarnessError, OSError, HTTPException, json.JSONDecodeError, UnicodeDecodeError) as error:
+            # The Session may already exist, even if the response never arrived.
+            error.command_id = payload["command_id"]
+            details = error.error.get("details") if isinstance(error, HarnessError) else None
+            if (not isinstance(error, HarnessError) or error.status >= 500 or
+                    isinstance(details, dict) and details.get("command_id") == error.command_id):
+                error.add_note(f"To retry, use the same input and command_id={error.command_id!r}.")
+            raise
 
     def discuss(
         self, session_id: str, task: str = "", *, command_id: str | None = None,
@@ -302,7 +315,7 @@ class ArosClient:
         step: int | None = None,
         tree: bool = False,
     ) -> int:
-        """Download the selected step's declared files and return the number of failed transfers."""
+        """Download the step's available files. Count both snapshot and transfer failures."""
         from .fetch import download_files
 
         latest = step is None

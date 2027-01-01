@@ -1,5 +1,5 @@
-use super::{directory_queries, entry, POSTGRES_MODEL, SQLITE_MODEL};
-use crate::{Harness, HarnessError, Result};
+use super::{directory_queries, entry, POSTGRES_MODEL, POSTGRES_RUN, SQLITE_MODEL};
+use crate::{store::queries::stream_cursor, Harness, HarnessError, Result};
 use aros_protocol::{ContentBlock, MessageRole, RunObservation, RunObservationMessage, RunObservationModel, ToolCall};
 use aros_storage::{params, Connection, Sql};
 use serde::Deserialize;
@@ -15,8 +15,16 @@ const MESSAGES: Sql<'static> = Sql::new(
                 AND json_extract(m.body,'$.message_id') NOT IN (SELECT value FROM json_each(?2)))
             ORDER BY CAST(p.key AS INTEGER))),
         json_extract(m.body,'$.tool_calls'),json_extract(m.body,'$.tool_call_id')
-        FROM run_messages m WHERE m.run_id=?1 ORDER BY m.ordinal"#,
-    r#"SELECT ordinal,body FROM run_messages
+        FROM (SELECT ordinal,
+                -- On older tables the index follows the body. Probing the tail
+                -- first would traverse the same overflow pages twice.
+                CASE WHEN (SELECT name='index_data' FROM pragma_table_info('run_messages')
+                           WHERE name IN ('index_data','body') ORDER BY cid LIMIT 1)
+                      AND json_type(index_data,'$.content')='array'
+                    THEN index_data ELSE body END AS body
+              FROM run_messages WHERE run_id=?1) m ORDER BY m.ordinal"#,
+    r#"SELECT ordinal,CASE WHEN index_data::jsonb ? 'content' THEN index_data ELSE body END
+        FROM run_messages
         WHERE run_id=$1 AND ordinal>$2 ORDER BY ordinal LIMIT 64"#,
 );
 
@@ -72,30 +80,20 @@ fn context_queries() -> (String, String) {
         CASE WHEN i.body IS NOT NULL THEN
             (SELECT json_group_array(json_extract(value,'$.message_id')) FROM json_each(i.body)) END,
         f.body,
-        (SELECT CASE WHEN a.status='requesting' OR (a.status IN ('failed','cancelled') AND EXISTS(
-            SELECT 1 FROM events d WHERE d.run_id=e.run_id AND d.seq>e.seq
-                AND json_extract(d.event,'$.kind')='model_delta'
-                AND json_extract(d.event,'$.data.attempt_id')=a.attempt_id)) THEN e.seq-1 END
-            FROM events e JOIN model_attempts a ON a.attempt_id=json_extract(e.event,'$.data.attempt_id')
-            WHERE e.run_id=r.run_id AND json_extract(e.event,'$.kind')='turn_started'
-            ORDER BY e.seq DESC LIMIT 1)
+        {cursor}
         FROM runs r LEFT JOIN run_contexts i ON i.run_id=r.run_id AND i.kind='initial'
-            LEFT JOIN run_contexts f ON f.run_id=r.run_id AND f.kind='result' WHERE r.run_id=?1"#
+            LEFT JOIN run_contexts f ON f.run_id=r.run_id AND f.kind='result' WHERE r.run_id=?1"#,
+        cursor = stream_cursor!(sqlite),
     );
     let postgres = format!(
-        r#"SELECT r.snapshot::jsonb->>'context_source_ref',
+        r#"SELECT s.context_source_ref,
         ({POSTGRES_MODEL})->>'base_url',
         i.body,
         f.body,
-        (SELECT CASE WHEN a.status='requesting' OR (a.status IN ('failed','cancelled') AND EXISTS(
-            SELECT 1 FROM events d WHERE d.run_id=e.run_id AND d.seq>e.seq
-                AND d.index_data::jsonb->>'kind'='model_delta'
-                AND d.index_data::jsonb#>>'{{data,attempt_id}}'=a.attempt_id)) THEN e.seq-1 END
-            FROM events e JOIN model_attempts a ON a.attempt_id=e.index_data::jsonb#>>'{{data,attempt_id}}'
-            WHERE e.run_id=r.run_id AND e.index_data::jsonb->>'kind'='turn_started'
-            ORDER BY e.seq DESC LIMIT 1)
-        FROM runs r LEFT JOIN run_contexts i ON i.run_id=r.run_id AND i.kind='initial'
-            LEFT JOIN run_contexts f ON f.run_id=r.run_id AND f.kind='result' WHERE r.run_id=$1"#
+        {cursor}
+        FROM {POSTGRES_RUN} LEFT JOIN run_contexts i ON i.run_id=r.run_id AND i.kind='initial'
+            LEFT JOIN run_contexts f ON f.run_id=r.run_id AND f.kind='result' WHERE r.run_id=$1"#,
+        cursor = stream_cursor!(postgres),
     );
     (sqlite, postgres)
 }

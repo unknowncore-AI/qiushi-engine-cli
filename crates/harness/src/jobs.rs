@@ -72,6 +72,18 @@ impl Harness {
         after: Option<&str>,
         limit: usize,
     ) -> Result<JobPage> {
+        let selection = selection::Selection { scope, session, agent_loop, domain, origin_run, outstanding };
+        self.job_page(selection, after, limit, &[])
+    }
+
+    fn job_page(
+        &self,
+        selection: selection::Selection<'_>,
+        after: Option<&str>,
+        limit: usize,
+        explicit: &[String],
+    ) -> Result<JobPage> {
+        let selection::Selection { scope, session, agent_loop, domain, origin_run, outstanding } = selection;
         validate_scope(scope, session, agent_loop)?;
         if let Some(domain) = domain { crate::validate_id(domain, "domain_id")?; }
         if let Some(origin_run) = origin_run { crate::validate_id(origin_run, "origin_run_id")?; }
@@ -80,10 +92,9 @@ impl Harness {
                 "job page limit must be 1..=1000".into(),
             ));
         }
-        let selection = selection::Selection { scope, session, agent_loop, domain, origin_run, outstanding };
         let cursor = selection.decode(after)?;
         let after = cursor.as_deref();
-        let (rows, producers, identities, admitted) = {
+        let (rows, producers, runs, mut admitted) = {
             let mut db = self.inner.store.reader()?;
             let snapshot = db.snapshot_transaction()?;
             let mut query = snapshot.prepare(crate::store::queries::SCOPED_JOBS)?;
@@ -128,37 +139,53 @@ impl Harness {
                     |row| row.get::<_, String>(0),
                 )?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let mut query = snapshot.prepare(crate::store::queries::JOB_RUN_IDENTITIES)?;
-            let identities = query
-                .query_map(
-                    params![
-                        scope.user_id,
-                        scope.workspace_id,
-                        scope.project_id,
-                        session,
-                        agent_loop,
-                        domain,
-                        origin_run
-                    ],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )?
-                .collect::<std::result::Result<BTreeMap<_, _>, _>>()?;
-            let mut query = snapshot.prepare(crate::store::queries::ADMITTED_EXECUTIONS)?;
-            let admitted = query
-                .query_map(
-                    params![
-                        scope.user_id,
-                        scope.workspace_id,
-                        scope.project_id,
-                        session,
-                        agent_loop,
-                        domain,
-                        origin_run
-                    ],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )?
-                .collect::<std::result::Result<BTreeMap<_, _>, _>>()?;
-            (rows, producers, identities, admitted)
+            let mut runs = Vec::new();
+            let mut admitted = Vec::new();
+            for row in snapshot.query(
+                crate::store::queries::JOB_CANDIDATES,
+                params![scope.user_id, scope.workspace_id, session, origin_run],
+            )? {
+                let run = row.get::<_, String>(0)?;
+                if let Some(id) = row.get::<_, Option<String>>(1)? {
+                    admitted.push((id, run.clone()));
+                }
+                runs.push(run);
+            }
+            (rows, producers, runs, admitted)
+        };
+
+        // Execution registration can wait on its own writer. Do not hold a
+        // Harness reader while looking for native work that outlived its Run.
+        let registered = self.inner.executor.owned_execution_ids(&runs).map_err(execution)?;
+        let owners = registered.into_iter().map(|(_, run)| run)
+            .chain(admitted.iter().map(|(_, run)| run.clone()))
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut identities = BTreeMap::new();
+        if !owners.is_empty() {
+            // Recheck the full scope of these immutable Run identities before
+            // reading any native receipts outside the original snapshot.
+            let db = self.inner.store.reader()?;
+            for row in db.query(
+                crate::store::queries::JOB_RUN_IDENTITIES,
+                params![serde_json::to_string(&owners)?, scope.project_id, agent_loop, domain,
+                    scope.user_id, scope.workspace_id, session],
+            )? {
+                identities.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+            }
+        }
+        admitted.retain(|(_, run)| identities.contains_key(run));
+        // A lost local owner no longer blocks a Run. An explicit control
+        // still needs its per-execution outcome, even after tool delivery.
+        let requested = |id: &str| explicit.binary_search_by(|key| key.as_str().cmp(id)).is_ok();
+        let control_for = |id: &str, receipt: Option<&ExecutionReceipt>| -> Result<ExecutionControl> {
+            let mut control = self.inner.executor.job_control(id, receipt).map_err(execution)?;
+            if receipt.is_some_and(Self::local_supervisor_lost) && requested(id) {
+                control.pause_supported = false;
+                control.error.get_or_insert_with(|| {
+                    aros_execution::ExecutionError::Unsupervised(id.to_owned()).to_string()
+                });
+            }
+            Ok(control)
         };
         let has_more = rows.len() > limit;
         let mut items = Vec::new();
@@ -176,11 +203,7 @@ impl Harness {
                 .executor
                 .receipt_observed(&execution_id)
                 .map_err(execution)?;
-            let control = self
-                .inner
-                .executor
-                .job_control(&execution_id, receipt.as_ref())
-                .map_err(execution)?;
+            let control = control_for(&execution_id, receipt.as_ref())?;
             items.push(JobState {
                 execution_id,
                 origin_run_id,
@@ -226,11 +249,13 @@ impl Harness {
         let mut active_executions = Vec::with_capacity(native.len());
         for (execution_id, (origin_run_id, receipt)) in native {
             if let Some(current) = &receipt {
-                if self.lost_execution_owner(&origin_run_id, &execution_id, current)? {
+                if !requested(&execution_id)
+                    && self.lost_execution_owner(&origin_run_id, &execution_id, current)?
+                {
                     continue;
                 }
             }
-            let control = self.inner.executor.job_control(&execution_id, receipt.as_ref()).map_err(execution)?;
+            let control = control_for(&execution_id, receipt.as_ref())?;
             active_executions.push(OwnedExecution {
                 execution_id,
                 domain: serde_json::from_str(&identities[&origin_run_id])?,
@@ -346,16 +371,16 @@ impl Harness {
             return Err(error);
         }
         let request = &command.request;
-        let page = self.selected_jobs(
-            &request.scope,
-            &request.session_id,
-            request.loop_id.as_deref(),
-            None,
-            request.origin_run_id.as_deref(),
-            false,
-            None,
-            100,
-        )?;
+        let selection = selection::Selection {
+            scope: &request.scope,
+            session: &request.session_id,
+            agent_loop: request.loop_id.as_deref(),
+            domain: None,
+            origin_run: request.origin_run_id.as_deref(),
+            outstanding: false,
+        };
+        let explicit = if request.execution_ids.is_some() { command.execution_ids.as_slice() } else { &[] };
+        let page = self.job_page(selection, None, 100, explicit)?;
         let db = self
             .inner
             .store

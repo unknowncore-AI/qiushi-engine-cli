@@ -18,7 +18,7 @@ FILENAMES = {"core": "AGENTS.md", "spirit": "Spirit.md"}
 def path(service, session_id, target):
     if target not in FILENAMES:
         raise ValueError("Instruction target must be core or spirit")
-    session = service.store.require("research_sessions", session_id)
+    session = service.store.require("research_sessions", session_id, columns="session_directory")
     root = session["session_directory"] or "Sessions/" + session_id
     return root.rstrip("/") + "/trace/" + FILENAMES[target]
 
@@ -85,6 +85,12 @@ def _relocate(service, session_id, target, saved, filename, check):
         enqueue_current(service, session_id)
 
 
+def _register_initial(service, session_id, target, filename):
+    service.db.execute("""INSERT INTO research_instruction_files(session_id,target,revision,path)
+        VALUES(:session,:target,0,:path) ON CONFLICT(session_id,target) DO NOTHING""",
+        {"session": session_id, "target": target, "path": filename})
+
+
 def restore_paths(service, session_id, checkpoint, source_root, target_root):
     """Register checkpoint files and return any restored separate note that needs reconciliation."""
     spirit_path = None
@@ -100,9 +106,7 @@ def restore_paths(service, session_id, checkpoint, source_root, target_root):
                 spirit_path = restored
             # Fork instructions have their own revision sequence. Rev0 keeps a
             # differing restored edit distinct from the selected checkpoint.
-            service.db.execute("""INSERT INTO research_instruction_files(session_id,target,revision,path)
-                VALUES(:session,:target,0,:path) ON CONFLICT(session_id,target) DO NOTHING""",
-                {"session": session_id, "target": record["target"], "path": restored})
+            _register_initial(service, session_id, record["target"], restored)
 
     spirit = checkpoint.get("session_instructions", {}).get("spirit")
     if spirit_path and spirit and not spirit["revision"] and callable(getattr(service.gateway, "read_text", None)):
@@ -117,12 +121,18 @@ def sync(service, session_id, *, target=None, resolution=None, expected_revision
                         expected_revision=expected_revision, expected_file_content=expected_file_content, publish=True)
 
 
+def sync_at_creation(service, session_id, *, goal_queued):
+    # Creation and later goal revisions enqueue their projections atomically.
+    # Replaying an older receipt may still need to register its current goal.
+    return _synchronize(service, session_id, publish=True, goal_queued=goal_queued)
+
+
 def refresh(service, session_id, *, target=None):
-    return _synchronize(service, session_id, target=target, resolution=None,
-                        expected_revision=None, expected_file_content=None, publish=False)
+    return _synchronize(service, session_id, target=target, publish=False)
 
 
-def _synchronize(service, session_id, *, target, resolution, expected_revision, expected_file_content, publish):
+def _synchronize(service, session_id, *, publish, target=None, resolution=None,
+                 expected_revision=None, expected_file_content=None, goal_queued=False):
     if service.db.in_transaction:
         raise RuntimeError("Instruction file I/O must run outside the research transaction")
     if resolution not in (None, "file", "version"):
@@ -136,20 +146,30 @@ def _synchronize(service, session_id, *, target, resolution, expected_revision, 
         return []
     results = []
     database = service.db.target
-    for name in ([target] if target is not None else instructions.TARGETS):
-        key = json.dumps([session_id, name])
-        lock_path = database.local_path.with_name(database.local_path.name + ".instruction-locks") / sha256(key.encode()).hexdigest()
-        with operation_lock(database, lock_path, "instruction-file", key) as check:
-            results.append(_sync(service, session_id, name, resolution, expected_revision, expected_file_content, check,
-                                 publish=publish))
+    absent = [] if goal_queued and service.db.dialect == "sqlite" else None
+    try:
+        for name in ([target] if target is not None else instructions.TARGETS):
+            key = json.dumps([session_id, name])
+            lock_path = database.local_path.with_name(database.local_path.name + ".instruction-locks") / sha256(key.encode()).hexdigest()
+            with operation_lock(database, lock_path, "instruction-file", key) as check:
+                results.append(_sync(service, session_id, name, resolution, expected_revision, expected_file_content, check,
+                                     publish=publish, goal_queued=goal_queued, absent=absent))
+    finally:
+        # Missing defaults have no file effect. Retain the first observation even if the
+        # next read fails, and never replace an intervening synchronization.
+        if absent:
+            with service.store.transaction(session_id):
+                for name, filename in absent:
+                    _register_initial(service, session_id, name, filename)
     return results
 
 
-def _sync(service, session_id, target, resolution, expected_revision, expected_file_content, check, *, publish):
+def _sync(service, session_id, target, resolution, expected_revision, expected_file_content, check, *, publish,
+          goal_queued, absent):
     filename = path(service, session_id, target)
     saved = service.store.one("""SELECT revision,path FROM research_instruction_files
         WHERE session_id=:session AND target=:target""", {"session": session_id, "target": target})
-    if saved is None:
+    if saved is None and not goal_queued:
         from .guidance_trace import enqueue_current
         enqueue_current(service, session_id)
     base = instructions.read(service, session_id, target=target, revision=saved["revision"]) if saved else None
@@ -176,7 +196,10 @@ def _sync(service, session_id, target, resolution, expected_revision, expected_f
             remove_legacy(service.gateway, {"path": filename, "sha256": sha256(b"").hexdigest()},
                           identity("instruction-empty"))
             check()
-        if saved is None or saved["revision"] != current["revision"]:
+        if (absent is not None and saved is None and text is None
+                and current["revision"] == 0 and not current["content"]):
+            absent.append((target, filename))
+        elif saved is None or saved["revision"] != current["revision"]:
             _ack(service, session_id, target, current["revision"])
         return result
     file_changed = text is not None and (base is None or text != base["content"])

@@ -884,6 +884,12 @@ impl Harness {
             Ok(db.query_row(crate::store::queries::ATTEMPT_ERROR_SETTLED,
                 params![id, turn_id, attempt_id, status, error_body], |row| row.get(0))?)
         };
+        // The attempt's writer has drained. Its events and provider are
+        // immutable, so recovering usage need not block unrelated writers.
+        let mut counters = costs::StreamCounters::new();
+        let recovered = budgets::read_attempt_usage(
+            attempt_id, || self.inner.store.reader(), |event| counters.observe(event),
+        )?;
         self.inner.store.mutate_state(id, |transaction, snapshot| {
             if settled(transaction)? { return Ok(Vec::new()); }
             crate::model_attempts::settle_interrupt(transaction, snapshot, attempt_id, status)?;
@@ -897,8 +903,8 @@ impl Harness {
                     transaction.execute(crate::store::queries::SAVE_RETRY_AFTER, params![attempt_id, until])?;
                 }
             }
-            let reported = budgets::recover_attempt_usage(transaction, attempt_id)?;
-            costs::record(transaction, attempt_id)?;
+            let reported = budgets::save_attempt_usage(transaction, attempt_id, recovered)?;
+            costs::record_with_stream(transaction, attempt_id, Some(counters))?;
             if let Some(usage) = reported {
                 emit(transaction, snapshot, RunEventKind::UsageRecorded,
                     json!({"turn_id":turn_id,"attempt_id":attempt_id,"usage":usage,"source":"terminal_response"}))?;
@@ -1078,10 +1084,7 @@ impl Harness {
                     snapshot.error=Some(ErrorInfo {code:reason.into(),message:if uncertain {"tool execution may have completed without a known result; it will not be replayed"} else {"model request was interrupted; continuation resumes the recorded request as a new physical attempt"}.into(),retryable:!uncertain,details:Default::default()});
                     emit(transaction,snapshot,RunEventKind::StatusChanged,json!({"status":snapshot.status,"waiting_reason":snapshot.waiting_reason,"error":snapshot.error}))?;
                 } else if snapshot.status==RunStatus::Waiting && matches!(snapshot.waiting_reason.as_deref(),Some("budget"|"budget_group")) {
-                    if budgets::can_resume_after_restart(transaction, snapshot)? {
-                        snapshot.status=RunStatus::Ready;snapshot.waiting_reason=None;snapshot.error=None;
-                        emit(transaction,snapshot,RunEventKind::StatusChanged,json!({"status":"ready","reason":"budget_usage_reconciled"}))?;
-                    }
+                    budgets::recover_wait(transaction, snapshot)?;
                 } else if snapshot.status==RunStatus::Running {
                     snapshot.status=RunStatus::Ready;snapshot.waiting_reason=Some("recovery".into());
                     emit(transaction,snapshot,RunEventKind::StatusChanged,json!({"status":"ready","reason":"recovery"}))?;

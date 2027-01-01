@@ -407,6 +407,9 @@ class SpiritMemory:
         Cache only observation keys and due results, never material or coverage.
         Eligibility remains a live SQL query, including pauses and pending jobs.
         """
+        # The listing index carries created_at. Fetching it from each SQLite row
+        # would traverse the full tool catalog even for an idle Session.
+        listing = " INDEXED BY research_sessions_listing" if self.service.db.dialect == "sqlite" else ""
         rows = self.service.store.all(f"""SELECT s.id,s.created_at,
             COALESCE(m.revision,0) AS memory_revision,COALESCE(m.through_event,0) AS through_event,
             COALESCE(c.revision,0) AS config_revision,p.policy,
@@ -415,7 +418,7 @@ class SpiritMemory:
             (SELECT MAX(e.seq) FROM research_events e WHERE e.session_id=s.id AND e.kind IN ({KINDS_SQL})
                 AND (e.kind!='run_consumed' OR EXISTS(SELECT 1 FROM research_runs r
                     WHERE r.id={self._event_run_sql()} AND r.session_id=e.session_id AND r.kind!='auxiliary'))) AS source_seq
-            FROM research_sessions s
+            FROM research_sessions s{listing}
             LEFT JOIN research_spirit_memory m ON m.session_id=s.id AND m.revision=(
                 SELECT MAX(previous.revision) FROM research_spirit_memory previous WHERE previous.session_id=s.id)
             LEFT JOIN research_spirit_memory_config c ON c.session_id=s.id
@@ -529,14 +532,7 @@ class SpiritMemory:
                     raise Conflict("Memory inputs changed while planning; request the current version")
                 result = {"job_id": None}
                 if "spec" in planned:
-                    for native in planned["snapshots"]:
-                        old = service.store.one("SELECT id FROM research_native_snapshots WHERE run_id=:run AND revision=:revision",
-                                                 {"run": native["run"], "revision": native["revision"]})
-                        if old and old["id"] != native["id"]:
-                            raise Conflict("A native source was frozen concurrently; replan with its saved identity")
-                        if not old:
-                            service.db.execute("""INSERT INTO research_native_snapshots(id,session_id,run_id,revision,snapshot,created_at)
-                                VALUES(:id,:session,:run,:revision,:snapshot,:created)""", native)
+                    self._save_native_sources(planned)
                     spec, job = planned["spec"], planned["job"]
                     run_id, job_id = spec["run_id"], job["id"]
                     spec["budget_group_id"] = allowance.register(service, session_id)
@@ -552,6 +548,40 @@ class SpiritMemory:
                     result = {"job_id": job_id}
             service.store.remember(command_id, "spirit_memory", command, result)
         return self.get(result["job_id"]) if result["job_id"] else None
+
+    def _save_native_sources(self, planned):
+        service = self.service
+        saved_ids = {}
+        for native in planned["snapshots"]:
+            old = service.store.one("""SELECT id,session_id FROM research_native_snapshots
+                WHERE run_id=:run AND revision=:revision""", {"run": native["run"], "revision": native["revision"]})
+            if old is None:
+                service.db.execute("""INSERT INTO research_native_snapshots(id,session_id,run_id,revision,snapshot,created_at)
+                    VALUES(:id,:session,:run,:revision,:snapshot,:created)""", native)
+            elif old["session_id"] != native["session"]:
+                raise Conflict("The selected memory source belongs to another Session")
+            elif old["id"] != native["id"]:
+                saved = service.store.require("research_native_snapshots", old["id"], columns="snapshot")
+                if saved["snapshot"] != native["snapshot"]:
+                    raise Conflict("The selected memory source changed while planning")
+                saved_ids[native["id"]] = old["id"]
+        if not saved_ids:
+            return
+
+        # A reader archived the same revision during planning. Model messages
+        # refer to events, so only the stored source references need the saved ID.
+        request = json.loads(planned["job"]["request"])
+        cut = planned["checkpoint"]["source_cut"]
+        sources = [row["record"]["native_source"] for row in request["records"] if row["kind"] == "run_consumed"]
+        previous = (request.get("previous_memory") or {}).get("native_source")
+        if previous:
+            sources.append(previous)
+        for source in [*sources, *cut["native_refs"]]:
+            if source.get("snapshot_id") in saved_ids:
+                source["snapshot_id"] = saved_ids[source["snapshot_id"]]
+        request["source_cut"] = cut
+        planned["job"]["request"] = encode(request)
+        planned["checkpoint_json"] = encode(planned["checkpoint"])
 
     def _existing_request(self, session_id, command, command_id, parent):
         service = self.service
@@ -1008,10 +1038,11 @@ class SpiritMemory:
                 return {**view, "waiting_reason": "child_work", "child_work": children}
             self._continue_children(row, snapshot, children["messages"], children.get("initial_job_deliveries", ()))
             return self.get(job_id)
-        if self.app and self.get(job_id)["status"] == "published":
+        result = self.get(job_id)
+        if self.app and result["status"] == "published":
             from .memory_access import sync_files
             sync_files(self.app, service, row["session_id"])
-        return self.get(job_id)
+        return result
 
     def _accept_terminal(self, row, snapshot, *, check=None):
         service, job_id = self.service, row["id"]

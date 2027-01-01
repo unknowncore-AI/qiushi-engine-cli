@@ -9,6 +9,84 @@ from aros_research.database import connect
 
 
 class ReplyReplayTests(unittest.TestCase):
+    def test_first_receipt_keeps_the_full_request_without_fetching_it_again(self):
+        from aros_research.core.store import CommandConflict
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        db = connect(Path(root) / "research.sqlite")
+        self.addCleanup(db.close)
+        store = ResearchService(db, None).store
+        request = {"text": "原话 " * 4096 + "use Δ ≤ 0.1"}
+        result = {"id": "message"}
+        with store.transaction(command_id="send"):
+            statements = []
+            driver = db.connection.connection.driver_connection
+            driver.set_trace_callback(statements.append)
+            try:
+                store.remember("send", "message", request, result)
+            finally:
+                driver.set_trace_callback(None)
+            self.assertFalse(any(sql.startswith("SELECT") and "research_commands" in sql for sql in statements))
+            self.assertEqual(store.replay("send", "message", request), result)
+            store.remember("send", "message", request, result)
+            with self.assertRaises(CommandConflict):
+                store.remember("send", "message", {"text": request["text"] + "!"}, result)
+            with self.assertRaisesRegex(ValueError, "different result"):
+                store.remember("send", "message", request, {"id": "later"})
+
+        with store.transaction(command_id="legacy"):
+            db.execute("""INSERT INTO research_commands(id,operation,request,result)
+                VALUES('legacy','start_cycle','{"delivery_task":"report"}','{"cycle_id":"first"}')""")
+            store.remember("legacy", "start_loop", {"delivery": True}, {"loop_id": "first"})
+            with self.assertRaises(CommandConflict):
+                store.remember("legacy", "start_loop", {"delivery": False}, {"loop_id": "first"})
+
+    def test_human_reply_branch_waiting_on_knowledge_gets_its_own_turn(self):
+        import json
+        from types import SimpleNamespace
+        from aros_research.core.dispatch import admit_step, observe
+        from aros_research.knowledge import KnowledgeService
+        from aros_research.knowledge.demand import DemandDiscovery
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        db = connect(root / "research.sqlite")
+        self.addCleanup(db.close)
+        runs, calls = {}, {}
+        gateway = SimpleNamespace(get=runs.__getitem__, state=runs.__getitem__, pending_tools=calls.__getitem__)
+        service = ResearchService(db, gateway)
+        scope = {"user_id": "u", "workspace_id": "w"}
+        sid = service.create_session("Measure the spectrum.", scope=scope, workspace_root=str(root),
+            model={"model": "fixture"}, tools=[{"name": "knowledge", "input_schema": {"type": "object"}}],
+            sync_instruction_files=False)["id"]
+        service.start_loop(sid, include_snapshot=False)
+        main = admit_step(service, sid, execution_allowed=True)
+        knowledge = KnowledgeService(None, state_path=root / "knowledge.sqlite", search_providers=[])
+        self.addCleanup(knowledge.close)
+
+        def acquire(run, name):
+            spec = json.loads(service.store.require("research_runs", run)["spec"])
+            self.assertIn("knowledge", spec["external_tools"])
+            calls[run] = [{"name": "knowledge", "tool_call_id": name,
+                           "arguments": {"action": "acquire", "sources": [name]}}]
+            runs[run] = {"spec": spec, "revision": 1, "turn_count": 1, "last_event_seq": 1,
+                         "status": "waiting", "waiting_reason": "external_tools",
+                         "messages": [*spec["messages"], {"role": "assistant", "message_id": name,
+                                                         "tool_calls": calls[run]}]}
+            observe(service, runs[run])
+            operation = run + ":" + name
+            knowledge.prepare_acquisition([str(root / name)], scope=scope, operation_id=operation,
+                                          interpretation_required=False)
+            return operation
+
+        first = acquire(main, "spectrum.csv")
+        msg = service.message(sid, "What reference did you use?", request_reply=True)
+        reply = service.response_to_message(sid, msg["id"])
+        self.assertEqual(reply["kind"], "branch")
+        second = acquire(reply["id"], "reference.csv")
+        discovery = DemandDiscovery(1)
+        self.assertCountEqual([item for _ in range(2)
+                               for item in discovery.pending(service, knowledge, gateway).acquisitions],
+                              [(first, scope), (second, scope)])
+
     def test_delivered_command_can_be_replayed_while_another_writer_is_active(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)

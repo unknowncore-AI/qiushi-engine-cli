@@ -3,12 +3,13 @@ from pathlib import Path
 import os
 from urllib.parse import unquote
 
+from .client import host_metadata
 from .knowledge._storage import visible_scope
 
 
 def material_workspace(application, scope, *, session_id=None, working_directory=None):
     """Bind HTTP material reads to a Session, or the standalone user workspace."""
-    root = Path(application.gateway.capabilities()["workspace_root"]).resolve()
+    root = Path(host_metadata(application.gateway)["workspace_root"]).resolve()
     if session_id is None:
         return root, working_directory if working_directory is not None else "."
     import json
@@ -59,7 +60,7 @@ def interpretation_spec(application, scope, session_id, command_id):
         # the user's configuration at admission, including after a later setup.
         return None
     import json
-    from .core.allowance import register, sync
+    from .core.allowance import register, require_synced
     from .core.context_policy import configuration as context_configuration
     from .core.models import resolve
     from .knowledge.automatic import owner_spec
@@ -76,7 +77,7 @@ def interpretation_spec(application, scope, session_id, command_id):
                 "context_policy": context_configuration(research, session_id)["context_policy"],
                 "model": json.loads(session["model"]), "budget_group_id": register(research, session_id)}
             spec = owner_spec(parent, command_id, lambda _parent, actor: resolve(research, session_id, actor))
-        sync(research, session_id)
+        require_synced(research, session_id)
         return spec
 
 
@@ -104,7 +105,7 @@ def prepare_synthesis(application, knowledge, scope, payload, command_id):
 def _prepare_material_work(application, knowledge, scope, payload, command_id, *, kind):
     from copy import deepcopy
     import json
-    from .core.allowance import register, sync
+    from .core.allowance import register, require_synced
     from .core.context_policy import configuration as context_configuration
     from .core.models import resolve
     from .knowledge.delegation import inquiry
@@ -159,7 +160,7 @@ def _prepare_material_work(application, knowledge, scope, payload, command_id, *
         else:
             from .knowledge.synthesis_access import bind_sources
         bind_sources(knowledge, research, saved["spec"], payload)
-        sync(research, session_id)
+        require_synced(research, session_id)
     spec = saved["spec"]
     if kind == "synthesis":
         return knowledge.prepare_synthesis(payload["materials"], question=payload["question"],

@@ -41,15 +41,15 @@ _HEADS = """FROM long_memory_search i JOIN long_memory_raw r USING(version_id)
     JOIN long_memory_sources s ON s.version_id=r.version_id AND s.session_id=r.session_id"""
 
 
-def word_hits(db, session_id, query, limit, excluded):
+def word_hits(db, session_id, query, limit, excluded, *, markers=("[", "]")):
+    options = f"StartSel={markers[0]},StopSel={markers[1]},MaxWords=32,MinWords=12,MaxFragments=1"
     return db.execute(f"""SELECT r.ref,r.coverage,
-        ts_headline('simple',r.record,q.query,
-            'StartSel=[,StopSel=],MaxWords=32,MinWords=12,MaxFragments=1') AS excerpt,NULL AS pair
+        ts_headline('simple',r.record,q.query,:options) AS excerpt,NULL AS pair
         {_HEADS} CROSS JOIN (SELECT websearch_to_tsquery('simple',:query) AS query) q
         WHERE i.words @@ q.query AND r.session_id=:session
             AND s.source_key NOT IN (SELECT jsonb_array_elements_text(CAST(:excluded AS JSONB)))
         ORDER BY ts_rank_cd(i.words,q.query) DESC,r.rowid LIMIT :limit""",
-        {"session": session_id, "query": query, "limit": limit, "excluded": excluded}).fetchall()
+        {"session": session_id, "query": query, "limit": limit, "excluded": excluded, "options": options}).fetchall()
 
 
 def substring_hit_groups(db, session_id, groups, limit, excluded):

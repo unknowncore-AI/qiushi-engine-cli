@@ -147,9 +147,17 @@ def _active_loop_arguments(arguments, active):
         raise ValueError("Use update_budget to change an existing Agent Loop limit")
 
 
-def _check_start(service, session_id, arguments):
+def _check_start(service, session_id, arguments, *, decision_command=None):
     from aros_research.instruction_access import check_action_fields
     check_action_fields(service, arguments)
+    # Only a new action needs validation. Preserve previously recorded starts
+    # and questions if the caller lost the original receipt.
+    for field in ("source_message_id", "decision_id", "agent", "phase", "mode", "stage"):
+        if field in arguments and arguments[field] in (None, ""):
+            if decision_command and service.store.one(
+                    "SELECT id FROM research_commands WHERE id=:id", {"id": decision_command}):
+                break
+            raise ValueError(f"Supply a nonempty {field} or omit the field")
     if arguments.get("action") != "start_loop" or arguments.get("stage") != "delivery":
         return
     if service.store.one("""SELECT id FROM research_loops
@@ -171,8 +179,6 @@ def _start_question(session):
 
 
 def _input_start_source(service, run, tool_call_id):
-    from aros_research.storage.sql import json_text
-
     snapshot = json.loads(run["snapshot"] or "{}")
     messages = snapshot.get("messages", [])
     boundary = next((index for index, message in enumerate(messages)
@@ -186,8 +192,7 @@ def _input_start_source(service, run, tool_call_id):
         JOIN research_messages m ON m.id=q.message_id AND m.session_id=q.session_id
         WHERE q.session_id=:session AND q.run_id=:run AND m.actor='human'""",
         {"session": run["session_id"], "run": run["id"]})
-    input_id = json_text(service.db.dialect, "o.payload", "message_id")
-    bindings.extend(service.store.all(f"""SELECT m.id AS message_id,m.seq,{input_id} AS input_id
+    bindings.extend(service.store.input_rows("""SELECT m.id AS message_id,m.seq,{input_id} AS input_id
         FROM research_outbox o JOIN research_messages m ON m.session_id=o.session_id
           AND o.command_id='input:' || :run || ':' || m.id
         WHERE o.run_id=:run AND o.session_id=:session AND o.operation='input'
@@ -220,7 +225,7 @@ def _input_start_source(service, run, tool_call_id):
     return None
 
 
-def handle_session(service, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None):
+def handle_session(service, session_id, arguments, *, actor, run_id, tool_call_id, snapshot=None, link_wait_input=False):
     from aros_research.instruction_access import session_action
 
     arguments = metadata(arguments)
@@ -228,11 +233,11 @@ def handle_session(service, session_id, arguments, *, actor, run_id, tool_call_i
     if action == "wait_for":
         from .awaiting import handle_wait
         return handle_wait(service, session_id, arguments, actor=actor, run_id=run_id,
-                           tool_call_id=tool_call_id, snapshot=snapshot)
+                           tool_call_id=tool_call_id, snapshot=snapshot, link_wait_input=link_wait_input)
     if action in {"start_loop", "continue_research"}:
         from aros_research.loop_work import coordinate, refresh
         with coordinate(service, session_id):
-            run = service.store.require("research_runs", run_id)
+            run = service.store.require("research_runs", run_id, columns="session_id,actor,status")
             if run["session_id"] != session_id or run["actor"] != actor:
                 raise ValueError("Use the actual Run actor and Session")
             if run["status"] != "pending_create":
@@ -247,7 +252,13 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
     from aros_research.instruction_access import check_action_fields
 
     action = arguments.get("action")
-    run = service.store.require("research_runs", run_id)
+    loop_action = action in {"start_loop", "continue_research"}
+    columns = "session_id,actor"
+    if loop_action:
+        columns += ",id,kind,parent_run_id,snapshot"
+    elif action in {"read", "set_methods", "revise_instructions"}:
+        columns += ",spec"
+    run = service.store.require("research_runs", run_id, columns=columns)
     if run["session_id"] != session_id or run["actor"] != actor:
         raise ValueError("Use the actual Run actor and Session")
     if "decision_id" in arguments:
@@ -276,9 +287,9 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
         return tool(service, session_id, arguments, actor=actor, run_id=run_id, tool_call_id=tool_call_id)
     if action == "read":
         from .session_read import read
-        content = read(service, session_id, arguments, run)
+        content = read(service, session_id, arguments, run, for_model=True)
         return {"status": "completed", "result": tool_result(tool_call_id, content)}
-    if action not in {"start_loop", "continue_research"}:
+    if not loop_action:
         raise ValueError("Unsupported Session action")
     independent = run["kind"] in {"spirit", "dialogue"}
     if run["kind"] == "branch":
@@ -294,6 +305,10 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
                             max_steps=arguments.get("loop_max_steps"))
     source_message = arguments.get("source_message_id")
     decision_id = arguments.get("decision_id")
+    for field in ("source_message_id", "decision_id"):
+        ref = arguments.get(field)
+        if ref and not ref.strip():
+            raise ValueError(f"Supply a nonempty {field} or omit the field")
     if not source_message and not decision_id:
         source_message = _input_start_source(service, run, tool_call_id)
     message = decision = None
@@ -309,15 +324,19 @@ def _handle_session(service, session_id, arguments, *, actor, run_id, tool_call_
     elif decision_id:
         authorization = f"human-decision:{decision_id}"
     else:
-        _check_start(service, session_id, arguments)
+        command = f"session-decision:{run_id}:{tool_call_id}"
+        _check_start(service, session_id, arguments, decision_command=command)
         active = service.store.one("SELECT id,stage FROM research_loops WHERE session_id=:session AND status='active'",
                                    {"session": session_id})
-        if action == "continue_research" and active:
-            _active_loop_arguments(arguments, active)
+        if active:
+            if action == "continue_research":
+                _active_loop_arguments(arguments, active)
+            elif not service.store.one("SELECT id FROM research_commands WHERE id=:id", {"id": command}):
+                raise ValueError("This Session already has an active Loop. During Step review, "
+                                 "use the Spirit-Response handoff to continue or end that Loop.")
         question, choices = _start_question(service.store.require("research_sessions", session_id))
         decision = service.request_decision(session_id, question, choices,
-            actor=actor, run_id=run_id, tool_call_id=tool_call_id,
-            command_id=f"session-decision:{run_id}:{tool_call_id}")
+            actor=actor, run_id=run_id, tool_call_id=tool_call_id, command_id=command)
         return {"status": "waiting_for_human", "decision": decision}
     command = f"research-control:{session_id}:{authorization}"
     request = {"action": action, "mode": arguments.get("mode"), "authorization": authorization}

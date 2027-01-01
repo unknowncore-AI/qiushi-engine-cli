@@ -115,6 +115,19 @@ pub(super) fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T
     Ok(bytes.as_deref().map(serde_json::from_slice).transpose()?)
 }
 
+pub(super) fn owner_held(data_dir: &Path) -> Result<bool> {
+    let lock = match File::open(data_dir.join("service/owner.lock")) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    match FileExt::try_lock_shared(&lock) {
+        Ok(()) => Ok(false),
+        Err(error) if contended(&error) => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     match read_published_file(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -137,6 +150,13 @@ pub(super) fn contended(error: &std::io::Error) -> bool {
     }
 }
 
+pub(super) fn write_frame(stream: &mut impl Write, value: &impl Serialize) -> Result<()> {
+    let mut frame = serde_json::to_vec(value)?;
+    frame.push(b'\n');
+    stream.write_all(&frame)?;
+    Ok(())
+}
+
 pub(super) fn contact(control: &Control, operation: &str, force: bool) -> Result<ServiceReceipt> {
     if !control.address.ip().is_loopback() {
         return Err("Invalid non-loopback service control address".into());
@@ -144,7 +164,7 @@ pub(super) fn contact(control: &Control, operation: &str, force: bool) -> Result
     let mut stream = TcpStream::connect_timeout(&control.address, Duration::from_secs(1))?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    serde_json::to_writer(
+    write_frame(
         &mut stream,
         &Command {
             token: control.token.clone(),
@@ -155,7 +175,6 @@ pub(super) fn contact(control: &Control, operation: &str, force: bool) -> Result
             migration: None,
         },
     )?;
-    stream.write_all(b"\n")?;
     let mut line = String::new();
     BufReader::new(stream.take(65_537)).read_line(&mut line)?;
     if line.len() > 64 * 1024 {
@@ -166,4 +185,11 @@ pub(super) fn contact(control: &Control, operation: &str, force: bool) -> Result
         return Err("Service control identity changed".into());
     }
     Ok(response)
+}
+
+#[test]
+fn control_frames_require_the_trailing_newline_to_be_written() {
+    let mut bytes = [0; 4];
+    assert!(write_frame(&mut bytes.as_mut_slice(), &true).is_err());
+    assert_eq!(&bytes, b"true");
 }

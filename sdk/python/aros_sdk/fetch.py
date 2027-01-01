@@ -2,7 +2,7 @@
 import argparse
 import os
 from http.client import HTTPException
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from shutil import copyfileobj
 
@@ -18,30 +18,53 @@ def download(results, file, target):
             size = source.headers.get("Content-Length")
             if source.status != 200 or (size is not None and output.tell() != int(size)):
                 raise OSError("Incomplete download")
-        partial.replace(target)
+        try:
+            if os.name == "nt":
+                partial.rename(target)
+            else:
+                os.link(partial, target)
+        except FileExistsError:
+            raise FileExistsError(f"Download destination already exists: {target}") from None
 
 
 def fetch(results, session_id, message_id, destination, *, tree=False):
     return download_files(results, results.message(session_id, message_id), destination, tree=tree)
 
 
+def _workspace_relative_path(value):
+    """Interpret recorded workspace paths independently of the client OS."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("Expected a workspace-relative filename")
+    normalized = value.replace("\\", "/")
+    path = PurePosixPath(normalized)
+    # A drive in a later component can also reset the download directory on Windows.
+    if (path.is_absolute() or not path.name or ".." in path.parts or "\0" in normalized or "://" in normalized
+            or any(PureWindowsPath(part).drive for part in path.parts)):
+        raise ValueError("Expected a workspace-relative filename")
+    return Path(*path.parts)
+
+
 def download_files(results, publication, destination, *, tree=False, latest_step=False):
-    files = (publication.get("outputs") or {}).get("files", [])
-    if not files:
+    outputs = publication.get("outputs") or {}
+    files = outputs.get("files", [])
+    errors = outputs.get("file_errors", [])
+    if not files and not errors:
         message = "The publication declares no files"
         if latest_step:
             previous = (publication.get("trace") or {}).get("previous_files_step")
             if type(previous) is int and 0 < previous < publication["ordinal"]:
                 message += f". Pass step={previous} to download the earlier files."
         raise ValueError(message)
-    destination.mkdir()
-    failures = 0
+    for error in errors:
+        print(f"artifacts[{error['artifact_index']}] {error['path']}: {error['code']} in snapshot")
+    failures = len(errors)
+    if not files:
+        return failures
+    destination.mkdir(parents=True)
     for file in files:
         try:
-            path = Path(file["path"])
+            path = _workspace_relative_path(file["path"])
             if tree:
-                if path.anchor or ".." in path.parts or not path.name:
-                    raise ValueError("Expected a workspace-relative filename")
                 target = destination / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists():

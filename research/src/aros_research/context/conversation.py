@@ -1,6 +1,7 @@
 """Select original dialogue not yet represented by published working memory."""
 
 from aros_research.human_identity import attributed
+from aros_research.outputs import published_ref
 from aros_research.spirit.communication import MAIN_ACTORS
 from aros_research.workspace_layout import tool_location
 
@@ -86,7 +87,7 @@ def select_conversation(session, actor, published=None):
             or row.get("seq", through + 1) > through]
 
 
-def delivered_files(session, actor, conversation, history, source):
+def delivered_files(session, actor, conversation, history, source, *, readable=False):
     selected = {row["id"] for row in conversation}
     retained = {item["step_id"]: item["ordinal"] for item in history.checkpoint["retained"]}
     publications = [row for row in session["conversation"]
@@ -108,6 +109,10 @@ def delivered_files(session, actor, conversation, history, source):
         for file in files:
             if file["mode"] == "current":
                 entry.setdefault("current", []).append(tool_location(file["path"]))
+                continue
+            if readable and (ref := published_ref(row, file)):
+                entry.setdefault("ref", ref)
+                entry.setdefault("published", []).append([file["artifact_index"], file["path"]])
                 continue
             entry.setdefault("snapshot", []).append(file["path"])
             if file.get("snapshot_id") and file.get("snapshot_path"):

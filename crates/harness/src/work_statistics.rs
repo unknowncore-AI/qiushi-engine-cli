@@ -18,7 +18,24 @@ const RUNS: Sql<'static> = Sql::new(
 );
 
 const EVENTS: Sql<'static> = Sql::new("run_work_events",
-    "SELECT run_id,json_extract(event,'$.kind'),json_extract(event,'$.occurred_at'),json_extract(event,'$.data.status'),json_extract(event,'$.data.message.message_id'),json_extract(event,'$.data.turn_id'),json_extract(event,'$.data.attempt_id'),json_extract(event,'$.data.import_source') IS NOT NULL FROM events INDEXED BY events_by_kind WHERE run_id IN (SELECT value FROM json_each(?1)) AND json_extract(event,'$.kind') IN ('created','status_changed','completed','failed','turn_started','message_added') AND (json_extract(event,'$.kind')!='message_added' OR (json_extract(event,'$.data.message.role')='assistant' AND json_extract(event,'$.data.turn_id') IS NOT NULL)) ORDER BY run_id,seq",
+    // Only the WHERE predicate needs the exact events_by_kind expression.
+    // Projecting it again can make SQLite read the entire event for its kind.
+    r#"WITH activity AS (
+        SELECT run_id,seq,json_extract(COALESCE(index_data,event),'$.kind') AS kind,
+            COALESCE(index_data,event) AS meta,
+            CASE WHEN json_extract(COALESCE(index_data,event),'$.kind')='created'
+                 THEN json_extract(event,'$.data.import_source') IS NOT NULL ELSE 0 END AS imported
+        FROM events INDEXED BY events_by_kind
+        WHERE run_id IN (SELECT value FROM json_each(?1))
+          AND json_extract(event,'$.kind') IN ('created','status_changed','completed','failed','turn_started','message_added')
+    )
+    SELECT run_id,kind,json_extract(meta,'$.occurred_at'),json_extract(meta,'$.data.status'),
+        json_extract(meta,'$.data.message.message_id'),json_extract(meta,'$.data.turn_id'),
+        json_extract(meta,'$.data.attempt_id'),imported
+    FROM activity
+    WHERE kind!='message_added' OR (json_extract(meta,'$.data.message.role')='assistant'
+        AND json_extract(meta,'$.data.turn_id') IS NOT NULL)
+    ORDER BY run_id,seq"#,
     "SELECT run_id,index_data::jsonb->>'kind',index_data::jsonb->>'occurred_at',index_data::jsonb#>>'{data,status}',index_data::jsonb#>>'{data,message,message_id}',index_data::jsonb#>>'{data,turn_id}',index_data::jsonb#>>'{data,attempt_id}',index_data::jsonb#>'{data,import_source}' IS NOT NULL FROM events WHERE run_id IN (SELECT jsonb_array_elements_text($1::jsonb)) AND index_data::jsonb->>'kind' IN ('created','status_changed','completed','failed','turn_started','message_added') AND (index_data::jsonb->>'kind'!='message_added' OR (index_data::jsonb#>>'{data,message,role}'='assistant' AND index_data::jsonb#>>'{data,turn_id}' IS NOT NULL)) ORDER BY run_id,seq");
 
 const ATTEMPTS: Sql<'static> = Sql::new("run_work_attempts",

@@ -6,6 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use std::io::ErrorKind;
 
 pub struct ApiError(pub StatusCode, pub ErrorInfo);
 
@@ -125,6 +126,8 @@ impl From<ExecutionError> for ApiError {
                 },
             );
         }
+        let internal = (StatusCode::INTERNAL_SERVER_ERROR, "execution_error");
+        let mut details = Default::default();
         let (status, code) = match &error {
             ExecutionError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
             ExecutionError::ParserBusy(_) => (StatusCode::CONFLICT, "parser_busy"),
@@ -137,19 +140,20 @@ impl From<ExecutionError> for ApiError {
             | ExecutionError::VersionConflict { .. }
             | ExecutionError::Unsupervised(_) => (StatusCode::CONFLICT, "conflict"),
             ExecutionError::Unsupported(_) => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
-            ExecutionError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (StatusCode::NOT_FOUND, "not_found")
-            }
-            ExecutionError::Io(e) if matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty) => {
-                (StatusCode::CONFLICT, "conflict")
-            }
-            ExecutionError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                (StatusCode::BAD_REQUEST, "invalid_request")
-            }
-            ExecutionError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                (StatusCode::FORBIDDEN, "permission_denied")
-            }
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, "execution_error"),
+            ExecutionError::Io(e) => match e.kind() {
+                ErrorKind::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+                ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty => {
+                    (StatusCode::CONFLICT, "conflict")
+                }
+                ErrorKind::InvalidInput => (StatusCode::BAD_REQUEST, "invalid_request"),
+                ErrorKind::NotADirectory => {
+                    details = [("reason".into(), serde_json::json!("not_a_directory"))].into();
+                    (StatusCode::BAD_REQUEST, "invalid_request")
+                }
+                ErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, "permission_denied"),
+                _ => internal,
+            },
+            _ => internal,
         };
         let message = if status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED {
             tracing::error!(error = %error, "execution operation failed");
@@ -163,7 +167,7 @@ impl From<ExecutionError> for ApiError {
                 code: code.into(),
                 message,
                 retryable: matches!(error, ExecutionError::ParserBusy(_)),
-                ..Default::default()
+                details,
             },
         )
     }

@@ -210,8 +210,8 @@ pub(super) fn run(api: &ResearchApi, args: DreamingArgs) -> Result<()> {
             if cuts.is_empty() {
                 return Err("No committed source cuts are available for this Dreaming job".into());
             }
-            let scope = args.scope.resolve(api)?;
-            let capabilities = api.capabilities()?;
+            let capabilities = api.capabilities(true)?;
+            let scope = args.scope.resolve_with(api, &capabilities)?;
             let selected_tools = if tools.is_empty() {
                 capabilities.tools.clone()
             } else {

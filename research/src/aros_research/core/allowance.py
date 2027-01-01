@@ -19,10 +19,23 @@ def register(service, session_id):
     if row:
         return row["group_id"]
     group_id = identity("budget")
-    session = service.store.require("research_sessions", session_id)
-    service.db.execute("INSERT INTO research_budget_groups(session_id,group_id,owner_scope) VALUES(:session,:group,:scope)",
-                       {"session": session_id, "group": group_id, "scope": session["scope"]})
+    inserted = service.db.execute("""INSERT INTO research_budget_groups(session_id,group_id,owner_scope)
+        SELECT id,:group,scope FROM research_sessions WHERE id=:session RETURNING group_id""",
+        {"session": session_id, "group": group_id}).fetchone()
+    if inserted is None:
+        raise KeyError(session_id)
     return group_id
+
+
+def known_tokens_sql(dialect, session):
+    # Match the full usage ledger, including older Runs with only total_tokens.
+    # The SQLite expression also keys research_token_totals.
+    if dialect == "sqlite":
+        amount = "COALESCE(json_extract(usage,'$.known_total_tokens'),json_extract(usage,'$.total_tokens'))"
+    else:
+        amount = "CAST(COALESCE(CAST(usage AS jsonb)->>'known_total_tokens',CAST(usage AS jsonb)->>'total_tokens') AS NUMERIC)"
+    return f"""SELECT COALESCE(SUM({amount}),0) FROM research_runs
+        WHERE session_id={session} AND usage IS NOT NULL"""
 
 
 def session_usage(service, session_id):
@@ -42,6 +55,17 @@ def session_usage(service, session_id):
                     "max_total_tokens": current.get("max_total_tokens"), "usage": current["usage"]}
     return {"session_id": session_id, "group_id": group["group_id"] if group else None,
             "max_total_tokens": session["max_total_tokens"], "usage": service._usage(session_id)}
+
+
+def require_synced(service, session_id):
+    from aros_research.ttcs import NotReady
+    if not sync(service, session_id):
+        raise NotReady("The Session allowance update is still being applied")
+
+
+def _member_groups(dialect):
+    return (json_text(dialect, "r.control_data", "spec", "budget_group_id"),
+            json_text(dialect, "r.control_data", "snapshot", "spec", "budget_group_id"))
 
 
 def sync(service, session_id):
@@ -77,16 +101,31 @@ def sync(service, session_id):
                     AND {reason}='budget_group'""", parameters):
                 observe(service, service.gateway.get(row["id"]))
         with service.store.transaction(session_id):
-            service.db.execute("""UPDATE research_budget_groups SET
+            receipt = service.db.execute("""UPDATE research_budget_groups SET
                 synced_revision=CASE WHEN synced_revision>:synced THEN synced_revision ELSE :synced END,
                 remote_revision=CASE WHEN remote_revision>:remote THEN remote_revision ELSE :remote END
-                WHERE session_id=:session""",
-                {"synced": group["revision"], "remote": accepted["revision"], "session": session_id})
-    rows = service.store.all("""SELECT r.id FROM research_runs r
-        LEFT JOIN research_budget_members b ON b.run_id=r.id
-        WHERE r.session_id=:session AND r.snapshot IS NOT NULL AND b.run_id IS NULL ORDER BY r.id""", {"session": session_id})
-    if rows:
-        ids = [row["id"] for row in rows]
+                WHERE session_id=:session RETURNING revision,synced_revision""",
+                {"synced": group["revision"], "remote": accepted["revision"], "session": session_id}).fetchone()
+            # Another client may have edited the limit while Host applied our request.
+            if receipt["synced_revision"] < receipt["revision"]:
+                return False
+    source_group, observed_group = _member_groups(service.db.dialect)
+    # Check membership against indexed Run identities before touching snapshots.
+    rows = service.store.all(f"""SELECT r.id,{source_group} AS requested,{observed_group} AS observed
+        FROM research_runs r WHERE r.id IN (
+            SELECT candidate.id FROM research_runs candidate
+            LEFT JOIN research_budget_members b ON b.run_id=candidate.id
+            WHERE candidate.session_id=:session AND b.run_id IS NULL
+        ) AND r.snapshot IS NOT NULL ORDER BY r.id""", {"session": session_id})
+    ids = []
+    for row in rows:
+        # Host binds a new Run in the create transaction. Rebinding it emits
+        # a spurious budget change. Older projections still need reconciliation.
+        if row["requested"] == row["observed"] == group["group_id"]:
+            refresh_usage(service, row["id"], confirmed_group=group["group_id"])
+        else:
+            ids.append(row["id"])
+    if ids:
         command = group["group_id"] + ":members:" + ":".join(ids)
         service.gateway.bind_budget_group(group["group_id"], ids, command)
         for run_id in ids:
@@ -94,7 +133,7 @@ def sync(service, session_id):
         with service.store.transaction(session_id):
             service.db.executemany("""INSERT INTO research_budget_members(run_id,group_id)
                 VALUES(:run,:group) ON CONFLICT(run_id) DO NOTHING""",
-                [{"run": row["id"], "group": group["group_id"]} for row in rows])
+                [{"run": run_id, "group": group["group_id"]} for run_id in ids])
     candidates = """FROM research_runs r JOIN research_budget_members b ON b.run_id=r.id
         WHERE r.session_id=:session AND b.migrated=0 AND r.status NOT IN ('running','pending_create')
         AND NOT EXISTS (SELECT 1 FROM research_outbox o
@@ -102,7 +141,6 @@ def sync(service, session_id):
     parameters["group"] = group["group_id"]
     if not service.store.one("SELECT 1 " + candidates + " LIMIT 1", parameters):
         return True
-    source_group = json_text(service.db.dialect, "r.control_data", "spec", "budget_group_id")
     snapshot_budget = json_text(service.db.dialect, "r.control_data", "snapshot", "spec", "budget")
     spec_budget = json_text(service.db.dialect, "r.control_data", "spec", "budget")
     with service.store.transaction(session_id):
@@ -177,17 +215,50 @@ def usage_at(summary, as_of):
     return {**summary, "work": projected}
 
 
-def refresh_usage(service, run_id):
+def refresh_usage(service, run_id, *, confirmed_group=None, publish_events=None, through_event=None):
     target = service.db.target
     path = target.local_path.with_suffix(".run-usage") / sha256(run_id.encode()).hexdigest()
     with operation_lock(target, path, "research-run-usage", run_id, database=service.db) as check:
+        if confirmed_group and service.store.one(
+                "SELECT 1 FROM research_budget_members WHERE run_id=:run AND group_id=:group",
+                {"run": run_id, "group": confirmed_group}):
+            return
         summary = service.gateway.usage(run_id)
-        run = service.store.one("SELECT session_id,usage FROM research_runs WHERE id=:id", {"id": run_id})
+        if publish_events is None:
+            run = service.store.one("SELECT session_id,usage FROM research_runs WHERE id=:id", {"id": run_id})
+        else:
+            run = service.store.one("""SELECT r.session_id,r.usage,c.event_seq,c.tool_event_seq
+                FROM research_runs r LEFT JOIN research_run_cursors c ON c.run_id=r.id
+                WHERE r.id=:id""", {"id": run_id})
         usage = usage_projection(summary)
         as_of = (usage.get("work") or {}).get("as_of")
         previous = json.loads(run["usage"]) if run["usage"] else None
-        if usage_at(previous, as_of) != usage:
+        encoded = encode(usage) if usage_at(previous, as_of) != usage else None
+        if publish_events is not None and previous is not None and run["tool_event_seq"] is not None:
+            # Another collector can publish this page while we read it. A later
+            # accounting correction still belongs to the original Run.
+            covered = min(run["event_seq"], run["tool_event_seq"])
+            if through_event is None or (type(through_event) is int and 0 < through_event <= covered):
+                publish_events = None
+        if encoded is not None or confirmed_group or publish_events is not None:
             with service.store.transaction(run["session_id"]):
                 check()
-                service.db.execute("UPDATE research_runs SET usage=:usage WHERE id=:id", {"usage": encode(usage), "id": run_id})
+                if encoded is not None:
+                    service.db.execute("UPDATE research_runs SET usage=:usage WHERE id=:id", {"usage": encoded, "id": run_id})
+                if confirmed_group:
+                    service.db.execute("""INSERT INTO research_budget_members(run_id,group_id,migrated)
+                        VALUES(:run,:group,1) ON CONFLICT(run_id) DO NOTHING""",
+                        {"run": run_id, "group": confirmed_group})
+                elif publish_events is not None and previous is None:
+                    # Final accounting can confirm a bound Run in the same commit.
+                    # Leave live and legacy budget migration to sync().
+                    requested, observed = _member_groups(service.db.dialect)
+                    service.db.execute(f"""INSERT INTO research_budget_members(run_id,group_id,migrated)
+                        SELECT r.id,g.group_id,1 FROM research_runs r
+                        JOIN research_budget_groups g ON g.session_id=r.session_id
+                        WHERE r.id=:run AND r.snapshot IS NOT NULL AND r.status IN ('completed','failed','cancelled')
+                          AND {requested}=g.group_id AND {observed}=g.group_id
+                        ON CONFLICT(run_id) DO NOTHING""", {"run": run_id})
+                if publish_events is not None:
+                    publish_events()
     return summary

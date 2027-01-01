@@ -12,7 +12,11 @@ pub(super) struct CostInput {
     pub started_at: String,
 }
 
-pub(super) fn read(db: &Connection, ids: &[&str]) -> Result<Vec<CostInput>> {
+pub(super) fn read(
+    db: &Connection,
+    ids: &[&str],
+    mut stream: Option<(&str, Value)>,
+) -> Result<Vec<CostInput>> {
     let mut query = db.prepare(queries::COST_CONTEXT)?;
     let mut rows = query.query([serde_json::to_string(ids)?])?;
     let mut inputs = Vec::with_capacity(ids.len());
@@ -31,12 +35,11 @@ pub(super) fn read(db: &Connection, ids: &[&str]) -> Result<Vec<CostInput>> {
                 json!({"usage":response["usage"], "usageMetadata":response["usageMetadata"], "service_tier":response["service_tier"]})
             }
             None if source.as_deref() == Some("stream") && run_id.is_some() => {
-                super::stream_counters(
-                    db,
-                    run_id.as_deref().unwrap(),
-                    &attempt_id,
-                    model.as_ref().map_or("", |value| value.provider.as_str()),
-                )?
+                let provider = model.as_ref().map_or("", |value| value.provider.as_str());
+                match stream.take_if(|(id, _)| *id == attempt_id) {
+                    Some((_, merged)) => super::reported_counters(provider, merged),
+                    None => super::stream_counters(db, run_id.as_deref().unwrap(), &attempt_id, provider)?,
+                }
             }
             None => Value::Null,
         };
@@ -85,7 +88,7 @@ pub(super) fn pending_reference(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    read(db, &ids.iter().map(String::as_str).collect::<Vec<_>>())?
+    read(db, &ids.iter().map(String::as_str).collect::<Vec<_>>(), None)?
         .into_iter()
         .map(|input| Ok((input.attempt_id, serde_json::to_string(&input.raw)?)))
         .collect()

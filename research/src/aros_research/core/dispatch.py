@@ -40,7 +40,7 @@ def prepare_run(service, session, *, actor, kind, messages=None, step=None, pare
                 parent_spec=None, initial_job_deliveries=(), terminal_review=False, step_handoff=False,
                 run_id=None, step_input=None):
     from .allowance import register
-    service.lifecycle.ensure_active("session", session["id"])
+    service.lifecycle.ensure_active("session", session["id"], scope_only=True)
     if step_input is not None:
         tools = step_input.tools
         messages = step_input.messages
@@ -191,14 +191,14 @@ def admit_step(service, session_id, *, execution_allowed=None):
         prepared = StepInput(checkpoint, context_source)
     with service.store.transaction(session_id):
         current = service.store.one("SELECT status FROM research_steps WHERE session_id=:session AND status NOT IN ('committed','cancelled')", {"session": session_id})
-        if current and current["status"] != "continuation_ready":
+        if current and (prepared is not None or current["status"] != "continuation_ready"):
             return
         if not service.store.one("SELECT id FROM research_loops WHERE session_id=:session AND status='active'", {"session": session_id}):
             return
         if admission_blocked(service, session_id):
             return
-        service.lifecycle.ensure_active("session", session_id)
-        session = service.context_state(session_id)
+        row = service.lifecycle.ensure_active("session", session_id)
+        session = service.context_from_row(row, recheck="core" if prepared is not None else None)
         if prepared is not None and service.admission_context_source(session) != prepared.source:
             return
         if session["paused"] or session["cancelled"] or service._pending_decisions(session_id):
@@ -209,8 +209,8 @@ def admit_step(service, session_id, *, execution_allowed=None):
         active = next((row for row in session["steps"] if row["status"] not in {"committed", "cancelled"}), None)
         if active and active["status"] != "continuation_ready":
             return
-        usage = session["usage"]["known_total_tokens"]
-        token_exhausted = session["max_total_tokens"] is not None and usage >= session["max_total_tokens"]
+        token_exhausted = (session["max_total_tokens"] is not None
+                           and session["usage"]["known_total_tokens"] >= session["max_total_tokens"])
         loop_used = sum(step["loop_id"] == loop["id"] for step in session["steps"])
         steps_exhausted = session["max_steps"] is not None and len(session["steps"]) >= session["max_steps"]
         loop_exhausted = loop["max_steps"] is not None and loop_used >= loop["max_steps"]
@@ -289,7 +289,7 @@ def admission_blocked(service, session_id):
     from aros_research.spirit.boundary import waiting as spirit_waiting
     from aros_research.storage.sql import json_text
     plan_kind = json_text(service.db.dialect, "q.plan", "kind")
-    session = service.store.require("research_sessions", session_id)
+    session = service.store.require("research_sessions", session_id, columns="paused,cancelled")
     return (session["paused"] or session["cancelled"] or service._pending_decisions(session_id)
             or spirit_waiting(service, session_id)
             or service.store.one("""SELECT b.id FROM research_branches b JOIN research_runs r ON r.id=b.source_run_id
@@ -368,22 +368,26 @@ def collect_usage(service, run_id):
     """Project actual Harness usage events, including running auxiliary work."""
     from aros_research.run_statistics import observe as observe_statistics, read_events
     from .allowance import refresh_usage
-    refresh_usage(service, run_id)
     cursor = service.store.one("SELECT event_seq,tool_event_seq FROM research_run_cursors WHERE run_id=:id", {"id": run_id})
     after = min(cursor["event_seq"], cursor["tool_event_seq"] or 0) if cursor else 0
-    batch = read_events(service.gateway, run_id, after)
+    try:
+        batch = read_events(service.gateway, run_id, after)
+    except Exception:
+        # Accounting remains available even when a history page fails.
+        refresh_usage(service, run_id)
+        raise
     last = batch.through
     if last is None and cursor and cursor["tool_event_seq"] is not None:
+        refresh_usage(service, run_id)
         return True
-    session_id = service.store.one("SELECT session_id FROM research_runs WHERE id=:id", {"id": run_id})["session_id"]
-    if last is None:
-        with service.store.transaction(session_id):
+
+    def publish_events():
+        if last is None:
             service.db.execute("""INSERT INTO research_run_cursors(run_id,event_seq,tool_event_seq)
                 VALUES(:run,:after,:after) ON CONFLICT(run_id) DO UPDATE
                 SET tool_event_seq=COALESCE(research_run_cursors.tool_event_seq,excluded.tool_event_seq)""",
                 {"run": run_id, "after": after})
-        return True
-    with service.store.transaction(session_id):
+            return
         for seq, recorded in batch.usage:
             usage = normalized_usage({"result": {"usage": recorded}})
             service.db.execute("""INSERT INTO research_usage_events(run_id,seq,usage)
@@ -396,6 +400,10 @@ def collect_usage(service, run_id):
         observe_statistics(service, run_id, batch)
         from aros_research.trace_files import enqueue_native
         enqueue_native(service, run_id=run_id, through_event=last)
+
+    refresh_usage(service, run_id, publish_events=publish_events, through_event=last)
+    if last is None:
+        return True
     # Read the latest observed boundary after publishing this event batch. A
     # concurrent observation can advance it, but must not make partial usage final.
     from aros_research.storage.sql import json_int
@@ -596,7 +604,19 @@ def _commit_delivery(service, command, payload, prepared):
     with service.store.transaction(command["session_id"]):
         if prepared is not None:
             _publish_observation(service, prepared)
-        service.db.execute("UPDATE research_outbox SET state='done',error=NULL WHERE command_id=:id", {"id": command["command_id"]})
+        # SQLite rewrites the whole row. PostgreSQL can retain an out-of-line
+        # payload on a state change without fetching both full requests.
+        if (operation == "create" and service.db.dialect == "sqlite"
+                and command["command_id"] == f"create:{command['run_id']}"
+                and payload.get("run_id") == command["run_id"] and "spec" not in payload):
+            service.db.execute("""UPDATE research_outbox SET state='done',error=NULL,
+                payload=CASE WHEN operation='create' AND state='pending' AND payload=(
+                    SELECT spec FROM research_runs WHERE id=research_outbox.run_id
+                        AND session_id=research_outbox.session_id)
+                    THEN :reference ELSE payload END WHERE command_id=:id""",
+                {"reference": encode({"spec_ref": command["run_id"]}), "id": command["command_id"]})
+        else:
+            service.db.execute("UPDATE research_outbox SET state='done',error=NULL WHERE command_id=:id", {"id": command["command_id"]})
         if operation == "control" and payload.get("branch_id") and payload["operation"] == "resume":
             from aros_research.spirit.branch_pause import released
             released(service, command["run_id"], payload["control_epoch"])
@@ -801,8 +821,9 @@ def _consume(service, run_id, *, retry_step_id=None):
                                     {"step_id": run["step_id"], "run_id": run_id, "error": error})
         raise
     if run["kind"] == "spirit":
-        from aros_research.spirit.boundary import _review, completion_decision
+        from aros_research.spirit.boundary import _review, check_delivery_files, completion_decision
         review = _review(service, run["id"])
+        file_error = check_delivery_files(service, run, review, obj) if review else None
         if review and completion_decision(review, obj) in {"complete", "stop"}:
             from aros_research.loop_work import refresh as refresh_work
             refresh_work(service, run["session_id"])
@@ -838,7 +859,7 @@ def _consume(service, run_id, *, retry_step_id=None):
             routing = review and review.get("routing")
             if routing:
                 obj = handoff_response(obj)
-            if not consume_review(service, run, obj, response_error=response_error):
+            if not consume_review(service, run, obj, response_error=response_error, file_error=file_error):
                 return
             if run["status"] == "completed" and response_error is not None:
                 # Terminal review already owns its one bounded correction chain.
@@ -863,9 +884,9 @@ def _consume(service, run_id, *, retry_step_id=None):
                 if run["status"] != "completed":
                     raise ValueError(f"Run {run['status']}: {snapshot.get('error', {})}")
                 from .closure import read_record
-                record = read_record(service, step, run, output)
+                checkpoint = json.loads(step["checkpoint"])
+                record = read_record(service, step, run, output, commit_checkpoint=checkpoint)
                 session = service.store.require("research_sessions", run["session_id"])
-                checkpoint = json.loads(service.store.require("research_steps", step["id"])["checkpoint"])
                 goal_application = None
                 if checkpoint["goal_revision"] != session["goal_revision"]:
                     latest_goal_input = service.store.one("SELECT id FROM research_messages WHERE session_id=:session AND kind='goal_revision' ORDER BY seq DESC LIMIT 1", {"session": run["session_id"]})
@@ -912,7 +933,9 @@ def _consume(service, run_id, *, retry_step_id=None):
                 if "context_policy" in snapshot["spec"]:
                     checkpoint["context_policy"] = deepcopy(snapshot["spec"]["context_policy"])
                 frozen = service.store.one("SELECT reference FROM research_workspace_snapshots WHERE step_id=:step AND run_id=:run", {"step": step["id"], "run": run_id})
-                checkpoint["workspace_snapshot"] = json.loads(frozen["reference"]) if frozen else None
+                reference = json.loads(frozen["reference"]) if frozen else None
+                file_errors = reference.pop("file_errors", None) if reference else None
+                checkpoint["workspace_snapshot"] = reference
                 from aros_research.history import snapshot_working_directory
                 checkpoint["workspace_working_directory"] = snapshot_working_directory(
                     checkpoint, checkpoint["workspace_snapshot"], run["session_id"])
@@ -927,7 +950,7 @@ def _consume(service, run_id, *, retry_step_id=None):
                 checkpoint["role_models"] = configuration(service, run["session_id"])
                 from aros_research.outputs import authored
                 from aros_research.run_projection import step_projection
-                checkpoint["outputs"] = authored(run, record, checkpoint=checkpoint)
+                checkpoint["outputs"] = authored(run, record, checkpoint=checkpoint, file_errors=file_errors)
                 service.db.execute("""UPDATE research_steps SET status='committed',meta_trace=:trace,artifacts=:artifacts,
                     committed_at=:committed,checkpoint=:checkpoint,trace_record=:trace_record,error=NULL WHERE id=:id""",
                     {"trace": encode(record), "artifacts": encode(list(unique.values())), "committed": now(),
@@ -951,20 +974,25 @@ def _consume(service, run_id, *, retry_step_id=None):
 
 # A terminal Core has already saved its result when its Step enters this
 # wait. The last answer or withdrawal makes the same Run eligible again.
-PARKED_CORE_SQL = """(r.kind='core' AND r.status IN ('completed','failed','cancelled')
+def parked_core_sql(*, batch):
+    from .decisions import pending_sql
+    return f"""(r.kind='core' AND r.status IN ('completed','failed','cancelled')
     AND EXISTS(SELECT 1 FROM research_steps t WHERE t.id=r.step_id AND t.run_id=r.id
         AND t.status='waiting_for_human')
-    AND EXISTS(SELECT 1 FROM research_decisions d WHERE d.session_id=r.session_id AND d.status='pending'))"""
+    AND {pending_sql('r.session_id', batch=batch)})"""
 
 
 def pending_runs(service, session_id=None):
+    from .decisions import pending_sql
+    batch = session_id is None
     selected = " AND r.session_id=:session" if session_id is not None else ""
+    branches = " AND b.session_id=:session" if session_id is not None else ""
     return service.store.all(f"""SELECT r.id,r.session_id,r.status,r.kind,r.revision,r.consumed FROM research_runs r
         WHERE r.kind!='auxiliary' AND r.status!='pending_create'
-        AND r.id IN (SELECT r.id FROM research_runs r WHERE r.consumed=0{selected} AND NOT {PARKED_CORE_SQL}
+        AND r.id IN (SELECT r.id FROM research_runs r WHERE r.consumed=0{selected} AND NOT {parked_core_sql(batch=batch)}
             UNION ALL SELECT b.run_id FROM research_branches b
-            WHERE b.status IN ('completed','failed','cancelled')
-            AND NOT EXISTS(SELECT 1 FROM research_decisions d WHERE d.run_id=b.run_id AND d.status='pending'))
+            WHERE b.status IN ('completed','failed','cancelled'){branches}
+            AND NOT {pending_sql('b.run_id', batch=batch, column='run_id')})
         AND NOT EXISTS(SELECT 1 FROM research_deleted_objects d
             WHERE d.kind='session' AND d.id=r.session_id AND d.deleted_at IS NOT NULL)
         {selected} ORDER BY r.created_at,r.id""", {"session": session_id} if selected else {})
@@ -993,7 +1021,11 @@ def collect_run(service, run_id):
 
 
 def advance(service, session_id, *, include_snapshot=True, observe_runs=True):
-    service.store.require("research_sessions", session_id)
+    # Before the first Step there is no handoff to prepare. Leave the Loop
+    # available to the initiating Spirit. Admission still checks current work.
+    has_steps = service.store.require("research_sessions", session_id, columns="""
+        (SELECT ordinal FROM research_steps t WHERE t.session_id=research_sessions.id
+         ORDER BY ordinal DESC LIMIT 1) IS NOT NULL AS has_steps""")["has_steps"]
     dispatch_domain_controls(service, session_id)
     from .allowance import sync
     if not sync(service, session_id):
@@ -1001,7 +1033,7 @@ def advance(service, session_id, *, include_snapshot=True, observe_runs=True):
     from aros_research.spirit.boundary import prepare as prepare_spirit
     from .execution_control import blocked
     execution_allowed = not blocked(service, session_id)
-    if execution_allowed:
+    if execution_allowed and has_steps:
         prepare_spirit(service, session_id)
     admit_step(service, session_id, execution_allowed=execution_allowed)
     failed_deliveries = dispatch(service, session_id)
@@ -1037,9 +1069,11 @@ def advance(service, session_id, *, include_snapshot=True, observe_runs=True):
     if execution_allowed:
         from .loops import continue_handoff
         continue_handoff(service, session_id)
-        spirit = prepare_spirit(service, session_id)
-        if spirit is not None:
-            prepared.append(spirit["id"])
+        # A synchronous advance may have just consumed the first Step.
+        if has_steps or observe_runs:
+            spirit = prepare_spirit(service, session_id)
+            if spirit is not None:
+                prepared.append(spirit["id"])
     if execution_allowed:
         if spirit_consumed:
             prepared.append(admit_step(service, session_id))

@@ -93,11 +93,14 @@ def _step_sources(service, run):
 def _published(service, run, message_id, *, include_recovery=False):
     from aros_research.core import active_numbers
     message_id = active_numbers.message_id(service, run["session_id"], message_id)
-    if not isinstance(message_id, str) or not message_id:
+    if not isinstance(message_id, str) or not message_id or "\x00" in message_id:
         return None
     message = service.store.one("SELECT * FROM research_messages WHERE id=:id", {"id": message_id})
     if (not message or message["session_id"] != run["session_id"] or message["kind"] not in ("communication", "decision_request")):
         return None
+    if (message["source_run_id"] == run["id"] and message["actor"] == run["actor"]
+            and message["source_tool_call_id"]):
+        return message
     owners = [run, *_step_sources(service, run)]
     if include_recovery:
         from .response_recovery import recovery_sources
@@ -130,23 +133,96 @@ def _deliver_spirit(service, run, message_id, *, reuse=False):
         "result": snapshot.get("result")})
 
 
+def _closing_communication(run, published):
+    return (published and published["kind"] == "communication" and published["recipient"] is None
+            and published["step_id"] == run["step_id"])
+
+
+def delivery_file_error(service, run, record):
+    """Resolve the same file bindings as publication before asking the Host about them."""
+    from aros_research import outputs
+
+    declared = outputs.authored(run, record) if _has_content(record.get("artifacts")) else None
+    prior = None
+    if record.get("published_message_id") is not None and not (record.get("message") or "").strip():
+        prior = _published(service, run, record["published_message_id"], include_recovery=True)
+    if not declared and not _closing_communication(run, prior):
+        return
+    invalid = outputs.unavailable_files(service, declared, message_id=prior["id"] if prior else None)
+    if None in invalid:
+        return ("A file on the cited message is unavailable. To publish replacements, omit "
+                "published_message_id and list all intended files in artifacts.")
+    if invalid:
+        indices = ", ".join(f"artifacts[{i}]" for i in sorted(invalid))
+        if prior and not declared:
+            return (f"The workspace could not open {indices} for this delivery. Reusing a message keeps its original files. "
+                    "To publish replacements, omit published_message_id and list all intended files in artifacts. "
+                    "Use Continue if work remains.")
+        return (f"The workspace could not open {indices} as files. Correct the paths or continue "
+                "the unfinished work. Retain all intended files in the corrected reply.")
+
+
+def core_delivered(service, run, review):
+    """An answer or file already published by this Step needs no second publication."""
+    from aros_research.outputs import visible_files, workspace_reference
+    from aros_research.storage.sql import json_text, read_json_metadata
+
+    def select(checkpoint):
+        revision = json_text(service.db.dialect, checkpoint, "goal_revision")
+        capture = json_text(service.db.dialect, checkpoint, "workspace_capture", "command_id")
+        return service.store.one(f"""SELECT s.run_id, {capture} AS capture,
+                COALESCE(s.trace_record, s.checkpoint) AS record, m.content
+            FROM research_steps s LEFT JOIN research_messages m ON m.session_id=s.session_id
+                AND m.step_id=s.id AND m.source_run_id=s.run_id AND m.actor=s.role
+                AND m.kind='response' AND m.recipient IS NULL
+            WHERE s.id=:step AND s.session_id=:session AND s.loop_id=:loop
+                AND s.status='committed' AND {revision}=:revision""",
+            {"session": run["session_id"], "step": run["step_id"], "loop": review["loop_id"],
+             "revision": str(review["goal_revision"])})
+
+    row = read_json_metadata(service.db, select, "s.checkpoint")
+    if not row:
+        return False
+    if row["content"] and any(isinstance(block.get("text"), str) and block["text"].strip()
+                              for block in json.loads(row["content"])):
+        return True
+    outputs = json.loads(row["record"]).get("outputs")
+    if not outputs or outputs.get("source_run_id") != row["run_id"]:
+        return False
+    if visible_files(outputs, row["capture"], row["run_id"]).get("files"):
+        return True
+    # External references can stand alone. Do not count a missing or hidden
+    # file again as an external reference via its original declaration.
+    local = {item.get("artifact_index") for key in ("files", "file_errors") for item in outputs.get(key, [])}
+    return any(index not in local and not workspace_reference(item) and _has_content(item)
+               for index, item in enumerate(outputs.get("artifacts", [])))
+
+
+def _has_content(value):
+    if isinstance(value, dict):
+        return any(_has_content(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_content(item) for item in value)
+    return bool(value.strip() if isinstance(value, str) else value)
+
+
 def publish_handoff(service, run, record, *, final):
     """Route privately. Keep deliveries and replies explicitly assigned to this Run."""
     text = record.get("message")
-    if text and (final or service.store.one(
+    if isinstance(text, str) and text.strip() and (final or service.store.one(
             "SELECT message_id FROM research_replies WHERE run_id=:run AND state='awaiting' LIMIT 1",
             {"run": run["id"]})):
         prior = _recent_communication(service, run, [{"type": "text", "text": text}])
         if not prior:
             return publish_result(service, run, record)
         record = {**record, "published_message_id": prior["id"]}
-    if record.get("artifacts"):
+    artifacts = record.get("artifacts")
+    if isinstance(artifacts, list) and _has_content(artifacts):
         # A saved handoff can attach files to an existing publication.
         return publish_result(service, run, {**record, "message": ""})
     if final and record.get("published_message_id") is not None:
         published = _published(service, run, record["published_message_id"], include_recovery=True)
-        if (published and published["kind"] == "communication" and published["recipient"] is None
-                and published["step_id"] == run["step_id"]):
+        if _closing_communication(run, published):
             return _reuse(service, run, published["id"])
 
 
@@ -172,6 +248,11 @@ def publish_result(service, run, record, *, fallback="", kind="response", output
                  if reference is not None else None)
     if published:
         reference = published["id"]
+    if not structured and fallback:
+        from aros_research.context.meta_trace import strip_leading_thinking
+        stripped, offset = strip_leading_thinking(fallback, block_only=True)
+        if offset:
+            fallback = stripped.lstrip()
     text = record.get("message", "") if structured else fallback
     if published and not text and reuse_association(service, reference, outputs):
         return _reuse(service, run, reference)

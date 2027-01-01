@@ -88,21 +88,21 @@ def handoff_spirit_sql(dialect):
     # latest-ordinal lookup for each. Start from each active Session instead.
     join = "CROSS JOIN" if dialect == "sqlite" else "JOIN"
     return f"""handoff_spirit AS MATERIALIZED (
-        SELECT owner.id AS session_id,({latest_review_sql('t.id')}) AS run_id
+        SELECT owner.id,owner.current_loop,owner.paused,owner.cancelled,owner.goal_revision,
+            owner.max_steps,owner.max_total_tokens,({latest_review_sql('t.id')}) AS run_id
         FROM research_sessions owner {join} research_steps t ON {current_step_sql('owner')}
         WHERE owner.paused=0 AND owner.cancelled=0 AND t.status='committed')"""
 
 
 def _has_budget_sql(dialect):
-    from aros_research.storage.sql import json_int
-    known = json_int(dialect, "usage_run.usage", "known_total_tokens")
-    total = json_int(dialect, "usage_run.usage", "total_tokens")
+    from .allowance import known_tokens_sql
+    used = known_tokens_sql(dialect, "owner.id")
     return f"""(owner.max_steps IS NULL OR (SELECT COUNT(*) FROM research_steps used WHERE used.session_id=owner.id)<owner.max_steps)
-        AND (owner.max_total_tokens IS NULL OR (SELECT COALESCE(SUM(COALESCE({known},{total},0)),0)
-            FROM research_runs usage_run WHERE usage_run.session_id=owner.id)<owner.max_total_tokens)"""
+        AND (owner.max_total_tokens IS NULL OR ({used})<owner.max_total_tokens)"""
 
 
-def _handoff_ready_sql(dialect):
+def _handoff_ready_sql(dialect, *, batch):
+    from .decisions import pending_sql
     from aros_research.storage.sql import json_int, json_text
     next_stage = json_text(dialect, "review.result", "next_loop", "stage")
     human_seq = json_int(dialect, "review.result", "human_seq")
@@ -110,7 +110,7 @@ def _handoff_ready_sql(dialect):
         AND ({next_stage} IS NOT NULL OR {_pending_delivery_sql(dialect)})
         AND NOT EXISTS(SELECT 1 FROM research_commands done WHERE done.id='delivery-handoff:' || c.id)
         AND NOT EXISTS(SELECT 1 FROM research_commands done WHERE done.id='loop-handoff:' || c.id)
-        AND NOT EXISTS(SELECT 1 FROM research_decisions d WHERE d.session_id=owner.id AND d.status='pending')
+        AND NOT {pending_sql('owner.id', batch=batch)}
         AND NOT EXISTS(SELECT 1 FROM research_replies q WHERE q.session_id=owner.id
             AND q.state IN ('pending','awaiting','needs_attention'))
         AND NOT EXISTS(SELECT 1 FROM research_messages m LEFT JOIN research_replies q ON q.message_id=m.id
@@ -120,22 +120,24 @@ def _handoff_ready_sql(dialect):
 
 def pending_handoff_sessions_sql(dialect):
     from aros_research.storage.sql import json_int, json_text
-    return f"""SELECT r.session_id FROM handoff_spirit r
-        JOIN research_sessions owner ON owner.id=r.session_id
-        JOIN research_loops c ON c.id=owner.current_loop AND c.status='completed'
-        LEFT JOIN research_commands replay ON replay.id='spirit-completion-replay:' || r.run_id
+    # On SQLite, start with the materialized owners and look up both IDs.
+    # Reversing either join can walk every historical Loop or review.
+    join = "CROSS JOIN" if dialect == "sqlite" else "JOIN"
+    return f"""SELECT owner.id FROM handoff_spirit owner
+        {join} research_loops c ON c.id=owner.current_loop AND c.status='completed'
+        LEFT JOIN research_commands replay ON replay.id='spirit-completion-replay:' || owner.run_id
             AND replay.operation='spirit_completion'
-        JOIN research_commands review ON review.id=COALESCE(replay.id,'spirit-completion:' || r.run_id)
+        {join} research_commands review ON review.id=COALESCE(replay.id,'spirit-completion:' || owner.run_id)
         WHERE {json_text(dialect, 'review.result', 'status')}='complete'
             AND {json_int(dialect, 'review.result', 'goal_revision')}=owner.goal_revision
-            AND {_handoff_ready_sql(dialect)} AND {_has_budget_sql(dialect)}"""
+            AND {_handoff_ready_sql(dialect, batch=True)} AND {_has_budget_sql(dialect)}"""
 
 
-def handoff_status_sql(dialect):
+def handoff_status_sql(dialect, *, batch=False):
     """A saved next stage may still need more steps or tokens."""
     state = f"CASE WHEN {_has_budget_sql(dialect)} THEN 'pending' ELSE 'budget_exhausted' END"
     return f"""({_completed_loop(dialect, columns=state)}
-        AND owner.id=s.id AND {_handoff_ready_sql(dialect)} LIMIT 1)"""
+        AND owner.id=s.id AND {_handoff_ready_sql(dialect, batch=batch)} LIMIT 1)"""
 
 
 def valid_route(agent, phase):
@@ -170,15 +172,18 @@ def start_options(agent, phase, delivery, *, stage=None, mode=None, max_steps=No
 def create(service, session, *, mode, max_steps, stage, agent=None, phase=None, delivery=False,
            handoff=None, initiator_run_id=None, expected_domain_revision=None):
     """Called under the owner's Session transaction and Loop coordination."""
+    # The first worker can synchronize immediately, without queuing another
+    # write to allocate the Session allowance after publishing loop_started.
+    from .allowance import register
+    register(service, session["id"])
     ident = identity("loop")
-    ordinal = service.db.execute("SELECT COUNT(*)+1 FROM research_loops WHERE session_id=:session",
-                                 {"session": session["id"]}).fetchone()[0]
-    service.db.execute("""INSERT INTO research_loops
+    ordinal = service.db.execute("""INSERT INTO research_loops
         (id,session_id,ordinal,goal_revision,mode,max_steps,status,next_role,next_phase,stage,created_at)
-        VALUES(:id,:session,:ordinal,:goal,:mode,:steps,'active',:agent,:phase,:stage,:created)""",
-        {"id": ident, "session": session["id"], "ordinal": ordinal, "goal": session["goal_revision"],
+        SELECT :id,:session,COUNT(*)+1,:goal,:mode,:steps,'active',:agent,:phase,:stage,:created
+        FROM research_loops WHERE session_id=:session RETURNING ordinal""",
+        {"id": ident, "session": session["id"], "goal": session["goal_revision"],
          "mode": mode, "steps": max_steps, "stage": stage, "created": now(),
-         "agent": agent or ROLES[0], "phase": phase or PHASES[0]})
+         "agent": agent or ROLES[0], "phase": phase or PHASES[0]}).fetchone()[0]
     service.db.execute("UPDATE research_sessions SET current_loop=:loop,mode=:mode,cancelled=0 WHERE id=:session",
                        {"loop": ident, "mode": mode, "session": session["id"]})
     if session["cancelled"]:

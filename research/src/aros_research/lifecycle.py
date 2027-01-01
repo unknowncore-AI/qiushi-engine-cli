@@ -34,14 +34,15 @@ class ResearchLifecycle:
         result["affected_session_ids"] = self._affected(kind, ident, result)
         return result
 
-    def ensure_active(self, kind, ident):
+    def ensure_active(self, kind, ident, *, scope_only=False):
         if self._record(kind, ident)["deleted_at"]:
             raise Conflict(f"Restore the deleted {kind} before continuing its research")
         if kind == "session":
-            session = self._object(kind, ident)
+            session = self.store.require("research_sessions", ident, columns="scope" if scope_only else "*")
             project = json.loads(session["scope"]).get("project_id")
             if project and self._record("project", project)["deleted_at"]:
                 raise Conflict("Restore the deleted project before continuing this Session")
+            return session
 
     def _members(self, project_id):
         project = self._object("project", project_id)

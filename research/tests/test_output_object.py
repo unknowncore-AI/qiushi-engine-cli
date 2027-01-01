@@ -24,3 +24,14 @@ class ResearchOutputTests(TestCase):
         self.assertEqual(output_object("Answer\n" + selected), response)
         with self.assertRaisesRegex(ValueError, "Multiple research output objects"):
             output_object(selected + "\n" + selected)
+
+    def test_leading_thinking_blocks_keep_only_the_post_thinking_output(self):
+        from aros_research.spirit.response_recovery import response_marker
+
+        draft = json.dumps({"Method": "Spirit-Response", "message": "draft"})
+        final = {"Method": "Spirit-Response", "message": "verified"}
+        prefix = f'<think>\nSet {{x > 0 and "unclosed quote and {draft}\n</think>\n'
+        self.assertEqual(output_object(prefix + json.dumps(final)), final)
+        self.assertEqual(response_marker(prefix + '{"Method": "Spirit-Response", "message": '), "Spirit-Response")
+        with self.assertRaisesRegex(ValueError, "A structured research result is required"):
+            output_object(f"<think>\nUnfinished reasoning with {draft}")

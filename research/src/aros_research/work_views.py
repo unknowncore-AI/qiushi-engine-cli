@@ -4,7 +4,8 @@ from __future__ import annotations
 from urllib.error import URLError
 
 from .client import HarnessError
-from .storage.sql import json_text
+from .trace_history import run_locations
+from .views import read_snapshot
 
 
 COUNTERS = ("known_input_tokens", "known_output_tokens", "known_total_tokens",
@@ -30,47 +31,23 @@ def message_segment(run_id, work, current, previous):
 
 
 def run_steps(service, session_id, run_ids):
-    """Resolve retained Step ownership without reading native histories."""
-    run_ids = list(dict.fromkeys(run_ids))
-    if not run_ids:
-        return {}
-    params = {f"run_{i}": run_id for i, run_id in enumerate(run_ids)}
-    selected = ",".join(":" + key for key in params)
-    params["session"] = session_id
-    checkpoint = "COALESCE(c.trace_checkpoint,c.checkpoint)"
-    after_step = json_text(service.db.dialect, checkpoint, "after_step_id")
-    rows = service.store.all(f"""WITH RECURSIVE ancestors(id) AS (
-        SELECT id FROM research_runs WHERE session_id=:session AND id IN ({selected})
-        UNION
-        SELECT r.parent_run_id FROM research_runs r JOIN ancestors a ON a.id=r.id
-        WHERE r.session_id=:session AND r.parent_run_id IS NOT NULL
-    ) SELECT r.id,r.kind,r.step_id,r.parent_run_id,{after_step} AS after_step_id,
-        {json_text(service.db.dialect, checkpoint, 'purpose')} AS purpose,
-        s.ordinal FROM ancestors a JOIN research_runs r ON r.id=a.id
-        LEFT JOIN research_run_contexts c ON c.run_id=r.id
-        LEFT JOIN research_steps s ON s.id=COALESCE(r.step_id,{after_step}) AND s.session_id=:session
-        WHERE r.session_id=:session""", params)
-    by_run = {row["id"]: row for row in rows}
-    result = {}
-    for run_id in run_ids:
-        if run_id not in by_run:
-            continue
-        current, seen, initial_allowed = by_run[run_id], set(), True
-        result[run_id] = None
-        while current and current["id"] not in seen:
-            seen.add(current["id"])
-            step_id = current["step_id"] or current["after_step_id"]
-            if step_id is not None:
-                if current["ordinal"] is not None:
-                    result[run_id] = {"step_id": step_id, "step_ordinal": current["ordinal"]}
-                break
-            if current["kind"] == "spirit" and current["purpose"] == "dialogue":
-                initial_allowed = False
-            if initial_allowed and current["purpose"] == "initial_dialogue":
-                result[run_id] = {"step_id": None, "step_ordinal": 0}
-                break
-            current = by_run.get(current["parent_run_id"])
-    return result
+    """Attach Step numbers only for owners from the requested Session."""
+    with read_snapshot(service.db):
+        places = run_locations(service, session_id, run_ids)
+        ids = list(dict.fromkeys(place["step"] for place in places.values() if "step" in place))
+        ordinals = {}
+        for start in range(0, len(ids), 500):
+            params = {f"step_{i}": step for i, step in enumerate(ids[start:start + 500])}
+            selected = ",".join(":" + key for key in params)
+            rows = service.db.execute(f"""SELECT id,ordinal FROM research_steps
+                WHERE session_id=:session AND id IN ({selected})""", {**params, "session": session_id})
+            ordinals.update((row[0], row[1]) for row in rows)
+        result = {}
+        for run, place in places.items():
+            step = place.get("step")
+            ordinal = 0 if place.get("initial") else ordinals.get(step)
+            result[run] = {"step_id": step, "step_ordinal": ordinal} if ordinal is not None else None
+        return result
 
 
 def native_work(gateway, run_ids):
@@ -86,15 +63,18 @@ def native_work(gateway, run_ids):
             if read is not None else {})
 
 
-def messages(service, session_id, items):
+def messages(service, session_id, items, *, include_work=True):
     authored = [item for item in items if item["actor"] != "human"
-                and item.get("source_run_id")]
+                and item.get("source_run_id") and (not item.get("step_id")
+                or (include_work and item.get("source_message_id")))]
     if not authored:
         return items
     locations = run_steps(service, session_id, [item["source_run_id"] for item in authored])
     for item in authored:
         if not item.get("step_id"):
             item["step_ordinal"] = (locations.get(item["source_run_id"]) or {}).get("step_ordinal")
+    if not include_work:
+        return items
     authored = [item for item in authored if item.get("source_message_id")]
     if not authored:
         return items

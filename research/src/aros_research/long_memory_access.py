@@ -3,7 +3,7 @@ import json
 
 from .core.models import resolve
 from .database import StorageConfig
-from .storage.sql import json_array_length, json_text
+from .storage.sql import json_array_length, json_text, read_json_metadata
 from .views import decode
 
 
@@ -53,7 +53,6 @@ def read_source(data_dir, gateway, ref, *, scope, offset=0, limit=65536, storage
     """Expand a selected original through the ordinary Knowledge read action."""
     import base64
     from .long_memory import LongMemoryService
-    from .core.store import encode
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 1048576:
         raise ValueError("Use a nonnegative byte offset and a read size from 1 to 1048576")
     config = storage or StorageConfig.from_environment()
@@ -73,27 +72,19 @@ def read_source(data_dir, gateway, ref, *, scope, offset=0, limit=65536, storage
         if not (registered(research, session_id, caller) or (child and registered(research, child, caller)
                 and inherited_source(research, ref, scope=scope, session_id=child))):
             raise KeyError(ref["version_id"])
-    source = memory.read_source(session_id, ref)
-    record = source["record"]
-    if ref.get("view"):
-        from .long_memory.model_view import record as reading_record
-        record = reading_record(record, representation=ref["view"])
-    content = encode(record).encode("utf-8")
-    chunk = content[offset:offset + limit]
+    size, chunk = memory.read_source_bytes(session_id, ref, offset, limit)
     try:
         text = chunk.decode("utf-8")
     except UnicodeDecodeError:
         text = None
-    return {"ref": ref, "media_type": "application/json", "size_bytes": len(content), "offset": offset,
+    return {"ref": ref, "media_type": "application/json", "size_bytes": size, "offset": offset,
             "text": text, "data_base64": base64.b64encode(chunk).decode("ascii"),
-            "next_offset": offset + len(chunk) if offset + len(chunk) < len(content) else None}
+            "next_offset": offset + len(chunk) if offset + len(chunk) < size else None}
 
 
 def configure(application, research, session_id, *, expected_revision=None, **changes):
-    from .core.allowance import sync
-    from .ttcs import NotReady
-    if not sync(research, session_id):
-        raise NotReady("The Session allowance update is still being applied")
+    from .core.allowance import require_synced
+    require_synced(research, session_id)
     session = decode(research.store.require("research_sessions", session_id), "scope")
     memory = owner(application)
     try:
@@ -129,18 +120,22 @@ def configure(application, research, session_id, *, expected_revision=None, **ch
 
 def pending_capture(research):
     from .long_memory.human_inputs import CAPTURE_COMMAND
-    steps = json_array_length(research.db.dialect, "i.payload", "steps")
-    return [row[0] for row in research.db.execute(f"""SELECT DISTINCT s.session_id FROM research_steps s
-        LEFT JOIN research_history_cursors c ON c.session_id=s.session_id
-        WHERE s.status='committed' AND s.ordinal>COALESCE(c.ordinal,0)
-        UNION SELECT i.session_id FROM research_inherited_context i
-        LEFT JOIN research_inherited_history_cursors c ON c.session_id=i.session_id
-        WHERE {steps}>COALESCE(c.position,0)
-        UNION SELECT c.session_id FROM research_history_cursors c
-        WHERE c.ordinal>0 AND NOT EXISTS(SELECT 1 FROM research_commands r WHERE r.id=:prefix || c.session_id)
-        UNION SELECT c.session_id FROM research_inherited_history_cursors c
-        WHERE c.position>0 AND NOT EXISTS(SELECT 1 FROM research_commands r WHERE r.id=:prefix || c.session_id)""",
-        {"prefix": CAPTURE_COMMAND})]
+
+    def read(payload):
+        steps = json_array_length(research.db.dialect, payload, "steps")
+        return [row[0] for row in research.db.execute(f"""SELECT DISTINCT s.session_id FROM research_steps s
+            LEFT JOIN research_history_cursors c ON c.session_id=s.session_id
+            WHERE s.status='committed' AND s.ordinal>COALESCE(c.ordinal,0)
+            UNION SELECT i.session_id FROM research_inherited_context i
+            LEFT JOIN research_inherited_history_cursors c ON c.session_id=i.session_id
+            WHERE {steps}>COALESCE(c.position,0)
+            UNION SELECT c.session_id FROM research_history_cursors c
+            WHERE c.ordinal>0 AND NOT EXISTS(SELECT 1 FROM research_commands r WHERE r.id=:prefix || c.session_id)
+            UNION SELECT c.session_id FROM research_inherited_history_cursors c
+            WHERE c.position>0 AND NOT EXISTS(SELECT 1 FROM research_commands r WHERE r.id=:prefix || c.session_id)""",
+            {"prefix": CAPTURE_COMMAND})]
+
+    return read_json_metadata(research.db, read, "i.payload")
 
 
 def capture(application, research, session_id):
@@ -157,10 +152,14 @@ def _capture(application, research, session_id):
     configure(application, research, session_id)
     upgrade_capture(research, session_id)
     memory = owner(application)
-    steps = json_array_length(research.db.dialect, "i.payload", "steps")
-    inherited = research.store.one(f"""SELECT i.payload,COALESCE(c.position,0) AS position
-        FROM research_inherited_context i LEFT JOIN research_inherited_history_cursors c ON c.session_id=i.session_id
-        WHERE i.session_id=:session AND {steps}>COALESCE(c.position,0)""", {"session": session_id})
+
+    def read(payload):
+        steps = json_array_length(research.db.dialect, payload, "steps")
+        return research.store.one(f"""SELECT i.payload,COALESCE(c.position,0) AS position
+            FROM research_inherited_context i LEFT JOIN research_inherited_history_cursors c ON c.session_id=i.session_id
+            WHERE i.session_id=:session AND {steps}>COALESCE(c.position,0)""", {"session": session_id})
+
+    inherited = read_json_metadata(research.db, read, "i.payload")
     if inherited:
         from .context import history_step_is_complete
         from .context.history_selection import inherited_records

@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 
 from aros_research.outputs import visible_files
-from aros_research.storage.sql import json_array_length, json_text
+from aros_research.storage.sql import json_array_length, json_text, legacy_json_field, read_json_metadata
 from aros_research.context.meta_trace import research_relay, relay_state
 from aros_research.run_projection import step_relay_sql
 from aros_research.spirit.boundary import latest_review_sql
@@ -50,6 +50,48 @@ def _outputs(outputs):
     return files
 
 
+def _forks(service, session_id):
+    dialect = service.db.dialect
+
+    def read(request, payload):
+        # The completed request already names both ends of a fork. Older
+        # imports only have the frozen origin in the inherited record.
+        parent = f"COALESCE({json_text(dialect, request, 'source_session')}, {json_text(dialect, payload, 'origin', 'session_id')})"
+        step = f"COALESCE({json_text(dialect, request, 'step_id')}, {json_text(dialect, payload, 'origin', 'step_id')})"
+        return service.store.all(f"""SELECT i.session_id,{parent} AS parent,{step} AS step_id
+            FROM research_inherited_context i
+            LEFT JOIN research_forks f ON f.session_id=i.session_id AND f.state='completed'
+            WHERE i.session_id=:session OR {parent}=:session ORDER BY i.session_id""", {"session": session_id})
+
+    origin = None
+    forks = []
+    for row in read_json_metadata(service.db, read, "f.request", "i.payload"):
+        if row["session_id"] == session_id:
+            origin = {"session_id": row["parent"], "step_id": row["step_id"]}
+        if row["parent"] == session_id:
+            forks.append({"session_id": row["session_id"], "step_id": row["step_id"]})
+    return origin, forks
+
+
+def _steps(service, values):
+    dialect = service.db.dialect
+
+    relay = legacy_json_field(dialect, "relay", "meta_trace", step_relay_sql(dialect, "meta_trace"),
+                              when="trace_record IS NULL")
+    outputs = legacy_json_field(dialect, "outputs", "checkpoint", json_text(dialect, "checkpoint", "outputs"),
+                                when="trace_record IS NULL AND status='committed'")
+
+    def read(checkpoint, trace):
+        return service.store.all(f"""SELECT id,loop_id,ordinal,role,phase,status,run_id,trace_record,
+            ({latest_review_sql('research_steps.id')}) AS review_id,{relay},{outputs},
+            CASE WHEN status='committed' AND (trace_record IS NULL OR
+                {json_array_length(dialect, trace, 'outputs', 'files')} > 0)
+                THEN {json_text(dialect, checkpoint, 'workspace_capture', 'command_id')} END AS capture_command,
+            created_at,committed_at FROM research_steps WHERE session_id=:session ORDER BY ordinal""", values)
+
+    return read_json_metadata(service.db, read, "checkpoint", "trace_record")
+
+
 def lineage(service, session_id):
     session = service.store.require("research_sessions", session_id)
     values = {"session": session_id}
@@ -60,18 +102,16 @@ def lineage(service, session_id):
     steps = []
     by_step = {}
     review_ids = {}
-    for row in service.store.all(f"""SELECT id,loop_id,ordinal,role,phase,status,run_id,trace_record,
-            ({latest_review_sql('research_steps.id')}) AS review_id,
-            CASE WHEN trace_record IS NULL THEN {step_relay_sql(service.db.dialect, 'meta_trace')} END AS relay,
-            CASE WHEN trace_record IS NULL AND status='committed'
-                THEN {json_text(service.db.dialect, 'checkpoint', 'outputs')} END AS outputs,
-            CASE WHEN status='committed' AND (trace_record IS NULL OR
-                {json_array_length(service.db.dialect, 'trace_record', 'outputs', 'files')} > 0)
-                THEN {json_text(service.db.dialect, 'checkpoint', 'workspace_capture', 'command_id')} END AS capture_command,
-            created_at,committed_at FROM research_steps WHERE session_id=:session ORDER BY ordinal""", values):
+    for row in _steps(service, values):
         if row["trace_record"] is None:
-            relay = research_relay({"Research-Relay": json.loads(row["relay"] or "null")})
-            outputs = json.loads(row["outputs"]) if row["outputs"] else None
+            if row.get("original_relay"):
+                relay = research_relay(json.loads(row["original_relay"]))
+            else:
+                relay = research_relay({"Research-Relay": json.loads(row["relay"] or "null")})
+            if row.get("original_outputs"):
+                outputs = json.loads(row["original_outputs"]).get("outputs")
+            else:
+                outputs = json.loads(row["outputs"]) if row["outputs"] else None
         else:
             saved = json.loads(row["trace_record"])
             relay, outputs = saved["relay"], saved["outputs"]
@@ -126,13 +166,7 @@ def lineage(service, session_id):
         events.append({"kind": "mode", "id": f"mode:{row['revision']}", "text": row["mode"],
                        "effective_from_step": row["effective_from_step"], "at": row["created_at"]})
     events.sort(key=lambda item: item["at"])
-    origin_session = json_text(service.db.dialect, "payload", "origin", "session_id")
-    origin_step = json_text(service.db.dialect, "payload", "origin", "step_id")
-    forks = [{"session_id": row["session_id"], "step_id": row["step_id"]} for row in service.store.all(
-        f"""SELECT session_id,{origin_step} AS step_id FROM research_inherited_context
-            WHERE {origin_session}=:session ORDER BY session_id""", values)]
-    origin = service.store.one(f"""SELECT {origin_session} AS session_id,{origin_step} AS step_id
-        FROM research_inherited_context WHERE session_id=:session""", values)
+    origin, forks = _forks(service, session_id)
     return {"session_id": session_id, "through_event": through_event(service, session_id),
             "goal": {"original": session["original_goal"], "current": goal["goal"] if goal else session["original_goal"],
                      "revision": goal["revision"] if goal else 0},

@@ -370,6 +370,10 @@ async fn research_request(
     if payload.is_some() {
         request = request.header("content-type", "application/json");
     }
+    let command_id = payload
+        .as_ref()
+        .and_then(|v| v["command_id"].as_str())
+        .map(str::to_owned);
     let request = request
         .body(payload.map_or_else(Body::empty, |v| Body::from(v.to_string())))
         .map_err(|e| DispatchError {
@@ -401,10 +405,26 @@ async fn research_request(
                 .and_then(Value::as_str)
                 .unwrap_or("research command rejected")
                 .into(),
-            retryable: status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
+            retryable: retry_research(status, &value, command_id.as_deref()),
         });
     }
     Ok(value)
+}
+
+fn retry_research(status: StatusCode, error: &Value, command_id: Option<&str>) -> bool {
+    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+        return true;
+    }
+    // A file can block setup after the Session was saved. Only the original
+    // occurrence can finish it once the directory is available again.
+    let details = &error["details"];
+    status == StatusCode::BAD_REQUEST
+        && error["code"] == "invalid_request"
+        && details["reason"] == "not_a_directory"
+        && details["session_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && command_id.is_some_and(|id| details["command_id"] == id)
 }
 
 pub(crate) fn control_error(error: ControlError) -> ApiError {
@@ -546,4 +566,31 @@ async fn history(
         })
         .await?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_saved_session_blocked_by_a_file_can_resume_after_a_bad_request() {
+        let error = json!({"code":"invalid_request", "details":{
+            "session_id":"S1","command_id":"fire","reason":"not_a_directory"
+        }});
+        let retry = |status, value: &Value| retry_research(status, value, Some("fire"));
+        assert!(retry(StatusCode::BAD_REQUEST, &error));
+        assert!(!retry_research(
+            StatusCode::BAD_REQUEST,
+            &error,
+            Some("other")
+        ));
+        assert!(!retry(StatusCode::FORBIDDEN, &error));
+        for key in ["session_id", "command_id", "reason"] {
+            let mut other = error.clone();
+            other["details"].as_object_mut().unwrap().remove(key);
+            assert!(!retry(StatusCode::BAD_REQUEST, &other));
+        }
+        assert!(retry(StatusCode::TOO_MANY_REQUESTS, &Value::Null));
+        assert!(retry(StatusCode::BAD_GATEWAY, &Value::Null));
+    }
 }

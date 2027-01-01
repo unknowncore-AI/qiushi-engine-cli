@@ -28,6 +28,7 @@ pub(crate) fn invoke(executor: &LocalExecutor, workspace: &Workspace, call: &Too
     let args = &call.arguments;
     let result = match crate::tools::builtin_name(&call.name) {
         "read_file" => {
+            let path = required_field(args, "path", &["file_path", "filepath", "filename"], "use exact field path")?;
             if let Some(map) = args.as_object() {
                 for key in map.keys() {
                     if !matches!(key.as_str(), "path" | "offset" | "max_bytes" | "limit") {
@@ -37,7 +38,6 @@ pub(crate) fn invoke(executor: &LocalExecutor, workspace: &Workspace, call: &Too
                     }
                 }
             }
-            let path = required_string(args, "path")?;
             let offset = optional_u64(args, "offset", 0)?;
             let size = if args.get("limit").is_some() {
                 if args.get("max_bytes").is_some() {
@@ -72,8 +72,8 @@ pub(crate) fn invoke(executor: &LocalExecutor, workspace: &Workspace, call: &Too
             result
         }
         "write_file" => {
-            let path = required_string(args, "path")?;
-            let content = required_string(args, "content")?;
+            let path = required_field(args, "path", &["file_path", "filepath", "filename"], "use exact fields path and content")?;
+            let content = required_field(args, "content", &["text", "contents", "body"], "use exact fields path and content")?;
             let receipt = executor
                 .write_file_in_workspace(
                     workspace,
@@ -90,10 +90,9 @@ pub(crate) fn invoke(executor: &LocalExecutor, workspace: &Workspace, call: &Too
                 .edit_file_in_workspace(
                     workspace,
                     &command_id(call),
-                    required_string(args, "path")?,
-                    required_string(args, "old")?,
-                    optional_string(args, "new")?
-                        .ok_or_else(|| HarnessError::InvalidRequest("new is required".into()))?,
+                    required_field(args, "path", &["file_path", "filepath", "filename"], "use exact fields path, old and new")?,
+                    required_field(args, "old", &["old_str", "old_string", "target"], "use exact fields path, old and new")?,
+                    required_field(args, "new", &["new_str", "new_string", "replacement"], "use exact fields path, old and new")?,
                     optional_string(args, "expected_sha256")?,
                 )
                 .map_err(execution)?;
@@ -172,11 +171,17 @@ impl crate::Harness {
             Ok(receipt) => {
                 let receipt: FileWriteReceipt = serde_json::from_value(receipt)?;
                 let identity = if name == "files" { "backend_id" } else { "target_id" };
-                tool_value(call, json!({identity:outcome.request["download"]["backend_id"], "result":{
-                    "path":outcome.request["download"]["path"],
-                    "local_path":call.arguments["local_path"],
-                    "size_bytes":receipt.size_bytes
-                }}))
+                tool_value(
+                    call,
+                    json!({
+                        identity: outcome.request["download"]["backend_id"],
+                        "result": crate::remote_tool::download_view(
+                            &outcome.request["download"]["path"],
+                            &call.arguments["local_path"],
+                            &receipt,
+                        ),
+                    }),
+                )
             }
         };
         let directory = self.tool_context(id)?.working_directory;
@@ -242,6 +247,13 @@ pub(crate) fn filesystem_failure(call: &ToolCall, path: &str, error: aros_execut
     let mut result = tool_value(call, value);
     result.is_error = true;
     result
+}
+
+fn required_field<'a>(args: &'a Value, key: &str, aliases: &[&str], usage: &str) -> Result<&'a str> {
+    if args.get(key).is_none() && aliases.iter().any(|alias| args.get(*alias).is_some()) {
+        return Err(HarnessError::InvalidRequest(format!("{key} is required ({usage})")));
+    }
+    required_string(args, key)
 }
 
 fn optional_string<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>> {

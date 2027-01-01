@@ -47,8 +47,9 @@ def _replacement(record, correction, fields):
     return result
 
 
-def read_record(service, step, run, text):
-    checkpoint = json.loads(step["checkpoint"])
+def read_record(service, step, run, text, *, commit_checkpoint=None):
+    """Resolve the same authored fields for capture and commit. Only commit retires a repair."""
+    checkpoint = json.loads(step["checkpoint"]) if commit_checkpoint is None else commit_checkpoint
     repair = checkpoint.get("meta_trace_repair")
     if repair and repair.get("active") and repair.get("continuation_run_id") == run["id"]:
         known = set(repair["message_ids"])
@@ -69,10 +70,11 @@ def read_record(service, step, run, text):
                 candidate.pop("_meta_trace_syntax_normalization", None)
                 candidate.pop("_meta_trace_field_normalization", None)
                 return parse_meta_trace(json.dumps(candidate), step_id=step["ordinal"], actor=step["role"])
-        repair.update(active=False, new_input_ids=[message["message_id"] for message in newer],
-                      updated_goal_revision=current_goal)
-        service.db.execute("UPDATE research_steps SET checkpoint=:checkpoint WHERE id=:step",
-            {"checkpoint": encode(checkpoint), "step": step["id"]})
+        if commit_checkpoint is not None:
+            repair.update(active=False, new_input_ids=[message["message_id"] for message in newer],
+                          updated_goal_revision=current_goal)
+            service.db.execute("UPDATE research_steps SET checkpoint=:checkpoint WHERE id=:step",
+                {"checkpoint": encode(checkpoint), "step": step["id"]})
     return parse_meta_trace(text, step_id=step["ordinal"], actor=step["role"])
 
 

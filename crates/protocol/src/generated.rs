@@ -2771,6 +2771,80 @@ impl Default for WorkspaceSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SnapshotInspectionRequest {
+    pub snapshot: WorkspaceSnapshotRequest,
+    pub paths: Vec<String>,
+}
+
+impl Default for SnapshotInspectionRequest {
+    fn default() -> Self {
+        Self {
+            snapshot: Default::default(),
+            paths: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotFileStatus {
+    File,
+    Missing,
+    NotFile,
+    Unavailable,
+}
+
+impl Default for SnapshotFileStatus {
+    fn default() -> Self {
+        Self::File
+    }
+}
+
+impl SnapshotFileStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Missing => "missing",
+            Self::NotFile => "not_file",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotFileCheck {
+    pub path: String,
+    pub status: SnapshotFileStatus,
+}
+
+impl Default for SnapshotFileCheck {
+    fn default() -> Self {
+        Self {
+            path: Default::default(),
+            status: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotInspection {
+    pub snapshot: WorkspaceSnapshot,
+    pub files: Vec<SnapshotFileCheck>,
+}
+
+impl Default for SnapshotInspection {
+    fn default() -> Self {
+        Self {
+            snapshot: Default::default(),
+            files: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceSnapshotRestoreRequest {
     pub snapshot_id: String,
     pub target_root: String,
@@ -10272,6 +10346,52 @@ impl Default for ResearchOutputFile {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResearchFileErrorCode {
+    Missing,
+    NotFile,
+    Unavailable,
+}
+
+impl Default for ResearchFileErrorCode {
+    fn default() -> Self {
+        Self::Missing
+    }
+}
+
+impl ResearchFileErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::NotFile => "not_file",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResearchFileError {
+    pub artifact_index: u64,
+    pub path: String,
+    pub snapshot_id: String,
+    pub snapshot_path: String,
+    pub code: ResearchFileErrorCode,
+}
+
+impl Default for ResearchFileError {
+    fn default() -> Self {
+        Self {
+            artifact_index: Default::default(),
+            path: Default::default(),
+            snapshot_id: Default::default(),
+            snapshot_path: Default::default(),
+            code: Default::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResearchOutputs {
@@ -10279,6 +10399,8 @@ pub struct ResearchOutputs {
     pub source_run_id: String,
     pub working_directory: String,
     pub files: Vec<ResearchOutputFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_errors: Option<Vec<ResearchFileError>>,
 }
 
 impl Default for ResearchOutputs {
@@ -10288,6 +10410,7 @@ impl Default for ResearchOutputs {
             source_run_id: Default::default(),
             working_directory: Default::default(),
             files: Default::default(),
+            file_errors: Default::default(),
         }
     }
 }
@@ -13583,6 +13706,8 @@ impl Default for CopilotMessage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CopilotConversation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_command_id: Option<String>,
     pub session_id: String,
     pub items: Vec<CopilotMessage>,
     #[serde(deserialize_with = "required_nullable")]
@@ -13594,6 +13719,7 @@ pub struct CopilotConversation {
 impl Default for CopilotConversation {
     fn default() -> Self {
         Self {
+            confirmed_command_id: Default::default(),
             session_id: Default::default(),
             items: Default::default(),
             usage: Default::default(),

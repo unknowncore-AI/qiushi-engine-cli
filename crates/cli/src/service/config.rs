@@ -2,7 +2,7 @@ use super::{platform, Result, UpArgs};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
-    net::TcpListener,
+    net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -71,11 +71,24 @@ pub(super) fn default_workspace(data_dir: &Path) -> Result<PathBuf> {
     if let Some(root) = super::product::associated_workspace(data_dir)? {
         return Ok(root);
     }
-    let previous = data_dir.join("workspace");
-    if previous.try_exists()? {
-        return Ok(previous);
+    let workspace = data_dir.join("workspace");
+    if workspace.try_exists()? {
+        return Ok(workspace);
     }
-    Ok(data_dir.join("Research"))
+    let research = data_dir.join("Research");
+    if control_names_fold_case(data_dir)? && !super::workspace::has_layout(&research)? {
+        return Ok(workspace);
+    }
+    Ok(research)
+}
+
+fn control_names_fold_case(root: &Path) -> Result<bool> {
+    let service = root.join("service");
+    if !service.try_exists()? {
+        return Ok(cfg!(any(windows, target_os = "macos")));
+    }
+    let alternate = root.join("Service");
+    Ok(alternate.try_exists()? && same_file::is_same_file(service, alternate)?)
 }
 
 pub(super) fn prepare_workspace(config: &Config) -> Result<()> {
@@ -95,11 +108,12 @@ pub(super) fn prepare_workspace(config: &Config) -> Result<()> {
         python: config.python.clone(),
         python_paths: config.python_paths.clone(),
     }
-    .migrate_workspace(
+    .migrate_workspace_with_supervisor(
         &config.workspace,
         config
             .external_access
             .unwrap_or(aros_protocol::ExternalAccess::ReadWrite),
+        config.execution_supervisor.as_deref(),
     )?;
     if !output.status.success() {
         return Err(format!(
@@ -265,6 +279,11 @@ pub(super) fn software_read_roots(config: &Config) -> Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
+pub(super) fn bind_port(service: &str, port: u16) -> Result<TcpListener> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .map_err(|cause| format!("Cannot bind {service} at 127.0.0.1:{port}: {cause}").into())
+}
+
 pub(super) fn resolve(
     data_dir: &Path,
     args: &UpArgs,
@@ -389,16 +408,19 @@ pub(super) fn resolve(
         .or_else(|| find_program(Path::new("aros-universe")).ok());
     let universe = universe.map(|path| find_program(&path)).transpose()?;
 
-    let host_port = TcpListener::bind((
-        "127.0.0.1",
-        args.port.or_else(|| old.map(|c| c.host_port)).unwrap_or(0),
-    ))?;
-    let research_port = TcpListener::bind((
-        "127.0.0.1",
-        args.research_port
-            .or_else(|| old.map(|c| c.research_port))
-            .unwrap_or(0),
-    ))?;
+    let host_port = args.port.or_else(|| old.map(|c| c.host_port)).unwrap_or(0);
+    let research_port = args
+        .research_port
+        .or_else(|| old.map(|c| c.research_port))
+        .unwrap_or(0);
+    if host_port != 0 && host_port == research_port {
+        return Err(format!("Host and Research cannot both use port {host_port}").into());
+    }
+    for (service, port) in [("Host", host_port), ("Research", research_port)] {
+        if port != 0 {
+            bind_port(service, port)?;
+        }
+    }
     let config = Config {
         personal_user_id,
         runtime_root,
@@ -415,8 +437,8 @@ pub(super) fn resolve(
         python_paths,
         universe,
         web_root,
-        host_port: host_port.local_addr()?.port(),
-        research_port: research_port.local_addr()?.port(),
+        host_port,
+        research_port,
         startup_timeout_secs: args.startup_timeout,
     };
     Ok((config, initial))
@@ -496,9 +518,32 @@ pub(super) fn same_requested(args: &UpArgs, config: &Config) -> Result<bool> {
 fn standalone_research_root_keeps_an_existing_installation() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path();
-    assert_eq!(default_workspace(root).unwrap(), root.join("Research"));
+    fs::create_dir(root.join("service")).unwrap();
+    let research = root.join("Research");
+    fs::create_dir_all(research.join("Sessions")).unwrap();
+    assert_eq!(default_workspace(root).unwrap(), research);
     let previous = root.join("workspace");
     fs::create_dir_all(previous.join("Sessions")).unwrap();
     assert_eq!(default_workspace(root).unwrap(), previous);
-    assert!(!root.join("Research").exists());
+}
+
+#[test]
+fn standalone_workspace_is_separate_from_research_state() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path();
+    fs::create_dir(root.join("service")).unwrap();
+    let selected = default_workspace(root).unwrap();
+    assert!(!selected.exists());
+    let state = root.join("research");
+    fs::create_dir(&state).unwrap();
+    let expected = if root.join("Research").exists() {
+        "workspace"
+    } else {
+        "Research"
+    };
+    assert_eq!(selected, root.join(expected));
+    fs::create_dir(&selected).unwrap();
+    assert!(!same_file::is_same_file(&selected, &state).unwrap());
+    assert_eq!(default_workspace(root).unwrap(), selected);
+    assert!(super::workspace::select(&state, root, None).is_err());
 }

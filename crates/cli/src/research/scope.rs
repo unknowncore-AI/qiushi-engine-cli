@@ -1,7 +1,9 @@
 use super::{checked, endpoint, ResearchApi, Result, Scope, Value};
 use clap::Args;
 
-#[derive(Args, Default)]
+type Query = Vec<(&'static str, String)>;
+
+#[derive(Args, Clone, Default)]
 pub(super) struct ScopeArgs {
     #[arg(long, env = crate::USER_ENV, global = true)]
     pub user: Option<String>,
@@ -12,7 +14,7 @@ pub(super) struct ScopeArgs {
 }
 impl ScopeArgs {
     pub fn resolve(&self, api: &ResearchApi) -> Result<Scope> {
-        let capabilities = api.capabilities()?;
+        let capabilities = api.capabilities(false)?;
         self.resolve_with(api, &capabilities)
     }
     pub fn resolve_with(
@@ -54,12 +56,20 @@ impl ScopeArgs {
             project_id: self.project.clone(),
         })
     }
-    pub fn query(&self, api: &ResearchApi) -> Result<Vec<(&'static str, String)>> {
+    pub fn query(&self, api: &ResearchApi) -> Result<Query> {
+        Ok(self.query_with_workspace(api)?.0)
+    }
+    pub fn query_with_workspace(&self, api: &ResearchApi) -> Result<(Query, Option<String>)> {
         if let Some(route) = &api.shared {
             route.check_project(self.project.as_deref())?;
-            return Ok(Vec::new()); // The server injects the selected project's scope.
+            return Ok((Vec::new(), None)); // The server injects the selected project's scope.
         }
-        Ok(query(&self.resolve(api)?))
+        let caps = api.capabilities(false)?;
+        let scope = self.resolve_with(api, &caps)?;
+        let root = (caps.workspace_mode == aros_protocol::WorkspaceMode::Single
+            && !caps.workspace_root.is_empty())
+        .then_some(caps.workspace_root);
+        Ok((query(&scope), root))
     }
     pub fn add_to_body(&self, api: &ResearchApi, body: &mut Value) -> Result<()> {
         if let Some(route) = &api.shared {
@@ -70,7 +80,7 @@ impl ScopeArgs {
         Ok(())
     }
 }
-pub(super) fn query(scope: &Scope) -> Vec<(&'static str, String)> {
+pub(super) fn query(scope: &Scope) -> Query {
     let mut values = vec![
         ("user_id", scope.user_id.clone()),
         ("workspace_id", scope.workspace_id.clone()),

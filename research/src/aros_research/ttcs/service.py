@@ -245,17 +245,35 @@ class TTCSService:
                          for item in projections],
                 "usage": usage_sum([branch["usage"] for branch in outcomes if branch.get("run_id")])}
 
-    def sync(self, task_id: str, *, prepare: bool = False) -> dict:
+    def poll_is_current(self, task_id: str) -> bool:
+        """A passive poll has no work to commit under the owning Session lock."""
+        with transaction(self.path) as db:
+            rows = db.execute("""SELECT run_id,cursor,control_data FROM auxiliary_runs
+                WHERE owner=:owner
+                AND NOT EXISTS (SELECT 1 FROM auxiliary_commands WHERE owner=:owner AND delivered=0)
+                AND NOT EXISTS (SELECT 1 FROM ttcs_integrations WHERE task_id=:task)
+                AND NOT EXISTS (SELECT 1 FROM ttcs_material_plans WHERE task_id=:task)""",
+                {"owner": "ttcs:" + task_id, "task": task_id}).fetchall()
+        observer = "files,research" if self.on_run_observed is not None else "files"
+        for row in rows:
+            state = self.runs.unchanged(row, observer, active=True)
+            if state is None or state.get("domain_status") in {"paused", "cancelled"} or state.get("interruption"):
+                return False
+        return bool(rows)
+
+    def sync(self, task_id: str, *, prepare: bool = False, status_only: bool = False) -> dict:
+        """Deliver observations and advance work. Pollers can omit the saved result bodies."""
         task = self.status(task_id)
         self.runs.refresh("ttcs:" + task_id, on_snapshot=lambda branch_id, snapshot: self._observed(task, branch_id, snapshot),
-                          observation_key="files,research" if self.on_run_observed is not None else "files")
+                          observation_key="files,research" if self.on_run_observed is not None else "files",
+                          skip_unchanged_active=status_only)
         if self.material_work.exists(task_id):
             if prepare:
                 self.material_work.prepare(task_id)
                 self.material_work.advance(task_id)
         elif task["integration"] and not task["integration"].get("run_id"):
             self._integrate(task_id)
-        return self.get(task_id)
+        return self.status(task_id) if status_only else self.get(task_id)
 
     def _observed(self, task, branch_id, snapshot):
         # A worker can reserve new physical Runs after sync reads the task.

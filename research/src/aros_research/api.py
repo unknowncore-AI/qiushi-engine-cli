@@ -1,6 +1,7 @@
 """Local research-domain adapter. The Rust host remains the execution owner."""
 from __future__ import annotations
 
+from concurrent.futures import Future, wait
 from contextlib import closing, contextmanager, nullcontext, suppress
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,20 +12,31 @@ import socket
 import threading
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .client import HarnessError
+from .client import HarnessError, host_metadata
 from .database import StorageConfig, connect
+from .storage.connection import SQLITE_POOL_SIZE
+from .progress_reads import ProgressReaders
+from .storage.sqlite_pool import SQLiteQueue
 from .knowledge import UniverseError
 from .http_body import BodyError, read_body
 from .ttcs import Conflict, NotReady
 
 LOG = logging.getLogger(__name__)
 PREFIX = "/v1/research"
+# Leave headroom for the response within one 30 s client request.
+RECEIPT_WAIT = 20
 
 
 class ApiError(ValueError):
     def __init__(self, status: int, code: str, message: str):
         self.status, self.code = status, code
         super().__init__(message)
+
+
+class _LoopStart:
+    def __init__(self):
+        self.finished = Future()
+        self.controls = None
 
 
 class ResearchApplication:
@@ -34,12 +46,22 @@ class ResearchApplication:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.gateway = gateway
         self._pending_session_areas = {}
+        self._loop_starts = {}
+        self._creating = {}
+        self._launch_lock = threading.Lock()
+        self._launch_open = threading.Lock()
+        from .trace_tools import ScalingReceipts
+        self.scaling_receipts = ScalingReceipts()
         self.wake = wake or (lambda _: None)
         self.universe_executable = universe_executable
         self.user_id = os.environ.get("AROS_USER_ID") if user_id is None else user_id
         self.personal_user_id = (os.environ.get("AROS_PERSONAL_USER_ID")
                                  if personal_user_id is None else personal_user_id)
         self.storage = storage or StorageConfig.from_environment()
+        # Bursts of watchers otherwise open and discard a copy of the SQLite schema per client.
+        self._progress_readers = (ProgressReaders(SQLITE_POOL_SIZE)
+                                  if self.storage.kind == "sqlite" else None)
+        self._launches = SQLiteQueue(SQLITE_POOL_SIZE) if self.storage.kind == "sqlite" else None
         from .storage.transfer import assert_import_complete
         assert_import_complete(self.data_dir, self.storage)
         from .core.store import ResearchStore
@@ -108,10 +130,15 @@ class ResearchApplication:
         self._pending_session_areas[key] = tuple(retry)
 
     @contextmanager
-    def service(self, *, sql_only=False):
+    def service(self, *, sql_only=False, launching=False, command_id=None):
         """Keep the schema check and a short query batch on one connection when no external calls are needed."""
         from .core import ResearchService
-        with closing(connect(self.db_target("research"))) as db, (db.session() if sql_only else nullcontext()):
+        from .core.service import SessionFilesError
+        # Avoid opening hundreds of cold SQLite handles at once. Only launches
+        # share this lock, and release it before any queries or Host calls.
+        with self._launch_open if launching and self._launches else nullcontext():
+            db = connect(self.db_target("research"))
+        with closing(db), (db.session() if sql_only else nullcontext()):
             shared_context = (lambda scope, *, task=None: self.memory().shared_context(scope, task=task)) if self.universe_executable else None
             from .long_memory_access import selected
             from .knowledge_access import context_map
@@ -119,6 +146,8 @@ class ResearchApplication:
             from .support_controls import control as support_control
             from .knowledge.model_binding import bind_pending
             service = ResearchService(db, self.gateway,
+                                  scaling_receipts=self.scaling_receipts,
+                                  before_control=self._observe_starts,
                                   shared_context=shared_context,
                                   history_context=(lambda session_id, **kwargs: selected(self, session_id, **kwargs)) if self.universe_executable else None,
                                   knowledge_context=(lambda scope, session_id, **kwargs: context_map(self, scope, session_id, **kwargs)) if self.universe_executable else None,
@@ -133,7 +162,13 @@ class ResearchApplication:
             if self.universe_executable:
                 from .observers.recovery import recover
                 service.observer_recovery = lambda snapshot, checkpoint: recover(self, service, snapshot, checkpoint)
-            yield service
+            try:
+                yield service
+            except SessionFilesError as error:
+                # Nested operations must resume with the caller's command, not their creation subcommand.
+                if command_id:
+                    error.error["details"]["command_id"] = command_id
+                raise
 
     @staticmethod
     def maintenance_read(method, target):
@@ -149,6 +184,129 @@ class ResearchApplication:
                 len(parts) == 2 and parts[0] == "sessions" or
                 len(parts) == 3 and parts[0] == "sessions" and parts[2] in {"messages", "events", "usage", "runs"} or
                 len(parts) == 4 and parts[0] == "sessions" and parts[2] == "steps")
+
+    @contextmanager
+    def _starting_loop(self, session_id, command_id):
+        key = session_id, command_id if isinstance(command_id, str) else None
+        start = _LoopStart()
+        with self._launch_lock:
+            self._loop_starts.setdefault(key, set()).add(start)
+        try:
+            yield start
+        finally:
+            with self._launch_lock:
+                starts = self._loop_starts[key]
+                starts.remove(start)
+                if not starts:
+                    del self._loop_starts[key]
+            start.finished.set_result(None)
+
+    def _observe_starts(self, service, session_id, start=None):
+        # A cancellation can be committed before an earlier POST even gets a
+        # database handle. Capture the cursor before that write for those POSTs.
+        from .core.execution_control import command_cursor
+
+        if start is None:
+            with self._launch_lock:
+                waiting = [item for (sid, _), items in self._loop_starts.items()
+                           if sid == session_id for item in items if item.controls is None]
+            if not waiting:
+                return
+        else:
+            waiting = [start]
+        position = command_cursor(service, session_id)
+        with self._launch_lock:
+            for item in waiting:
+                if item.controls is None:
+                    item.controls = position
+
+    @staticmethod
+    def _await_launch(operations):
+        if operations and wait(operations, timeout=RECEIPT_WAIT).not_done:
+            raise ApiError(503, "launch_pending", "The original request is still in progress.")
+
+    def _loop_receipt(self, session_id, query, project_access):
+        """Confirm a default start after a lost reply without issuing another command."""
+        from .core.store import CommandConflict
+        from .views import read_snapshot
+
+        if project_access and project_access.role == "viewer":
+            raise ApiError(403, "read_only", "This project membership is read-only")
+        keys = query.get("command_id", [])
+        if len(keys) != 1 or not keys[0]:
+            raise ApiError(400, "invalid_request", "Select one launch command")
+        command_id = keys[0]
+        # Wait only for this command, outside SQL. A finished POST is not
+        # confirmation: check the committed command and the current Loop.
+        with self._launch_lock:
+            starts = tuple(item.finished for item in self._loop_starts.get((session_id, command_id), ()))
+        self._await_launch(starts)
+        with self.service(sql_only=True) as service, read_snapshot(service.db):
+            try:
+                saved = service.store.replay(command_id, "start_loop",
+                    {"session_id": session_id, "goal": None, "mode": None})
+            except CommandConflict:
+                saved = None
+            if saved and service.store.one("""SELECT id FROM research_sessions
+                    WHERE id=:session AND current_loop=:loop""", {"session": session_id, "loop": saved["id"]}):
+                return {"id": session_id, "command_id": command_id, "current_loop": saved["id"]}
+        raise ApiError(404, "not_found", "No matching current launch")
+
+    def _create_session(self, payload, query, command_id, project_access):
+        from .core.store import encode
+        from .human_identity import current_user_id
+
+        if not isinstance(command_id, str) or not command_id or project_access is not None:
+            return self._create(payload, query, command_id, project_access)
+
+        # A second connection can arrive while the first is queued or still
+        # preparing its directories. A full Session and a receipt are distinct replies.
+        key = current_user_id(), command_id, query.get("view", ["full"])[0]
+        with self._launch_lock:
+            active = self._creating.get(key)
+            if active is None:
+                result = Future()
+                self._creating[key] = (payload, result)
+        if active is not None:
+            original, result = active
+            self._await_launch([result])
+            receipt = result.result()
+            if receipt is not None and encode(original) == encode(payload):
+                return receipt
+            # A failed original may have recorded the command but not finished
+            # the workspace. Replay checks the input and completes that work.
+            return self._create(payload, query, command_id, project_access)
+        receipt = None
+        try:
+            receipt = self._create(dict(payload), query, command_id, project_access)
+            return receipt
+        finally:
+            with self._launch_lock:
+                del self._creating[key]
+            result.set_result(receipt)
+
+    def _create(self, payload, query, command_id, project_access):
+        from .knowledge.human_sources import bind, validate
+        from .views import session_view
+
+        view = query.get("view", ["full"])[0]
+        if view not in {"full", "receipt"}:
+            raise ApiError(400, "invalid_request", "Choose full or receipt for Session creation")
+        goal = payload.pop("goal")
+        if "tools" not in payload:
+            payload["tools"] = self.default_tools()
+            payload["tool_policy"] = "host"
+
+        with self.service(launching=True, command_id=command_id) as service:
+            created = service.create_session(goal, command_id=command_id,
+                include_snapshot=False, launch_queue=self._launches, **payload,
+                source_validator=lambda session, sources: validate(self, session, sources, project_access=project_access))
+            original = service.store.one("""SELECT * FROM research_messages
+                WHERE session_id=:session AND kind='original_goal' ORDER BY seq LIMIT 1""", {"session": created["id"]})
+            if original and json.loads(original["sources"]):
+                from .core.service import decoded
+                bind(self, service, created["id"], decoded(original, "content"))
+            return created if view == "receipt" else session_view(service, created["id"])
 
     def dispatch(self, method: str, target: str, body=None, *, project_access=None, read_only=False):
         url = urlsplit(target)
@@ -185,11 +343,11 @@ class ResearchApplication:
                 query["user_id"] = [self.user_id]
         if parts == ["seedenv"]:
             from .seedenv_api import dispatch
-            workspace = self.gateway.capabilities()["workspace_root"]
+            workspace = host_metadata(self.gateway)["workspace_root"]
             return dispatch(self, workspace, method, query, payload, command_id)
         if parts == ["extensions"]:
             from .extension_api import dispatch
-            workspace = self.gateway.capabilities()["workspace_root"]
+            workspace = host_metadata(self.gateway)["workspace_root"]
             return dispatch(self, workspace, method, query, payload, command_id)
         if parts[0] in {"ttcs", "dreaming", "universe", "knowledge"}:
             from .support_api import SupportAPI
@@ -197,7 +355,22 @@ class ResearchApplication:
         if parts[0] in {"notifications", "notification-channels", "notification-deliveries"}:
             from .notifications.api import dispatch
             return dispatch(self, method, parts, query, payload)
-        with self.service() as service:
+        if method == "GET" and len(parts) == 2 and parts[0] == "sessions" and query.get("view") == ["loop_receipt"]:
+            return self._loop_receipt(parts[1], query, project_access)
+        if method == "GET" and len(parts) == 2 and parts[0] == "sessions" and query.get("view") == ["progress"]:
+            from .core.execution_control import attach_control
+            from .views import progress
+            after = int(query["events_after"][0]) if "events_after" in query else None
+            if self._progress_readers:
+                return self._progress_readers.read(self, parts[1], after)
+            with self.service(sql_only=True) as service:
+                session = progress(service, parts[1], events_after=after)
+            return attach_control(self.gateway, session)
+        if method == "POST" and parts == ["sessions"]:
+            return self._create_session(payload, query, command_id, project_access)
+        start = method == "POST" and len(parts) == 3 and parts[0] == "sessions" and parts[2] == "loops"
+        pending = self._starting_loop(parts[1], command_id) if start else nullcontext()
+        with pending as opening, self.service(launching=start, command_id=command_id) as service:
             if parts == ["model-defaults"]:
                 from .core.model_defaults import configure, read
                 user_id = (query.get("user_id", [self.user_id])[0] if method == "GET"
@@ -218,7 +391,7 @@ class ResearchApplication:
             if parts == ["legacy", "v08", "continuation"] and method == "POST":
                 from .knowledge_access import source_path
                 from .legacy_continuation import continue_v08
-                root = self.gateway.capabilities()["workspace_root"]
+                root = host_metadata(self.gateway)["workspace_root"]
                 source = source_path(payload.pop("source"), root, resolve=False, gateway=self.gateway)
                 runtime_source = payload.pop("runtime_source", None)
                 if runtime_source is not None:
@@ -297,26 +470,6 @@ class ResearchApplication:
                                                  page=query.get("page", ["0"])[0] == "1", archive=query.get("archive", ["active"])[0],
                                                  life=query.get("life", ["active"])[0],
                                                  project_filter=query.get("project_filter", ["all"])[0])
-                if method == "POST":
-                    view = query.get("view", ["full"])[0]
-                    if view not in {"full", "receipt"}:
-                        raise ApiError(400, "invalid_request", "Choose full or receipt for Session creation")
-                    goal = payload.pop("goal")
-                    if "tools" not in payload:
-                        payload["tools"] = self.default_tools()
-                        payload["tool_policy"] = "host"
-                    from .knowledge.human_sources import bind, validate
-                    created = service.create_session(goal, command_id=command_id,
-                        include_snapshot=False, **payload,
-                        source_validator=lambda session, sources: validate(self, session, sources, project_access=project_access))
-                    original = service.store.one("""SELECT * FROM research_messages
-                        WHERE session_id=:session AND kind='original_goal' ORDER BY seq LIMIT 1""", {"session": created["id"]})
-                    if original and json.loads(original["sources"]):
-                        from .core.service import decoded
-                        bind(self, service, created["id"], decoded(original, "content"))
-                    if view == "receipt":
-                        return created
-                    return session_view(service, created["id"])
             if len(parts) >= 2 and parts[0] == "sessions":
                 session_id = parts[1]
                 action = parts[2] if len(parts) == 3 else None
@@ -374,12 +527,19 @@ class ResearchApplication:
                     return result
                 if len(parts) == 2 and method == "GET":
                     from .core.execution_control import detail
-                    if query.get("view") == ["progress"]:
-                        from .views import progress
-                        return detail(service, progress(service, session_id))
+                    if query.get("view") == ["workspace"] and query.get("projection") == ["watch"]:
+                        from .views import watch
+                        return detail(service, watch(service, session_id))
+                    if query.get("view") == ["workspace"] and query.get("projection") == ["panel"]:
+                        return detail(service, session_view(service, session_id, view="workspace",
+                                                            include_work=False, panel=True))
+                    if query.get("view") == ["workspace"] and query.get("projection") == ["outputs"]:
+                        from .views import published_files
+                        return published_files(service, session_id, int(query["step"][0]) if "step" in query else None)
                     if not read_only:
                         self.prepare_session_areas(service, session_id)
-                    return detail(service, session_view(service, session_id, view=query.get("view", ["full"])[0]))
+                    return detail(service, session_view(service, session_id, view=query.get("view", ["full"])[0],
+                        include_work=query.get("include_work") != ["false"]))
                 if action == "runs" and method == "GET" and len(parts) == 3:
                     from .trace_history import page
                     return page(service, session_id,
@@ -388,8 +548,18 @@ class ResearchApplication:
                 if action == "usage" and method == "GET":
                     from .core.allowance import session_usage
                     return session_usage(service, session_id)
+                if action == "trace-input" and method == "GET":
+                    if project_access is not None and project_access.actor != project_access.owner:
+                        raise ApiError(403, "owner_required", "Only the project owner can open original Run inputs")
+                    from .trace_tools import read_input
+                    return read_input(service, session_id, query.get("path", [""])[0],
+                        run_id=query.get("run_id", [None])[0],
+                        offset=int(query.get("offset", ["0"])[0]), limit=int(query.get("limit", ["8192"])[0]))
                 if parts[2:3] == ["tool-history"] and method == "GET":
                     from . import trace_tools
+                    if parts[3:] == ["turn"]:
+                        return trace_tools.read_turn(service, session_id, query.get("path", [""])[0],
+                            int(query.get("call", ["0"])[0]), offset=int(query["offset"][0]) if "offset" in query else None)
                     if parts[3:] == ["stats"]:
                         return trace_tools.statistics(service, session_id, name=query.get("name", [None])[0])
                     if len(parts) == 3:
@@ -397,7 +567,8 @@ class ResearchApplication:
                             before=int(query["before"][0]) if "before" in query else None,
                             limit=int(query.get("limit", ["20"])[0]))
                     if len(parts) == 5:
-                        return trace_tools.read(service, session_id, parts[3], parts[4])
+                        return trace_tools.read(service, session_id, parts[3], parts[4],
+                            summary=query.get("view") == ["summary"], offset=int(query["offset"][0]) if "offset" in query else None)
                 if action == "origin" and method == "GET":
                     from .history import inherited, origin_summary
                     service.store.require("research_sessions", session_id)
@@ -416,7 +587,8 @@ class ResearchApplication:
                                      previous_files=query.get("previous_files", ["0"])[0] == "1")
                 if len(parts) >= 3 and parts[2] in {"trajectory", "progress", "copilot"}:
                     from .observers.api import dispatch as observers
-                    result = observers(self, service, method, session_id, parts[2:], query, payload, command_id)
+                    result = observers(self, service, method, session_id, parts[2:], query, payload, command_id,
+                                       viewer=project_access is not None and project_access.role == "viewer")
                     if result is not None:
                         return result
                 if parts[2:] == ["explanations", "export"] and method == "GET":
@@ -475,15 +647,22 @@ class ResearchApplication:
                         return conversation_outline(service, session_id,
                             before=int(query["before"][0]) if "before" in query else None,
                             limit=int(query.get("limit", ["80"])[0]))
-                    return conversation(service, session_id,
+                    page = conversation(service, session_id,
                                         before=int(query["before"][0]) if "before" in query else None,
                                         after=int(query["after"][0]) if "after" in query else None,
                                         message_ids=query.get("message_ids"),
                                         publication_run_id=publication[0] if publication else None,
                                         response_step_id=response_step[0] if response_step else None,
                                         include_selections=query.get("include_selections") == ["true"],
+                                        include_work=query.get("include_work") != ["false"],
                                         query=query.get("query", [None])[0],
                                         limit=int(query.get("limit", ["80"])[0]))
+                    # Older clients decode message outputs with a strict schema.
+                    if query.get("file_errors") != ["1"]:
+                        for item in page["items"]:
+                            if item.get("outputs"):
+                                item["outputs"].pop("file_errors", None)
+                    return page
                 if action == "mode" and method in {"GET", "POST"}:
                     from .core.modes import read, revise, view
                     if method == "POST":
@@ -495,8 +674,8 @@ class ResearchApplication:
                     return view(service, session_id)
                 if action == "events" and method == "GET":
                     if query.get("view") == ["cursor"]:
-                        service.store.require("research_sessions", session_id)
-                        return {"last_event_seq": service.store.event_cursor(session_id)}
+                        from .views import positions
+                        return positions(service, session_id)
                     return service.events(session_id, after=int(query.get("after", ["0"])[0]),
                                           limit=int(query.get("limit", ["200"])[0]))
                 if action == "memory-sources" and method == "GET":
@@ -568,7 +747,11 @@ class ResearchApplication:
                                                     command_id="reply:" + result["id"])
                     elif action == "loops":
                         from .loop_compat import start_fields
-                        service.start_loop(session_id, command_id=command_id, include_snapshot=False, **start_fields(payload))
+                        self._observe_starts(service, session_id, opening)
+                        result = service.start_loop(session_id, command_id=command_id,
+                                                    observed_controls=opening.controls,
+                                                    include_snapshot=False, launch_queue=self._launches,
+                                                    **start_fields(payload))
                     elif action == "control":
                         operation = payload.pop("action")
                         controls = {"pause": service.pause, "resume": service.resume,
@@ -600,6 +783,8 @@ class ResearchApplication:
                     else:
                         raise ApiError(404, "not_found", "No such Session operation")
                     self.wake(session_id)
+                    if action == "loops" and query.get("view") == ["receipt"]:
+                        return result
                     if action in {"loops", "control", "goals", "budget", "advance"}:
                         from .core.execution_control import detail
                         return detail(service, session_view(service, session_id))

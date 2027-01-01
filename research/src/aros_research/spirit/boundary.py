@@ -12,11 +12,13 @@ MAX_PROTOCOL_CORRECTIONS = 2
 
 # Only the current Loop's latest Step can precede the next admission. Imported
 # older Steps remain history rather than generating a backlog of model work.
-LATEST_STEP = """SELECT t.id,t.ordinal,t.role,t.phase,t.loop_id,t.meta_trace,c.status AS loop_status
+_LATEST_STEP = """SELECT t.id,t.ordinal,t.role,t.phase,t.loop_id,t.meta_trace,c.status AS loop_status{extra}
     FROM research_steps t JOIN research_sessions s ON s.id=t.session_id AND s.current_loop=t.loop_id
     JOIN research_loops c ON c.id=t.loop_id
     WHERE t.session_id=:session AND t.status='committed'
     ORDER BY t.ordinal DESC LIMIT 1"""
+LATEST_STEP = _LATEST_STEP.format(extra="")
+HANDOFF_STEP = _LATEST_STEP.format(extra=",t.run_id,t.trace_record")
 
 
 def current_step_sql(owner):
@@ -129,13 +131,13 @@ def awaiting_retry_sql(dialect, run_id):
     return f"EXISTS(SELECT 1 FROM research_commands review WHERE {retry_condition_sql(dialect, run_id)})"
 
 
-def attention_sql(service):
+def attention_sql(dialect):
     return f"""EXISTS(SELECT 1 FROM research_steps t JOIN research_runs r ON r.id=({latest_review_sql('t.id')})
-        WHERE {current_step_sql('s')} AND {awaiting_retry_sql(service.db.dialect, 'r.id')})"""
+        WHERE {current_step_sql('s')} AND {awaiting_retry_sql(dialect, 'r.id')})"""
 
 
 def needs_attention(service, session_id):
-    return service.store.one(f"SELECT s.id FROM research_sessions s WHERE s.id=:session AND {attention_sql(service)}",
+    return service.store.one(f"SELECT s.id FROM research_sessions s WHERE s.id=:session AND {attention_sql(service.db.dialect)}",
                              {"session": session_id}) is not None
 
 
@@ -251,12 +253,42 @@ def completion_decision(review, record):
     return value if isinstance(value, str) else None
 
 
+def _publication_error(record, handoff):
+    """Ask Spirit to resolve a closing reply that would otherwise be silently discarded."""
+    def supplied(value):
+        return bool(value.strip() if isinstance(value, str) else value)
+
+    fields = []
+    message = record.get("message")
+    if message is not None and not isinstance(message, str):
+        fields.append("message")
+    if not supplied(message) and not supplied(record.get("published_message_id")):
+        fields.extend(f"handoff.{key}" for key in ("message", "published_message_id") if supplied(handoff.get(key)))
+    artifacts = record.get("artifacts")
+    if artifacts is not None and (not isinstance(artifacts, list)
+                                  or any(not isinstance(item, dict) for item in artifacts)):
+        fields.append("artifacts")
+    if not supplied(artifacts):
+        fields.extend(f"handoff.{key}" for key in ("artifacts", "deliverables", "files", "outputs")
+                      if supplied(handoff.get(key)))
+        fields.extend(key for key in ("deliverables", "files") if supplied(record.get(key)))
+    if fields:
+        return (f"Cannot publish {', '.join(fields)}. Put only the intended reply at the top level: "
+                "message as text or published_message_id for an existing reply, and artifacts as a list of "
+                'reference objects such as {"path":"report.csv"} or {"uri":"workspace:///..."}. '
+                "Omit unused fields. Keep internal directions out of the reply.")
+
+
 def _handoff_error(review, record):
     from aros_research.core.loops import valid_route
     from aros_research.core.service import MODES
 
     handoff = record.get("handoff")
     if not isinstance(handoff, dict):
+        reason = record.get("understanding")
+        if isinstance(reason, dict) and isinstance(reason.get("handoff"), dict):
+            return ("Return one top-level JSON object. Move understanding.handoff to the top level as a sibling of "
+                    "Method and understanding. Keep the evidence in understanding.")
         return ("Missing handoff object. Return one top-level JSON object with Method=Spirit-Response "
                 "and handoff. Put state and any next_loop inside handoff. For End, explain the decision "
                 "in understanding alongside handoff.")
@@ -264,6 +296,9 @@ def _handoff_error(review, record):
     if record.get("Method") != "Spirit-Response" or decision is None:
         return "Step handoff requires Spirit-Response and handoff.state=Continue|End"
     if decision != "continue" and not record.get("understanding"):
+        if isinstance(handoff.get("understanding"), (dict, list)) and handoff["understanding"]:
+            return ("Move handoff.understanding to the top level as understanding alongside Method and "
+                    "handoff. Keep its contents intact and leave state and any next_loop in handoff.")
         return ("Explain the basis for ending the Loop in understanding. Return one JSON object with "
                 "Method=Spirit-Response, understanding and handoff at the top level.")
     if decision == "continue" and (handoff.get("agent") not in ROLES or handoff.get("phase") not in PHASES):
@@ -286,16 +321,64 @@ def _handoff_error(review, record):
             return "Use handoff.delivery=pending|fulfilled|withdrawn for the agreed deliverable."
         if not starts_delivery and delivery is None and review["delivery_goal_revision"] != review["goal_revision"]:
             return "The goal changed. Reassess the agreed deliverable and set handoff.delivery=pending|fulfilled|withdrawn."
+    pending = delivery == "pending" or (delivery is None and "delivery_goal_revision" in review)
+    if decision == "complete" and next_loop is None and not pending:
+        return _publication_error(record, handoff)
     return None
 
 
-def consume_review(service, run, record, *, command_id=None, response_error=None):
+def _inherited_delivery(service, session_id, review):
+    # A manually opened Loop may also have stage=delivery. The preceding
+    # handoff distinguishes it from work explicitly scheduled for delivery.
+    from aros_research.core.loops import _start_record
+
+    if review.get("stage") != "delivery":
+        return False
+    source = _start_record(service, session_id, review["loop_id"]).get("handoff") or {}
+    prior = _outcome(service, source["run_id"]) if source.get("run_id") else None
+    return bool(prior and prior.get("status") == "complete"
+                and prior.get("loop_id") == source.get("source_loop_id")
+                and prior.get("step_id") == source.get("step_id")
+                and prior.get("goal_revision") == review["goal_revision"]
+                and (prior.get("delivery") == "pending" or (prior.get("next_loop") or {}).get("stage") == "delivery"))
+
+
+def check_delivery_files(service, run, review, record):
+    """Observe only a final handoff's declared files, outside the Session write transaction."""
+    from .publication import delivery_file_error
+
+    if (run["status"] != "completed" or not review.get("routing")
+            or (not record.get("artifacts") and record.get("published_message_id") is None)
+            or completion_decision(review, record) != "complete"):
+        return
+    handoff = record["handoff"]
+    delivery = handoff.get("delivery")
+    if (handoff.get("next_loop") is not None or delivery in ("pending", "withdrawn")
+            or (delivery is None and "delivery_goal_revision" in review)):
+        return
+    record = handoff_response(record)
+    if not _handoff_error(review, record):
+        return delivery_file_error(service, run, record)
+
+
+def consume_review(service, run, record, *, command_id=None, response_error=None, previous_error=None,
+                   file_error=None):
     review = _review(service, run["id"])
     if not review:
         return True
 
     def save(status, **fields):
         return _save_outcome(service, run, review, status, command_id=command_id, **fields)
+
+    def reject(error):
+        if command_id and error == previous_error:
+            # The original receipt already asks for a correction. Replaying
+            # the same rejection cannot restore a publication.
+            return False
+        corrections = review.get("protocol_corrections", 0)
+        if run["status"] == "completed" and corrections < MAX_PROTOCOL_CORRECTIONS:
+            return save("protocol_correction", error=error, protocol_corrections=corrections + 1)
+        return save("needs_attention", error=error)
 
     session = service.store.require("research_sessions", run["session_id"])
     latest = service.store.one(LATEST_STEP, {"session": run["session_id"]})
@@ -357,13 +440,8 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
                      "Use the task's control action to cancel work that is no longer needed, or return Continue "
                      "with the remaining research responsibility. If a necessary input is missing, use the "
                      "existing decision or wait tool. Preserve completed results and the original goal.")
-    if error and run["status"] == "completed":
-        corrections = review.get("protocol_corrections", 0)
-        if corrections < MAX_PROTOCOL_CORRECTIONS:
-            return save("protocol_correction", error=error,
-                                 protocol_corrections=corrections + 1)
     if error:
-        return save("needs_attention", error=error)
+        return reject(error)
     if decision in {"complete", "stop"}:
         from aros_research.loop_work import view
         work = view(service, run["session_id"], exclude_run_id=run["id"])
@@ -374,7 +452,7 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
     result = {"completion_reason": reason} if reason else {}
     if review.get("routing"):
         from aros_research.core.loops import agreed_delivery_of_active_research
-        from .publication import publish_handoff
+        from .publication import core_delivered, publish_handoff
         if decision == "complete" and "delivery_goal_revision" in review:
             result["delivery"] = handoff.get("delivery") or "pending"
         if next_loop is not None:
@@ -386,7 +464,23 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
         if decision == "complete" and next_loop is None:
             final = (result["delivery"] != "pending" if "delivery" in result else
                      not agreed_delivery_of_active_research(service, run["session_id"], legacy=True))
+        delivery = handoff.get("delivery")
+        if final and decision == "complete" and delivery == "pending":
+            return reject("End alone would close this Loop without scheduling the pending delivery. "
+                          "Use Continue for unfinished work or handoff.next_loop for a separate delivery phase.")
+        if final and file_error:
+            return reject(file_error)
         publication = publish_handoff(service, run, record, final=final)
+        if final and decision == "complete" and (not publication or not publication[0]):
+            if record.get("published_message_id") not in (None, ""):
+                return reject("The published_message_id does not identify an available answer from this Step. "
+                              "Use its active communication receipt or put the intended reply in message.")
+            due = delivery == "fulfilled" or (
+                delivery != "withdrawn" and _inherited_delivery(service, run["session_id"], review))
+            if due and not core_delivered(service, run, review):
+                return reject("There is no user-facing publication for this Step's delivery. "
+                              "Use top-level message, published_message_id or artifacts. For an earlier or external "
+                              "delivery, tell the person where to find it in message. If work remains, use Continue.")
         if final and publication:
             message_id, created = publication
             if message_id and not created:
@@ -427,6 +521,7 @@ def _reconsume_handoff(service, previous):
     record = handoff_response(original)
     if _handoff_error(review, record):
         return False
+    file_error = check_delivery_files(service, run, review, record)
     if completion_decision(review, record) in {"complete", "stop"}:
         refresh(service, run["session_id"])
     with service.store.transaction(run["session_id"]):
@@ -434,8 +529,8 @@ def _reconsume_handoff(service, previous):
         latest = service.store.one(LATEST_STEP, {"session": run["session_id"]})
         if not latest or _latest_run(service, latest) != previous:
             return True
-        consume_review(service, run, record, command_id=command)
-    return True
+        return consume_review(service, run, record, command_id=command, previous_error=outcome.get("error"),
+                              file_error=file_error)
 
 
 def pending_initiators(service, session_id):
@@ -473,15 +568,23 @@ def waiting(service, session_id):
     if not step:
         return bool(pending_initiators(service, session_id))
     run = _latest_run(service, step)
-    if run and (_review(service, run["id"]) or _terminal(step)):
+    if not run:
+        return True
+    if run["consumed"]:
         result = _outcome(service, run["id"])
-        if result and result["status"] == "complete" and result.get("routing") and step["loop_status"] == "active":
-            return True
-        if not run["consumed"] or (result and result["status"] in {
-                "needs_attention", "waiting_for_human", "reassess", "protocol_correction", "waiting_for_work"}):
-            return True
-    return run is None or (not run["consumed"] and not service.store.one(
-        "SELECT id FROM research_waits WHERE run_id=:run AND status='waiting' LIMIT 1", {"run": run["id"]}))
+        if not result:
+            return False
+        if result["status"] == "complete":
+            if not result.get("routing") or step["loop_status"] != "active":
+                return False
+        elif result["status"] not in {
+                "needs_attention", "waiting_for_human", "reassess", "protocol_correction", "waiting_for_work"}:
+            return False
+    elif not service.store.one(
+            "SELECT id FROM research_waits WHERE run_id=:run AND status='waiting' LIMIT 1", {"run": run["id"]}):
+        return True
+    # Only these outcomes can block a consumed Run. Older records may lack a review.
+    return bool(_review(service, run["id"]) or _terminal(step))
 
 
 def _route_reminder(steps, step):
@@ -520,11 +623,38 @@ def _handoff_in_progress(service, session_id):
         LIMIT 1""", {"session": session_id})
 
 
+def _file_notice(step, session):
+    if not step["trace_record"]:
+        return ""
+    record = json.loads(step["trace_record"])
+    outputs = record.get("outputs") or {}
+    if outputs and outputs.get("source_run_id") != step["run_id"]:
+        return ""
+    if not outputs.get("file_errors"):
+        if "outputs" not in record or outputs.get("artifacts") or outputs.get("files"):
+            return ""
+        current = next((row for row in reversed(session["steps"]) if row["id"] == step["id"]), None)
+        if not current or current["run_id"] != step["run_id"] or relay_state(current["meta_trace"]) != "End":
+            return ""
+        if not any(isinstance(item, dict) and str(item.get("uri", "")).startswith("workspace:///")
+                   for item in current["artifacts"]):
+            return ""
+        if any(row.get("step_id") == step["id"] and row["actor"] not in ("human", "runtime")
+               and not row.get("recipient") and row["kind"] in ("communication", "response", "decision_request")
+               for row in session["conversation"]):
+            return ""
+        return "This Step recorded workspace files. It has no user-facing reply or declared file outputs.\n"
+    problems = [{"artifact_index": error["artifact_index"], "path": error["path"], "code": error["code"]}
+                for error in outputs["file_errors"]]
+    return ("These declarations did not yield readable files in this Step's snapshot "
+            "(paths relative to the workspace root, zero-based artifact indices).\n" + encode(problems) + "\n")
+
+
 def prepare(service, session_id):
     from aros_research.loop_work import coordinate
     from aros_research.core.dispatch import prepare_run, StepInput
     with coordinate(service, session_id):
-        session = service.store.require("research_sessions", session_id)
+        session = service.store.require("research_sessions", session_id, columns="paused,cancelled")
         if session["paused"] or session["cancelled"] or service._pending_decisions(session_id):
             return
         step = service.store.one(LATEST_STEP, {"session": session_id})
@@ -542,7 +672,7 @@ def prepare(service, session_id):
     initial_jobs = pending(service, session_id)
     from .dialogue import _dialogue_source
     with service.db.transaction():
-        latest_step = service.store.one(LATEST_STEP, {"session": session_id})
+        latest_step = service.store.one(HANDOFF_STEP, {"session": session_id})
         if not latest_step or latest_step["id"] != step["id"] or _latest_run(service, step) != previous:
             return
         session = service.context_state(session_id)
@@ -560,7 +690,8 @@ def prepare(service, session_id):
         messages.append(text_message(f"spirit-boundary:{step['id']}", "user",
             f"Core Step {step['ordinal']} ({step['role']}, {step['phase']}) has committed its Meta-Trace. "
             "Read the research-history record above and the latest human input. "
-            "Finish this Step's strategic handoff so the next Core can proceed.\n" + reminder + handoff_contract()))
+            "Finish this Step's strategic handoff so the next Core can proceed.\n"
+            + _file_notice(latest_step, session) + reminder + handoff_contract()))
         checkpoint["after_step_id"] = step["id"]
         human = service.store.one("""SELECT seq FROM research_messages WHERE session_id=:session AND actor='human'
             AND (recipient IS NULL OR recipient='SessionSpirit') ORDER BY seq DESC LIMIT 1""", {"session": session_id})
@@ -588,7 +719,8 @@ def prepare(service, session_id):
                 0 if outcome["status"] == "needs_attention" else outcome.get("protocol_corrections", 0))
             old = service.store.require("research_runs", previous["id"])
             snapshot = json.loads(old["snapshot"] or "{}")
-            original = snapshot.get("spec", json.loads(old["spec"])).get("messages", [])
+            spec = snapshot["spec"] if "spec" in snapshot else json.loads(old["spec"])
+            original = spec.get("messages", [])
             recovered_ids = recovery_source_ids(service, old)
             recovered = [deepcopy(item) for item in snapshot.get("messages", [])
                          if item["message_id"] in recovered_ids]
@@ -616,7 +748,7 @@ def prepare(service, session_id):
                 except ValueError as error:
                     response_error = str(error)
                 messages.append(text_message("spirit-review-protocol:" + previous["id"], "user",
-                    f"The saved Step handoff did not satisfy its response contract: {response_error}. "
+                    f"The saved Step handoff did not satisfy its response contract: {response_error.rstrip('.')}. "
                     "Use the retained evidence and original human goal to return the required Spirit-Response. "
                     "This is a protocol correction, not a new research task. Preserve uncertainties and unresolved "
                     "requirements; do not infer completion merely from having written an answer. "
@@ -638,7 +770,7 @@ def prepare(service, session_id):
         latest_step = service.store.one(LATEST_STEP, {"session": session_id})
         if not latest_step or latest_step["id"] != step["id"] or _latest_run(service, step) != previous:
             return
-        session = service.context_state(session_id)
+        session = service.context_from_row(current, recheck="dialogue")
         if _dialogue_source(service, session, "SessionSpirit", "spirit", previous["id"] if previous else None) != prepared_source:
             return
         run = prepare_run(service, session, actor="SessionSpirit", kind="spirit", step=step, step_handoff=True,

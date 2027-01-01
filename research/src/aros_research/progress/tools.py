@@ -4,7 +4,6 @@ from functools import cache
 import json
 
 from aros_research.context.meta_trace import result_text
-from aros_research.core.store import encode
 from aros_research.observers.tools import (
     MAX_SOURCE_PAGE, RESEARCH_READ as BASE_READ, SOURCE_PAGE, research_read as base_read, source_result,
 )
@@ -121,9 +120,9 @@ def research_read(service, job):
             content = {"source": payload, "native_records": list(step_explanations.native_evidence(service, payload))}
         else:
             content = _event_record(service, job["session_id"], source)
-        text = content if isinstance(content, str) else encode(content)
-        from aros_research.context.native_source import text_page
-        page = text_page(text, offset, limit, arguments.get("query"))
+        from aros_research.context.native_source import json_page, text_page
+        reader = text_page if isinstance(content, str) else json_page
+        page = reader(content, offset, limit, arguments.get("query"))
         return source_result(run, call, {"source_id": short, **page})
 
     return handle

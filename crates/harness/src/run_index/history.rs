@@ -44,12 +44,10 @@ fn candidates(postgres: bool, page: Page) -> String {
     if matches!(page, Page::Forward(_)) {
         branches.push_str(&format!(" UNION ALL SELECT seq FROM events WHERE run_id={run} AND seq={through} AND seq>{cursor}"));
     }
-    let (bytes, join) = if postgres {
-        ("octet_length(e.event)", "JOIN")
-    } else {
-        ("length(CAST(e.event AS BLOB))", "CROSS JOIN")
-    };
-    format!("SELECT page.seq,{bytes} FROM (SELECT seq FROM ({branches}) kinds ORDER BY seq {order} LIMIT {count}) page {join} events e ON e.run_id={run} AND e.seq=page.seq ORDER BY page.seq {order}")
+    // Size candidates from the record header. Casting SQLite text to a blob
+    // reads every candidate body, including those outside the byte budget.
+    let join = if postgres { "JOIN" } else { "CROSS JOIN" };
+    format!("SELECT page.seq,octet_length(e.event) FROM (SELECT seq FROM ({branches}) kinds ORDER BY seq {order} LIMIT {count}) page {join} events e ON e.run_id={run} AND e.seq=page.seq ORDER BY page.seq {order}")
 }
 
 fn read_page(db: &Connection, id: &str, sizes: &[Row], limit: usize, max_bytes: usize) -> Result<Vec<RunEvent>> {
@@ -124,5 +122,35 @@ impl Harness {
         db.commit()?;
         Ok(RunHistoryPage { run, events, next_before_seq, leading_turn, working_directory, result,
             tools: (!tools.is_empty()).then_some(tools) })
+    }
+}
+
+#[test]
+fn both_page_directions_budget_utf8_bytes_and_keep_the_first_event_whole() {
+    use crate::store::queries;
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(queries::BASE_SCHEMA).unwrap();
+    db.execute(Sql::new("test run", "INSERT INTO runs VALUES('r','{}')", ""), []).unwrap();
+    let mut total = 0;
+    for seq in 1..=2 {
+        let event = RunEvent {
+            seq, run_id: "r".into(), kind: RunEventKind::MessageAdded,
+            data: serde_json::json!({"text": "光谱🔭"}), ..Default::default()
+        };
+        let body = serde_json::to_string(&event).unwrap();
+        total += body.len();
+        db.execute(queries::INSERT_EVENT, params!["r", seq, body, "{}"]).unwrap();
+    }
+    let recent = candidates(false, Page::History);
+    let work = candidates(false, Page::Forward(WORK_KINDS));
+    let backwards = db.query(Sql::new("recent", &recent, ""), params!["r", 3, 2]).unwrap();
+    let forwards = db.query(Sql::new("work", &work, ""), params!["r", 0, 2, 2]).unwrap();
+    for (sizes, first) in [(backwards, 2), (forwards, 1)] {
+        let page = |bytes| read_page(&db, "r", &sizes, 2, bytes).unwrap()
+            .into_iter().map(|e| e.seq).collect::<Vec<_>>();
+        assert_eq!(page(0), [first]);
+        assert_eq!(page(total - 1), [first]);
+        assert_eq!(page(total), [1, 2]);
     }
 }
