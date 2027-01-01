@@ -134,6 +134,26 @@ fn select_message(result: &mut Value, id: &Value, text: Option<String>) {
     }
 }
 
+// A file-only handoff can follow a separate answer or update. Keep the
+// selected publication intact and point to the actual earlier message.
+fn earlier_step_message<'a>(items: &'a [Value], step: &Value, before: u64) -> Option<&'a Value> {
+    let run = step["run_id"].as_str()?;
+    let role = step["role"].as_str()?;
+    items.iter().rev().find(|m| {
+        m["step_id"] == step["id"]
+            && m["actor"] == role
+            && m["source_run_id"] == run
+            && m["recipient"].is_null()
+            && (m["kind"] == "response" || m["kind"] == "communication")
+            && m["seq"].as_u64().is_some_and(|n| n > 0 && n < before)
+            && m["content"].as_array().is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|b| b["type"] == "text" && !field(b, "text").trim().is_empty())
+            })
+    })
+}
+
 fn closing_message(messages: &Value, step: &Value, result: &mut Value) -> bool {
     let (Some(items), Some(id)) = (messages.as_array(), step["id"].as_str()) else {
         return false;
@@ -169,6 +189,16 @@ fn closing_message(messages: &Value, step: &Value, result: &mut Value) -> bool {
         }
         if message.get("outputs").is_some() || message["source_run_id"] != step["run_id"] {
             set_outputs(result, &message["outputs"]);
+        }
+        if text.is_none() && result["outcome"] == "completed" {
+            if let Some(earlier) = message["seq"]
+                .as_u64()
+                .and_then(|seq| earlier_step_message(items, step, seq))
+            {
+                result["earlier_step_message"] = json!({
+                    "id": earlier["id"], "seq": earlier["seq"], "kind": earlier["kind"]
+                });
+            }
         }
         select_message(result, &message["id"], text);
         return true;
@@ -740,6 +770,19 @@ fn has_files(data: &Value) -> bool {
         .is_some_and(|files| !files.is_empty())
 }
 
+fn earlier_message_hint(data: &Value, command: &str, id: &str) -> Option<String> {
+    let item = &data["earlier_step_message"];
+    let after = item["seq"].as_u64()?.checked_sub(1)?;
+    let kind = if item["kind"] == "response" {
+        "answer"
+    } else {
+        "update"
+    };
+    Some(format!(
+        "\nRead the earlier step {kind} with {command} session history {id} --after {after} --limit 1"
+    ))
+}
+
 fn missing_answer(data: &Value, command: &str, id: &str) -> String {
     if data["unresolved_publication"].is_string() {
         return format!(
@@ -747,7 +790,9 @@ fn missing_answer(data: &Value, command: &str, id: &str) -> String {
         );
     }
     let mut hint = String::from("No closing text was recorded.");
-    if let Some(seq) = data["last_communication"]["seq"]
+    if let Some(earlier) = earlier_message_hint(data, command, id) {
+        hint.push_str(&earlier);
+    } else if let Some(seq) = data["last_communication"]["seq"]
         .as_u64()
         .filter(|n| *n > 0)
     {
@@ -1011,6 +1056,9 @@ pub(super) fn report(
                     } else {
                         "\n\nNo closing answer or outputs recorded for this step."
                     });
+                    if let Some(earlier) = earlier_message_hint(&data, &command, &id) {
+                        text.push_str(&earlier);
+                    }
                 }
                 append_previous_files(&mut text, &data, &command, &id);
                 if !has_files(&data) {
@@ -1700,6 +1748,42 @@ mod tests {
                 text.matches("Missing from snapshot: study/fit.csv").count(),
                 1
             );
+        }
+    }
+
+    #[test]
+    fn a_file_only_closing_points_to_earlier_prose_without_merging_publications() {
+        let step = json!({"id":"s","role":"Agent1","run_id":"core"});
+        for (kind, label) in [("response", "answer"), ("communication", "update")] {
+            let mut messages = json!([
+                {"id":"first","seq":8,"step_id":"s","actor":"Agent1","source_run_id":"core",
+                 "kind":kind,"content":[{"type":"text","text":"Earlier explanation"}],
+                 "outputs":{"files":[{"path":"earlier.md"}]}},
+                {"id":"last","seq":12,"step_id":"s","kind":"response","actor":"SessionSpirit",
+                 "content":[],"outputs":{"files":[{"path":"only.csv"}]}}
+            ]);
+            let mut data = json!({"outcome":"completed"});
+            assert!(closing_message(&messages, &step, &mut data));
+            assert!(data["answer"].is_null());
+            assert_eq!(data["publication_message_id"], "last");
+            assert_eq!(data["outputs"], messages[1]["outputs"]);
+            assert_eq!(data["earlier_step_message"]["id"], "first");
+            assert!(missing_answer(&data, "cli", "S").contains(&format!(
+                "earlier step {label} with cli session history S --after 7 --limit 1"
+            )));
+            for (key, invalid) in [
+                ("recipient", "Agent2"),
+                ("source_run_id", "side"),
+                ("step_id", "prior"),
+                ("actor", "human"),
+            ] {
+                let original = messages[0][key].take();
+                messages[0][key] = json!(invalid);
+                let mut result = json!({"outcome":"completed"});
+                assert!(closing_message(&messages, &step, &mut result));
+                assert!(result.get("earlier_step_message").is_none());
+                messages[0][key] = original;
+            }
         }
     }
 
