@@ -64,7 +64,7 @@ fn tool_row(item: &Value, selected: bool, width: usize) -> String {
     if let Some(title) = title {
         let available = room.saturating_sub(2 + if show_actor { actor.width() + 2 } else { 0 });
         if available > 0 {
-            let title = if title.contains('/') && !title.contains("://") {
+            let title = if title.contains(['/', '\\']) && !title.contains("://") {
                 shorten_path(title, available)
             } else {
                 clip(&title.replace(['\n', '\t'], " "), available)
@@ -400,6 +400,8 @@ mod tests {
         let row = tool_row(&entry, false, 37);
         assert!(row.contains("! failed") && row.contains("测量 B.csv"));
         assert!(tool_row(&entry, false, 100).contains("Orchestrator"));
+        entry["title"] = json!(r"D:\实验\Sessions\S1001A01\deliverables\测量 B.csv");
+        assert!(tool_row(&entry, false, 37).contains("测量 B.csv"));
         entry["title"] = json!("private?item=7");
         assert!(!tool_row(&entry, true, 100).contains("private"));
     }
