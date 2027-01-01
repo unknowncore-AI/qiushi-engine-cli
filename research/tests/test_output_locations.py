@@ -227,7 +227,9 @@ class OutputLocationTests(unittest.TestCase):
                          ["workspace/data/a #1.csv", "deliverables/b.md"])
         self.assertEqual(result["artifacts"][0]["path"], r"data\a #1.csv")
         with patch.object(outputs, "sep", "/"):
-            self.assertEqual(outputs.authored(run, record, checkpoint=saved)["files"], [])
+            portable = outputs.authored(run, record, checkpoint=saved)
+        self.assertEqual([file["snapshot_path"] for file in portable["files"]],
+                         ["workspace/data/a #1.csv", "deliverables/b.md"])
 
     def test_captured_material_keeps_its_literal_name_across_reuse_and_publication(self):
         with TemporaryDirectory() as root:
