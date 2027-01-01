@@ -93,12 +93,14 @@ impl Harness {
             let mut inputs = transaction.prepare(crate::store::queries::PENDING_INPUT_IDS)?;
             let pending = inputs.query_map([id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut applied_input_ids = Vec::new();
             for (message_id, body) in pending {
                 if let Some(message) = selected.get(message_id.as_str()) {
                     if serde_json::from_str::<Message>(&body)? != **message {
                         return Err(HarnessError::Conflict("a queued human message cannot be replaced with different content".into()));
                     }
                     transaction.execute(crate::store::queries::APPLY_RUN_INPUT, params![id, message_id])?;
+                    applied_input_ids.push(message_id);
                 }
             }
             let mut turns = transaction.prepare(crate::store::queries::RETRYABLE_TURNS)?;
@@ -128,6 +130,11 @@ impl Harness {
             });
             if request.initial_context_refresh.unwrap_or(false) {
                 changed["initial_context_refresh"] = json!(true);
+            }
+            // Selection consumes queued inputs without emitting MessageAdded.
+            // Keep their original receipt as the only copy in the event stream.
+            if !applied_input_ids.is_empty() {
+                changed["applied_input_ids"] = json!(applied_input_ids);
             }
             emit(transaction, snapshot, RunEventKind::ContextChanged, changed)?;
             record_command(transaction, &request.command_id, &value, snapshot)?;

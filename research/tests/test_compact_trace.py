@@ -12,6 +12,29 @@ class CompactTraceTests(unittest.TestCase):
     def event(self, seq, kind, **data):
         return {"run_id": "run", "seq": seq, "kind": kind, "data": data}
 
+    def test_context_replacement_retires_only_selected_inputs_across_reopen(self):
+        user = dict(role="user", message_id="correction", content=[dict(type="text", text="Use 612 nm")])
+        job = dict(role="user", message_id="fit", content=[dict(type="text", text="residual = 0.01")])
+        events = [self.event(1, "input_received", message=user),
+                  self.event(2, "input_received", message=job, job_delivery_id="job-1"),
+                  self.event(3, "context_changed", command_id="select", context_version=1,
+                             message_count=2, applied_input_ids=["correction"]),
+                  self.event(4, "message_added", message=job)]
+        first, saved = trace_native.render(None, events[:2], run_id="run", actor="Agent3", layout="compact")
+        self.assertIn("[Background result](Inputs/00000002-user.md) · queued", first["README.md"])
+        changed, saved = trace_native.render(json.loads(json.dumps(saved)), events[2:3], run_id="run", actor="Agent3")
+        self.assertEqual(saved["queued_inputs"], {"fit": 1})
+        self.assertEqual(saved["inputs"][0]["applied_event"], 3)
+        self.assertEqual(saved["inputs"][0]["event"], 1)
+        self.assertEqual(changed["README.md"].count("queued"), 1)
+        self.assertIn("/input-page?event=1", first["Inputs/00000001-user.md"])
+        last, saved = trace_native.render(saved, events[3:], run_id="run", actor="Agent3")
+        self.assertNotIn("queued", last["README.md"])
+        self.assertIn("[Background result]", last["README.md"])
+        self.assertEqual(last["Inputs/00000002-user.md"], "residual = 0.01")
+        self.assertEqual((first | changed | last, saved),
+                         trace_native.render(None, events, run_id="run", actor="Agent3", layout="compact"))
+
 
     def test_compact_trace_retains_initial_and_later_inputs_with_links(self):
         events = [

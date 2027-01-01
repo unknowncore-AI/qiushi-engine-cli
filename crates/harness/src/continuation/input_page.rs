@@ -193,8 +193,33 @@ mod tests {
                 .unwrap();
             updates.push((response.last_event_seq, message));
         }
+        let correction = Message::text("correct", MessageRole::User, "Use 612 nm");
+        h.send_input(id, correction.clone()).unwrap();
+        let queued = h
+            .send_input(id, Message::text("later", MessageRole::User, "Repeat fit"))
+            .unwrap();
+        let selection = ContextUpdateRequest {
+            messages: vec![correction],
+            command_id: "select-correction".into(),
+            source_ref: "checkpoint/correction".into(),
+            ..Default::default()
+        };
+        h.update_context_command(id, selection.clone()).unwrap();
+        h.update_context_command(id, selection).unwrap();
         drop(h);
         let h = open();
+        let events = h.read_events(id, queued.last_event_seq, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data["applied_input_ids"], json!(["correct"]));
+        h.apply_inputs(id).unwrap();
+        let resumed = h.get_run(id).unwrap().messages;
+        assert_eq!(
+            resumed
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["correct", "later"]
+        );
         let read = |event, limit| {
             let mut raw = String::new();
             loop {
