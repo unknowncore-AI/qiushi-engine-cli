@@ -6,6 +6,12 @@ from aros_research.client import HarnessError
 from aros_research.ttcs._runs import Conflict, NotReady, RunBindings, digest, encode, project_run, transaction
 
 
+def _input_run_rows(db, owner):
+    """Select only the Run state needed to deliver an appended input."""
+    return db.execute("""SELECT run_id,branch_id,cursor,snapshot,observations
+        FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid""", {"owner": owner}).fetchall()
+
+
 class MemoryBindings(RunBindings):
     def flush(self, owner):
         while True:
@@ -56,7 +62,7 @@ def submit(memory, job_id, message, command_id, *, source):
             job = db.execute("SELECT status,outputs FROM long_memory_jobs WHERE job_id=:job", {"job": job_id}).fetchone()
             if job["status"] not in {"running", "ready", "paused", "failed", "invalid_output", "cancelled"}:
                 raise NotReady("The Memory task has settled; revise its published memory or start an explicit new task")
-            rows = db.execute("SELECT * FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid", {"owner": owner}).fetchall()
+            rows = _input_run_rows(db, owner)
             recipients = []
             for row in rows:
                 if project_run(row)["status"] not in {"completed", "failed", "cancelled"}:
