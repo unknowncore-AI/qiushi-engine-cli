@@ -130,6 +130,35 @@ def _deliver_spirit(service, run, message_id, *, reuse=False):
         "result": snapshot.get("result")})
 
 
+def _workspace_reference(item):
+    if not isinstance(item, dict):
+        return False
+    file = item.get("file")
+    return any(isinstance(value, str) and value.startswith("workspace:")
+               for ref in (item, file) if isinstance(ref, dict)
+               for value in (ref.get("uri"), ref.get("path")))
+
+
+def delivery_file_error(service, run, record):
+    """Resolve the same file bindings as publication before asking the Host about them."""
+    from aros_research import outputs
+
+    declared = outputs.authored(run, record)
+    bound = {f["artifact_index"] for f in declared["files"]}
+    invalid = {i for i, item in enumerate(declared["artifacts"]) if i not in bound and _workspace_reference(item)}
+    if record.get("published_message_id") is not None and not (record.get("message") or "").strip():
+        prior = _published(service, run, record["published_message_id"], include_recovery=True)
+        if prior:
+            saved = outputs.messages(service, [prior])[0]["outputs"]
+            if saved and outputs.same_declarations(saved, declared):
+                declared = saved
+    invalid.update(outputs.unavailable_files(service.gateway, declared))
+    if invalid:
+        indices = ", ".join(f"artifacts[{i}]" for i in sorted(invalid))
+        return (f"The workspace could not open {indices} as files. Correct the paths or continue "
+                "the unfinished work. Retain all intended files in the corrected reply.")
+
+
 def core_delivered(service, run, review):
     """An answer or file already published by this Step needs no second publication."""
     from aros_research.outputs import visible_files
@@ -162,7 +191,8 @@ def core_delivered(service, run, review):
     # External references can stand alone. Do not count a missing or hidden
     # file again as an external reference via its original declaration.
     local = {item.get("artifact_index") for key in ("files", "file_errors") for item in outputs.get(key, [])}
-    return any(index not in local and _has_content(item) for index, item in enumerate(outputs.get("artifacts", [])))
+    return any(index not in local and not _workspace_reference(item) and _has_content(item)
+               for index, item in enumerate(outputs.get("artifacts", [])))
 
 
 def _has_content(value):

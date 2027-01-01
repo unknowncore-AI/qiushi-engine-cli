@@ -821,8 +821,9 @@ def _consume(service, run_id, *, retry_step_id=None):
                                     {"step_id": run["step_id"], "run_id": run_id, "error": error})
         raise
     if run["kind"] == "spirit":
-        from aros_research.spirit.boundary import _review, completion_decision
+        from aros_research.spirit.boundary import _review, check_delivery_files, completion_decision
         review = _review(service, run["id"])
+        file_error = check_delivery_files(service, run, review, obj) if review else None
         if review and completion_decision(review, obj) in {"complete", "stop"}:
             from aros_research.loop_work import refresh as refresh_work
             refresh_work(service, run["session_id"])
@@ -858,7 +859,7 @@ def _consume(service, run_id, *, retry_step_id=None):
             routing = review and review.get("routing")
             if routing:
                 obj = handoff_response(obj)
-            if not consume_review(service, run, obj, response_error=response_error):
+            if not consume_review(service, run, obj, response_error=response_error, file_error=file_error):
                 return
             if run["status"] == "completed" and response_error is not None:
                 # Terminal review already owns its one bounded correction chain.
