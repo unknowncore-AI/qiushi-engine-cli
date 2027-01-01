@@ -348,7 +348,7 @@ def check_delivery_files(service, run, review, record):
     from .publication import delivery_file_error
 
     if (run["status"] != "completed" or not review.get("routing")
-            or not (record.get("artifacts") or record.get("published_message_id"))
+            or (not record.get("artifacts") and record.get("published_message_id") is None)
             or completion_decision(review, record) != "complete"):
         return
     handoff = record["handoff"]

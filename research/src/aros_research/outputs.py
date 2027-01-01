@@ -221,10 +221,19 @@ def _can_reuse(original, outputs):
     def declared_paths(result):
         # Reusing a publication retains its snapshot findings even when the
         # citing Run can only address the working copy.
-        return {file["artifact_index"]: file["path"] for key in ("files", "file_errors")
+        return {file.get("artifact_index"): file["path"] for key in ("files", "file_errors")
                 for file in result.get(key, [])}
 
-    return original["artifacts"] == outputs["artifacts"] and declared_paths(original) == declared_paths(outputs)
+    return original.get("artifacts") == outputs["artifacts"] and declared_paths(original) == declared_paths(outputs)
+
+
+def workspace_reference(item):
+    if not isinstance(item, dict):
+        return False
+    file = item.get("file")
+    return any(isinstance(value, str) and value.startswith("workspace:")
+               for ref in (item, file) if isinstance(ref, dict)
+               for value in (ref.get("uri"), ref.get("path")))
 
 
 def unavailable_files(service, bindings, *, message_id=None):
@@ -239,17 +248,22 @@ def unavailable_files(service, bindings, *, message_id=None):
         run = original.get("source_run_id")
         captures = _capture_commands(service, [original])
         if not capture_matches(captures.get(run), run):
-            missing.update(f["artifact_index"] for f in original.get("files", []) if f.get("mode") == "snapshot")
+            missing.update(f.get("artifact_index") for f in original.get("files", []) if f.get("mode") == "snapshot")
     if not bindings:
         return missing
-    missing.update(f["artifact_index"] for f in bindings.get("file_errors", []))
+    missing.update(f.get("artifact_index") for f in bindings.get("file_errors", []))
+    # A legacy file list without indices cannot identify an unbound declaration by position.
+    bound = {file.get("artifact_index") for file in bindings.get("files", [])}
+    if None not in bound:
+        missing.update(i for i, item in enumerate(bindings.get("artifacts", []))
+                       if i not in bound and workspace_reference(item))
     observe = getattr(service.gateway, "observe_files", None)
     if not observe:
         return missing
     current = {}
     for file in bindings.get("files", []):
         if file.get("mode") == "current":
-            current.setdefault(file["path"], []).append(file["artifact_index"])
+            current.setdefault(file["path"], []).append(file.get("artifact_index"))
     paths = list(current)
     for start in range(0, len(paths), 256):
         try:
