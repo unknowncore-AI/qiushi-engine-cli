@@ -169,7 +169,10 @@ def _file_path(artifact, cwd):
     if artifact.get("path_relative_to", artifact.get("relative_to")) == "workspace":
         return _path(path)
     if artifact.get("path") is not None:
-        path = path.replace(sep, "/")
+        # Artifact paths can cross a service boundary before they are bound.
+        # Accept either platform's separator for relative paths; absolute and
+        # parent-escaping paths are still rejected by _path below.
+        path = path.replace("\\", "/").replace(sep, "/")
     try:
         if path.startswith("/") or urlsplit(path).scheme:
             return None
