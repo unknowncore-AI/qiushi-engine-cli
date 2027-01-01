@@ -171,6 +171,9 @@ class WorkEndTests(unittest.TestCase):
         outcome = boundary._outcome(self.service, run["id"])
         self.assertIn("no user-facing publication", outcome["error"])
 
+        run = self.review(run["id"])
+        self.assertEqual(self.finish(run, delivery="fulfilled", artifacts=[]), "protocol_correction")
+
     def test_changed_goal_does_not_silently_cancel_a_delivery(self):
         self.service.revise_goal(self.sid, "Include uncertainty.", reason="clarification", expected_revision=1)
         first = self.review()
