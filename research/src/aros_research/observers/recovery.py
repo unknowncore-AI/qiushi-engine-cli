@@ -41,6 +41,21 @@ def _submission(snapshot, checkpoint):
             "derived_message_ids": sorted(set(checkpoint.get("derived_message_ids", ())) & user_ids)}
 
 
+def _progress_reader_job(service, domain):
+    """Load only the frozen request needed by an observer's research reader.
+
+    A Progress job can retain a large landscape and error receipt. Observer
+    recovery only needs the request that names its source owners; loading the
+    other columns made every context retry copy the complete Progress result.
+    """
+    if not domain.get("id") or not domain.get("session_id"):
+        return None
+    return service.store.one(
+        "SELECT id,session_id,request FROM research_progress_jobs "
+        "WHERE id=:id AND session_id=:session",
+        {"id": domain["id"], "session": domain["session_id"]})
+
+
 def _result(continuation, job, snapshot, checkpoint, *, status=None, error=None):
     native = continuation.organizer_snapshot(job["job_id"])
     checkpoint["context_job_id"] = job["job_id"]
@@ -153,10 +168,7 @@ def recover(application, service, snapshot, checkpoint):
     # Bootstrap observers can offer the existing read-only research adapter.
     # Main research handlers are never registered for this organizer.
     domain = snapshot["spec"]["domain"]
-    progress_job = (service.store.one(
-        "SELECT * FROM research_progress_jobs WHERE id=:id AND session_id=:session",
-        {"id": domain["id"], "session": domain["session_id"]})
-        if domain.get("id") and domain.get("session_id") else None)
+    progress_job = _progress_reader_job(service, domain)
     if progress_job is not None:
         from ..progress.tools import research_read as progress_research_read
         read_handler = progress_research_read(service, progress_job)

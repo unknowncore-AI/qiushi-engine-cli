@@ -11,6 +11,7 @@ from aros_research.core.service import ResearchService
 from aros_research.core.store import encode
 from aros_research.database import connect
 from aros_research.observers import copilot, runs
+from aros_research.observers.recovery import _progress_reader_job
 from aros_research.observers.lineage import lineage
 from aros_research.progress import context, service as progress, sources, spectrum
 
@@ -34,6 +35,21 @@ class ProgressRecovery(TestCase):
         gateway.create.side_effect = lambda spec, command: {
             "spec": spec, "status": "ready", "revision": 1, "last_event_seq": 1, "messages": []}
         return job, run, gateway
+
+    def test_observer_progress_reader_does_not_load_the_landscape_receipt(self):
+        service, sid = self.service, self.sid
+        job, _run, _gateway = self._progress_admission()
+        request = {"session_id": sid, "source_refs": {"observation": {"event_seq": 1}}}
+        with service.store.transaction(sid):
+            service.db.execute("""UPDATE research_progress_jobs
+                SET request=:request,landscape=:landscape,error=:error WHERE id=:id""",
+                {"id": job, "request": encode(request), "landscape": encode({"summary": "x" * 200000}),
+                 "error": encode({"message": "old"})})
+        row = _progress_reader_job(service, {"id": job, "session_id": sid})
+        self.assertEqual(row["id"], job)
+        self.assertEqual(json.loads(row["request"]), request)
+        self.assertNotIn("landscape", row)
+        self.assertNotIn("error", row)
 
     def test_first_explanation_rejoins_a_preview_without_promoting_failed_work(self):
         def item(seq, kind, attempted=False):
