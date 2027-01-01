@@ -470,6 +470,10 @@ fn step_files(record: &Value, has_results_dir: bool) -> Result<String> {
         } else {
             format!("Step {number} · No files available\n{}", errors.join("\n"))
         };
+        for reference in display::other_outputs(record) {
+            text.push('\n');
+            text.push_str(&reference);
+        }
         if let Some(previous) = display::previous_files_step(record) {
             text.push_str(&format!("\nEarlier files: /outputs {previous}"));
         }
@@ -497,6 +501,7 @@ fn step_files(record: &Value, has_results_dir: bool) -> Result<String> {
         lines.push(format!("Preview: /outputs {number} 1"));
     }
     lines.extend(errors);
+    lines.extend(display::other_outputs(record));
     if incomplete {
         lines.push("Some file references are incomplete and could not be listed.".into());
     }

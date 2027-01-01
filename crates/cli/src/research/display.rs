@@ -196,6 +196,64 @@ pub(super) fn file_references(message: &Value) -> impl Iterator<Item = Published
         })
 }
 
+/// References and notes without a file binding are still part of the publication.
+pub(super) fn other_outputs(message: &Value) -> impl Iterator<Item = String> + '_ {
+    let outputs = &message["outputs"];
+    let artifacts = outputs["artifacts"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut bound = vec![false; artifacts.len()];
+    let mut unindexed = false;
+    for file in outputs["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(errors(message))
+    {
+        if let Some(flag) = file["artifact_index"]
+            .as_u64()
+            .and_then(|n| bound.get_mut(n as usize))
+        {
+            *flag = true;
+        } else {
+            unindexed = true;
+        }
+    }
+    artifacts
+        .iter()
+        .zip(bound)
+        .filter_map(move |(item, bound)| {
+            if bound {
+                return None;
+            }
+            let location = item
+                .get("file")
+                .filter(|file| file.is_object())
+                .unwrap_or(item);
+            let mut parts = Vec::new();
+            for text in [
+                item.as_str().unwrap_or_default(),
+                field(item, "title"),
+                field(item, "uri"),
+                field(location, "uri"),
+                if unindexed {
+                    ""
+                } else {
+                    field(location, "path")
+                },
+                field(item, "caption"),
+                field(item, "description"),
+                field(item, "note"),
+            ] {
+                let text = text.trim();
+                if !text.is_empty() && !text.starts_with("data:") && !parts.contains(&text) {
+                    parts.push(text);
+                }
+            }
+            (!parts.is_empty()).then(|| plain(&format!("Reference · {}", parts.join(" · "))))
+        })
+}
+
 pub(super) fn published_files(message: &Value, inline: bool) -> impl Iterator<Item = String> + '_ {
     let step = message["step_ordinal"].as_u64().filter(|&n| n > 0);
     file_references(message)
@@ -221,6 +279,7 @@ pub(super) fn published_files(message: &Value, inline: bool) -> impl Iterator<It
                 )
             }
         }))
+        .chain(other_outputs(message))
 }
 
 fn reply_answers<'a>(message: &'a Value, decisions: &'a Value) -> Option<&'a [Value]> {
@@ -1064,7 +1123,7 @@ pub(super) fn opening(session: &Value, status: &str, command: &str) -> String {
     session_text(session, status, true, command, None)
 }
 
-fn wait_files(data: &Value, mut title: String) -> Option<String> {
+fn wait_outputs(data: &Value, heading: bool) -> Option<String> {
     let files: Vec<_> = file_references(data)
         .map(|file| {
             let source = if file.snapshot.is_some() {
@@ -1084,8 +1143,24 @@ fn wait_files(data: &Value, mut title: String) -> Option<String> {
         )
         .collect();
 
-    if files.is_empty() {
+    let mut references = other_outputs(data).peekable();
+    let has_references = references.peek().is_some();
+    if files.is_empty() && !has_references {
         return None;
+    }
+    let mut title = String::new();
+    if heading {
+        if data["publication_message_id"].is_string() {
+            title = if has_references {
+                "Closing publication"
+            } else {
+                "Closing publication files"
+            }
+            .to_owned();
+        } else if let Some(step) = data["step"].as_u64() {
+            let kind = if has_references { "Outputs" } else { "Files" };
+            title = format!("{kind} from Step {step}");
+        }
     }
     if files.iter().any(|(index, _)| index.is_some()) {
         if !title.is_empty() {
@@ -1093,7 +1168,7 @@ fn wait_files(data: &Value, mut title: String) -> Option<String> {
         }
         title.push_str("artifacts[n]");
     }
-    for (index, file) in files {
+    for (index, file) in files.into_iter().chain(references.map(|line| (None, line))) {
         if !title.is_empty() {
             title.push('\n');
         }
@@ -1178,7 +1253,7 @@ pub(super) fn session_text(
                 item,
                 repeated_goal,
                 &session["decisions"],
-                wait_files(item, String::new()),
+                wait_outputs(item, false),
             )
         } else {
             render_message(item, repeated_goal, &session["decisions"], recent)
@@ -1209,14 +1284,7 @@ pub(super) fn session_text(
                 plain(field(note, "text"))
             ));
         }
-        let heading = if publication.is_some() {
-            "Closing publication files".to_owned()
-        } else if let Some(step) = data["step"].as_u64() {
-            format!("Files from Step {step}")
-        } else {
-            String::new()
-        };
-        if let Some(files) = wait_files(data, heading) {
+        if let Some(files) = wait_outputs(data, true) {
             text.push_str("\n\n");
             text.push_str(&files);
         }
@@ -1420,6 +1488,36 @@ mod status_tests {
         assert_eq!(message(&reply), selected);
         reply["kind"] = json!("communication");
         assert_eq!(message(&reply), original);
+    }
+
+    #[test]
+    fn unbound_references_survive_pagination_without_becoming_files() {
+        let outputs = json!({
+            "artifacts":[{"title":"Paper","file":{"uri":"https://example.invalid/p#table"}},
+                {"path":"original.csv"},{"note":"Long baseline"},{"path":"gone.csv"}],
+            "files":[{"mode":"current","path":"latest.csv","artifact_index":1}],
+            "file_errors":[{"artifact_index":3,"code":"missing","path":"gone.csv"}]
+        });
+        let response =
+            json!({"id":"published","actor":"SessionSpirit","content":[],"outputs":outputs});
+        let data = json!({"step":1,"publication_message_id":"published","outputs":outputs});
+        for text in [
+            message(&response),
+            session_text(
+                &json!({"conversation":[response]}),
+                "Ended",
+                false,
+                "cli",
+                Some(&data),
+            ),
+            session_text(&json!({}), "Ended", false, "cli", Some(&data)),
+        ] {
+            assert!(text.contains("Paper · https://example.invalid/p#table"));
+            assert!(text.contains("Reference · Long baseline"));
+            assert!(!text.contains("original.csv"));
+            assert_eq!(text.matches("gone.csv").count(), 1);
+            assert_eq!(text.matches("latest.csv").count(), 1);
+        }
     }
 
     #[test]

@@ -760,7 +760,7 @@ fn missing_answer(data: &Value, command: &str, id: &str) -> String {
     }
     if has_outputs(&data["outputs"]) {
         hint.push_str(&format!(
-            "\nInspect file details with {command} session wait {id} --json"
+            "\nInspect output details with {command} session wait {id} --json"
         ));
     }
     if !has_files(data) {
@@ -1007,7 +1007,7 @@ pub(super) fn report(
                     } else if display::file_errors(&data).next().is_some() {
                         "\n\nNo closing answer. None of the declared files were available in the snapshot."
                     } else if has_outputs(&data["outputs"]) {
-                        "\n\nNo closing answer. This step listed no downloadable files."
+                        "\n\nNo closing text. No workspace files were attached."
                     } else {
                         "\n\nNo closing answer or outputs recorded for this step."
                     });
