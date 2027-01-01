@@ -231,9 +231,9 @@ def _saved_snapshot(db, run_id, job_id, *, message_id=None, returned_branch=Fals
         catalog = ", '$.snapshot.spec.tools'" if returned_branch else ""
         row = db.execute(f"""SELECT json_extract(record, '$.snapshot.revision', '$.snapshot.spec.run_id',
                 '$.snapshot.spec.scope', '$.snapshot.spec.domain', '$.snapshot.spec.working_directory',
-                (SELECT min(path) FROM json_tree(record, '$.snapshot.messages')
-                 WHERE key='message_id' AND value=:message AND instr(path, '].')=0
-                 HAVING count(*)=1){catalog}) AS selected
+                (SELECT CASE WHEN count(*)=1 THEN min(path) END
+                 FROM json_tree(record, '$.snapshot.messages')
+                 WHERE key='message_id' AND value=:message AND instr(path, '].')=0){catalog}) AS selected
             FROM continuation_jobs WHERE run_id=:run AND job_id=:job AND (:branch=0 OR NOT EXISTS (
                 SELECT 1 FROM json_tree(record, '$.snapshot.spec.messages')
                 WHERE key='message_id' AND value=:message AND instr(path, '].')=0))""",
@@ -241,6 +241,8 @@ def _saved_snapshot(db, run_id, job_id, *, message_id=None, returned_branch=Fals
         if not row or row["selected"] is None:
             return None
         revision, owner, scope, domain, cwd, message, *tools = json.loads(row["selected"])
+        if message is None:
+            return None
         spec = {"run_id": owner, "scope": scope, "domain": domain, "working_directory": cwd or "."}
         if tools:
             spec["tools"] = tools[0] or []

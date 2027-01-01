@@ -307,18 +307,20 @@ def _trace_projection(dialect, inputs):
                    LIMIT 2) matching)"""
         return f"""(SELECT CAST(jsonb_build_array({fields},{detail}) AS TEXT)
             FROM (SELECT CAST(o.payload AS jsonb)->'projection' AS p OFFSET 0) saved)"""
+    # A Turn or call ID can contain quotes. Compare decoded keys, since older
+    # SQLite JSON paths cannot address every quoted object member.
+    fields = ",".join(f"json_extract(o.payload,'$.projection.{field}')" for field in names)
     if not inputs:
-        fields = ",".join(f"json_extract(o.payload,'$.projection.{field}')" for field in names)
         return f"""json_array({fields},json((SELECT json_group_array(json_array(id,call,
-            json_extract(o.payload,'$.projection.tools.' || json_quote(call) || '.turn')))
+            (SELECT json_extract(tool.value,'$.turn') FROM json_each(o.payload,'$.projection.tools') tool
+             WHERE tool.key=matching.call)))
             FROM (SELECT key AS id,json_extract(value,'$.tool_ids[' || :position || ']') AS call
                   FROM json_each(o.payload,'$.projection.turns')
                   WHERE json_extract(value,'$.page_available') AND json_extract(value,'$.directory') || '.md'=:page
                   LIMIT 2) matching)))"""
-    paths = ",".join(f"'$.projection.{field}'" for field in names)
     initial = "json_extract(o.payload,'$.projection.initial_turn')"
-    return f"""json_extract(o.payload,{paths},'$.projection.turns' ||
-        CASE WHEN {initial} IS NULL THEN '' ELSE '.' || json_quote({initial}) END)"""
+    return f"""json_array({fields},json(CASE WHEN {initial} IS NULL THEN json_extract(o.payload,'$.projection.turns')
+        ELSE (SELECT value FROM json_each(o.payload,'$.projection.turns') WHERE key={initial}) END))"""
 
 
 def _trace_page(service, session_id, path, cwd, *, call=None):
