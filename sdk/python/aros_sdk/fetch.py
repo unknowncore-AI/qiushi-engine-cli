@@ -56,12 +56,14 @@ def download_files(results, publication, destination, *, tree=False, latest_step
                 message += f". Pass step={previous} to download the earlier files."
         raise ValueError(message)
     for error in errors:
-        print(f"artifacts[{error['artifact_index']}] {error['path']}: {error['code']} in snapshot")
+        index = error.get("artifact_index")
+        prefix = f"artifacts[{index}] " if index is not None else ""
+        print(f"{prefix}{error['path']}: {error['code']} in snapshot")
     failures = len(errors)
     if not files:
         return failures
     destination.mkdir(parents=True)
-    for file in files:
+    for position, file in enumerate(files, 1):
         try:
             path = _workspace_relative_path(file["path"])
             if tree:
@@ -70,7 +72,11 @@ def download_files(results, publication, destination, *, tree=False, latest_step
                 if target.exists():
                     raise FileExistsError("Multiple declarations use this path. Use the indexed download instead.")
             else:
-                target = destination / f"{file['artifact_index']}-{path.name}"
+                # Older publications have no artifact indices. Keep both copies
+                # of a repeated basename without inventing a declaration number.
+                index = file.get("artifact_index")
+                prefix = index if type(index) is int and index >= 0 else f"file-{position}"
+                target = destination / f"{prefix}-{path.name}"
             download(results, file, target)
         except (HarnessError, HTTPException, OSError, ValueError) as error:
             failures += 1
@@ -97,7 +103,7 @@ def main():
         if args.step is None:
             failures = fetch(results, args.session_id, args.message_id, args.destination, tree=args.tree)
         else:
-            record = results.step(args.session_id, args.step)
+            record = results.step(args.session_id, args.step, files_only=True)
             failures = download_files(results, record, args.destination, tree=args.tree)
     except (HarnessError, HTTPException, OSError, LookupError, ValueError) as error:
         parser.exit(1, f"{error}\n")
