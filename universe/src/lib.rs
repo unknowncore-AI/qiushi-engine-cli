@@ -1358,7 +1358,7 @@ impl Store {
         if let Some(value) = value {
             let bytes = STANDARD
                 .decode(value)
-                .map_err(|_| Error::Invalid("invalid cursor encoding".into()))?;
+                .map_err(|_| Error::Invalid("invalid cursor encoding. Use the exact next_cursor value from the previous page of this query, without extra quotes.".into()))?;
             let page: Cursor = serde_json::from_slice(&bytes)?;
             if page.fingerprint != fingerprint
                 || page.after < 0
