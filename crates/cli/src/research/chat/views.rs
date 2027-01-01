@@ -992,6 +992,12 @@ impl SessionFiles {
             .then_some(relative)
     }
 
+    /// Return the logical browser path while preserving native separators for service requests.
+    pub(super) fn normalized_session_relative(&self, path: &str) -> Option<String> {
+        self.session_relative(path)
+            .map(|relative| relative.replace('\\', "/"))
+    }
+
     fn current_path<'a>(&self, file: &display::PublishedFile<'a>) -> Result<&'a str> {
         let relative = self.session_relative(file.current_path);
         if file.snapshot.is_some() && relative.is_none() {
@@ -1588,6 +1594,10 @@ mod tests {
         assert_eq!(
             request_path(file.current_path, true).unwrap(),
             r"workspace\report.csv"
+        );
+        assert_eq!(
+            files.normalized_session_relative(file.current_path).as_deref(),
+            Some("workspace/report.csv")
         );
         for invalid in [
             "Sessions/S1010/x",

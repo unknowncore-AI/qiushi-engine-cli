@@ -400,7 +400,7 @@ impl Browser {
 
     pub(super) fn current_file(files: SessionFiles, path: &str) -> Result<Self> {
         let relative = files
-            .session_relative(path)
+            .normalized_session_relative(path)
             .ok_or("The current file path is outside this session.")?;
         let page = Page::new(relative.into(), Source::File);
         Ok(Self::preview(page, Some(files)))
