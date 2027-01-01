@@ -87,6 +87,34 @@ def handoff_instructions() -> str:
     )
 
 
+def strip_leading_thinking(text: str, *, block_only: bool = False) -> tuple[str, int]:
+    """Skip leading <think>...</think> blocks while preserving string offsets."""
+    offset = 0
+    length = len(text)
+    while offset < length:
+        idx = offset
+        while idx < length and text[idx].isspace():
+            idx += 1
+        if not text.startswith("<think>", idx):
+            break
+        after_open = idx + 7
+        has_open_newline = after_open < length and text[after_open] in ("\n", "\r")
+        end = text.find("</think>", after_open)
+        if end == -1:
+            if block_only and not has_open_newline:
+                break
+            return "", length
+        after_close = end + 8
+        if block_only and not has_open_newline:
+            tail = after_close
+            while tail < length and text[tail] in (" ", "\t"):
+                tail += 1
+            if tail < length and text[tail] not in ("\n", "\r"):
+                break
+        offset = after_close
+    return text[offset:], offset
+
+
 def output_object(text: str, *, require_unique_keys=False) -> dict:
     """Accept a JSON object or an object embedded in a final Markdown response."""
     return _output_object(text, normalize_meta_trace=False, require_unique_keys=require_unique_keys)
@@ -217,7 +245,8 @@ def _candidate(value, normalization=None):
 
 def _output_object(text: str, *, normalize_meta_trace: bool, require_unique_keys=False) -> dict:
     hook = _unique_object if normalize_meta_trace or require_unique_keys else None
-    stripped = text.strip()
+    body, base_offset = strip_leading_thinking(text)
+    stripped = body.strip()
     if stripped.startswith("{") and stripped.endswith("}"):
         try:
             return _candidate(json.loads(stripped, object_pairs_hook=hook))
@@ -226,8 +255,8 @@ def _output_object(text: str, *, normalize_meta_trace: bool, require_unique_keys
 
     candidates = []
     syntax_error = None
-    for start, end in _object_spans(text, joined_fields=normalize_meta_trace):
-        source = text[start:end]
+    for start, end in _object_spans(body, joined_fields=normalize_meta_trace):
+        source = body[start:end]
         normalization = None
         try:
             value = json.loads(source, object_pairs_hook=hook)
@@ -238,9 +267,11 @@ def _output_object(text: str, *, normalize_meta_trace: bool, require_unique_keys
                     syntax_error = error
                 continue
             value, normalization = repaired
-            normalization.update(source_start=start, source_end=end)
+            normalization.update(source_start=base_offset + start, source_end=base_offset + end)
             if "removed_closing_braces" in normalization:
-                normalization["removed_closing_braces"] = [start + offset for offset in normalization["removed_closing_braces"]]
+                normalization["removed_closing_braces"] = [
+                    base_offset + start + offset for offset in normalization["removed_closing_braces"]
+                ]
         if isinstance(value, dict):
             candidates.append(_candidate(value, normalization))
     recognized = [item for item in candidates if is_meta_trace(item) or item.get("Method") in

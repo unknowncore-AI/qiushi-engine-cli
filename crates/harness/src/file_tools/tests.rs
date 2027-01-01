@@ -652,3 +652,29 @@ fn search_pages_advance_over_long_hits_without_dropping_the_next_row() {
     assert!(end.get("next_offset").is_none());
     assert_eq!(end["matches"], json!([]));
 }
+
+#[test]
+fn file_tools_guide_common_parameter_aliases_to_exact_schema_fields() {
+    let temporary = tempfile::tempdir().unwrap();
+    let executor = LocalExecutor::open(
+        temporary.path().join("workspace"),
+        temporary.path().join("execution"),
+    )
+    .unwrap();
+    for (name, arguments, expected) in [
+        ("read_file", json!({"file_path": "a.py"}), "path is required (use exact field path)"),
+        ("write_file", json!({"file_path": "a.py", "content": "x"}), "path is required (use exact fields path and content)"),
+        ("write_file", json!({"path": "a.py", "text": "x"}), "content is required (use exact fields path and content)"),
+        ("edit_file", json!({"path": "a.py", "old_str": "x", "new_str": "y"}), "old is required (use exact fields path, old and new)"),
+        ("edit_file", json!({"path": "a.py", "old": "x", "replacement": "y"}), "new is required (use exact fields path, old and new)"),
+    ] {
+        let call = ToolCall {
+            tool_call_id: "alias".into(),
+            name: name.into(),
+            arguments,
+            ..Default::default()
+        };
+        let error = invoke(&executor, executor.workspace(), &call).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}

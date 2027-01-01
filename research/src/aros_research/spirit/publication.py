@@ -246,6 +246,11 @@ def publish_result(service, run, record, *, fallback="", kind="response", output
                  if reference is not None else None)
     if published:
         reference = published["id"]
+    if not structured and fallback:
+        from aros_research.context.meta_trace import strip_leading_thinking
+        stripped, offset = strip_leading_thinking(fallback, block_only=True)
+        if offset:
+            fallback = stripped.lstrip()
     text = record.get("message", "") if structured else fallback
     if published and not text and reuse_association(service, reference, outputs):
         return _reuse(service, run, reference)

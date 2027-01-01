@@ -148,10 +148,17 @@ class ExternalTools:
 
     def _call(self, snapshot: RunSnapshot, call: ToolCall, check: Callable[[], None]) -> bool:
         run_id = snapshot["spec"]["run_id"]
+        args = call.get("arguments")
         handler = self.handlers.get(call["name"])
         check()
         try:
-            if handler is None:
+            if not isinstance(args, dict) or "_invalid_json_arguments" in args:
+                result = {"tool_call_id": call["tool_call_id"], "is_error": True,
+                          "content": [{"type": "text", "text": json.dumps({
+                              "error": "invalid_arguments",
+                              "message": ("tool arguments were not valid JSON; pass one JSON object matching "
+                                          "the tool schema (e.g. {} when all fields are optional)")})}]}
+            elif handler is None:
                 result = {"tool_call_id": call["tool_call_id"], "is_error": True,
                           "content": [{"type": "text", "text": json.dumps({
                               "error": "tool_unavailable",
