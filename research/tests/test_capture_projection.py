@@ -483,6 +483,40 @@ class CaptureProjectionTests(unittest.TestCase):
                     with self.assertRaises(KeyError):
                         read_source(service, ref, caller=caller)
 
+    def test_one_observation_survives_replacement_without_decoding_the_retained_prefix(self):
+        from aros_research.context.native_source import read_source
+        from aros_research.core.dispatch import observe
+
+        service, sid, run, _, _ = self.prepare_step()
+        spec = json.loads(service.store.require("research_runs", run)["spec"])
+        ident = 'scan."光谱"/red'
+        call = dict(role="assistant", message_id="call", content=[], tool_calls=[
+            dict(name="read", tool_call_id="file", arguments={"message_id": ident, "data": "λ" * 200000})])
+        observation = dict(role="tool", message_id=ident, tool_call_id="file",
+                           content=[dict(type="text", text="peak 612 nm")])
+        snapshot = dict(spec=spec, messages=[call, observation], status="running", revision=1,
+                        last_event_seq=1, turn_count=1)
+        observe(service, snapshot)
+        ref = dict(kind="native_observation", run_id=run, revision=1, message_id=ident)
+        with patch.object(json, "loads", wraps=json.loads) as decode:
+            live = read_source(service, ref, caller=spec)
+            self.assertLess(max(len(args[0]) for args, _ in decode.call_args_list), 4096)
+        self.assertEqual(json.loads(live["text"])["content"], observation["content"])
+        with service.store.transaction(sid):
+            saved = service.store.preserve_native_snapshot(sid, run, 1)
+        changed = dict(observation, content=[dict(type="text", text="new value")])
+        observe(service, dict(snapshot, messages=[changed], revision=2, context_version=1))
+        pinned = dict(ref, snapshot_id=saved)
+        with patch.object(json, "loads", wraps=json.loads) as decode:
+            for request in (ref, pinned):
+                page = read_source(service, request, caller=spec, query="612", limit=32)
+                self.assertEqual(page["ref"], pinned)
+                self.assertIn("peak 612 nm", page["text"])
+            self.assertLess(max(len(args[0]) for args, _ in decode.call_args_list), 4096)
+        observe(service, dict(snapshot, messages=[changed, observation], revision=3))
+        with self.assertRaises(KeyError):
+            read_source(service, dict(ref, revision=3), caller=spec)
+
     def test_source_search_and_media_refs_use_the_same_saved_observation(self):
         from aros_research.core.dispatch import observe
         from aros_research.api import ResearchApplication

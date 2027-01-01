@@ -222,31 +222,58 @@ def _observer_owner(service, session_id, caller, run_id):
     return {"scope": json.loads(source["scope"]), "domain": json.loads(source["domain"])}
 
 
+def _message_selection(dialect, returned_branch, *, job=False):
+    """Return the unique top-level message and the fields needed to verify its owner."""
+    column = "record" if job else "snapshot"
+    if dialect == "postgresql":
+        root = f"CAST({column} AS json)" + ("->'snapshot'" if job else "")
+        # Preserve the original JSON number spelling and member order. PostgreSQL
+        # cannot extract text from JSON containing escaped NULs, even in other turns.
+        catalog = ",spec->'tools'" if returned_branch else ""
+        own = """AND NOT EXISTS (SELECT 1 FROM json_array_elements(spec->'messages') prefix
+                 WHERE prefix->>'message_id'=:message)""" if returned_branch else ""
+        return rf"""CASE WHEN strpos({column},'\u0000')>0 THEN {column} ELSE (
+            SELECT CAST(json_build_array(s->'revision',spec->'run_id',spec->'scope',spec->'domain',
+                                         spec->'working_directory',m{catalog}) AS text)
+            FROM (SELECT {root} AS s OFFSET 0) saved
+            CROSS JOIN LATERAL (SELECT s->'spec' AS spec OFFSET 0) owner
+            CROSS JOIN LATERAL (SELECT value AS m, count(*) OVER () AS copies
+                FROM json_array_elements(s->'messages') WHERE value->>'message_id'=:message) matching
+            WHERE copies=1 {own}) END"""
+    root = "$.snapshot" if job else "$"
+    catalog = f", '{root}.spec.tools'" if returned_branch else ""
+    # A fork needs the reader catalog to match a compact receipt, but cannot
+    # claim a call copied from the input. Ignore IDs inside tool arguments.
+    own = f"""AND NOT EXISTS (SELECT 1 FROM json_tree({column}, '{root}.spec.messages')
+            WHERE key='message_id' AND value=:message AND instr(path, '].')=0)""" if returned_branch else ""
+    return f"""json_extract({column}, '{root}.revision', '{root}.spec.run_id', '{root}.spec.scope',
+        '{root}.spec.domain', '{root}.spec.working_directory',
+        (SELECT CASE WHEN count(*)=1 THEN min(path) END FROM json_tree({column}, '{root}.messages')
+         WHERE key='message_id' AND value=:message AND instr(path, '].')=0 {own}){catalog})"""
+
+
+def _selected_snapshot(raw, *, job=False):
+    if raw is None:
+        return None
+    selected = json.loads(raw)
+    if isinstance(selected, dict):
+        return selected.get("snapshot") if job else selected
+    revision, owner, scope, domain, cwd, message, *tools = selected
+    if message is None:
+        return None
+    spec = {"run_id": owner, "scope": scope, "domain": domain, "working_directory": cwd or "."}
+    if tools:
+        spec["tools"] = tools[0] or []
+    return {"revision": revision, "messages": [message], "spec": spec}
+
+
 def _saved_snapshot(db, run_id, job_id, *, message_id=None, returned_branch=False):
-    if message_id is not None and db.dialect == "sqlite":
-        # Select a unique top-level message, not a similarly named field inside
-        # a tool payload. Keep the saved identity for the usual owner checks.
-        # A fork also needs the original reader to match a compact branch receipt.
-        # Reject copied calls from the input without loading the retained prefix.
-        catalog = ", '$.snapshot.spec.tools'" if returned_branch else ""
-        row = db.execute(f"""SELECT json_extract(record, '$.snapshot.revision', '$.snapshot.spec.run_id',
-                '$.snapshot.spec.scope', '$.snapshot.spec.domain', '$.snapshot.spec.working_directory',
-                (SELECT CASE WHEN count(*)=1 THEN min(path) END
-                 FROM json_tree(record, '$.snapshot.messages')
-                 WHERE key='message_id' AND value=:message AND instr(path, '].')=0){catalog}) AS selected
-            FROM continuation_jobs WHERE run_id=:run AND job_id=:job AND (:branch=0 OR NOT EXISTS (
-                SELECT 1 FROM json_tree(record, '$.snapshot.spec.messages')
-                WHERE key='message_id' AND value=:message AND instr(path, '].')=0))""",
-            {"run": run_id, "job": job_id, "message": message_id, "branch": int(returned_branch)}).fetchone()
-        if not row or row["selected"] is None:
-            return None
-        revision, owner, scope, domain, cwd, message, *tools = json.loads(row["selected"])
-        if message is None:
-            return None
-        spec = {"run_id": owner, "scope": scope, "domain": domain, "working_directory": cwd or "."}
-        if tools:
-            spec["tools"] = tools[0] or []
-        return {"revision": revision, "messages": [message], "spec": spec}
+    if message_id is not None:
+        selection = _message_selection(db.dialect, returned_branch, job=True)
+        row = db.execute(f"""SELECT {selection} AS selected FROM continuation_jobs
+            WHERE run_id=:run AND job_id=:job""",
+            {"run": run_id, "job": job_id, "message": message_id}).fetchone()
+        return _selected_snapshot(row["selected"], job=True) if row else None
     row = db.execute("SELECT record FROM continuation_jobs WHERE run_id=:run AND job_id=:job",
                      {"run": run_id, "job": job_id}).fetchone()
     return json.loads(row["record"]).get("snapshot") if row else None
@@ -577,7 +604,7 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
         if not observer:
             raise missing
         run = {"session_id": session_id}
-    current = json.loads(service.store.require("research_sessions", session_id)["scope"])
+    current = json.loads(service.store.require("research_sessions", session_id, columns="scope")["scope"])
     scope = caller["scope"]
     if (any(scope.get(key) != current.get(key) for key in ("user_id", "workspace_id"))
             or (scope != current and not registered(service, session_id, caller))):
@@ -601,30 +628,32 @@ def read_source(service, ref, *, caller, offset=0, limit=65536, original=False, 
                     or ref.get("message_id") not in returned["messages"]):
                 raise missing
     source_session = run["session_id"]
-    values = {"run": ref["run_id"], "revision": ref["revision"], "session": source_session, "cut": through}
+    values = {"run": ref["run_id"], "revision": ref["revision"], "session": source_session,
+              "cut": through, "message": ref.get("message_id")}
     origin, snapshot = {}, None
-    if "snapshot_id" in ref:
-        saved = service.store.one("""SELECT id,snapshot FROM research_native_snapshots
-            WHERE id=:snapshot AND run_id=:run AND revision=:revision AND session_id=:session
-                AND (CAST(:cut AS TEXT) IS NULL OR created_at<=:cut)""",
-            {**values, "snapshot": ref["snapshot_id"]})
-    elif "continuation_job_id" in ref:
-        saved = None
+    if "continuation_job_id" in ref:
         origin, snapshot = next(iter(_continuation_snapshots(service, source_session, ref["run_id"],
             revision=ref["revision"], job_id=ref["continuation_job_id"], through=through,
             observer=observer, message_id=ref.get("message_id"), returned_branch=bool(returned))), ({}, None))
     else:
-        saved = _capture(service, source_session, ref["run_id"], ref["revision"], through)
-        if saved is None:
+        selection = _message_selection(service.db.dialect, bool(returned))
+        pinned = "AND id=:snapshot" if "snapshot_id" in ref else ""
+        saved = service.store.one(f"""SELECT id,{selection} AS selected FROM research_native_snapshots
+            WHERE run_id=:run AND revision=:revision AND session_id=:session {pinned}
+                AND (CAST(:cut AS TEXT) IS NULL OR created_at<=:cut)""",
+            {**values, "snapshot": ref.get("snapshot_id")})
+        if saved is not None:
+            snapshot = _selected_snapshot(saved["selected"])
+            origin = {"snapshot_id": saved["id"]}
+        elif not pinned:
             origin, snapshot = next(iter(_continuation_snapshots(service, source_session, ref["run_id"],
                 revision=ref["revision"], through=through)), ({}, None))
-        terminal = returned and ref["revision"] == returned["revision"]
-        if saved is None and snapshot is None and (through is None or terminal):
-            saved = _run_snapshot(service, source_session, ref["run_id"], ref["revision"])
-    if saved is not None:
-        snapshot = json.loads(saved["snapshot"])
-        if "id" in saved:
-            origin = {"snapshot_id": saved["id"]}
+            terminal = returned and ref["revision"] == returned["revision"]
+            if snapshot is None and (through is None or terminal):
+                live = service.store.one(f"""SELECT {selection} AS selected FROM research_runs
+                    WHERE id=:run AND revision=:revision AND session_id=:session AND snapshot IS NOT NULL""", values)
+                if live:
+                    snapshot = _selected_snapshot(live["selected"])
     if snapshot is None:
         raise missing
     spec = snapshot.get("spec", {})
