@@ -95,10 +95,10 @@ def adopt_history(service, session_id):
         {"session": session_id, "cursor": service.store.event_cursor(session_id)})
 
 
-def _published(service, state):
+def _published(service, state, *, columns="*"):
     if not state or not state["published_job_id"]:
         return None
-    return service.store.require("research_progress_jobs", state["published_job_id"])
+    return service.store.require("research_progress_jobs", state["published_job_id"], columns=columns)
 
 
 def _name_session(service, session_id, queued):
@@ -252,7 +252,7 @@ def _prepare(service, session_id):
         if repair:
             return {"repair": repair, "state": _state(service, session_id),
                     "configuration": models.configuration_key(service, session_id)}
-        published = _published(service, state)
+        published = _published(service, state, columns="landscape,through_event")
         previous = json.loads(published["landscape"]) if published else None
         if previous:
             previous["sources"] = [sources.event_reference(service, session_id, ref) for ref in previous["sources"]]
@@ -281,11 +281,13 @@ def _join_previews(queued, targets):
     queued.sort(key=lambda item: (order[item["id"]], item["event_seq"]))
 
 
-def admit(service, session_id):
+def admit(service, session_id, *, new_only=False):
     """Freeze one update; discover model metadata outside the writer lock."""
     prepared = _prepare(service, session_id)
     if prepared is None or isinstance(prepared, str):
-        return prepared
+        # The worker polls existing jobs by job ID. A concurrent Session
+        # wake must not advance the same observer under a second queue key.
+        return None if new_only else prepared
     native_tools = runs.read_tools(service)
     model, fallbacks, selection = models.select(service, session_id)
     if repair := prepared.get("repair"):
@@ -329,7 +331,7 @@ def admit(service, session_id):
     with service.store.transaction(session_id):
         state = _state(service, session_id)
         if state["active_job_id"]:
-            return state["active_job_id"]
+            return None if new_only else state["active_job_id"]
         session = service.store.require("research_sessions", session_id)
         config = step_explanations.settings(service, session_id)
         if (session["paused"] or session["cancelled"] or session["goal_revision"] != request["goal"]["revision"]
@@ -727,7 +729,7 @@ def _notify_state(service, job, outcome, prior):
                                      for key in ("status", "waiting_reason")):
         return
     with service.store.transaction(job["session_id"]):
-        live = service.store.require("research_progress_jobs", job["id"])
+        live = service.store.require("research_progress_jobs", job["id"], columns="state,run_id")
         if live["state"] != "running" or live["run_id"] != job["run_id"]:
             return
         service.db.execute("UPDATE research_progress_jobs SET error=:error WHERE id=:job AND state='running'",
@@ -736,22 +738,34 @@ def _notify_state(service, job, outcome, prior):
 
 
 def view(service, session_id):
-    """A product read uses persisted state only; it never schedules a model."""
-    service.store.require("research_sessions", session_id)
-    owner = _state(service, session_id)
-    published = _published(service, owner)
-    landscape = json.loads(published["landscape"]) if published else None
-    record = None if published is None else {"revision": landscape.get("display_revision", owner["revision"]),
-        "through_event": published["through_event"], "updated_at": published["finished_at"],
-        "landscape": document.public(landscape)}
-    job = service.store.one("""SELECT j.*,r.status AS run_status,r.snapshot FROM research_progress_jobs j
-        JOIN research_observer_runs r ON r.run_id=j.run_id WHERE j.session_id=:session
-        ORDER BY j.created_at DESC,j.id DESC LIMIT 1""", {"session": session_id})
+    """Read the publication, live observer and event cursor from one snapshot."""
+    # A retry can start after a clock correction. The active owner takes
+    # precedence over wall time, while the last publication stays readable.
+    row = service.store.one("""SELECT p.revision,p.published_job_id,
+            published.landscape,published.through_event,published.finished_at,
+            j.run_id,j.state,j.error,r.status AS run_status,r.snapshot,
+            (SELECT COALESCE(MAX(seq),0) FROM research_events WHERE session_id=s.id) AS cursor
+        FROM research_sessions s
+        LEFT JOIN research_progress_state p ON p.session_id=s.id
+        LEFT JOIN research_progress_jobs published ON published.id=p.published_job_id AND published.session_id=s.id
+        LEFT JOIN research_progress_jobs j ON j.session_id=s.id AND j.id=COALESCE(p.active_job_id,
+            (SELECT id FROM research_progress_jobs WHERE session_id=s.id ORDER BY created_at DESC,id DESC LIMIT 1))
+        LEFT JOIN research_observer_runs r ON r.run_id=j.run_id AND r.session_id=s.id
+        WHERE s.id=:session""", {"session": session_id})
+    if row is None:
+        raise KeyError(session_id)
+    record = None
+    if row["published_job_id"]:
+        if row["landscape"] is None:
+            raise KeyError(row["published_job_id"])
+        landscape = json.loads(row["landscape"])
+        record = {"revision": landscape.get("display_revision", row["revision"]),
+                  "through_event": row["through_event"], "updated_at": row["finished_at"],
+                  "landscape": document.public(landscape)}
     update = None
-    if job:
-        snapshot = json.loads(job["snapshot"]) if job["snapshot"] else {}
-        error = (json.loads(job["error"]) if job["error"] else None) or snapshot.get("error")
-        update = {"run_id": job["run_id"], "state": job["run_status"] if job["state"] == "running" else job["state"],
+    if row["run_status"] is not None:
+        snapshot = json.loads(row["snapshot"]) if row["snapshot"] else {}
+        error = (json.loads(row["error"]) if row["error"] else None) or snapshot.get("error")
+        update = {"run_id": row["run_id"], "state": row["run_status"] if row["state"] == "running" else row["state"],
                   "waiting_reason": snapshot.get("waiting_reason"), "error": runs.error_view(error)}
-    return {"session_id": session_id, "cursor": str(service.store.event_cursor(session_id)),
-            "record": record, "update": update}
+    return {"session_id": session_id, "cursor": str(row["cursor"]), "record": record, "update": update}

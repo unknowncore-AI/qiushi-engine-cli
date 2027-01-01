@@ -57,6 +57,7 @@ class ResearchWorker:
         self.changed = threading.Event()
         self.lock = threading.Lock()
         self.active: set[tuple[str, str]] = set()
+        self.advancing_progress: set[str] = set()
         self.retired_active: set[tuple[str, str]] = set()
         self.requested: set[tuple[str, str]] = set()
         self.first_collection = {}
@@ -85,7 +86,7 @@ class ResearchWorker:
             self.bindings_thread.start()
         self.thread.start()
 
-    def wake(self, session_id: str | None):
+    def wake(self, session_id: str | None, *, reviewed_step=False):
         if self.stopped.is_set():
             return
         with self.lock:
@@ -94,6 +95,10 @@ class ResearchWorker:
                     key = (kind, session_id)
                     self.requested.add(key)
                     self.retry_at.pop(key, None)
+                if reviewed_step:
+                    # A completed review can release a deferred Step. Enter the
+                    # ordinary background queue even while an older page drains.
+                    self.requested.add(("progress_admit", session_id))
                 if "requests" in self._discovery_sources():
                     key = ("discover", "requests")
                     self.requested.add(key)
@@ -480,16 +485,12 @@ class ResearchWorker:
                         job_id = job["id"] if job else None
                     if job_id is not None:
                         advance(service, job_id)
-            elif kind in {"copilot", "progress_job", "progress_admit"}:
+            elif kind == "copilot":
                 from .observers import copilot
-                from . import progress
                 with self.application.service() as service:
-                    if kind == "copilot":
-                        copilot.advance(service, ident)
-                    else:
-                        job_id = progress.admit(service, ident) if kind == "progress_admit" else ident
-                        if job_id is not None:
-                            progress.advance(service, job_id)
+                    copilot.advance(service, ident)
+            elif kind in {"progress_job", "progress_admit"}:
+                self._advance_progress(kind, ident)
             elif kind == "run_statistics":
                 from .purge import session_selected
                 from .run_statistics import advance
@@ -620,6 +621,24 @@ class ResearchWorker:
         self.wake(session_id)
         return True
 
+    def _advance_progress(self, kind, ident):
+        from . import progress
+        with self.application.service() as service:
+            job_id = progress.admit(service, ident, new_only=True) if kind == "progress_admit" else ident
+            if job_id is None:
+                return
+            # The job becomes discoverable before its first Host call returns.
+            # Admission and polling have different queue keys but one Run.
+            with self.lock:
+                if job_id in self.advancing_progress:
+                    return
+                self.advancing_progress.add(job_id)
+            try:
+                progress.advance(service, job_id)
+            finally:
+                with self.lock:
+                    self.advancing_progress.remove(job_id)
+
     def _advance_control(self, session_id):
         from .core.dispatch import dispatch_domain_controls
         from .purge import session_selected
@@ -685,11 +704,13 @@ class ResearchWorker:
                     return
                 if row["kind"] != "auxiliary":
                     collect_run(service, run_id)
-                    observed = service.store.one("SELECT consumed,revision FROM research_runs WHERE id=:id", {"id": run_id})
+                    observed = service.store.one("SELECT consumed,revision,step_id FROM research_runs WHERE id=:id",
+                                                 {"id": run_id})
                     if observed is None:
                         raise KeyError(run_id)
                     if observed["consumed"] or observed["revision"] != row["revision"]:
-                        self.wake(session_id)
+                        review = row["kind"] == "spirit" and observed["step_id"] is not None
+                        self.wake(session_id, reviewed_step=review and bool(observed["consumed"]))
                     if observed["consumed"]:
                         return True
                 session = service.store.one("SELECT paused,cancelled FROM research_sessions WHERE id=:id", {"id": session_id})
