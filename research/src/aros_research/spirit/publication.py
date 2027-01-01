@@ -98,6 +98,10 @@ def _published(service, run, message_id, *, include_recovery=False):
     message = service.store.one("SELECT * FROM research_messages WHERE id=:id", {"id": message_id})
     if (not message or message["session_id"] != run["session_id"] or message["kind"] not in ("communication", "decision_request")):
         return None
+    # A direct active receipt needs neither the Step checkpoint nor the correction chain.
+    if (message["source_run_id"] == run["id"] and message["actor"] == run["actor"]
+            and message["source_tool_call_id"]):
+        return message
     owners = [run, *_step_sources(service, run)]
     if include_recovery:
         from .response_recovery import recovery_sources
@@ -139,20 +143,35 @@ def _workspace_reference(item):
                for value in (ref.get("uri"), ref.get("path")))
 
 
+def _closing_message(service, run, reference):
+    published = _published(service, run, reference, include_recovery=True)
+    if (published and published["kind"] == "communication" and published["recipient"] is None
+            and published["step_id"] == run["step_id"]):
+        return published
+
+
 def delivery_file_error(service, run, record):
     """Resolve the same file bindings as publication before asking the Host about them."""
     from aros_research import outputs
 
-    declared = outputs.authored(run, record)
-    bound = {f["artifact_index"] for f in declared["files"]}
-    invalid = {i for i, item in enumerate(declared["artifacts"]) if i not in bound and _workspace_reference(item)}
-    if record.get("published_message_id") is not None and not (record.get("message") or "").strip():
-        prior = _published(service, run, record["published_message_id"], include_recovery=True)
+    reference = record.get("published_message_id")
+    declared = outputs.authored(run, record) if _has_content(record.get("artifacts")) else None
+    if reference is not None and not (record.get("message") or "").strip():
+        prior = (_published(service, run, reference, include_recovery=True) if declared
+                 else _closing_message(service, run, reference))
         if prior:
             saved = outputs.messages(service, [prior])[0]["outputs"]
-            if saved and outputs.same_declarations(saved, declared):
+            if saved and (not declared or outputs.same_declarations(saved, declared)):
                 declared = saved
+    if not declared:
+        return
+    bound = {f.get("artifact_index") for f in declared.get("files", [])}
+    # Older file lists can omit the mapping to the original artifact array.
+    invalid = {i for i, item in enumerate(declared.get("artifacts", []))
+               if None not in bound and i not in bound and _workspace_reference(item)}
     invalid.update(outputs.unavailable_files(service.gateway, declared))
+    if None in invalid:
+        return "A file on the cited message is unavailable. Publish the corrected file references in artifacts."
     if invalid:
         indices = ", ".join(f"artifacts[{i}]" for i in sorted(invalid))
         return (f"The workspace could not open {indices} as files. Correct the paths or continue "
@@ -218,9 +237,8 @@ def publish_handoff(service, run, record, *, final):
         # A saved handoff can attach files to an existing publication.
         return publish_result(service, run, {**record, "message": ""})
     if final and record.get("published_message_id") is not None:
-        published = _published(service, run, record["published_message_id"], include_recovery=True)
-        if (published and published["kind"] == "communication" and published["recipient"] is None
-                and published["step_id"] == run["step_id"]):
+        published = _closing_message(service, run, record["published_message_id"])
+        if published:
             return _reuse(service, run, published["id"])
 
 

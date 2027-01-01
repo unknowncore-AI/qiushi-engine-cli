@@ -225,14 +225,14 @@ def unavailable_files(gateway, bindings):
     """Use the Host's workspace routing. A saved snapshot is independent of the working copy."""
     from .client import HarnessError
 
-    missing = {f["artifact_index"] for f in bindings.get("file_errors", [])}
+    missing = {f.get("artifact_index") for f in bindings.get("file_errors", [])}
     observe = getattr(gateway, "observe_files", None)
     if not observe:
         return missing
     current = {}
     for file in bindings.get("files", []):
         if file.get("mode") == "current":
-            current.setdefault(file["path"], []).append(file["artifact_index"])
+            current.setdefault(file["path"], []).append(file.get("artifact_index"))
     paths = list(current)
     for start in range(0, len(paths), 256):
         try:

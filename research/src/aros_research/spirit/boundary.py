@@ -347,7 +347,8 @@ def check_delivery_files(service, run, review, record):
     """Observe only a final handoff's declared files, outside the Session write transaction."""
     from .publication import delivery_file_error
 
-    if (run["status"] != "completed" or not review.get("routing") or not record.get("artifacts")
+    if (run["status"] != "completed" or not review.get("routing")
+            or (not record.get("artifacts") and record.get("published_message_id") is None)
             or completion_decision(review, record) != "complete"):
         return
     handoff = record["handoff"]

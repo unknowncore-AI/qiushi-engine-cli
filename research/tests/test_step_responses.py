@@ -242,6 +242,69 @@ class StepResponseTests(unittest.TestCase):
         self._consume_review(retry, {**response, "artifacts": [{"note": "Instrument archive, run 12."}]})
         self.assertEqual(self.service.snapshot(self.sid)["loop_status"], "completed")
 
+    def test_cited_answer_rechecks_its_current_files_before_closing(self):
+        from aros_research.spirit import boundary
+
+        service, sid = self.service, self.sid
+        core = service.store.require("research_runs", self.run)
+        message = publish_active(service, core, "answer", "Fit β")
+        path = f"Sessions/{sid}/deliverables/fit.csv"
+        saved = outputs.authored(core, {"artifacts": [{"uri": "https://example.org/archive"},
+                                                      {"uri": "workspace:///" + path}]})
+        with service.store.transaction(sid):
+            outputs.associate(service, message["id"], saved)
+        review = self._closing_run()
+        observed = []
+
+        class Host:
+            state = "missing"
+
+            def observe_files(self, paths):
+                observed.append(paths)
+                return {"items": [{"path": p, "state": self.state} for p in paths]}
+
+        service.gateway = Host()
+        self._consume_review(review, {"Method": "Spirit-Response", "understanding": "Already published.",
+            "handoff": {"state": "End", "delivery": "fulfilled"}, "published_message_id": 1})
+        outcome = boundary._outcome(service, review["id"])
+        self.assertEqual(outcome["status"], "protocol_correction")
+        self.assertIn("artifacts[1]", outcome["error"])
+        self.assertEqual(observed, [[path]])
+        self.assertEqual(conversation(service, sid, response_step_id=self.step)["items"], [])
+        service.gateway.state = "present"
+        self.assertIsNone(boundary.prepare(service, sid))
+        self.assertEqual(boundary._outcome(service, review["id"])["status"], "complete")
+        row, = conversation(service, sid, response_step_id=self.step)["items"]
+        self.assertEqual((row["id"], row["outputs"]), (message["id"], saved))
+
+    def test_citing_older_files_keeps_snapshots_and_does_not_invent_indices(self):
+        from aros_research.spirit.publication import delivery_file_error
+
+        service = self.service
+        core = service.store.require("research_runs", self.run)
+        for mode in ("snapshot", "current"):
+            message = publish_active(service, core, mode, mode)
+            with service.store.transaction(self.sid):
+                file = {"path": "fit.csv", "mode": mode}
+                if mode == "snapshot":
+                    file.update(snapshot_id="saved", snapshot_path="fit.csv")
+                outputs.associate(service, message["id"], {"source_run_id": self.run, "files": [file]})
+        review = self._closing_run()
+        observed = []
+
+        class Host:
+            def observe_files(self, paths):
+                observed.extend(paths)
+                return {"items": [{"path": p, "state": "missing"} for p in paths]}
+
+        service.gateway = Host()
+        self.assertIsNone(delivery_file_error(service, review, {"published_message_id": 1}))
+        self.assertEqual(observed, [])
+        error = delivery_file_error(service, review, {"published_message_id": 2, "artifacts": []})
+        self.assertIn("unavailable", error)
+        self.assertNotIn("artifacts[", error)
+        self.assertEqual(observed, ["fit.csv"])
+
     def test_repeated_file_declaration_keeps_the_delivered_snapshot_after_working_copy_removal(self):
         class Host:
             def observe_files(self, paths):
