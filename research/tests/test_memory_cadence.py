@@ -85,6 +85,19 @@ class MemoryCadence(TestCase):
                             "Research-Relay": {"tx_task": "Measure", "rx_task": "Interpret"}}}
             for n in numbers])
 
+
+    def test_memory_history_view_omits_publication_payload(self):
+        from aros_research.long_memory.service import VIEW_JOB_FIELDS
+        from unittest.mock import patch
+
+        job = {"job_id": "view-job", "session_id": "lab", "kind": "dense", "status": "paused",
+               "source_revision": 0, "request": {"plan": {}}, "outputs": {}, "errors": {},
+               "publication_ref": None}
+        with (patch.object(self.memory, "_job", return_value=job) as read,
+              patch.object(self.memory.runs, "rows", return_value=[])):
+            self.memory.get("view-job")
+        read.assert_called_once_with("view-job", fields=VIEW_JOB_FIELDS)
+
     def publish_dense(self, plan):
         self.assertEqual(plan["kind"], "dense")
         with transaction(self.memory.path, write=True, owner=("long-memory-session", "lab")) as db:

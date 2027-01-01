@@ -13,6 +13,8 @@ from .prompts import MODULES, SOURCE, system_prompt
 from .state import LongMemoryState, initialize
 from .agent import TASK_GUIDANCE, finalization, memory_tools, work_directory
 
+VIEW_JOB_FIELDS = "job_id,session_id,kind,status,source_revision,request,outputs,errors,publication_ref"
+
 
 class AdmissionChanged(Conflict):
     """The saved plan changed before any job or Run was reserved."""
@@ -275,7 +277,7 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
                                  {"owner": owner, "branch": branch}).fetchone()
                 if row is not None:
                     rows[branch] = dict(row)
-        return self._view(self._job(job_id), list(rows.values()), complete=False)
+        return self._view(self._job(job_id, fields=VIEW_JOB_FIELDS), list(rows.values()), complete=False)
 
     def _validate_output(self, job, run):
         text = "\n".join(block["text"] for block in run["content"] if block.get("type") == "text").strip()
