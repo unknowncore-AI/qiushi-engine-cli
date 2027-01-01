@@ -179,6 +179,92 @@ class StepResponseTests(unittest.TestCase):
                   if event["kind"] == "spirit_completion_reviewed"]
         self.assertEqual(events, ["complete", "protocol_correction", "complete"])
 
+    def test_missing_attachment_keeps_the_whole_reply_for_correction(self):
+        from aros_research.spirit import boundary
+
+        service, sid = self.service, self.sid
+        review = self._delivery_after_research(scheduled=True)
+        observations = []
+
+        class Host:
+            def observe_files(self, paths):
+                observations.append((service.db.in_transaction, paths))
+                return {"items": [{"path": p, "state": "missing" if p.endswith("old.csv") else "present"}
+                                  for p in paths]}
+
+        service.gateway = Host()
+        report = {"uri": f"workspace:///Sessions/{sid}/deliverables/report.md"}
+        archive = {"uri": "https://example.org/archive/81"}
+        response = {"Method": "Spirit-Response", "understanding": "Comparison complete.",
+                    "handoff": {"state": "End"}, "message": "Both files are attached."}
+        self._consume_review(review, {**response, "artifacts": [report, archive, {"path": "old.csv"}]})
+        self.assertEqual(boundary._outcome(service, review["id"])["status"], "protocol_correction")
+        self.assertEqual(conversation(service, sid, response_step_id=self.step)["items"], [])
+        self.assertEqual(observations, [(False, [f"Sessions/{sid}/deliverables/report.md",
+                                                f"Sessions/{sid}/workspace/old.csv"])])
+        retry = boundary.prepare(service, sid)
+        self.assertIn("artifacts[2]", retry["spec"])
+        self._consume_review(retry, {**response, "artifacts": [report, archive, {"path": "new.csv"}]})
+        row, = conversation(service, sid, response_step_id=self.step)["items"]
+        self.assertEqual([f["artifact_index"] for f in row["outputs"]["files"]], [0, 2])
+        self.assertEqual(row["outputs"]["files"][1]["path"], f"Sessions/{sid}/workspace/new.csv")
+        self.assertEqual(service.snapshot(sid)["loop_status"], "completed")
+
+    def test_late_file_can_complete_the_saved_reply_without_another_model_call(self):
+        from aros_research.spirit import boundary
+
+        class Host:
+            state = "missing"
+
+            def observe_files(self, paths):
+                return {"items": [{"path": p, "state": self.state} for p in paths]}
+
+        review = self._closing_run()
+        self.service.gateway = Host()
+        self._consume_review(review, {"Method": "Spirit-Response", "understanding": "The export finished.",
+            "handoff": {"state": "End", "delivery": "fulfilled"}, "artifacts": [{"path": "fit.csv"}]})
+        self.assertEqual(boundary._outcome(self.service, review["id"])["status"], "protocol_correction")
+        self.service.gateway.state = "present"
+        self.assertIsNone(boundary.prepare(self.service, self.sid))
+        self.assertEqual(boundary._outcome(self.service, review["id"])["status"], "complete")
+        row, = conversation(self.service, self.sid, response_step_id=self.step)["items"]
+        self.assertEqual(row["source_run_id"], review["id"])
+
+    def test_unbound_workspace_uri_cannot_stand_in_for_an_external_reference(self):
+        from aros_research.spirit import boundary
+
+        review = self._closing_run()
+        response = {"Method": "Spirit-Response", "understanding": "Exported.",
+                    "handoff": {"state": "End", "delivery": "fulfilled"}}
+        self._consume_review(review, {**response, "artifacts": [{"uri": "workspace:///bad%FF.csv"}]})
+        self.assertEqual(boundary._outcome(self.service, review["id"])["status"], "protocol_correction")
+        retry = boundary.prepare(self.service, self.sid)
+        self._consume_review(retry, {**response, "artifacts": [{"note": "Instrument archive, run 12."}]})
+        self.assertEqual(self.service.snapshot(self.sid)["loop_status"], "completed")
+
+    def test_repeated_file_declaration_keeps_the_delivered_snapshot_after_working_copy_removal(self):
+        class Host:
+            def observe_files(self, paths):
+                raise AssertionError("A saved snapshot must not depend on the current workspace")
+
+        service, sid = self.service, self.sid
+        core = service.store.require("research_runs", self.run)
+        message = publish_active(service, core, "answer", "Fit β")
+        path = f"Sessions/{sid}/deliverables/fit.csv"
+        artifacts = [{"uri": "workspace:///" + path}]
+        saved = {"source_run_id": self.run, "artifacts": artifacts,
+                 "files": [{"artifact_index": 0, "path": path, "mode": "snapshot",
+                            "snapshot_id": "saved", "snapshot_path": "deliverables/fit.csv"}]}
+        with service.store.transaction(sid):
+            outputs.associate(service, message["id"], saved)
+        review = self._closing_run()
+        service.gateway = Host()
+        self._consume_review(review, {"Method": "Spirit-Response", "understanding": "Already published.",
+            "handoff": {"state": "End", "delivery": "fulfilled"},
+            "published_message_id": message["id"], "artifacts": artifacts})
+        row, = conversation(service, sid, response_step_id=self.step)["items"]
+        self.assertEqual((row["id"], row["outputs"]), (message["id"], saved))
+
     def test_pending_without_a_scheduled_phase_cannot_silently_end_the_loop(self):
         from aros_research.spirit.boundary import _outcome
 

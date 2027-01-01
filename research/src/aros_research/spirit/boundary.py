@@ -343,7 +343,25 @@ def _inherited_delivery(service, session_id, review):
                 and (prior.get("delivery") == "pending" or (prior.get("next_loop") or {}).get("stage") == "delivery"))
 
 
-def consume_review(service, run, record, *, command_id=None, response_error=None, previous_error=None):
+def check_delivery_files(service, run, review, record):
+    """Observe only a final handoff's declared files, outside the Session write transaction."""
+    from .publication import delivery_file_error
+
+    if (run["status"] != "completed" or not review.get("routing") or not record.get("artifacts")
+            or completion_decision(review, record) != "complete"):
+        return
+    handoff = record["handoff"]
+    delivery = handoff.get("delivery")
+    if (handoff.get("next_loop") is not None or delivery in ("pending", "withdrawn")
+            or (delivery is None and "delivery_goal_revision" in review)):
+        return
+    record = handoff_response(record)
+    if not _handoff_error(review, record):
+        return delivery_file_error(service, run, record)
+
+
+def consume_review(service, run, record, *, command_id=None, response_error=None, previous_error=None,
+                   file_error=None):
     review = _review(service, run["id"])
     if not review:
         return True
@@ -449,6 +467,8 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
         if final and decision == "complete" and delivery == "pending":
             return reject("End alone would close this Loop without scheduling the pending delivery. "
                           "Use Continue for unfinished work or handoff.next_loop for a separate delivery phase.")
+        if final and file_error:
+            return reject(file_error)
         publication = publish_handoff(service, run, record, final=final)
         if final and decision == "complete" and (not publication or not publication[0]):
             if record.get("published_message_id") not in (None, ""):
@@ -500,6 +520,7 @@ def _reconsume_handoff(service, previous):
     record = handoff_response(original)
     if _handoff_error(review, record):
         return False
+    file_error = check_delivery_files(service, run, review, record)
     if completion_decision(review, record) in {"complete", "stop"}:
         refresh(service, run["session_id"])
     with service.store.transaction(run["session_id"]):
@@ -507,7 +528,8 @@ def _reconsume_handoff(service, previous):
         latest = service.store.one(LATEST_STEP, {"session": run["session_id"]})
         if not latest or _latest_run(service, latest) != previous:
             return True
-        return consume_review(service, run, record, command_id=command, previous_error=outcome.get("error"))
+        return consume_review(service, run, record, command_id=command, previous_error=outcome.get("error"),
+                              file_error=file_error)
 
 
 def pending_initiators(service, session_id):

@@ -208,8 +208,10 @@ def reuse_association(service, message_id, outputs):
         return True
     if outputs is None or not outputs["artifacts"]:
         return True
-    original = json.loads(saved["result"])
+    return same_declarations(json.loads(saved["result"]), outputs)
 
+
+def same_declarations(original, outputs):
     def declared_paths(result):
         # Reusing a publication retains its snapshot findings even when the
         # citing Run can only address the working copy.
@@ -217,6 +219,32 @@ def reuse_association(service, message_id, outputs):
                 for file in result.get(key, [])}
 
     return original["artifacts"] == outputs["artifacts"] and declared_paths(original) == declared_paths(outputs)
+
+
+def unavailable_files(gateway, bindings):
+    """Use the Host's workspace routing. A saved snapshot is independent of the working copy."""
+    from .client import HarnessError
+
+    missing = {f["artifact_index"] for f in bindings.get("file_errors", [])}
+    observe = getattr(gateway, "observe_files", None)
+    if not observe:
+        return missing
+    current = {}
+    for file in bindings.get("files", []):
+        if file.get("mode") == "current":
+            current.setdefault(file["path"], []).append(file["artifact_index"])
+    paths = list(current)
+    for start in range(0, len(paths), 256):
+        try:
+            page = observe(paths[start:start + 256])
+        except HarnessError as error:
+            if error.status in (404, 405) and error.error.get("code") == "http_error":
+                return missing  # Older Hosts have no file observation route.
+            raise
+        for item in page["items"]:
+            if item["state"] != "present":
+                missing.update(current[item["path"]])
+    return missing
 
 
 def messages(service, items):
