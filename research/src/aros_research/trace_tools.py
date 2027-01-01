@@ -6,7 +6,7 @@ import posixpath
 import re
 from urllib.parse import unquote
 
-from .storage.sql import json_text
+from .storage.sql import json_text, read_json_metadata
 from .workspace_layout import model_location
 
 
@@ -195,6 +195,14 @@ def _scaling_results(service, session_id, run_id, call_id=None):
 _TRACE_FIELDS = ("run_id", "source_session", "target_session")
 
 
+def _postgres_projection(fields, detail):
+    # An escaped NUL in an active page blocks jsonb even for a finished
+    # turn. Decode that export intact so opaque IDs keep their exact values.
+    return rf"""CASE WHEN strpos(o.payload,'\u0000')>0 THEN o.payload ELSE
+        (SELECT CAST(jsonb_build_array({fields},{detail}) AS TEXT)
+         FROM (SELECT CAST(o.payload AS jsonb)->'projection' AS p OFFSET 0) saved) END"""
+
+
 def _link_projection(dialect, call=None):
     """Pick a child's first published page or the parent's exact request in storage."""
     names = _TRACE_FIELDS + ("directory",)
@@ -208,11 +216,7 @@ def _link_projection(dialect, call=None):
             CROSS JOIN LATERAL (SELECT p->'turns'->(tool->>'turn') AS t) turn_page
             CROSS JOIN jsonb_array_elements_text(t->'tool_ids') WITH ORDINALITY ids(id,position)
             WHERE t->>'page_available'='true' AND ids.id={call} LIMIT 1"""
-        # jsonb rejects escaped NULs even in unrelated output. Keep the
-        # original lookup for these legacy exports without rewriting any IDs.
-        return rf"""CASE WHEN strpos(o.payload,'\u0000')>0 THEN o.payload ELSE
-            (SELECT CAST(jsonb_build_array({fields},({detail})) AS TEXT)
-             FROM (SELECT CAST(o.payload AS jsonb)->'projection' AS p OFFSET 0) saved) END"""
+        return _postgres_projection(fields, f"({detail})")
     fields = ",".join(f"json_extract(o.payload,'$.projection.{field}')" for field in names)
     detail = """SELECT json_array(json_extract(value,'$.directory'))
         FROM json_each(o.payload,'$.projection.turns') WHERE json_extract(value,'$.page_available')
@@ -344,8 +348,7 @@ def _trace_projection(dialect, inputs):
                    FROM jsonb_each(p->'turns')
                    WHERE value->>'page_available'='true' AND (value->>'directory') || '.md'=:page
                    LIMIT 2) matching)"""
-        return f"""(SELECT CAST(jsonb_build_array({fields},{detail}) AS TEXT)
-            FROM (SELECT CAST(o.payload AS jsonb)->'projection' AS p OFFSET 0) saved)"""
+        return _postgres_projection(fields, detail)
     # A Turn or call ID can contain quotes. Compare decoded keys, since older
     # SQLite JSON paths cannot address every quoted object member.
     fields = ",".join(f"json_extract(o.payload,'$.projection.{field}')" for field in names)
@@ -388,7 +391,6 @@ def _trace_page(service, session_id, path, cwd, *, call=None):
         raise ValueError("Use the path below this Session's trace directory")
     # Only registered Research Runs in the current Session are readable. An
     # inherited page or a private observer export is not such a Run.
-    saved = json_text(service.db.dialect, "o.payload", "projection", "directory")
     parameters = {"session": session_id, "directory": root + "/" + directory}
     step_filter = ""
     step = re.fullmatch(r"Step[_-]([0-9]{1,18})", directory.partition("/")[0])
@@ -401,26 +403,47 @@ def _trace_page(service, session_id, path, cwd, *, call=None):
     if call is not None:
         parameters.update(page=page, position=call - 1)
     selection = _trace_projection(service.db.dialect, call is None)
-    rows = service.store.all(f"""SELECT r.id,{selection} AS payload FROM research_runs r
-        JOIN research_outbox o ON o.session_id=r.session_id
-          AND o.command_id='trace-native:' || r.session_id || ':' || r.id
-        WHERE r.session_id=:session {step_filter}
-          AND o.operation='trace_export' AND {saved}=:directory LIMIT 2""", parameters)
+
+    def lookup(column):
+        saved = json_text(service.db.dialect, column, "projection", "directory")
+        return service.store.all(f"""SELECT r.id,{selection} AS payload FROM research_runs r
+            JOIN research_outbox o ON o.session_id=r.session_id
+              AND o.command_id='trace-native:' || r.session_id || ':' || r.id
+            WHERE r.session_id=:session {step_filter}
+              AND o.operation='trace_export' AND {saved}=:directory LIMIT 2""", parameters)
+
+    rows = read_json_metadata(service.db, lookup, "o.payload")
     missing = KeyError("No matching Run in this Session's trace")
     if len(rows) != 1:
         raise missing
     row, = rows
     payload = json.loads(row["payload"])
-    if call is None:
+    if isinstance(payload, dict):
+        index = payload.get("projection") or {}
+        if index.get("directory") != parameters["directory"]:
+            raise missing
+        turns = index.get("turns", {})
+        if call is None:
+            first = turns.get(index.get("initial_turn")) if index.get("initial_turn") else turns
+        else:
+            index["matches"] = []
+            for key, turn in turns.items():
+                if turn.get("page_available") and turn["directory"] + ".md" == page:
+                    ids = turn.get("tool_ids") or []
+                    ident = ids[call - 1] if call <= len(ids) else None
+                    owner = index.get("tools", {}).get(ident, {}).get("turn")
+                    index["matches"].append((key, ident, owner))
+    elif call is None:
         index = dict(zip(_INPUT_FIELDS, payload))
-        # Older projections only have the ordinal, and JSON key order can change.
         first = payload[-1]
-        if not index["initial_turn"]:
-            first = min((first or {}).values(), key=lambda turn: turn["ordinal"], default=None)
-        index["first"] = first
     else:
         index = dict(zip(_TRACE_FIELDS, payload))
         index["matches"] = payload[-1] or []
+    if call is None:
+        # Older projections only have the ordinal, and JSON key order can change.
+        if not index.get("initial_turn"):
+            first = min((first or {}).values(), key=lambda turn: turn["ordinal"], default=None)
+        index["first"] = first
     if (index.get("run_id") != row["id"] or index.get("source_session") != session_id
             or index.get("target_session") != session_id):
         raise missing
