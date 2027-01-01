@@ -47,10 +47,16 @@ class WorkEndTests(unittest.TestCase):
                 "goal_revision": session["goal_revision"], "delivery_goal_revision": loop["goal_revision"],
                 "human_seq": seq["seq"]}})
             service.db.execute("UPDATE research_runs SET status='completed',consumed=1 WHERE id=:id", {"id": run["id"]})
-        return {**run, "status": "completed", "snapshot": {}}
+        return {**run, "status": "completed", "snapshot": {"revision": 1, "spec": {"messages": []}}}
 
-    def finish(self, run, *, stop=None, **handoff):
+    def finish(self, run, *, stop=None, message=None, published_message_id=None, artifacts=None, **handoff):
         record = {"Method": "Spirit-Response", "handoff": {"state": "End", **handoff}, "understanding": "Compared."}
+        if message is not None:
+            record["message"] = message
+        if published_message_id is not None:
+            record["published_message_id"] = published_message_id
+        if artifacts is not None:
+            record["artifacts"] = artifacts
         if stop:
             record.update(completion="stop", source_message_id=stop)
         loop_work.refresh(self.service, self.sid)
@@ -152,10 +158,21 @@ class WorkEndTests(unittest.TestCase):
         with self.service.store.transaction(self.sid):
             self.service.db.execute("UPDATE research_runs SET created_at='2020-01-01' WHERE id=:id", {"id": retry["id"]})
         self.assertEqual(self.finish(old, delivery="pending"), "superseded")
-        self.assertEqual(self.finish(retry, delivery="fulfilled"), "complete")
+        self.assertEqual(self.finish(retry, delivery="fulfilled"), "protocol_correction")
+        retry = self.review(retry["id"])
+        self.assertEqual(self.finish(retry, delivery="fulfilled", message="The comparison is complete."), "complete")
         self.assertIsNone(self.service.snapshot(self.sid)["handoff_status"])
         loops.continue_handoff(self.service, self.sid)
         self.assertEqual(len(self.service.snapshot(self.sid)["loops"]), 1)
+
+    def test_fulfilled_delivery_cannot_finish_without_a_publication(self):
+        run = self.review()
+        self.assertEqual(self.finish(run, delivery="fulfilled"), "protocol_correction")
+        outcome = boundary._outcome(self.service, run["id"])
+        self.assertIn("no user-facing publication", outcome["error"])
+
+        run = self.review(run["id"])
+        self.assertEqual(self.finish(run, delivery="fulfilled", artifacts=[]), "protocol_correction")
 
     def test_changed_goal_does_not_silently_cancel_a_delivery(self):
         self.service.revise_goal(self.sid, "Include uncertainty.", reason="clarification", expected_revision=1)

@@ -425,6 +425,19 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
             final = (result["delivery"] != "pending" if "delivery" in result else
                      not agreed_delivery_of_active_research(service, run["session_id"], legacy=True))
         publication = publish_handoff(service, run, record, final=final)
+        if (final and result.get("delivery") == "fulfilled"
+                and (not publication or not publication[0])):
+            corrections = review.get("protocol_corrections", 0)
+            return save(
+                "protocol_correction" if corrections < MAX_PROTOCOL_CORRECTIONS else "needs_attention",
+                error=(
+                    "Delivery was marked fulfilled, but no user-facing publication was created. "
+                    "Put the reply, an existing published_message_id, or the file references in "
+                    "top-level message, published_message_id or artifacts; otherwise use "
+                    "handoff.delivery=pending."
+                ),
+                protocol_corrections=corrections + 1 if corrections < MAX_PROTOCOL_CORRECTIONS else corrections,
+            )
         if final and publication:
             message_id, created = publication
             if message_id and not created:
