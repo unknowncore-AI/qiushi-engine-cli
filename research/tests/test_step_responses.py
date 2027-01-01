@@ -145,6 +145,56 @@ class StepResponseTests(unittest.TestCase):
         self.assertEqual(_outcome(self.service, review["id"])["status"], "protocol_correction")
         self.assertEqual(conversation(self.service, self.sid, response_step_id=self.step)["items"], [])
 
+    def _delivery_after_research(self, scheduled):
+        from aros_research.core.loops import continue_handoff
+
+        first = self._closing_run()
+        route = {"state": "End"}
+        if scheduled:
+            route["next_loop"] = {"stage": "delivery", "mode": "writing"}
+        self._consume_review(first, {"Method": "Spirit-Response", "handoff": route,
+                                     "understanding": "The estimate is ready.", "message": "Early estimate."})
+        if scheduled:
+            continue_handoff(self.service, self.sid)
+        else:
+            self.service.start_loop(self.sid, include_snapshot=False)
+        self.run = admit_step(self.service, self.sid, execution_allowed=True)
+        self.step = self.service.store.require("research_runs", self.run)["step_id"]
+        self.assertEqual(self.service.snapshot(self.sid)["loops"][-1]["stage"], "delivery")
+        return self._closing_run()
+
+    def test_scheduled_delivery_recovers_an_empty_end_on_the_same_step(self):
+        from aros_research.spirit.boundary import prepare
+
+        review = self._delivery_after_research(scheduled=True)
+        end = {"Method": "Spirit-Response", "handoff": {"state": "End"}, "understanding": "Done."}
+        self._consume_review(review, end)
+        retry = prepare(self.service, self.sid)
+        self.assertEqual((retry["step_id"], retry["parent_run_id"]), (self.step, review["id"]))
+        self.assertIn("no user-facing publication", retry["spec"])
+        self._consume_review(retry, {**end, "artifacts": [{"path": "../deliverables/fit.csv"}]})
+        item, = conversation(self.service, self.sid, response_step_id=self.step)["items"]
+        self.assertEqual(item["outputs"]["files"][0]["path"], f"Sessions/{self.sid}/deliverables/fit.csv")
+        events = [event["data"]["status"] for event in self.service.events(self.sid)
+                  if event["kind"] == "spirit_completion_reviewed"]
+        self.assertEqual(events, ["complete", "protocol_correction", "complete"])
+
+    def test_pending_without_a_scheduled_phase_cannot_silently_end_the_loop(self):
+        from aros_research.spirit.boundary import _outcome
+
+        review = self._closing_run()
+        self._finish(review, handoff={"state": "End", "delivery": "pending"}, artifacts=1)
+        outcome = _outcome(self.service, review["id"])
+        self.assertEqual(outcome["status"], "protocol_correction")
+        self.assertIn("pending delivery", outcome["error"])
+
+    def test_manual_loop_with_delivery_stage_does_not_imply_a_publication(self):
+        review = self._delivery_after_research(scheduled=False)
+        self._consume_review(review, {"Method": "Spirit-Response", "handoff": {"state": "End"},
+                                      "understanding": "No additional deliverable."})
+        self.assertEqual(self.service.snapshot(self.sid)["loop_status"], "completed")
+        self.assertEqual(conversation(self.service, self.sid, response_step_id=self.step)["items"], [])
+
     def test_final_handoff_can_cite_a_core_answer_without_replacing_its_files(self):
         service, sid = self.service, self.sid
         core = service.store.require("research_runs", self.run)

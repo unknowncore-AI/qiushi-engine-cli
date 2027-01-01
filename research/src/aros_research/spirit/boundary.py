@@ -327,7 +327,23 @@ def _handoff_error(review, record):
     return None
 
 
-def consume_review(service, run, record, *, command_id=None, response_error=None):
+def _inherited_delivery(service, session_id, review):
+    # A manually opened Loop may also have stage=delivery. The preceding
+    # handoff distinguishes it from work explicitly scheduled for delivery.
+    from aros_research.core.loops import _start_record
+
+    if review.get("stage") != "delivery":
+        return False
+    source = _start_record(service, session_id, review["loop_id"]).get("handoff") or {}
+    prior = _outcome(service, source["run_id"]) if source.get("run_id") else None
+    return bool(prior and prior.get("status") == "complete"
+                and prior.get("loop_id") == source.get("source_loop_id")
+                and prior.get("step_id") == source.get("step_id")
+                and prior.get("goal_revision") == review["goal_revision"]
+                and (prior.get("delivery") == "pending" or (prior.get("next_loop") or {}).get("stage") == "delivery"))
+
+
+def consume_review(service, run, record, *, command_id=None, response_error=None, previous_error=None):
     review = _review(service, run["id"])
     if not review:
         return True
@@ -336,6 +352,10 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
         return _save_outcome(service, run, review, status, command_id=command_id, **fields)
 
     def reject(error):
+        if command_id and error == previous_error:
+            # The original receipt already asks for a correction. Replaying
+            # the same rejection cannot restore a publication.
+            return False
         corrections = review.get("protocol_corrections", 0)
         if run["status"] == "completed" and corrections < MAX_PROTOCOL_CORRECTIONS:
             return save("protocol_correction", error=error, protocol_corrections=corrections + 1)
@@ -425,15 +445,21 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
         if decision == "complete" and next_loop is None:
             final = (result["delivery"] != "pending" if "delivery" in result else
                      not agreed_delivery_of_active_research(service, run["session_id"], legacy=True))
+        delivery = handoff.get("delivery")
+        if final and decision == "complete" and delivery == "pending":
+            return reject("End alone would close this Loop without scheduling the pending delivery. "
+                          "Use Continue for unfinished work or handoff.next_loop for a separate delivery phase.")
         publication = publish_handoff(service, run, record, final=final)
         if final and decision == "complete" and (not publication or not publication[0]):
             if record.get("published_message_id") not in (None, ""):
                 return reject("The published_message_id does not identify an available answer from this Step. "
                               "Use its active communication receipt or put the intended reply in message.")
-            if handoff.get("delivery") == "fulfilled" and not core_delivered(service, run, review):
-                return reject("Delivery was marked fulfilled, but there is no user-facing publication for this Step. "
+            due = delivery == "fulfilled" or (
+                delivery != "withdrawn" and _inherited_delivery(service, run["session_id"], review))
+            if due and not core_delivered(service, run, review):
+                return reject("There is no user-facing publication for this Step's delivery. "
                               "Use top-level message, published_message_id or artifacts. For an earlier or external "
-                              "delivery, tell the person where to find it in message.")
+                              "delivery, tell the person where to find it in message. If work remains, use Continue.")
         if final and publication:
             message_id, created = publication
             if message_id and not created:
@@ -481,8 +507,7 @@ def _reconsume_handoff(service, previous):
         latest = service.store.one(LATEST_STEP, {"session": run["session_id"]})
         if not latest or _latest_run(service, latest) != previous:
             return True
-        consume_review(service, run, record, command_id=command)
-    return True
+        return consume_review(service, run, record, command_id=command, previous_error=outcome.get("error"))
 
 
 def pending_initiators(service, session_id):

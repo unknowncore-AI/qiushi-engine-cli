@@ -93,7 +93,7 @@ def _step_sources(service, run):
 def _published(service, run, message_id, *, include_recovery=False):
     from aros_research.core import active_numbers
     message_id = active_numbers.message_id(service, run["session_id"], message_id)
-    if not isinstance(message_id, str) or not message_id:
+    if not isinstance(message_id, str) or not message_id or "\x00" in message_id:
         return None
     message = service.store.one("SELECT * FROM research_messages WHERE id=:id", {"id": message_id})
     if (not message or message["session_id"] != run["session_id"] or message["kind"] not in ("communication", "decision_request")):
@@ -151,11 +151,26 @@ def core_delivered(service, run, review):
     row = read_json_metadata(service.db, select, "s.checkpoint")
     if not row:
         return False
-    if row["content"] and any(block.get("text", "").strip() for block in json.loads(row["content"])):
+    if row["content"] and any(isinstance(block.get("text"), str) and block["text"].strip()
+                              for block in json.loads(row["content"])):
         return True
     outputs = json.loads(row["record"]).get("outputs")
-    return bool(outputs and outputs.get("source_run_id") == row["run_id"]
-                and visible_files(outputs, row["capture"], row["run_id"]).get("files"))
+    if not outputs or outputs.get("source_run_id") != row["run_id"]:
+        return False
+    if visible_files(outputs, row["capture"], row["run_id"]).get("files"):
+        return True
+    # External references can stand alone. Do not count a missing or hidden
+    # file again as an external reference via its original declaration.
+    local = {item.get("artifact_index") for key in ("files", "file_errors") for item in outputs.get(key, [])}
+    return any(index not in local and _has_content(item) for index, item in enumerate(outputs.get("artifacts", [])))
+
+
+def _has_content(value):
+    if isinstance(value, dict):
+        return any(_has_content(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_content(item) for item in value)
+    return bool(value.strip() if isinstance(value, str) else value)
 
 
 def publish_handoff(service, run, record, *, final):
@@ -168,7 +183,8 @@ def publish_handoff(service, run, record, *, final):
         if not prior:
             return publish_result(service, run, record)
         record = {**record, "published_message_id": prior["id"]}
-    if record.get("artifacts") and (not final or any(record["artifacts"])):
+    artifacts = record.get("artifacts")
+    if isinstance(artifacts, list) and _has_content(artifacts):
         # A saved handoff can attach files to an existing publication.
         return publish_result(service, run, {**record, "message": ""})
     if final and record.get("published_message_id") is not None:

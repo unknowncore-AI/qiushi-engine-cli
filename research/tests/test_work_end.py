@@ -175,6 +175,16 @@ class WorkEndTests(unittest.TestCase):
         run = self.review(run["id"])
         self.assertEqual(self.finish(run, delivery="fulfilled", artifacts=[]), "protocol_correction")
 
+    def test_empty_paths_do_not_stand_in_for_an_external_delivery(self):
+        run = self.review()
+        self.assertEqual(self.finish(run, delivery="fulfilled", artifacts=[{"path": ""}, {"uri": "   "}]),
+                         "protocol_correction")
+        external = [{"note": "Results are in the shared instrument archive, collection 81."},
+                    {"uri": "https://example.org/archive/81"}]
+        self.assertEqual(self.finish(self.review(run["id"]), delivery="fulfilled", artifacts=external), "complete")
+        reply, = [m for m in self.service.snapshot(self.sid)["conversation"] if m["kind"] == "response"]
+        self.assertEqual(reply["outputs"]["artifacts"], external)
+
     def test_fulfilled_delivery_keeps_the_current_core_answer_without_republishing_it(self):
         from aros_research.views import conversation
 
@@ -199,6 +209,21 @@ class WorkEndTests(unittest.TestCase):
         review = self.review()
         self.assertEqual(self.finish(review, delivery="fulfilled"), "protocol_correction")
         write_capture(self.step["run_id"])
+        self.assertEqual(self.finish(self.review(review["id"]), delivery="fulfilled"), "complete")
+
+    def test_a_failed_file_does_not_hide_an_independent_core_reference(self):
+        outputs = {"source_run_id": self.step["run_id"], "artifacts": [{"path": "missing.csv"}],
+                   "files": [], "file_errors": [{"artifact_index": 0, "code": "missing"}]}
+        def publish():
+            with self.service.store.transaction(self.sid):
+                self.service.db.execute("UPDATE research_steps SET trace_record=:value WHERE id=:step",
+                    {"value": json.dumps({"outputs": outputs}), "step": self.step["id"]})
+
+        publish()
+        review = self.review()
+        self.assertEqual(self.finish(review, delivery="fulfilled"), "protocol_correction")
+        outputs["artifacts"].append({"uri": "https://example.org/archive/81"})
+        publish()
         self.assertEqual(self.finish(self.review(review["id"]), delivery="fulfilled"), "complete")
 
     def test_old_answer_does_not_fulfil_a_revised_goal(self):
