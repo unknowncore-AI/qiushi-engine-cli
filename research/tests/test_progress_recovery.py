@@ -12,7 +12,7 @@ from aros_research.core.store import encode
 from aros_research.database import connect
 from aros_research.observers import copilot, runs
 from aros_research.observers.lineage import lineage
-from aros_research.progress import context, sources, spectrum
+from aros_research.progress import context, service as progress, sources, spectrum
 
 
 class ProgressRecovery(TestCase):
@@ -23,6 +23,54 @@ class ProgressRecovery(TestCase):
         self.service = ResearchService(db, None)
         self.sid = self.service.create_session("Check the residuals.", scope={"user_id": "u", "workspace_id": "w"},
             workspace_root=str(root), model={"model": "fixture"}, sync_instruction_files=False)["id"]
+
+    def _progress_admission(self):
+        service = self.service
+        job = progress.admit(service, self.sid)
+        run = service.store.require("research_progress_jobs", job)["run_id"]
+        service.gateway = gateway = Mock()
+        gateway.pending_tools.return_value = []
+        gateway.usage.return_value = {}
+        gateway.create.side_effect = lambda spec, command: {
+            "spec": spec, "status": "ready", "revision": 1, "last_event_seq": 1, "messages": []}
+        return job, run, gateway
+
+    def test_progress_admission_honors_pause_and_defers_live_runs(self):
+        service = self.service
+        job, run, gateway = self._progress_admission()
+        service.pause(self.sid, include_snapshot=False)
+        self.assertEqual(progress.advance(service, job)["state"], "running")
+        gateway.create.assert_not_called()
+        gateway.state.assert_not_called()
+        gateway.control_domain.return_value = {"session_id": self.sid}
+        service.resume(self.sid, expected_domain_revision=1, include_snapshot=False)
+        gateway.state.return_value = {"run_id": run, "status": "running", "revision": 2}
+        self.assertEqual(progress.advance(service, job)["state"], "running")
+        gateway.create.assert_called_once()
+        gateway.get.assert_not_called()
+        gateway.usage.assert_not_called()
+
+    def test_progress_collects_a_run_that_finished_while_admission_was_recorded(self):
+        service, sid = self.service, self.sid
+        job, run, gateway = self._progress_admission()
+
+        def finished(run_id):
+            saved = service.store.one("SELECT status FROM research_observer_runs WHERE run_id=:run", {"run": run_id})
+            self.assertEqual(saved["status"], "ready")
+            return {"run_id": run_id, "status": "completed", "revision": 6}
+
+        gateway.state.side_effect = finished
+        gateway.get.return_value = {
+            "spec": {"run_id": run, "domain": {"kind": "observer", "session_id": sid}, "model": {"model": "fixture"}},
+            "status": "completed", "revision": 6, "last_event_seq": 12, "messages": [],
+            "result": {"content": [{"type": "text", "text": encode({
+                "summary": "Check the residuals.", "focus": "", "phases": [], "next": []})}]}}
+        published = progress.advance(service, job)
+        self.assertEqual((published["state"], published["run_id"]), ("published", run))
+        self.assertEqual(progress.advance(service, job), published)
+        gateway.create.assert_called_once()
+        gateway.get.assert_called_once_with(run)
+        gateway.usage.assert_called_once_with(run)
 
     def test_running_observer_advances_the_trace_only_when_new_events_arrive(self):
         service = self.service

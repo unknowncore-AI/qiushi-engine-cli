@@ -555,6 +555,11 @@ def advance(service, job_id):
                 outcome = runs.outcome(snapshot)
         else:
             outcome = runs.advance(service, job["run_id"], handlers)
+            # A create receipt describes admission. The Run can finish while
+            # recording that receipt, before another page of jobs is scheduled.
+            if (row["status"] == "pending_create" and outcome["status"] == "ready"
+                    and service.gateway.state(job["run_id"])["status"] == "completed"):
+                outcome = runs.advance(service, job["run_id"], handlers)
         if not held and models.recover(service, job, outcome):
             job = service.store.require("research_progress_jobs", job_id)
             outcome = runs.advance(service, job["run_id"], handlers)
