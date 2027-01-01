@@ -14,6 +14,11 @@ from .state import LongMemoryState, initialize
 from .agent import TASK_GUIDANCE, finalization, memory_tools, work_directory
 
 
+def _view_run_rows(db, owner):
+    """Project durable Run observations needed by the published job view."""
+    return db.execute("""SELECT run_id,branch_id,cursor,snapshot,observations
+        FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid""", {"owner": owner}).fetchall()
+
 class AdmissionChanged(Conflict):
     """The saved plan changed before any job or Run was reserved."""
 
@@ -218,7 +223,9 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
 
     def get(self, job_id, *, child_after=None, child_limit=100):
         job = self._job(job_id)
-        return self._view(job, self.runs.rows("long-memory:" + job_id), complete=True,
+        with transaction(self.path) as db:
+            rows = _view_run_rows(db, "long-memory:" + job_id)
+        return self._view(job, rows, complete=True,
                           child_after=child_after, child_limit=child_limit)
 
     def run_snapshot(self, job_id, run_id, *, db=None):
