@@ -1,4 +1,5 @@
 """The last applicable Spirit response owns the transition out of a research Loop."""
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -173,6 +174,39 @@ class WorkEndTests(unittest.TestCase):
 
         run = self.review(run["id"])
         self.assertEqual(self.finish(run, delivery="fulfilled", artifacts=[]), "protocol_correction")
+
+    def test_fulfilled_delivery_keeps_the_current_core_answer_without_republishing_it(self):
+        from aros_research.views import conversation
+
+        with self.service.store.transaction(self.sid):
+            original = self.service.store.message(self.sid, self.step["role"], [{"type": "text", "text": "Fit β"}],
+                kind="response", step_id=self.step["id"], source_run_id=self.step["run_id"])
+        self.assertEqual(self.finish(self.review(), delivery="fulfilled"), "complete")
+        answer, = conversation(self.service, self.sid, response_step_id=self.step["id"])["items"]
+        self.assertEqual(answer["id"], original)
+
+    def test_fulfilled_delivery_only_counts_files_bound_to_this_goal_and_step(self):
+        checkpoint = json.loads(self.step["checkpoint"])
+        checkpoint["outputs"] = {"source_run_id": self.step["run_id"],
+                                 "files": [{"path": "fit.csv", "mode": "snapshot"}]}
+        def write_capture(run):
+            checkpoint["workspace_capture"] = {"command_id": "step-files:" + run}
+            with self.service.store.transaction(self.sid):
+                self.service.db.execute("UPDATE research_steps SET checkpoint=:value WHERE id=:step",
+                    {"value": json.dumps(checkpoint), "step": self.step["id"]})
+
+        write_capture("superseded")
+        review = self.review()
+        self.assertEqual(self.finish(review, delivery="fulfilled"), "protocol_correction")
+        write_capture(self.step["run_id"])
+        self.assertEqual(self.finish(self.review(review["id"]), delivery="fulfilled"), "complete")
+
+    def test_old_answer_does_not_fulfil_a_revised_goal(self):
+        with self.service.store.transaction(self.sid):
+            self.service.store.message(self.sid, self.step["role"], [{"type": "text", "text": "Fit α"}],
+                kind="response", step_id=self.step["id"], source_run_id=self.step["run_id"])
+        self.service.revise_goal(self.sid, "Apply the correction.", reason="New conditions", expected_revision=1)
+        self.assertEqual(self.finish(self.review(), delivery="fulfilled"), "protocol_correction")
 
     def test_changed_goal_does_not_silently_cancel_a_delivery(self):
         self.service.revise_goal(self.sid, "Include uncertainty.", reason="clarification", expected_revision=1)

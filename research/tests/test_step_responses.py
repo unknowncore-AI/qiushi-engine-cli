@@ -137,6 +137,14 @@ class StepResponseTests(unittest.TestCase):
         self.assertEqual(resumed["status"], "running")
         self.assertNotIn("handoff_error", resumed)
 
+    def test_explicit_fulfilment_requires_a_publication_even_without_a_separate_delivery_loop(self):
+        from aros_research.spirit.boundary import _outcome
+
+        review = self._closing_run()
+        self._finish(review, handoff={"state": "End", "delivery": "fulfilled"}, message="  ", artifacts=[{}])
+        self.assertEqual(_outcome(self.service, review["id"])["status"], "protocol_correction")
+        self.assertEqual(conversation(self.service, self.sid, response_step_id=self.step)["items"], [])
+
     def test_final_handoff_can_cite_a_core_answer_without_replacing_its_files(self):
         service, sid = self.service, self.sid
         core = service.store.require("research_runs", self.run)
@@ -171,6 +179,8 @@ class StepResponseTests(unittest.TestCase):
                                                step_id=self.step, source_run_id="parallel", source_tool_call_id="other")
         before = conversation(self.service, self.sid)["items"]
         self.assertIsNone(self._finish(review, published_message_id=other))
+        from aros_research.spirit.boundary import _outcome
+        self.assertEqual(_outcome(self.service, review["id"])["status"], "protocol_correction")
         self.assertEqual(conversation(self.service, self.sid, response_step_id=self.step)["items"], [])
         self.assertEqual(conversation(self.service, self.sid)["items"], before)
 

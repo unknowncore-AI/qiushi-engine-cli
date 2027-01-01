@@ -335,6 +335,12 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
     def save(status, **fields):
         return _save_outcome(service, run, review, status, command_id=command_id, **fields)
 
+    def reject(error):
+        corrections = review.get("protocol_corrections", 0)
+        if run["status"] == "completed" and corrections < MAX_PROTOCOL_CORRECTIONS:
+            return save("protocol_correction", error=error, protocol_corrections=corrections + 1)
+        return save("needs_attention", error=error)
+
     session = service.store.require("research_sessions", run["session_id"])
     latest = service.store.one(LATEST_STEP, {"session": run["session_id"]})
     if (session["cancelled"] or session["current_loop"] != review["loop_id"]
@@ -395,13 +401,8 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
                      "Use the task's control action to cancel work that is no longer needed, or return Continue "
                      "with the remaining research responsibility. If a necessary input is missing, use the "
                      "existing decision or wait tool. Preserve completed results and the original goal.")
-    if error and run["status"] == "completed":
-        corrections = review.get("protocol_corrections", 0)
-        if corrections < MAX_PROTOCOL_CORRECTIONS:
-            return save("protocol_correction", error=error,
-                                 protocol_corrections=corrections + 1)
     if error:
-        return save("needs_attention", error=error)
+        return reject(error)
     if decision in {"complete", "stop"}:
         from aros_research.loop_work import view
         work = view(service, run["session_id"], exclude_run_id=run["id"])
@@ -412,7 +413,7 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
     result = {"completion_reason": reason} if reason else {}
     if review.get("routing"):
         from aros_research.core.loops import agreed_delivery_of_active_research
-        from .publication import publish_handoff
+        from .publication import core_delivered, publish_handoff
         if decision == "complete" and "delivery_goal_revision" in review:
             result["delivery"] = handoff.get("delivery") or "pending"
         if next_loop is not None:
@@ -425,19 +426,14 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
             final = (result["delivery"] != "pending" if "delivery" in result else
                      not agreed_delivery_of_active_research(service, run["session_id"], legacy=True))
         publication = publish_handoff(service, run, record, final=final)
-        if (final and result.get("delivery") == "fulfilled"
-                and (not publication or not publication[0])):
-            corrections = review.get("protocol_corrections", 0)
-            return save(
-                "protocol_correction" if corrections < MAX_PROTOCOL_CORRECTIONS else "needs_attention",
-                error=(
-                    "Delivery was marked fulfilled, but no user-facing publication was created. "
-                    "Put the reply, an existing published_message_id, or the file references in "
-                    "top-level message, published_message_id or artifacts; otherwise use "
-                    "handoff.delivery=pending."
-                ),
-                protocol_corrections=corrections + 1 if corrections < MAX_PROTOCOL_CORRECTIONS else corrections,
-            )
+        if final and decision == "complete" and (not publication or not publication[0]):
+            if record.get("published_message_id") not in (None, ""):
+                return reject("The published_message_id does not identify an available answer from this Step. "
+                              "Use its active communication receipt or put the intended reply in message.")
+            if handoff.get("delivery") == "fulfilled" and not core_delivered(service, run, review):
+                return reject("Delivery was marked fulfilled, but there is no user-facing publication for this Step. "
+                              "Use top-level message, published_message_id or artifacts. For an earlier or external "
+                              "delivery, tell the person where to find it in message.")
         if final and publication:
             message_id, created = publication
             if message_id and not created:

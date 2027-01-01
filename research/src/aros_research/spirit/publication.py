@@ -130,17 +130,45 @@ def _deliver_spirit(service, run, message_id, *, reuse=False):
         "result": snapshot.get("result")})
 
 
+def core_delivered(service, run, review):
+    """An answer or file already published by this Step needs no second publication."""
+    from aros_research.outputs import visible_files
+    from aros_research.storage.sql import json_text, read_json_metadata
+
+    def select(checkpoint):
+        revision = json_text(service.db.dialect, checkpoint, "goal_revision")
+        capture = json_text(service.db.dialect, checkpoint, "workspace_capture", "command_id")
+        return service.store.one(f"""SELECT s.run_id, {capture} AS capture,
+                COALESCE(s.trace_record, s.checkpoint) AS record, m.content
+            FROM research_steps s LEFT JOIN research_messages m ON m.session_id=s.session_id
+                AND m.step_id=s.id AND m.source_run_id=s.run_id AND m.actor=s.role
+                AND m.kind='response' AND m.recipient IS NULL
+            WHERE s.id=:step AND s.session_id=:session AND s.loop_id=:loop
+                AND s.status='committed' AND {revision}=:revision""",
+            {"session": run["session_id"], "step": run["step_id"], "loop": review["loop_id"],
+             "revision": str(review["goal_revision"])})
+
+    row = read_json_metadata(service.db, select, "s.checkpoint")
+    if not row:
+        return False
+    if row["content"] and any(block.get("text", "").strip() for block in json.loads(row["content"])):
+        return True
+    outputs = json.loads(row["record"]).get("outputs")
+    return bool(outputs and outputs.get("source_run_id") == row["run_id"]
+                and visible_files(outputs, row["capture"], row["run_id"]).get("files"))
+
+
 def publish_handoff(service, run, record, *, final):
     """Route privately. Keep deliveries and replies explicitly assigned to this Run."""
     text = record.get("message")
-    if text and (final or service.store.one(
+    if isinstance(text, str) and text.strip() and (final or service.store.one(
             "SELECT message_id FROM research_replies WHERE run_id=:run AND state='awaiting' LIMIT 1",
             {"run": run["id"]})):
         prior = _recent_communication(service, run, [{"type": "text", "text": text}])
         if not prior:
             return publish_result(service, run, record)
         record = {**record, "published_message_id": prior["id"]}
-    if record.get("artifacts"):
+    if record.get("artifacts") and (not final or any(record["artifacts"])):
         # A saved handoff can attach files to an existing publication.
         return publish_result(service, run, {**record, "message": ""})
     if final and record.get("published_message_id") is not None:
