@@ -14,6 +14,15 @@ from .state import LongMemoryState, initialize
 from .agent import TASK_GUIDANCE, finalization, memory_tools, work_directory
 
 
+def _control_records(db, job_id, owner):
+    """Read only the control fields; model inputs stay in durable storage."""
+    job = db.execute("SELECT status,kind,outputs FROM long_memory_jobs WHERE job_id=:job",
+                     {"job": job_id}).fetchone()
+    rows = db.execute("SELECT branch_id FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid",
+                      {"owner": owner}).fetchall()
+    return job, rows
+
+
 class AdmissionChanged(Conflict):
     """The saved plan changed before any job or Run was reserved."""
 
@@ -41,7 +50,6 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
             initialize(db)
         finally:
             db.close()
-
     def _register_run(self, owner, branch_id, spec):
         ensure = getattr(self.runs.gateway, "ensure_directory", None)
         if ensure:
@@ -459,14 +467,13 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
             raise ValueError("Use pause, resume or cancel")
         owner = "long-memory:" + job_id
         with self._write_job(job_id) as db:
-            job = db.execute("SELECT * FROM long_memory_jobs WHERE job_id=:job", {"job": job_id}).fetchone()
+            job, rows = _control_records(db, job_id, owner)
             if job is None:
                 raise KeyError(job_id)
             if job["status"] == "publishing":
                 raise Conflict("Recover the publication receipt before changing control")
             if job["status"] == "published":
                 return self.get(job_id)
-            rows = db.execute("SELECT * FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid", {"owner": owner}).fetchall()
             repeated = db.execute("SELECT operation FROM auxiliary_commands WHERE command_id=:command",
                                   {"command": "aux-" + digest([owner, rows[0]["branch_id"], command_id])}).fetchone()
             if repeated and repeated["operation"] != operation:
