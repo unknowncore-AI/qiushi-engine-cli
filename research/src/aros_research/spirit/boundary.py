@@ -425,7 +425,8 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
             final = (result["delivery"] != "pending" if "delivery" in result else
                      not agreed_delivery_of_active_research(service, run["session_id"], legacy=True))
         publication = publish_handoff(service, run, record, final=final)
-        if final and result.get("delivery") == "fulfilled" and not publication:
+        if (final and result.get("delivery") == "fulfilled"
+                and (not publication or not publication[0])):
             corrections = review.get("protocol_corrections", 0)
             return save(
                 "protocol_correction" if corrections < MAX_PROTOCOL_CORRECTIONS else "needs_attention",
