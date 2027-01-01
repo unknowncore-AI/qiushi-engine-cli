@@ -2,12 +2,13 @@ mod table;
 
 use super::super::views::{FileRoot, SessionFiles};
 use super::super::{display, ResearchApi, Result, Value};
-use super::{clip, paint, plot::Plot, Tone, View};
+use super::{clip, grapheme_width, paint, plot::Plot, Tone, View};
 use aros_protocol::{DirectoryEntry, DirectoryListing, EntryKind};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::{sync::mpsc, thread};
 use table::Table;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub(super) struct Browser {
     files: Option<SessionFiles>,
@@ -84,14 +85,18 @@ fn name(entry: &DirectoryEntry) -> &str {
     entry.path.rsplit('/').next().unwrap_or_default()
 }
 
+fn label_width(text: &str) -> usize {
+    text.graphemes(true).map(grapheme_width).sum()
+}
+
 pub(super) fn fit_name(name: &str, width: usize) -> String {
-    if name.width() <= width || width < 4 {
+    if label_width(name) <= width || width < 4 {
         return clip(name, width);
     }
     let mut start = name.len();
     let mut tail_width = 0;
-    for (i, ch) in name.char_indices().rev() {
-        let cells = ch.width().unwrap_or(0);
+    for (i, grapheme) in name.grapheme_indices(true).rev() {
+        let cells = grapheme_width(grapheme);
         if tail_width + cells > width / 2 {
             break;
         }
@@ -105,15 +110,25 @@ pub(super) fn fit_name(name: &str, width: usize) -> String {
 
 pub(super) fn shorten_path(path: &str, width: usize) -> String {
     let clean = display::plain(path).replace(['\t', '\n'], " ");
-    if clean.width() <= width {
+    if label_width(&clean) <= width {
         return clean;
     }
-    for (idx, _) in clean.match_indices('/') {
-        if idx + 1 < clean.len() && 1 + clean[idx..].width() <= width {
-            return format!("…{}", &clean[idx..]);
+    // Walk from the filename, measuring each component once. Old traces
+    // may contain both separators even when opened on a different OS.
+    let path = clean.trim_end_matches(['/', '\\']);
+    let mut start = path.len();
+    let mut used = 1; // ellipsis
+    for (idx, _) in path.rmatch_indices(['/', '\\']) {
+        used += label_width(&path[idx..start]);
+        if used > width {
+            break;
         }
+        start = idx;
     }
-    fit_name(clean.rsplit('/').next().unwrap_or(&clean), width)
+    if start < path.len() {
+        return format!("…{}", &path[start..]);
+    }
+    fit_name(path.rsplit(['/', '\\']).next().unwrap_or(path), width)
 }
 
 fn folder_order(entry: &DirectoryEntry) -> (bool, bool, &str, u64, &str) {
@@ -1343,6 +1358,20 @@ mod tests {
         assert!(browser.rows(38, 16).join("").contains("2/32"));
         assert_eq!(browser.rows(24, 8)[1], "1,31");
         assert!(browser.rows(38, 16).join("").contains("2/32"));
+    }
+
+    #[test]
+    fn mixed_paths_keep_the_last_folder_and_complete_filename_characters() {
+        assert_eq!(
+            shorten_path(r"D:\实验\Sessions\S1001A01/deliverables\测量 B.csv", 27),
+            r"…/deliverables\测量 B.csv"
+        );
+        assert_eq!(shorten_path(r"D:\实验\Sessions\测量 B\", 8), r"…\测量 B");
+        let label = fit_name("calibration-👩‍🔬.csv", 12);
+        assert!(label.ends_with(".csv"));
+        assert!(!label.contains('🔬') || label.ends_with("👩‍🔬.csv"));
+        let label = shorten_path("data/👩‍🔬.csv", 11);
+        assert!(label_width(&label) <= 11 && label.ends_with(".csv"));
     }
 
     #[test]

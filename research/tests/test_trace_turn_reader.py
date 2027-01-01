@@ -663,6 +663,37 @@ class TurnReaderTests(TestCase):
             self.assertEqual(current["scaling_result"], {"status": "failed", "total": 2, "completed": 1})
             self.assertEqual(load.call_count, 2)
 
+    def test_task_links_skip_active_output_and_unrelated_turns_in_both_directions(self):
+        call = 'query."光谱"/red'
+        parent = self.export(self.run, [("other", "read"), (call, "knowledge")])
+        child = "lookup"
+        register_related_run(self.service, {**self.spec, "run_id": child,
+            "domain": {**self.spec["domain"], "kind": "research_task", "id": "knowledge:live"}}, "Knowledge")
+        support_results.register(self.service, "knowledge", "live", session_id=self.sid,
+                                 origin_run_id=self.run, tool_call_id=call)
+        path = self.export(child, [("paper", "read")])
+        for run in (self.run, child):
+            cmd = {"cmd": f"trace-native:{self.sid}:{run}"}
+            saved = json.loads(self.service.store.one(
+                "SELECT payload FROM research_outbox WHERE command_id=:cmd", cmd)["payload"])
+            index = saved["projection"]
+            index["pages"] = {"active": {"output.md": "波" * 200000}}
+            turn = index["turns"].pop("measurement")
+            turn["tool_ids"].extend(f"sibling-{n}" for n in range(1000))
+            key = 'turn."光谱"'
+            index["turns"] = {"active": {"ordinal": 0, "page_available": False},
+                              "later": {"ordinal": 10, "page_available": True, "directory": "Turn_10",
+                                        "tool_ids": ["unrelated"] * 1000}, key: turn}
+            for tool in index["tools"].values():
+                tool["turn"] = key
+            self.service.db.execute("UPDATE research_outbox SET payload=:payload WHERE command_id=:cmd",
+                                    {**cmd, "payload": json.dumps(saved, ensure_ascii=False)})
+        with patch.object(json, "loads", wraps=json.loads) as decode:
+            self.assertEqual(trace_tools.read_turn(self.service, self.sid, parent, 2)["related_traces"], [path])
+            self.assertEqual(trace_tools.read_turn(self.service, self.sid, path, 1)["requested_by"],
+                             {"kind": "trace_tool", "path": parent, "call": 2})
+            self.assertLess(max(len(args[0]) for args, _ in decode.call_args_list), 4096)
+
     def test_live_knowledge_child_links_to_the_exact_request_after_parent_export(self):
         child = "live-child"
         register_related_run(self.service, {**self.spec, "run_id": child,
