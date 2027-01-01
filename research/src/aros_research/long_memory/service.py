@@ -481,5 +481,5 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         return self.sync(job_id)
 
     def recover(self):
-        return [self.publish(job_id) if self._job(job_id)["status"] == "publishing" else self.sync(job_id)
+        return [self.publish(job_id) if self._job(job_id, fields="status")["status"] == "publishing" else self.sync(job_id)
                 for job_id in self.pending_ids()]

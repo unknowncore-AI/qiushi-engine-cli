@@ -85,6 +85,21 @@ class MemoryCadence(TestCase):
                             "Research-Relay": {"tx_task": "Measure", "rx_task": "Interpret"}}}
             for n in numbers])
 
+
+    def test_memory_recovery_status_does_not_copy_job_payloads(self):
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO long_memory_jobs
+                (job_id,session_id,kind,source_revision,request,status,outputs,errors,publication_request)
+                VALUES('status-only','lab','dense',0,:request,'running',:outputs,:errors,:publication)""",
+                       {"request": json.dumps({"messages": [{"content": "x" * 200000}]}),
+                        "outputs": json.dumps({"history": "x" * 200000}),
+                        "errors": json.dumps({"message": "x" * 200000}),
+                        "publication": json.dumps({"text": "x" * 200000})})
+        row = self.memory._job("status-only", fields="status")
+        self.assertEqual(row["status"], "running")
+        self.assertNotIn("request", row)
+        self.assertNotIn("outputs", row)
+
     def publish_dense(self, plan):
         self.assertEqual(plan["kind"], "dense")
         with transaction(self.memory.path, write=True, owner=("long-memory-session", "lab")) as db:
