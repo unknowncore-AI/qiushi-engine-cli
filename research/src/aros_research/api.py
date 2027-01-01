@@ -256,13 +256,12 @@ class ResearchApplication:
         from .core.store import encode
         from .human_identity import current_user_id
 
-        if (query.get("view") != ["receipt"] or not isinstance(command_id, str) or
-                not command_id or project_access is not None):
+        if not isinstance(command_id, str) or not command_id or project_access is not None:
             return self._create(payload, query, command_id, project_access)
 
         # A second connection can arrive while the first is queued or still
-        # preparing its directories. Share only identical personal requests.
-        key = current_user_id(), command_id
+        # preparing its directories. A full Session and a receipt are distinct replies.
+        key = current_user_id(), command_id, query.get("view", ["full"])[0]
         with self._launch_lock:
             active = self._creating.get(key)
             if active is None:

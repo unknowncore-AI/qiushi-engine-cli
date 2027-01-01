@@ -297,7 +297,7 @@ impl Materials {
                     Some(body),
                 )
             };
-            if !receipt {
+            if api.shared.is_some() {
                 return send();
             }
             // On a lost reply, rejoin the original creation including its

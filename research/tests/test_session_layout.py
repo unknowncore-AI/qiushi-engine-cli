@@ -67,7 +67,12 @@ class SessionLayoutTests(unittest.TestCase):
         self.assertEqual(len({item["id"] for item in receipts}), waiting.parties)
         self.assertEqual(host.ensure_directories.call_count, waiting.parties)
 
-    def test_create_receipt_joins_inflight_directory_work_only_for_identical_inputs(self):
+    def test_create_joins_inflight_directory_work_only_for_identical_inputs(self):
+        for query in ("?view=receipt", ""):
+            with self.subTest(query=query):
+                self._check_inflight_create(query)
+
+    def _check_inflight_create(self, query):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event
         from aros_research.api import ApiError
@@ -78,7 +83,7 @@ class SessionLayoutTests(unittest.TestCase):
         host = Mock(spec=["ensure_directories"])
         entered, release, waiting = Event(), Event(), Event()
         app = ResearchApplication(root, host)
-        path = "/v1/research/sessions?view=receipt"
+        path = "/v1/research/sessions" + query
         body = {"command_id": "open", "goal": "Measure", "tools": [], "model": {"model": "fixture"},
                 "workspace_root": root, "scope": {"user_id": "u", "workspace_id": "w"},
                 "sync_instruction_files": False}
@@ -112,6 +117,7 @@ class SessionLayoutTests(unittest.TestCase):
             finally:
                 release.set()
             self.assertEqual(first.result(5), second.result(5))
+            self.assertEqual("original_goal" in second.result(), not query)
         host.ensure_directories.assert_called_once()
         self.assertFalse(app._creating)
         with self.assertRaises(CommandConflict):

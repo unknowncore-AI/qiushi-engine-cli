@@ -100,7 +100,7 @@ pub struct Goal {
     #[arg(long)]
     instructions_file: Option<PathBuf>,
     /// Reuse this ID when retrying the same request.
-    #[arg(long)]
+    #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
     command_id: Option<String>,
     /// Print the submitted session as JSON, or the result when waiting.
     #[arg(long = "json", id = "goal_json")]
@@ -1990,6 +1990,17 @@ mod startup_tests {
             "none"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn creation_rejects_an_empty_replay_id() {
+        for action in [vec!["run"], vec!["session", "create"]] {
+            let args = ["qiushi"]
+                .into_iter()
+                .chain(action)
+                .chain(["Measure", "--command-id", ""]);
+            assert!(crate::Args::try_parse_from(args).is_err());
+        }
     }
 
     #[test]
