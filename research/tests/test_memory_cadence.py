@@ -85,6 +85,23 @@ class MemoryCadence(TestCase):
                             "Research-Relay": {"tx_task": "Measure", "rx_task": "Interpret"}}}
             for n in numbers])
 
+
+    def test_memory_sync_reads_run_observations_without_copying_the_spec(self):
+        from aros_research.long_memory.batching import _sync_run_row
+
+        owner = "long-memory:sync"
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO auxiliary_runs
+                (owner,branch_id,run_id,spec,snapshot,cursor,observations,control_data)
+                VALUES(:owner,'dense:0','sync-run',:spec,:snapshot,2,:observations,'{}')""",
+                       {"owner": owner, "spec": json.dumps({"messages": [{"content": "x" * 200000}]}),
+                        "snapshot": json.dumps({"status": "completed", "last_event_seq": 2}),
+                        "observations": json.dumps({"tools": {}, "usage": {}})})
+            row = _sync_run_row(db, "lab", "job", owner, "dense:0")
+            self.assertEqual(row["run_id"], "sync-run")
+            self.assertEqual(row["latest_source"], None)
+            self.assertNotIn("spec", row)
+
     def publish_dense(self, plan):
         self.assertEqual(plan["kind"], "dense")
         with transaction(self.memory.path, write=True, owner=("long-memory-session", "lab")) as db:

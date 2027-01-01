@@ -22,6 +22,15 @@ from .model_view import READING_VIEW, READING_VIEWS, material, record, source, s
 def model_for(config, kind, module):
     return config["models"].get(f"{kind}.{module}", config["models"].get(kind, config["model"]))
 
+def _sync_run_row(db, session_id, job_id, owner, branch_id):
+    """Read the Run observation projection; model input is fetched only for repartition."""
+    return db.execute("""SELECT r.run_id,r.branch_id,r.cursor,r.snapshot,r.observations,
+        s.source_revision AS latest_source
+        FROM auxiliary_runs r
+        LEFT JOIN long_memory_sessions s ON s.session_id=:session AND s.active_job=:job AND s.enabled=1
+        WHERE r.owner=:owner AND r.branch_id=:branch""",
+        {"session": session_id, "job": job_id, "owner": owner, "branch": branch_id}).fetchone()
+
 
 def _fitting_end(low, high, fits):
     while low < high:
@@ -616,10 +625,7 @@ class BatchedMemory:
             if batch["split"] or batch["output"] is not None or batch["error"] or not batch["branch_id"]:
                 continue
             with transaction(self.path) as db:
-                row = dict(db.execute("""SELECT r.*,s.source_revision AS latest_source FROM auxiliary_runs r
-                    LEFT JOIN long_memory_sessions s ON s.session_id=:session AND s.active_job=:job AND s.enabled=1
-                    WHERE r.owner=:owner AND r.branch_id=:branch""",
-                    {"session": job["session_id"], "job": job_id, "owner": owner, "branch": batch["branch_id"]}).fetchone())
+                row = dict(_sync_run_row(db, job["session_id"], job_id, owner, batch["branch_id"]))
             run = project_run(row)
             observed.add(batch["branch_id"])
             snapshot = json.loads(row["snapshot"]) if row["snapshot"] else None
@@ -641,7 +647,10 @@ class BatchedMemory:
                          **{name: run[name] for name in ("planned_run_id", "native_created") if name in run}}
             elif run["status"] == "waiting" and run["waiting_reason"] in {"context_limit", "context_refresh"}:
                 if not has_work(json.loads(row["snapshot"])):
-                    self._repartition(job, batch, run, json.loads(row["spec"]))
+                    with transaction(self.path) as db:
+                        spec = db.execute("SELECT spec FROM auxiliary_runs WHERE owner=:owner AND branch_id=:branch",
+                                          {"owner": owner, "branch": batch["branch_id"]}).fetchone()
+                    self._repartition(job, batch, run, json.loads(spec["spec"]))
             elif (run["status"] in {"running", "ready"} and run["tool_results"] and not children["pending"]
                   and not snapshot.get("finalization") and row["latest_source"] is not None
                   and row["latest_source"] - job["source_revision"] >= job["request"]["config"]["sparse_interval"]):
