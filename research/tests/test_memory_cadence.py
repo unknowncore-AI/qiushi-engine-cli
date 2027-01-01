@@ -85,6 +85,47 @@ class MemoryCadence(TestCase):
                             "Research-Relay": {"tx_task": "Measure", "rx_task": "Interpret"}}}
             for n in numbers])
 
+    def test_pending_poll_does_not_copy_the_model_spec(self):
+        from aros_research.long_memory.observations import PendingRuns
+
+        owner = "long-memory:poll"
+        spec = json.dumps({"messages": [{"role": "user", "content": "x" * 200000}]})
+        snapshot = json.dumps({"status": "running", "last_event_seq": 1, "revision": 2})
+        observations = json.dumps({"tools": {}, "usage": {}})
+        control = json.dumps({"snapshot": {"status": "running", "last_event_seq": 1},
+                              "observations": {"cancelled_before_create": False,
+                                                "rejected_before_create": False}})
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO auxiliary_runs
+                (owner,branch_id,run_id,spec,snapshot,cursor,observations,control_data)
+                VALUES(:owner,'dense:0','run-0',:spec,:snapshot,0,:observations,:control)""",
+                       {"owner": owner, "spec": spec, "snapshot": snapshot,
+                        "observations": observations, "control": control})
+
+        row, = PendingRuns(self.memory.runs).rows(owner)
+        self.assertEqual(row["run_id"], "run-0")
+        self.assertEqual(json.loads(row["snapshot"])["revision"], 2)
+        self.assertNotIn("spec", row)
+
+    def test_replayed_published_revision_does_not_load_its_private_payloads(self):
+        from aros_research.long_memory.revisions import _command_revision
+
+        request = {"expected_ref": {"object_id": "o", "version_id": "v"},
+                   "modules": {"history": "new"}, "source": {"kind": "file"}}
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO long_memory_revisions
+                (session_id,revision,command_id,request,base_job,modules,bundle,publication,status,created_at,ref)
+                VALUES('lab',1,'replay',:request,'job',:modules,:bundle,:publication,'published','now',:ref)""",
+                       {"request": json.dumps(request), "modules": json.dumps({"history": "x" * 200000}),
+                        "bundle": json.dumps({"coverage": ["source"]}),
+                        "publication": json.dumps({"text": "x" * 200000}),
+                        "ref": json.dumps({"object_id": "o", "version_id": "v"})})
+        with transaction(self.memory.path) as db:
+            row = _command_revision(db, "lab", "replay")
+            self.assertEqual(row["status"], "published")
+            self.assertNotIn("modules", row)
+            self.assertNotIn("publication", row)
+
     def publish_dense(self, plan):
         self.assertEqual(plan["kind"], "dense")
         with transaction(self.memory.path, write=True, owner=("long-memory-session", "lab")) as db:
