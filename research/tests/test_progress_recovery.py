@@ -35,6 +35,19 @@ class ProgressRecovery(TestCase):
             "spec": spec, "status": "ready", "revision": 1, "last_event_seq": 1, "messages": []}
         return job, run, gateway
 
+    def test_first_explanation_rejoins_a_preview_without_promoting_failed_work(self):
+        def item(seq, kind, attempted=False):
+            return {"id": str(seq), "event_seq": seq, "kind": kind, "attempted": attempted}
+
+        queue = [item(5, "human_message"), item(6, "spirit_record"), item(8, "spirit_record"),
+                 item(1, "meta_trace", True), item(2, "meta_trace", True), item(3, "meta_trace", True)]
+        targets = [
+            {"source_id": "6", "source_ids": ["6", "2"], "previous_source_version": None},
+            {"source_id": "8", "source_ids": ["8", "1"], "previous_source_version": "retained"},
+        ]
+        progress._join_previews(queue, targets)
+        self.assertEqual([item["event_seq"] for item in queue], [5, 2, 6, 8, 1, 3])
+
     def test_progress_admission_honors_pause_and_defers_live_runs(self):
         service = self.service
         job, run, gateway = self._progress_admission()

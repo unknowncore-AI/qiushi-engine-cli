@@ -266,6 +266,21 @@ def _prepare(service, session_id):
                 "name_session": _name_session(service, session_id, queued)}
 
 
+def _join_previews(queued, targets):
+    # A Core preview has already updated the overview, but its first Step
+    # explanation still needs it alongside the review, before the batch cut.
+    previews = {item["id"] for item in queued if item.get("attempted") and item["kind"] == "meta_trace"}
+    if not previews:
+        return
+    order = {item["id"]: index for index, item in enumerate(queued)}
+    for target in targets:
+        first = order[target["source_id"]]
+        if target["previous_source_version"] is None and not queued[first].get("attempted"):
+            for ident in previews.intersection(target["source_ids"]):
+                order[ident] = first
+    queued.sort(key=lambda item: (order[item["id"]], item["event_seq"]))
+
+
 def admit(service, session_id):
     """Freeze one update; discover model metadata outside the writer lock."""
     prepared = _prepare(service, session_id)
@@ -292,6 +307,7 @@ def admit(service, session_id):
         return [item for item in items if item["id"] not in prepared["previews"]]
 
     targets = spectrum_sources.targets(service, session_id, step_sources(queued), config)
+    _join_previews(queued, targets)
     tools = [*native_tools, RESEARCH_READ]
     output_tokens = models.explanation_output_tokens(model, *fallbacks)
     trace_capacity = models.trace_capacity(model, *fallbacks, selection=selection)
