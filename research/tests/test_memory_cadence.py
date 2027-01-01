@@ -100,6 +100,24 @@ class MemoryCadence(TestCase):
         self.assertNotIn("request", row)
         self.assertNotIn("outputs", row)
 
+    def test_memory_recover_checks_status_before_loading_the_job(self):
+        from unittest.mock import patch
+
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO long_memory_jobs
+                (job_id,session_id,kind,source_revision,request,status,outputs,errors,publication_request)
+                VALUES('recover-status','lab','dense',0,'{}','running','{}','{}','{}')""")
+        original = self.memory._job
+
+        def checked(job_id, *, fields="*", db=None):
+            self.assertEqual(fields, "status")
+            return original(job_id, fields=fields, db=db)
+
+        with (patch.object(self.memory, "_job", side_effect=checked),
+              patch.object(self.memory, "pending_ids", return_value=["recover-status"]),
+              patch.object(self.memory, "sync", return_value="synced")):
+            self.assertEqual(self.memory.recover(), ["synced"])
+
     def publish_dense(self, plan):
         self.assertEqual(plan["kind"], "dense")
         with transaction(self.memory.path, write=True, owner=("long-memory-session", "lab")) as db:
