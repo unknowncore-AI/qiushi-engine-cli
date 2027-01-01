@@ -44,7 +44,7 @@ impl Item {
 
 pub(in crate::research) fn summary(status: &str) -> &str {
     match status.split(" · ").next().unwrap_or_default() {
-        "Research complete" => "Complete",
+        "Research loop ended" => "Loop ended",
         "Research in progress" => "Running",
         "Research is paused" => "Paused",
         "Research stopped" => "Stopped",

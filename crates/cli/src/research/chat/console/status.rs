@@ -71,8 +71,6 @@ impl Status {
             || status.starts_with("Reconnecting")
         {
             Tone::Star
-        } else if status.starts_with("Research complete") {
-            Tone::Success
         } else {
             Tone::Accent
         };

@@ -1003,7 +1003,7 @@ pub(super) fn report(
                     text.push_str("\n\nThe closing message could not be resolved.");
                 } else if data["answer"].is_null() {
                     text.push_str(if has_files(&data) {
-                        "\n\nNo closing answer."
+                        "\n\nNo closing text."
                     } else if display::file_errors(&data).next().is_some() {
                         "\n\nNo closing answer. None of the declared files were available in the snapshot."
                     } else if has_outputs(&data["outputs"]) {

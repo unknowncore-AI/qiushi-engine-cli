@@ -713,7 +713,7 @@ fn status_label(session: &Value) -> &str {
             "Research stopped at your request"
         }
         "idle" if super::wait::outcome(session) == Some("completed") => {
-            "Research complete · Ready for your next message"
+            "Research loop ended · Ready for your next message"
         }
         "idle" => "Ready for your next message",
         "active" | "running" => "Research in progress",
@@ -724,7 +724,7 @@ fn status_label(session: &Value) -> &str {
         "budget_exhausted" => {
             step_limit(session).map_or("Research budget reached", |(label, _)| label)
         }
-        "completed" => "Research complete",
+        "completed" => "Research loop ended",
         "cancelled" => "Research stopped",
         "cancelling" => "Stopping research",
         "failed" | "needs_attention" => "Research needs attention",
@@ -1743,7 +1743,7 @@ mod status_tests {
         assert_eq!(session["status"], "running");
         session["status"] = json!("paused");
         assert_eq!(status_label(&session), "Execution status unavailable");
-        assert!(status(&json!({"status":"completed"})).contains("Research complete"));
+        assert!(status(&json!({"status":"completed"})).contains("Research loop ended"));
         assert_eq!(
             status_label(&json!({"status":"completed","stopped_by_message_id":"m"})),
             "Research stopped at your request"
