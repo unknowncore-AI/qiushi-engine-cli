@@ -11,7 +11,8 @@ class PendingRuns(RunBindings):
 
     def rows(self, owner):
         with transaction(self.path) as db:
-            rows = db.execute(f"""SELECT r.* FROM auxiliary_runs r WHERE r.owner=:owner AND (
+            rows = db.execute(f"""SELECT r.run_id,r.branch_id,r.cursor,r.snapshot,r.observations
+                FROM auxiliary_runs r WHERE r.owner=:owner AND (
                 {pending_run(db.dialect, control='r.control_data', cursor='r.cursor')} OR EXISTS(
                     SELECT 1 FROM long_memory_batches b WHERE 'long-memory:'||b.job_id=r.owner
                     AND b.branch_id=r.branch_id AND b.split=0 AND b.output IS NULL AND b.error IS NULL))

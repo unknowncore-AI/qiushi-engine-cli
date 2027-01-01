@@ -85,6 +85,28 @@ class MemoryCadence(TestCase):
                             "Research-Relay": {"tx_task": "Measure", "rx_task": "Interpret"}}}
             for n in numbers])
 
+    def test_pending_poll_does_not_copy_the_model_spec(self):
+        from aros_research.long_memory.observations import PendingRuns
+
+        owner = "long-memory:poll"
+        spec = json.dumps({"messages": [{"role": "user", "content": "x" * 200000}]})
+        snapshot = json.dumps({"status": "running", "last_event_seq": 1, "revision": 2})
+        observations = json.dumps({"tools": {}, "usage": {}})
+        control = json.dumps({"snapshot": {"status": "running", "last_event_seq": 1},
+                              "observations": {"cancelled_before_create": False,
+                                                "rejected_before_create": False}})
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO auxiliary_runs
+                (owner,branch_id,run_id,spec,snapshot,cursor,observations,control_data)
+                VALUES(:owner,'dense:0','run-0',:spec,:snapshot,0,:observations,:control)""",
+                       {"owner": owner, "spec": spec, "snapshot": snapshot,
+                        "observations": observations, "control": control})
+
+        row, = PendingRuns(self.memory.runs).rows(owner)
+        self.assertEqual(row["run_id"], "run-0")
+        self.assertEqual(json.loads(row["snapshot"])["revision"], 2)
+        self.assertNotIn("spec", row)
+
     def publish_dense(self, plan):
         self.assertEqual(plan["kind"], "dense")
         with transaction(self.memory.path, write=True, owner=("long-memory-session", "lab")) as db:
