@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 from email.message import Message as HeaderMessage
 from http.client import IncompleteRead
 import json
@@ -513,7 +514,32 @@ class HttpHarnessClient:
         query = {"offset": offset, "limit": limit}
         if event is not None:
             query["event"] = event
-        return self._json(self._run_path(run_id) + "/input-page?" + urlencode(query))
+        path = self._run_path(run_id)
+        try:
+            return self._json(path + "/input-page?" + urlencode(query))
+        except HarnessError as exc:
+            if event is not None or exc.status != 404 or exc.error.get("code") != "http_error":
+                raise
+
+        # Older Hosts expose only the initial JSON. Preserve its original
+        # byte offsets without re-encoding the messages or loading every page.
+        if not 1 <= limit <= 32768 or not 0 <= offset < 2**31 - 1 - 4 * limit:
+            raise ValueError("Invalid input offset or page size")
+        size = 4 * limit + 1
+        with self._open(path + "/initial-messages") as stream:
+            remaining = offset
+            while remaining:
+                block = stream.read(min(remaining, 65536))
+                if not block:
+                    raise ValueError("Use the offset from the previous input page")
+                remaining -= len(block)
+            raw = stream.read(size)
+        if not raw:
+            raise ValueError("Use the offset from the previous input page")
+        text = codecs.utf_8_decode(raw, "strict", len(raw) < size)[0][:limit]
+        used = len(text.encode())
+        return {"text": text, "offset": offset, "next_offset": offset + used if used < len(raw) else None,
+                "offset_unit": "bytes", "media_type": "application/json"}
 
     def read_tool_call(self, run_id, tool_call_id):
         return self._json(self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe=""))
