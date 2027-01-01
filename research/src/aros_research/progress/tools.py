@@ -100,7 +100,8 @@ def research_read(service, job):
         short = arguments["source_id"]
         source = request.get("source_refs", {}).get(short)
         previous = short == "previous" and request.get("previous") is not None
-        if source is None and not previous:
+        goal = short in ("original_goal", "current_goal") and request.get("goal")
+        if source is None and not previous and not goal:
             raise ValueError(f"Unknown Progress source ID: {short}")
         if source and source.get("native_source"):
             return original(run, {**call, "arguments": {
@@ -110,7 +111,20 @@ def research_read(service, job):
         if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
             raise ValueError("Use a nonnegative character offset and positive read size")
         limit = min(limit, MAX_SOURCE_PAGE)
-        if previous:
+        if goal:
+            session = job["session_id"]
+            if session != request["session_id"] or session != run["spec"]["domain"]["session_id"]:
+                raise ValueError("Goal belongs to another research session")
+            if short == "original_goal":
+                row = service.store.one("SELECT original_goal AS goal FROM research_sessions WHERE id=:session",
+                                        {"session": session})
+            else:
+                row = service.store.one("SELECT goal FROM research_goals WHERE session_id=:session AND revision=:revision",
+                                        {"session": session, "revision": goal["revision"]})
+            if row is None:
+                raise KeyError("The requested goal is unavailable")
+            content = row["goal"]
+        elif previous:
             content = previous_view(request["previous"], source_names())
         elif source.get("explanation_source"):
             from aros_research import step_explanations

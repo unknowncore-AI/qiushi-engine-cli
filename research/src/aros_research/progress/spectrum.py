@@ -135,9 +135,7 @@ def _source_input(service, source, previews):
         fresh = [item]
     target = {"source_id": fresh[0]["id"], "source_ids": [item["id"] for item in fresh], "step_id": step_id,
               "ordinal": payload["step"]["ordinal"] if payload["step"] else 0, "evidence_refs": refs}
-    goal = payload["goal"]
-    request = {"session_id": sid, "goal": {"original": context._excerpt(payload["original_goal"], 3_000),
-                "current": context._excerpt(goal["goal"], 3_000), "revision": goal["revision"]},
+    request = {"session_id": sid, "goal": context.goal_view(payload["original_goal"], payload["goal"]),
                "previous": None, "fresh": fresh}
     return request, target, payload.get("previous_source_version")
 
