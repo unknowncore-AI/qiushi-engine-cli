@@ -5,7 +5,7 @@ from os import sep
 import posixpath
 from urllib.parse import unquote, urlsplit
 
-from .storage.sql import json_text
+from .storage.sql import json_text, read_json_metadata
 
 
 OPERATION = "message_outputs"
@@ -236,10 +236,18 @@ def workspace_reference(item):
                for value in (ref.get("uri"), ref.get("path")))
 
 
+def external_references(outputs):
+    """Do not count a failed or hidden local file again as a standalone reference."""
+    local = {f.get("artifact_index") for key in ("files", "file_errors") for f in outputs.get(key, [])}
+    artifacts = outputs.get("artifacts", [])
+    if None in local:
+        # Older file lists lack declaration indices. Use the original path rules.
+        local.update(index for index, _ in _files(artifacts, outputs.get("working_directory") or "."))
+    return (item for index, item in enumerate(artifacts) if index not in local and not workspace_reference(item))
+
+
 def unavailable_files(service, bindings, *, message_id=None):
     """Check the files the reply will publish, including those retained by reference."""
-    from .client import HarnessError
-
     missing = set()
     original = _association(service, message_id) if message_id else None
     if original and _can_reuse(original, bindings):
@@ -257,14 +265,21 @@ def unavailable_files(service, bindings, *, message_id=None):
     if None not in bound:
         missing.update(i for i, item in enumerate(bindings.get("artifacts", []))
                        if i not in bound and workspace_reference(item))
+    current = [f for f in bindings.get("files", []) if f.get("mode") == "current"]
+    unavailable = unavailable_paths(service, (f["path"] for f in current))
+    missing.update(f.get("artifact_index") for f in current if f["path"] in unavailable)
+    return missing
+
+
+def unavailable_paths(service, paths):
+    """Observe each working copy once, without consulting or replacing snapshots."""
+    from .client import HarnessError
+
+    missing = set()
     observe = getattr(service.gateway, "observe_files", None)
     if not observe:
         return missing
-    current = {}
-    for file in bindings.get("files", []):
-        if file.get("mode") == "current":
-            current.setdefault(file["path"], []).append(file.get("artifact_index"))
-    paths = list(current)
+    paths = list(dict.fromkeys(paths))
     for start in range(0, len(paths), 256):
         try:
             page = observe(paths[start:start + 256])
@@ -272,9 +287,7 @@ def unavailable_files(service, bindings, *, message_id=None):
             if error.status in (404, 405) and error.error.get("code") == "http_error":
                 return missing  # Older Hosts have no file observation route.
             raise
-        for item in page["items"]:
-            if item["state"] != "present":
-                missing.update(current[item["path"]])
+        missing.update(item["path"] for item in page["items"] if item["state"] != "present")
     return missing
 
 
@@ -306,9 +319,13 @@ def _capture_commands(service, entries):
     for start in range(0, len(runs), 500):
         params = {f"r{i}": run for i, run in enumerate(runs[start:start + 500])}
         keys = ",".join(":" + key for key in params)
-        command = json_text(service.db.dialect, "s.checkpoint", "workspace_capture", "command_id")
-        rows = service.store.all(f"""SELECT r.id, {command} AS capture FROM research_runs r
-            JOIN research_steps s ON s.id=r.step_id AND s.run_id=r.id WHERE r.id IN ({keys})""", params)
+
+        def select(checkpoint):
+            command = json_text(service.db.dialect, checkpoint, "workspace_capture", "command_id")
+            return service.store.all(f"""SELECT r.id, {command} AS capture FROM research_runs r
+                JOIN research_steps s ON s.id=r.step_id AND s.run_id=r.id WHERE r.id IN ({keys})""", params)
+
+        rows = read_json_metadata(service.db, select, "s.checkpoint")
         captures.update((row["id"], row["capture"]) for row in rows)
     return captures
 
