@@ -139,22 +139,32 @@ def _workspace_reference(item):
                for value in (ref.get("uri"), ref.get("path")))
 
 
+def _closing_communication(run, published):
+    return (published and published["kind"] == "communication" and published["recipient"] is None
+            and published["step_id"] == run["step_id"])
+
+
 def delivery_file_error(service, run, record):
     """Resolve the same file bindings as publication before asking the Host about them."""
     from aros_research import outputs
 
-    declared = outputs.authored(run, record)
-    bound = {f["artifact_index"] for f in declared["files"]}
-    invalid = {i for i, item in enumerate(declared["artifacts"]) if i not in bound and _workspace_reference(item)}
+    declared = outputs.authored(run, record) if _has_content(record.get("artifacts")) else None
+    prior = None
     if record.get("published_message_id") is not None and not (record.get("message") or "").strip():
         prior = _published(service, run, record["published_message_id"], include_recovery=True)
-        if prior:
-            saved = outputs.messages(service, [prior])[0]["outputs"]
-            if saved and outputs.same_declarations(saved, declared):
-                declared = saved
-    invalid.update(outputs.unavailable_files(service.gateway, declared))
+    if not declared and not _closing_communication(run, prior):
+        return
+    invalid = outputs.unavailable_files(service, declared, message_id=prior["id"] if prior else None)
+    if declared:
+        bound = {f["artifact_index"] for f in declared["files"]}
+        invalid.update(i for i, item in enumerate(declared["artifacts"])
+                       if i not in bound and _workspace_reference(item))
     if invalid:
         indices = ", ".join(f"artifacts[{i}]" for i in sorted(invalid))
+        if prior and not declared:
+            return (f"The workspace could not open {indices} for this delivery. Reusing a message keeps its original files. "
+                    "To publish replacements, omit published_message_id and list all intended files in artifacts. "
+                    "Use Continue if work remains.")
         return (f"The workspace could not open {indices} as files. Correct the paths or continue "
                 "the unfinished work. Retain all intended files in the corrected reply.")
 
@@ -219,8 +229,7 @@ def publish_handoff(service, run, record, *, final):
         return publish_result(service, run, {**record, "message": ""})
     if final and record.get("published_message_id") is not None:
         published = _published(service, run, record["published_message_id"], include_recovery=True)
-        if (published and published["kind"] == "communication" and published["recipient"] is None
-                and published["step_id"] == run["step_id"]):
+        if _closing_communication(run, published):
             return _reuse(service, run, published["id"])
 
 

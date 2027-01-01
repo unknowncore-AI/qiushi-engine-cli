@@ -265,6 +265,64 @@ class StepResponseTests(unittest.TestCase):
         row, = conversation(service, sid, response_step_id=self.step)["items"]
         self.assertEqual((row["id"], row["outputs"]), (message["id"], saved))
 
+    def test_citation_alone_keeps_failed_snapshot_members_and_checks_only_current_files(self):
+        from aros_research.spirit import boundary
+
+        service, sid = self.service, self.sid
+        message = publish_active(service, service.store.require("research_runs", self.run), "answer", "Fit β")
+        saved = {"source_run_id": self.run,
+                 "artifacts": [{"path": "old.csv"}, {"file": {"path": "Knowledge/current.csv"}}],
+                 "file_errors": [{"artifact_index": 0, "path": f"Sessions/{sid}/workspace/old.csv",
+                                  "snapshot_id": "original", "snapshot_path": "workspace/old.csv", "code": "missing"}],
+                 "files": [{"artifact_index": 1, "mode": "current", "path": "Knowledge/current.csv"}]}
+        with service.store.transaction(sid):
+            outputs.associate(service, message["id"], saved)
+        review = self._closing_run()
+        paths = []
+
+        class Host:
+            def observe_files(self, requested):
+                paths.extend(requested)
+                return {"items": [{"path": path, "state": "missing"} for path in requested]}
+
+        service.gateway = Host()
+        self._consume_review(review, {"Method": "Spirit-Response", "understanding": "Already published.",
+            "handoff": {"state": "End", "delivery": "fulfilled"}, "published_message_id": "1"})
+        outcome = boundary._outcome(service, review["id"])
+        self.assertEqual(outcome["status"], "protocol_correction")
+        self.assertIn("artifacts[0], artifacts[1]", outcome["error"])
+        self.assertIn("omit published_message_id", outcome["error"])
+        self.assertEqual(paths, ["Knowledge/current.csv"])
+        self.assertEqual(conversation(service, sid)["items"][-1]["outputs"], saved)
+
+    def test_citing_a_hidden_snapshot_cannot_validate_it_with_the_working_copy(self):
+        from aros_research.spirit import boundary
+
+        service, sid = self.service, self.sid
+        message = publish_active(service, service.store.require("research_runs", self.run), "answer", "Fit α")
+        artifacts = [{"path": "fit.csv"}]
+        saved = {"source_run_id": self.run, "artifacts": artifacts,
+                 "files": [{"artifact_index": 0, "mode": "snapshot", "snapshot_id": "old",
+                            "snapshot_path": "workspace/fit.csv", "path": f"Sessions/{sid}/workspace/fit.csv"}]}
+        with service.store.transaction(sid):
+            outputs.associate(service, message["id"], saved)
+            checkpoint = json.loads(service.store.require("research_steps", self.step)["checkpoint"])
+            checkpoint["workspace_capture"] = {"command_id": "step-files:earlier"}
+            service.db.execute("UPDATE research_steps SET checkpoint=:value WHERE id=:id",
+                               {"value": json.dumps(checkpoint), "id": self.step})
+        review = self._closing_run()
+
+        class Host:
+            def observe_files(self, paths):
+                raise AssertionError("A hidden snapshot does not refer to the current file")
+
+        service.gateway = Host()
+        self._consume_review(review, {"Method": "Spirit-Response", "understanding": "Already published.",
+            "handoff": {"state": "End", "delivery": "fulfilled"},
+            "published_message_id": message["id"], "artifacts": artifacts})
+        self.assertEqual(boundary._outcome(service, review["id"])["status"], "protocol_correction")
+        self.assertEqual(conversation(service, sid)["items"][-1]["outputs"]["files"], [])
+
     def test_pending_without_a_scheduled_phase_cannot_silently_end_the_loop(self):
         from aros_research.spirit.boundary import _outcome
 

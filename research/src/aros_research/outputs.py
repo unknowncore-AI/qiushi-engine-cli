@@ -200,18 +200,24 @@ def associate(service, message_id, outputs):
             {"message_id": message_id, "source_run_id": outputs["source_run_id"]}, outputs)
 
 
-def reuse_association(service, message_id, outputs):
-    saved = service.store.one("SELECT result FROM research_commands WHERE id=:id AND operation=:operation",
+def _association(service, message_id):
+    row = service.store.one("SELECT result FROM research_commands WHERE id=:id AND operation=:operation",
         {"id": PREFIX + message_id, "operation": OPERATION})
-    if saved is None:
+    return json.loads(row["result"]) if row else None
+
+
+def reuse_association(service, message_id, outputs):
+    original = _association(service, message_id)
+    if original is None:
         associate(service, message_id, outputs)
         return True
+    return _can_reuse(original, outputs)
+
+
+def _can_reuse(original, outputs):
     if outputs is None or not outputs["artifacts"]:
         return True
-    return same_declarations(json.loads(saved["result"]), outputs)
 
-
-def same_declarations(original, outputs):
     def declared_paths(result):
         # Reusing a publication retains its snapshot findings even when the
         # citing Run can only address the working copy.
@@ -221,12 +227,23 @@ def same_declarations(original, outputs):
     return original["artifacts"] == outputs["artifacts"] and declared_paths(original) == declared_paths(outputs)
 
 
-def unavailable_files(gateway, bindings):
-    """Use the Host's workspace routing. A saved snapshot is independent of the working copy."""
+def unavailable_files(service, bindings, *, message_id=None):
+    """Check the files the reply will publish, including those retained by reference."""
     from .client import HarnessError
 
-    missing = {f["artifact_index"] for f in bindings.get("file_errors", [])}
-    observe = getattr(gateway, "observe_files", None)
+    missing = set()
+    original = _association(service, message_id) if message_id else None
+    if original and _can_reuse(original, bindings):
+        # Match before filtering. A working copy cannot validate a hidden snapshot.
+        bindings = original
+        run = original.get("source_run_id")
+        captures = _capture_commands(service, [original])
+        if not capture_matches(captures.get(run), run):
+            missing.update(f["artifact_index"] for f in original.get("files", []) if f.get("mode") == "snapshot")
+    if not bindings:
+        return missing
+    missing.update(f["artifact_index"] for f in bindings.get("file_errors", []))
+    observe = getattr(service.gateway, "observe_files", None)
     if not observe:
         return missing
     current = {}
@@ -257,9 +274,18 @@ def messages(service, items):
                 f"SELECT id,result FROM research_commands WHERE operation=:operation AND id IN ({placeholders})",
                 {"operation": OPERATION, **params}):
             saved[row["id"]] = json.loads(row["result"])
+    captures = _capture_commands(service, saved.values())
+    for key, entry in saved.items():
+        run = entry and entry.get("source_run_id")
+        if run in captures:
+            saved[key] = visible_files(entry, captures[run], run)
+    return [{**item, "outputs": saved.get(PREFIX + item["id"])} for item in items]
+
+
+def _capture_commands(service, entries):
     # Only messages with archived files need the capture identity. Read one
     # scalar per Run and leave the original publications untouched.
-    runs = list({entry["source_run_id"] for entry in saved.values()
+    runs = list({entry["source_run_id"] for entry in entries
                  if entry and entry.get("source_run_id")
                  and (entry.get("file_errors") or any(f.get("mode") == "snapshot" for f in entry.get("files", [])))})
     captures = {}
@@ -270,11 +296,7 @@ def messages(service, items):
         rows = service.store.all(f"""SELECT r.id, {command} AS capture FROM research_runs r
             JOIN research_steps s ON s.id=r.step_id AND s.run_id=r.id WHERE r.id IN ({keys})""", params)
         captures.update((row["id"], row["capture"]) for row in rows)
-    for key, entry in saved.items():
-        run = entry and entry.get("source_run_id")
-        if run in captures:
-            saved[key] = visible_files(entry, captures[run], run)
-    return [{**item, "outputs": saved.get(PREFIX + item["id"])} for item in items]
+    return captures
 
 
 def step(item):
