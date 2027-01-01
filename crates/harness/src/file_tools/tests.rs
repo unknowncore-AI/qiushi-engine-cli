@@ -285,7 +285,8 @@ async fn file_tool_errors_are_actionable_without_failing_other_calls_or_the_run(
         serde_json::from_str::<Value>(text).unwrap()
     };
     for (ids, error) in [
-        (&["misnamed-new", "missing-new"][..], "new is required"),
+        (&["misnamed-new"][..], "new is required (use exact fields path, old and new)"),
+        (&["missing-new"][..], "new is required"),
         (&["number-new", "object-new", "null-new"][..], "new must be a string"),
     ] {
         for id in ids {
