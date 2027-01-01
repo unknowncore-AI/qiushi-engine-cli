@@ -192,6 +192,39 @@ def _scaling_results(service, session_id, run_id, call_id=None):
         yield row, ids, {"status": status, "total": total, "completed": completed}
 
 
+_TRACE_FIELDS = ("run_id", "source_session", "target_session")
+
+
+def _link_projection(dialect, call=None):
+    """Pick a child's first published page or the parent's exact request in storage."""
+    names = _TRACE_FIELDS + ("directory",)
+    if dialect == "postgresql":
+        fields = ",".join(f"p->'{field}'" for field in names)
+        detail = """SELECT jsonb_build_array(value->'directory')
+            FROM jsonb_each(p->'turns') WHERE value->>'page_available'='true'
+            ORDER BY CAST(value->>'ordinal' AS bigint) LIMIT 1""" if call is None else f"""
+            SELECT jsonb_build_array(t->'directory',tool->'name',position)
+            FROM (SELECT p->'tools'->CAST({call} AS text) AS tool) request
+            CROSS JOIN LATERAL (SELECT p->'turns'->(tool->>'turn') AS t) turn_page
+            CROSS JOIN jsonb_array_elements_text(t->'tool_ids') WITH ORDINALITY ids(id,position)
+            WHERE t->>'page_available'='true' AND ids.id={call} LIMIT 1"""
+        # jsonb rejects escaped NULs even in unrelated output. Keep the
+        # original lookup for these legacy exports without rewriting any IDs.
+        return rf"""CASE WHEN strpos(o.payload,'\u0000')>0 THEN o.payload ELSE
+            (SELECT CAST(jsonb_build_array({fields},({detail})) AS TEXT)
+             FROM (SELECT CAST(o.payload AS jsonb)->'projection' AS p OFFSET 0) saved) END"""
+    fields = ",".join(f"json_extract(o.payload,'$.projection.{field}')" for field in names)
+    detail = """SELECT json_array(json_extract(value,'$.directory'))
+        FROM json_each(o.payload,'$.projection.turns') WHERE json_extract(value,'$.page_available')
+        ORDER BY json_extract(value,'$.ordinal') LIMIT 1""" if call is None else f"""
+        SELECT json_array(json_extract(t.value,'$.directory'),json_extract(tool.value,'$.name'),ids.key+1)
+        FROM json_each(o.payload,'$.projection.tools') tool
+        JOIN json_each(o.payload,'$.projection.turns') t ON t.key=json_extract(tool.value,'$.turn')
+        JOIN json_each(t.value,'$.tool_ids') ids ON ids.value=tool.key
+        WHERE tool.key={call} AND json_extract(t.value,'$.page_available') LIMIT 1"""
+    return f"json_array({fields},json(({detail})))"
+
+
 def _scaling_links(service, session_id, run_id, call_id):
     result = next(_scaling_results(service, session_id, run_id, call_id), None)
     if not result:
@@ -202,27 +235,28 @@ def _scaling_links(service, session_id, run_id, call_id):
         batch = ids[start:start + 256]
         parameters = {f"r{i}": key for i, key in enumerate(batch)}
         selected = ",".join(":" + key for key in parameters)
-        rows = service.db.execute(f"""SELECT child.id AS target,o.payload
+        rows = service.db.execute(f"""SELECT child.id AS target,{_link_projection(service.db.dialect)} AS payload
             FROM research_runs child JOIN research_outbox o ON o.session_id=child.session_id
               AND o.command_id='trace-native:' || child.session_id || ':' || child.id
             WHERE child.session_id=:session AND child.id IN ({selected})
               AND child.kind='auxiliary' AND child.actor LIKE 'TTCS/%' AND o.operation='trace_export'""",
             {"session": session_id, **parameters})
         for row in rows:
-            if path := _first_turn(row, session_id):
+            if path := _published_link(row, session_id):
                 paths[row["target"]] = path
     return {"scaling_result": status, "related_traces": [paths[key] for key in ids if key in paths]}
 
 
 def _scaling_request(service, session_id, run_id):
     for row, _, _ in _scaling_results(service, session_id, run_id):
-        parent = service.store.one("""SELECT parent.id AS target,o.payload FROM research_runs parent
+        projection = _link_projection(service.db.dialect, ":call")
+        parent = service.store.one(f"""SELECT parent.id AS target,{projection} AS payload FROM research_runs parent
             JOIN research_outbox o ON o.session_id=parent.session_id
               AND o.command_id='trace-native:' || parent.session_id || ':' || parent.id
             WHERE parent.session_id=:session AND parent.id=:parent AND o.operation='trace_export'""",
-            {"session": session_id, "parent": row["origin_run_id"]})
+            {"session": session_id, "parent": row["origin_run_id"], "call": row["tool_call_id"]})
         if parent:
-            return _request(parent, session_id, row["tool_call_id"], "ttcs")
+            return _published_link(parent, session_id, row["tool_call_id"], "ttcs")
 
 
 def _knowledge_edges(service, session_id, run_id, call_id=None):
@@ -237,7 +271,8 @@ def _knowledge_edges(service, session_id, run_id, call_id=None):
     else:
         params["call"] = call_id
         condition, target = "w.origin_run_id=:run AND w.tool_call_id=:call", "child.id"
-    return service.store.all(f"""SELECT o.payload, w.tool_call_id, {target} AS target
+    projection = _link_projection(service.db.dialect, "w.tool_call_id" if call_id is None else None)
+    return service.store.all(f"""SELECT {projection} AS payload, w.tool_call_id, {target} AS target
         FROM research_support_work w
         JOIN research_runs child ON child.session_id=w.session_id AND child.actor='Knowledge'
           AND ({task}='knowledge:' || w.task_id OR EXISTS (
@@ -251,12 +286,34 @@ def _knowledge_edges(service, session_id, run_id, call_id=None):
         ORDER BY o.seq""", params)
 
 
-def _published_index(row, session_id):
-    index = json.loads(row["payload"]).get("projection") or {}
-    if (index.get("run_id") == row["target"]
-            and index.get("source_session") == index.get("target_session") == session_id):
-        return index
-    return {}
+def _published_link(row, session_id, call=None, name=None):
+    if name and not call:
+        return None
+    saved = json.loads(row["payload"])
+    if isinstance(saved, dict):
+        index = saved.get("projection") or {}
+        run, source, target = (index.get(key) for key in _TRACE_FIELDS)
+        directory = index.get("directory")
+        if call is None:
+            turns = (t for t in index.get("turns", {}).values() if t.get("page_available"))
+            turn = min(turns, key=lambda t: t["ordinal"], default=None)
+            page = turn and [turn["directory"]]
+        else:
+            tool = index.get("tools", {}).get(call, {})
+            turn = index.get("turns", {}).get(tool.get("turn"), {})
+            ids = turn.get("tool_ids") or []
+            if not turn.get("page_available") or call not in ids:
+                return None
+            page = [turn["directory"], tool.get("name"), ids.index(call) + 1]
+    else:
+        run, source, target, directory, page = saved
+    if not page or run != row["target"] or source != session_id or target != session_id:
+        return None
+    path = directory + "/" + page[0] + ".md"
+    if call is None:
+        return path
+    if page[1] == name:
+        return {"kind": "trace_tool", "path": path, "call": page[2]}
 
 
 def _requested_by(service, session_id, run_id):
@@ -264,32 +321,14 @@ def _requested_by(service, session_id, run_id):
     if len(rows) != 1:
         return None
     row, = rows
-    return _request(row, session_id, row["tool_call_id"], "knowledge")
-
-
-def _request(row, session_id, call, name):
-    index = _published_index(row, session_id)
-    tool = index.get("tools", {}).get(call, {})
-    turn = index.get("turns", {}).get(tool.get("turn"), {})
-    if tool.get("name") == name and turn.get("page_available") and call in turn.get("tool_ids", []):
-        return {"kind": "trace_tool", "path": index["directory"] + "/" + turn["directory"] + ".md",
-                "call": turn["tool_ids"].index(call) + 1}
-
-
-def _first_turn(row, session_id):
-    index = _published_index(row, session_id)
-    turns = (turn for turn in index.get("turns", {}).values() if turn.get("page_available"))
-    first = min(turns, key=lambda turn: turn["ordinal"], default=None)
-    if first:
-        return index["directory"] + "/" + first["directory"] + ".md"
+    return _published_link(row, session_id, row["tool_call_id"], "knowledge")
 
 
 def _knowledge_traces(service, session_id, run_id, call_id):
     rows = _knowledge_edges(service, session_id, run_id, call_id)
-    return list(dict.fromkeys(path for row in rows if (path := _first_turn(row, session_id))))
+    return list(dict.fromkeys(path for row in rows if (path := _published_link(row, session_id))))
 
 
-_TRACE_FIELDS = ("run_id", "source_session", "target_session")
 _INPUT_FIELDS = _TRACE_FIELDS + ("contexts", "inputs", "created_event", "initial_turn")
 
 
