@@ -94,8 +94,8 @@ class MemoryCadence(TestCase):
                "source_revision": 0, "request": {"plan": {}}, "outputs": {}, "errors": {},
                "publication_ref": None}
         with (patch.object(self.memory, "_job", return_value=job) as read,
-              patch.object(self.memory.runs, "rows", return_value=[])):
-            self.memory.get("view-job")
+              patch.object(self.memory.pending_runs, "rows", return_value=[])):
+            self.memory._poll_view("view-job")
         read.assert_called_once_with("view-job", fields=VIEW_JOB_FIELDS)
 
     def publish_dense(self, plan):
