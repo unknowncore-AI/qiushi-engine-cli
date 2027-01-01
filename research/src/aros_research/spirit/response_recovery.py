@@ -3,7 +3,7 @@ from copy import deepcopy
 import json
 
 from aros_research.context.compiler import branch_prefix, digest, text_message
-from aros_research.context.meta_trace import result_text
+from aros_research.context.meta_trace import result_text, strip_leading_thinking
 from aros_research.core.store import encode
 from aros_research.storage.sql import json_text
 from .boundary import MAX_PROTOCOL_CORRECTIONS
@@ -16,7 +16,7 @@ def response_marker(text):
     Natural prose, quoted examples and objects whose Method cannot be parsed
     remain ordinary output. The caller must first establish full parse failure.
     """
-    text = text.strip()
+    text = strip_leading_thinking(text)[0].strip()
     if text.startswith("```"):
         opening, separator, body = text.partition("\n")
         if not separator or opening.strip() not in {"```", "```json"}:

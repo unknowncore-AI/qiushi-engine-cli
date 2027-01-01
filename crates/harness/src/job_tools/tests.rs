@@ -1493,3 +1493,20 @@ async fn strict_shell_reopens_an_effect_accepted_before_extra_fields_were_reject
     assert_eq!(result.execution_id.as_deref(), Some("exec-old"));
     assert_eq!(fs::read(executor.workspace().root().join("effect")).unwrap(), b"once");
 }
+
+#[test]
+fn launch_shell_explains_argv_array_when_command_is_a_plain_string() {
+    let error = match super::Launch::shell(&json!({"command": "python3 solve.py --steps 10"})) {
+        Ok(_) => panic!("plain shell string must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("command received a string. Send a JSON array"),
+        "{error}"
+    );
+    let encoded = super::Launch::shell(&json!({"command": r#"["python3","solve.py"]"#})).unwrap();
+    let (request, _) = encoded.into_request().unwrap();
+    assert_eq!(request.command, vec!["python3", "solve.py"]);
+}

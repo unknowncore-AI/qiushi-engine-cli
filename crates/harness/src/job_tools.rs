@@ -112,7 +112,11 @@ pub(crate) fn command_failure(
 
 pub(crate) fn command_arguments(value: Value) -> serde_json::Result<Vec<String>> {
     match value {
-        Value::String(encoded) => serde_json::from_str(&encoded),
+        Value::String(encoded) => serde_json::from_str(&encoded).map_err(|_| {
+            serde::de::Error::custom(
+                r#"command received a string. Send a JSON array with separate entries for the executable path and each argument, e.g. ["program","arg"]."#,
+            )
+        }),
         value => serde_json::from_value(value),
     }
 }
