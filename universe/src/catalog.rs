@@ -161,10 +161,10 @@ pub(crate) fn open(root: &Path, origin: Option<&str>, config: StoreConfig) -> Re
                 }
                 transaction.commit()?;
             }
-            let stored: String = connection.query_row(Q::Origin.sql(), [], |r| r.get(0))?;
-            checked_pg_content_root(&connection, root, origin)?;
-            let schema: String = connection.query_row(SETTING, [SCHEMA_VERSION], |r| r.get(0))?;
-            if schema != POSTGRES_SCHEMA_VERSION || !crate::search::phrase_matcher_current(&connection)? {
+            let catalog = checked_pg_catalog(&connection, root, origin)?;
+            if catalog.schema != POSTGRES_SCHEMA_VERSION
+                || !crate::search::phrase_matcher_current(&connection)?
+            {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 transaction.query_row(Q::WriterLock.sql(), [], |_| Ok(()))?;
@@ -177,12 +177,12 @@ pub(crate) fn open(root: &Path, origin: Option<&str>, config: StoreConfig) -> Re
                     format_version: 1,
                     kind: "postgres".into(),
                     namespace: config.domain("universe").namespace,
-                    origin: stored.clone(),
+                    origin: catalog.origin.clone(),
                 },
             )?;
             Ok(Store {
                 connection,
-                origin: stored,
+                origin: catalog.origin,
                 content: ContentStore::open(root),
                 root: root.to_owned(),
                 storage: config,
@@ -191,34 +191,53 @@ pub(crate) fn open(root: &Path, origin: Option<&str>, config: StoreConfig) -> Re
     }
 }
 
-pub(crate) fn checked_pg_content_root(
+pub(crate) struct PgCatalog {
+    origin: String,
+    schema: String,
+    pub(crate) content_root: String,
+}
+
+pub(crate) fn checked_pg_catalog(
     connection: &Connection,
     root: &Path,
     origin: Option<&str>,
-) -> Result<String> {
-    let stored: String = connection.query_row(Q::Origin.sql(), [], |r| r.get(0))?;
-    if origin.is_some_and(|value| value != stored) {
+) -> Result<PgCatalog> {
+    let catalog = connection.query_row(
+        Sql::new(
+            "Universe catalog identity",
+            "",
+            "SELECT o.value, s.value, c.value FROM settings o, settings s, settings c
+             WHERE o.key='origin' AND s.key=$1 AND c.key=$2",
+        ),
+        [SCHEMA_VERSION, CONTENT_ROOT],
+        |row| {
+            Ok(PgCatalog {
+                origin: row.get(0)?,
+                schema: row.get(1)?,
+                content_root: row.get(2)?,
+            })
+        },
+    )?;
+    if origin.is_some_and(|value| value != catalog.origin) {
         return Err(Error::Conflict("store origin cannot change".into()));
     }
-    let schema: String = connection.query_row(SETTING, [SCHEMA_VERSION], |r| r.get(0))?;
-    if !matches!(schema.as_str(), "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11") {
+    if !matches!(catalog.schema.as_str(), "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11") {
         return Err(Error::Invalid(
             "unsupported PostgreSQL Universe schema".into(),
         ));
     }
-    let content: String = connection.query_row(SETTING, [CONTENT_ROOT], |r| r.get(0))?;
     // relocate-state keeps the original path as an alias. Only follow it
     // to the activated catalog, never to a fresh directory at its destination.
     let current = root_key(root)?;
-    let same_root = content == current
-        || (root_key(Path::new(&content)).is_ok_and(|resolved| resolved == current)
-            && marker(root)?.is_some_and(|saved| saved.origin == stored));
+    let same_root = catalog.content_root == current
+        || (root_key(Path::new(&catalog.content_root)).is_ok_and(|resolved| resolved == current)
+            && marker(root)?.is_some_and(|saved| saved.origin == catalog.origin));
     if !same_root || !root.join("content").is_dir() {
         return Err(Error::Conflict(
             "PostgreSQL catalog requires its recorded immutable content directory".into(),
         ));
     }
-    Ok(content)
+    Ok(catalog)
 }
 
 /// Called under the catalog writer transaction; a concurrent opener may already

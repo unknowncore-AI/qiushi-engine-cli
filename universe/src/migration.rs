@@ -234,7 +234,7 @@ pub(crate) fn migrate(root: &Path, config: &StoreConfig) -> Result<MigrationRece
     if let Some(saved) = saved {
         // A retry returns the exact receipt committed before a directory move.
         // Reuse the catalog's spelling only after checking the current root.
-        receipt.content_root = catalog::checked_pg_content_root(&transaction, root, Some(&origin))?;
+        receipt.content_root = catalog::checked_pg_catalog(&transaction, root, Some(&origin))?.content_root;
         if serde_json::from_str::<MigrationReceipt>(&saved)? != receipt {
             return Err(Error::Conflict(
                 "migration source or destination identity differs from its committed receipt"
