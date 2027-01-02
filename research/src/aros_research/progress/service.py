@@ -113,12 +113,14 @@ def _name_session(service, session_id, queued):
     if service.metadata.get(session_id)["metadata_revision"]:
         return False
     job_id = json_text(service.db.dialect, "e.data", "job_id")
-    first = service.store.one(f"""SELECT j.request FROM research_progress_jobs j
-        LEFT JOIN research_events e ON e.session_id=j.session_id
-            AND e.kind='progress_requested' AND {job_id}=j.id
-        WHERE j.session_id=:session
-        ORDER BY CASE WHEN e.seq IS NULL THEN 1 ELSE 0 END,e.seq,j.created_at,j.id LIMIT 1""",
-        {"session": session_id})
+    first = service.store.one(f"""SELECT j.request FROM research_events e
+        JOIN research_progress_jobs j ON j.session_id=e.session_id AND j.id={job_id}
+        WHERE e.session_id=:session AND e.kind='progress_requested'
+        ORDER BY e.seq LIMIT 1""", {"session": session_id})
+    if first is None:
+        # Imported jobs may predate request events.
+        first = service.store.one("""SELECT request FROM research_progress_jobs
+            WHERE session_id=:session ORDER BY created_at,id LIMIT 1""", {"session": session_id})
     if first:
         return json.loads(first["request"]).get("name_session", False)
     original = service.store.one("""SELECT id FROM research_messages

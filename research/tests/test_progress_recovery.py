@@ -490,3 +490,8 @@ class ProgressRecovery(TestCase):
         with service.store.transaction(sid):
             service.store.event(sid, "models_updated", {"actor": "Progress", "revision": 2})
         self.assertIn(("progress_admit", sid), progress.pending(service))
+
+        with service.store.transaction(sid):
+            service.db.execute("""DELETE FROM research_events
+                WHERE session_id=:sid AND kind='progress_requested'""", {"sid": sid})
+        self.assertFalse(progress._name_session(service, sid, []))
