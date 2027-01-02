@@ -15,9 +15,7 @@ def _missing(service, session_id, steps, *, explicit=False):
         source = spectrum_sources.latest(service, session_id, step)
         if not source:
             continue
-        latest = {row["language"]: row for row in service.store.all("""SELECT language,state,progress_job_id
-            FROM research_step_explanation_jobs WHERE source_version=:source ORDER BY created_at,id""",
-            {"source": source["version"]})}
+        latest = spectrum_sources.latest_attempts(service, source["version"])
         for language, page in latest.items():
             if not explicit and (not config["enabled"] or language not in config["languages"]):
                 continue
@@ -105,9 +103,9 @@ def _target(service, session_id, step_id, language, command_id):
     source = spectrum_sources.latest(service, session_id, step_id)
     if source is None:
         raise NotReady("This Step has no saved explanation source yet")
-    active = service.store.one("""SELECT id,progress_job_id FROM research_step_explanation_jobs
+    active = service.store.one(f"""SELECT id,progress_job_id FROM research_step_explanation_jobs j
         WHERE session_id=:session AND source_version=:source AND language=:language AND state='running'
-        ORDER BY created_at DESC,id DESC LIMIT 1""",
+        ORDER BY {spectrum_sources.attempt_order(service.db.dialect)} LIMIT 1""",
         {"session": session_id, "source": source["version"], "language": language})
     if active:
         models.retry_page(service, session, active["progress_job_id"],

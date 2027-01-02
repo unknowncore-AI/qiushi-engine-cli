@@ -7,7 +7,7 @@ from .outputs import visible_snapshot
 from .context.meta_trace import output_object, result_text
 from .loop_compat import EVENTS
 from .spirit.boundary import latest_review_sql
-from .storage.sql import json_text
+from .storage.sql import json_text, metadata_json
 from . import trace_views
 
 
@@ -21,6 +21,35 @@ def latest(service, sid, step_id):
         {"session": sid, "step": step_id})
 
 
+def attempt_order(dialect):
+    """Order attempts on the same source by admission, even after a clock reset."""
+    run = json_text(dialect, "e.data", "run_id")
+    job = json_text(dialect, "e.data", "job_id")
+    original = json_text(dialect, metadata_json(dialect, "r.checkpoint"), "summary_rewrite", "source_run_id")
+    # A single attempt needs no event lookup. When a summary was corrected,
+    # its request belongs to the original Run. Use the Session/Run event index.
+    return f"""CASE WHEN EXISTS (SELECT 1 FROM research_step_explanation_jobs other
+            WHERE other.source_version=j.source_version LIMIT 1 OFFSET 1)
+        THEN COALESCE((SELECT MAX(e.seq) FROM research_events e
+            WHERE e.session_id=j.session_id AND e.kind='step_explanation_requested'
+              AND {run}=COALESCE(j.run_id, (SELECT COALESCE({original},p.run_id)
+                FROM research_progress_jobs p JOIN research_observer_runs r ON r.run_id=p.run_id
+                WHERE p.id=j.progress_job_id AND p.session_id=j.session_id))
+              AND {job}=j.id),0)
+        ELSE 0 END DESC,j.created_at DESC,j.id DESC"""
+
+
+def narrative_order(dialect):
+    return f"s.source_event DESC,s.created_at DESC,{attempt_order(dialect)}"
+
+
+def latest_attempts(service, version):
+    rows = service.store.all(f"""SELECT j.language,j.state,j.progress_job_id
+        FROM research_step_explanation_jobs j WHERE j.source_version=:source
+        ORDER BY {attempt_order(service.db.dialect)}""", {"source": version})
+    return {row["language"]: row for row in reversed(rows)}
+
+
 def previous_texts(service, sid, step_id, *, languages=None):
     params = {"session": sid, "step": step_id}
     language_filter = ""
@@ -31,7 +60,7 @@ def previous_texts(service, sid, step_id, *, languages=None):
         language_filter = " AND j.language IN (" + ",".join(":" + key for key in params if key.startswith("language")) + ")"
     return service.store.all(f"""SELECT language,text,source_version FROM (
         SELECT j.language,j.text,j.source_version,ROW_NUMBER() OVER(PARTITION BY j.language
-            ORDER BY s.source_event DESC,s.created_at DESC,j.created_at DESC,j.id DESC) AS position
+            ORDER BY {narrative_order(service.db.dialect)}) AS position
         FROM research_step_explanation_jobs j JOIN research_step_explanation_sources s
             ON s.version=j.source_version WHERE j.session_id=:session
             AND {OWNER.replace('step_id', 'j.step_id')} AND j.state='available'{language_filter}) AS narratives
@@ -162,9 +191,7 @@ def targets(service, sid, fresh, config):
         if source and "source_refs" not in payload and (payload.get("step") or {}).get("id") == step_id:
             covered.update(ident for ident in target["source_ids"] if by_id[ident]["kind"] == "meta_trace")
         same = bool(source and selected_ids <= covered)
-        jobs = {row["language"]: row for row in service.store.all("""SELECT language,state,progress_job_id
-            FROM research_step_explanation_jobs WHERE source_version=:source ORDER BY created_at,id""",
-            {"source": source["version"]})} if same else {}
+        jobs = latest_attempts(service, source["version"]) if same else {}
         languages = [language for language in config["languages"] if language not in jobs]
         if not languages:
             languages = [language for language in config["languages"]

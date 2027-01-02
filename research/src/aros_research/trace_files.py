@@ -526,6 +526,8 @@ def _files(service, step_id, target_session_id, *, compact=False):
 
 
 def _explanation_files(service, source_session_id, step_id, target_session_id, directory):
+    from .spectrum_sources import narrative_order
+
     step_ref = (f"/v1/research/sessions/{quote(source_session_id, safe='')}/steps/"
                 + (quote(step_id, safe="") if step_id is not None else "initial"))
     step_filter = "j.step_id IS NULL" if step_id is None else "j.step_id=:step"
@@ -534,7 +536,7 @@ def _explanation_files(service, source_session_id, step_id, target_session_id, d
     for job in service.store.all(f"""SELECT * FROM (
             SELECT j.id,j.language,j.source_version,COALESCE(j.run_id,p.run_id) AS run_id,
             j.text,j.finished_at,s.source_event,ROW_NUMBER() OVER(PARTITION BY j.language
-                ORDER BY s.source_event DESC,s.created_at DESC,j.created_at DESC,j.id DESC) AS position
+                ORDER BY {narrative_order(service.db.dialect)}) AS position
             FROM research_step_explanation_jobs j
             JOIN research_step_explanation_sources s ON s.version=j.source_version
             LEFT JOIN research_progress_jobs p ON p.id=j.progress_job_id

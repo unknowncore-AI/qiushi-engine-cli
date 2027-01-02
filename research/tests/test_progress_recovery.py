@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from aros_research import spectrum_sources
+from aros_research import spectrum_sources, step_explanations
 from aros_research.core.dispatch import admit_step, prepare_run
 from aros_research.core.service import ResearchService
 from aros_research.core.store import encode
@@ -361,6 +361,46 @@ class ProgressRecovery(TestCase):
                 VALUES('a',:session,'en','original',1,'overview',:en,:text,'t'),
                       ('b',:session,'de','original',1,'overview',:de,'','t')""", params)
         return run, request, target
+
+    def test_page_retry_and_last_good_text_use_request_order_after_clock_rollback(self):
+        service, sid = self.service, self.sid
+        first, _, target = self.pages()
+        batch = {"explanations_only": True, "step_explanations": [{**target, "source_version": "original"}]}
+        with service.store.transaction(sid):
+            for page in ("a", "b"):
+                service.store.event(sid, "step_explanation_requested", {"job_id": page, "run_id": first})
+
+        def publish(owner, stamp, texts, *, rewrite=False):
+            with service.store.transaction(sid), patch.object(step_explanations, "now", return_value=stamp):
+                run = runs.create(service, sid, role="progress", owner_id=owner, messages=[])
+                job = {"id": owner, "session_id": sid, "run_id": run, "state": "published",
+                       "request": encode(batch), "created_at": stamp}
+                service.db.execute("""INSERT INTO research_progress_jobs
+                    (id,session_id,base_revision,run_id,from_event,through_event,request,state,created_at)
+                    VALUES(:id,:session_id,0,:run_id,0,1,:request,:state,:created_at)""", job)
+                step_explanations.attach_progress(service, job)
+                if rewrite:
+                    job["run_id"] = runs.create(service, sid, role="progress", owner_id=owner, messages=[],
+                        checkpoint={"summary_rewrite": {"source_run_id": run}})
+                    service.db.execute("UPDATE research_progress_jobs SET run_id=:run_id WHERE id=:id", job)
+                return job, step_explanations.finish_progress(service, job, texts)
+
+        prior, _ = publish("prior", "b", {(None, "de"): "Neu"})
+        latest, failed = publish("latest", "a", {(None, "de"): "Aktuell"})
+        self.assertEqual(failed, ["observation"])
+        self.assertEqual(spectrum.retry_targets(service, prior, batch), [])
+        targets = spectrum.retry_targets(service, latest, batch)
+        self.assertEqual(targets, [{**target, "source_version": "original", "languages": ["en"]}])
+        items = step_explanations.read(service, sid, "initial")["items"]
+        self.assertEqual([(item["language"], item["status"], item["text"]) for item in items],
+                         [("de", "available", "Aktuell"), ("en", "failed", ""), ("en", "available", "Residual")])
+        self.assertEqual(items[1]["run_id"], latest["run_id"])
+        self.assertEqual(len(step_explanations.read(service, sid, "initial", source_version="original")["items"]), 6)
+        _, failed = publish("corrected", "0", {(None, "en"): "Revised", (None, "de"): "Korrigiert"}, rewrite=True)
+        self.assertEqual(failed, [])
+        self.assertEqual(spectrum.retry_targets(service, latest, batch), [])
+        self.assertEqual([p["text"] for p in spectrum_sources.previous_texts(service, sid, None)],
+                         ["Korrigiert", "Revised"])
 
     def test_refresh_only_resumes_the_language_still_under_correction(self):
         service, sid = self.service, self.sid
