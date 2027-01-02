@@ -46,9 +46,11 @@ class LongMemoryState:
             raise KeyError(session_id)
         return {**dict(row), "scope": json.loads(row["scope"]), "config": json.loads(row["config"])}
 
-    def _job(self, job_id, *, fields="*", db=None):
+    def _job(self, job_id, *, fields="*", db=None, session_id=None):
         with nullcontext(db) if db is not None else transaction(self.path) as reader:
-            row = reader.execute(f"SELECT {fields} FROM long_memory_jobs WHERE job_id=:job", {"job": job_id}).fetchone()
+            scope = "" if session_id is None else " AND session_id=:session"
+            row = reader.execute(f"SELECT {fields} FROM long_memory_jobs WHERE job_id=:job{scope}",
+                                 {"job": job_id, "session": session_id}).fetchone()
         if row is None:
             raise KeyError(job_id)
         result = dict(row)
@@ -61,11 +63,14 @@ class LongMemoryState:
             plan["parent"] = metadata(plan["parent"])
         return result
 
+    def session_for_job(self, job_id):
+        return self._job(job_id, fields="session_id")["session_id"]
+
     def _write_job(self, job_id):
         # Session identity is immutable. Admission, controls and coverage share
         # this short lock; unrelated Sessions never wait for this owner.
         return transaction(self.path, write=True,
-                           owner=("long-memory-session", self._job(job_id, fields="session_id")["session_id"]))
+                           owner=("long-memory-session", self.session_for_job(job_id)))
 
     def configure(self, session_id, *, scope, goal, model, budget_group_id, budget=None,
                   workspace_root, expected_revision=0, enabled=True, working_directory=".",

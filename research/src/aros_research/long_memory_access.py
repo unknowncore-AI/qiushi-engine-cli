@@ -339,7 +339,7 @@ def sync_files(application, research, session_id, *, memory=None):
 def task_input(application, research, session_id, job_id, *, text, command_id):
     research.store.require("research_sessions", session_id)
     memory = owner(application)
-    if memory.get(job_id)["session_id"] != session_id:
+    if memory.session_for_job(job_id) != session_id:
         raise KeyError(job_id)
     memory.input(job_id, text, command_id, source=_author())
     application.wake(session_id)
@@ -362,15 +362,14 @@ def job_action(application, research, session_id, job_id, action=None, *, comman
                child_after=None, child_limit=100):
     research.store.require("research_sessions", session_id)
     memory = owner(application)
-    job = memory.get(job_id, child_after=child_after, child_limit=child_limit)
-    if job["session_id"] != session_id:
+    if action is None:
+        return memory.get(job_id, session_id=session_id, child_after=child_after, child_limit=child_limit)
+    if memory.session_for_job(job_id) != session_id:
         raise KeyError(job_id)
     if action == "retry":
         result = memory.retry(job_id, command_id)
     elif action in {"pause", "resume", "cancel"}:
         result = memory.control(job_id, action, command_id)
-    elif action is None:
-        return job
     else:
         raise ValueError("Choose pause, resume, cancel or retry")
     observe(application, research, result)

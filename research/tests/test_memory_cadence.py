@@ -249,6 +249,102 @@ class MemoryCadence(TestCase):
             self.assertEqual(self.memory.tick("lab", parent=parent), {})
         read.assert_called_once_with("active-job", fields="request")
 
+    def without_reserved_inputs_or_publications(self):
+        from aros_research.database import Connection
+        execute = Connection.execute
+
+        def checked(db, statement, parameters=None):
+            result = execute(db, statement, parameters)
+            if result.cursor.returns_rows:
+                fields = set(result.cursor.keys())
+                self.assertFalse(fields & {"spec", "publication_request"}, fields)
+            return result
+
+        return patch.object(Connection, "execute", checked)
+
+    def test_job_routes_check_session_before_reading_children_or_delivering_input(self):
+        from aros_research import long_memory_access as access
+
+        self.observations(1, 2)
+        self.memory.publisher.read.return_value = None
+        with patch.object(self.memory.runs, "flush"):
+            job = self.memory.tick("lab")
+        app, research = Mock(), Mock()
+        self.memory.child_work_view = children = Mock(return_value={"pending": [], "results": []})
+        job_id = job["job_id"]
+        with patch.object(access, "owner", return_value=self.memory):
+            with self.assertRaises(KeyError):
+                access.job_action(app, research, "other", job_id)
+            with self.assertRaises(KeyError):
+                access.job_action(app, research, "other", job_id, "pause", command_id="pause")
+            with self.assertRaises(KeyError):
+                access.task_input(app, research, "other", job_id, text="outside", command_id="wrong")
+            children.assert_not_called()
+            app.wake.assert_not_called()
+            with self.without_reserved_inputs_or_publications(), patch.object(self.memory.runs, "flush"):
+                view = access.task_input(app, research, "lab", job_id, text="Keep outliers", command_id="correct")
+            children.assert_called_once()
+            self.assertEqual(view["branches"], job["branches"])
+            with transaction(self.memory.path) as db:
+                rows = db.execute("SELECT message,receipt FROM long_memory_inputs").fetchall()
+                self.assertEqual([row["message"] for row in rows], ["Keep outliers"])
+                self.assertEqual(json.loads(rows[0]["receipt"])["run_ids"], [b["run_id"] for b in job["branches"]])
+
+    def test_active_poll_keeps_receipts_and_reloads_only_changed_or_waiting_runs(self):
+        self.observations(1, 2, 3, 4)
+        self.memory.publisher.read.return_value = None
+        gateway, runs = self.memory.runs.gateway, {}
+
+        def create(spec, command):
+            snapshot = {"spec": spec, "status": "running", "revision": 1, "last_event_seq": 1,
+                        "messages": spec["messages"]}
+            runs[spec["run_id"]] = snapshot
+            return snapshot
+
+        gateway.create.side_effect = create
+        gateway.get.side_effect = runs.__getitem__
+        gateway.state.side_effect = lambda run: {"run_id": run, **runs[run]}
+        gateway.pending_tools.return_value = []
+        gateway.iter_receipt_events.side_effect = lambda run, after: [] if after else [
+            {"run_id": run, "seq": 1, "kind": "tool_completed",
+             "data": {"result": {"tool_call_id": "detector", "is_error": False,
+                                 "content": [{"type": "text", "text": "8 V"}]}}}]
+        job = self.memory.tick("lab")["job_id"]
+        with self.without_reserved_inputs_or_publications():
+            first = self.memory.sync(job)
+            self.assertEqual(len(first["branches"]), 3)
+            gateway.get.reset_mock()
+            self.assertEqual(self.memory.sync(job), first)
+            gateway.get.assert_not_called()
+            changed, pending, _ = runs
+            runs[changed]["revision"] += 1
+            gateway.pending_tools.side_effect = lambda run: ["work"] if run == pending else []
+            current = self.memory.sync(job)
+            self.assertCountEqual([call.args[0] for call in gateway.get.call_args_list], [changed, pending])
+            saved = self.memory.get(job)
+            self.assertTrue(saved["branches_complete"])
+            self.assertEqual([b["revision"] for b in saved["branches"]], [2, 1, 1])
+            for view in (current, saved):
+                for branch in view["branches"]:
+                    self.assertEqual(branch["tool_results"][0]["content"][0]["text"], "8 V")
+                    self.assertEqual(branch["event_cursor"], 1)
+            with patch.object(self.memory.runs, "flush"):
+                self.assertEqual(self.memory.control(job, "pause", "rest")["status"], "paused")
+
+    def test_poll_includes_just_finished_branches_once_in_owner_order(self):
+        from aros_research.ttcs._runs import RunBindings
+
+        with transaction(self.memory.path, write=True) as db:
+            for owner in ("first", "second"):
+                for branch in ("done", "running", "old", "last"):
+                    spec = {"run_id": owner + "-" + branch}
+                    RunBindings.attach(db, owner, branch, spec)
+                    RunBindings._snapshot(db, spec["run_id"], {"spec": spec, "revision": 1, "last_event_seq": 0,
+                        "status": "running" if branch == "running" else "completed"})
+        self.assertEqual(self.memory.pending_runs.rows("first", branches_only=True), [{"branch_id": "running"}])
+        rows = self.memory.pending_runs.rows("first", observed=["last", "running", "done", "done"])
+        self.assertEqual([row["run_id"] for row in rows], ["first-done", "first-running", "first-last"])
+
     def publish_dense(self, plan):
         self.assertEqual(plan["kind"], "dense")
         with transaction(self.memory.path, write=True, owner=("long-memory-session", "lab")) as db:

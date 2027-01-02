@@ -233,9 +233,9 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         return inspect_children(self.child_work, self.task_binding(snapshot["spec"]["run_id"]), snapshot,
                                 required=job["request"].get("child_work_required", False))
 
-    def get(self, job_id, *, child_after=None, child_limit=100):
+    def get(self, job_id, *, session_id=None, child_after=None, child_limit=100):
         with transaction(self.path) as db:
-            job = self._job(job_id, fields=VIEW_JOB_FIELDS, db=db)
+            job = self._job(job_id, fields=VIEW_JOB_FIELDS, db=db, session_id=session_id)
             rows = _view_run_rows(db, "long-memory:" + job_id)
         return self._view(job, rows, complete=True,
                           child_after=child_after, child_limit=child_limit)
@@ -286,16 +286,8 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         return attach(view, self.child_work_view(binding))
 
     def _poll_view(self, job_id, observed=()):
-        owner = "long-memory:" + job_id
-        rows = {row["branch_id"]: row for row in self.pending_runs.rows(owner)}
-        with transaction(self.path) as db:
-            for branch in set(observed) - rows.keys():
-                row = db.execute("""SELECT run_id,branch_id,cursor,snapshot,observations
-                    FROM auxiliary_runs WHERE owner=:owner AND branch_id=:branch""",
-                    {"owner": owner, "branch": branch}).fetchone()
-                if row is not None:
-                    rows[branch] = dict(row)
-        return self._view(self._job(job_id, fields=VIEW_JOB_FIELDS), list(rows.values()), complete=False)
+        rows = self.pending_runs.rows("long-memory:" + job_id, observed=observed)
+        return self._view(self._job(job_id, fields=VIEW_JOB_FIELDS), rows, complete=False)
 
     def _validate_output(self, job, run):
         text = "\n".join(block["text"] for block in run["content"] if block.get("type") == "text").strip()

@@ -468,7 +468,7 @@ class BatchedMemory:
             db.execute("UPDATE long_memory_jobs SET request=:request WHERE job_id=:job", {"request": encode(request), "job": job["job_id"]})
 
     def _dispatch_batches(self, job_id):
-        job = self._job(job_id)
+        job = self._job(job_id, fields="job_id,kind,status,request")
         if job["status"] != "running":
             return
         rows, selected = self._batch_rows(job_id, metadata_only=True), {}
@@ -619,11 +619,11 @@ class BatchedMemory:
 
     def _sync_batches(self, job_id):
         owner = "long-memory:" + job_id
-        job = self._job(job_id)
+        job = self._job(job_id, fields="job_id,session_id,kind,source_revision,request")
         # RunBindings owns durable observations. Only uncollected batch results
         # change this domain; repeated worker polls do not reread original Steps.
         observed = {row["branch_id"] for row in self.pending_runs.rows(owner, branches_only=True)}
-        self.pending_runs.refresh(owner)
+        self.pending_runs.refresh(owner, skip_unchanged_active=True)
         child_waits = []
         for batch in self._batch_rows(job_id, metadata_only=True):
             if batch["split"] or batch["output"] is not None or batch["error"] or not batch["branch_id"]:
@@ -686,7 +686,8 @@ class BatchedMemory:
         return {**view, "waiting_reason": "child_work", "child_work": child_waits} if child_waits else view
 
     def _advance_batches(self, job_id):
-        job, rows = self._job(job_id), self._batch_rows(job_id, metadata_only=True)
+        job = self._job(job_id, fields="kind,request,outputs")
+        rows = self._batch_rows(job_id, metadata_only=True)
         from .refresh import retired
         observed = {row["batch_id"]: (row["branch_id"], row["output_run_id"], row["split"], row["error"]) for row in rows}
         rows = [row for row in rows if not retired(row)]
