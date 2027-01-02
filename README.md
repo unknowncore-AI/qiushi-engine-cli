@@ -380,7 +380,9 @@ For a current file, paste its `workspace:///` link directly into `qiushi files d
 
 Run `qiushi update` to check for published Linux packages, including updates within this preview. If the service is running, let active work finish and run `qiushi service down` before installing. Sessions and model connections stay in the data directory.
 
-Preview.27 upgrades the research database on first start. Before updating, back up the stopped installation, including the full data directory and workspace, and any external PostgreSQL database. An older CLI needs the matching pre-upgrade backup. It cannot open a database upgraded to `research_0046`.
+First start after an update can upgrade the research database. With the service stopped, back up the data directory, the full workspace and any external PostgreSQL database together. To go back to an older CLI, restore the matching pre-update backup.
+
+To move service data without moving the workspace, stop the service and run `qiushi service relocate-state --destination ABSOLUTE_PATH`. Choose a new directory on the same filesystem outside both the workspace and the original data directory. Keep the links at the old location. Existing references, including the PostgreSQL catalog, use them. If interrupted, repeat the command with the same destination.
 
 If an earlier installer reports that an older version is current after a reinstall, repeat the [install command](#install) once with the latest package. Starting with preview.12, updates compare published versions first. Reinstalling an older archive no longer hides a newer release. Existing installations keep the `origo` command. Both commands use the same workspace.
 
