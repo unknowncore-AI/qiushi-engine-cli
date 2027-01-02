@@ -68,7 +68,15 @@ def pending(service, *, limit=100, positions=None):
             WHERE d.kind='session' AND d.id=s.id AND d.deleted_at IS NOT NULL)
           AND (EXISTS(SELECT 1 FROM research_events e WHERE e.session_id=s.id
                 AND e.seq>COALESCE(p.scanned_event,0)
-                AND (p.pending_sources<>'[]' OR e.kind IN (
+                AND ((p.pending_sources<>'[]' AND e.kind NOT IN (
+                    'trace_exported','run_observed','run_prepared','step_prepared',
+                    'outbox_delivery_changed','run_statistics_updated',
+                    'progress_requested','progress_updated',
+                    'copilot_requested','copilot_updated','copilot_finished',
+                    'spirit_memory_requested','spirit_memory_child_results',
+                    'spirit_memory_revised','spirit_memory_published',
+                    'context_requested','context_recovery_changed'))
+                  OR e.kind IN (
                     'message','goal_revised','loop_started','cycle_started','step_committed',
                     'run_consumed','spirit_completion_reviewed','support_result_available')))
             OR (p.pending_since IS NOT NULL AND (p.revision=0
@@ -104,8 +112,13 @@ def _published(service, state, *, columns="*"):
 def _name_session(service, session_id, queued):
     if service.metadata.get(session_id)["metadata_revision"]:
         return False
-    first = service.store.one("""SELECT request FROM research_progress_jobs
-        WHERE session_id=:session ORDER BY created_at,id LIMIT 1""", {"session": session_id})
+    job_id = json_text(service.db.dialect, "e.data", "job_id")
+    first = service.store.one(f"""SELECT j.request FROM research_progress_jobs j
+        LEFT JOIN research_events e ON e.session_id=j.session_id
+            AND e.kind='progress_requested' AND {job_id}=j.id
+        WHERE j.session_id=:session
+        ORDER BY CASE WHEN e.seq IS NULL THEN 1 ELSE 0 END,e.seq,j.created_at,j.id LIMIT 1""",
+        {"session": session_id})
     if first:
         return json.loads(first["request"]).get("name_session", False)
     original = service.store.one("""SELECT id FROM research_messages

@@ -459,3 +459,34 @@ class ProgressRecovery(TestCase):
             copilot._pointed(service, "other-session", [ref], ".")
         self.assertTrue(context.automatic({"explanations_only": True, "follow_session_control": True}))
         self.assertFalse(context.automatic({"explanations_only": True}))
+
+    def test_initial_naming_ignores_clock_rollback_and_deferred_queue_skips_telemetry_wakeups(self):
+        service, sid = self.service, self.sid
+        service.start_loop(sid, include_snapshot=False)
+        with patch.object(progress, "now", return_value="2027-01-02T12:00:00+00:00"):
+            first = progress.admit(service, sid)
+            first_job = service.store.require("research_progress_jobs", first)
+            self.assertTrue(json.loads(first_job["request"]).get("name_session"))
+            with patch.object(runs, "advance", return_value={"status": "failed", "error": {"message": "first failed"}}):
+                self.assertEqual(progress.advance(service, first)["state"], "failed")
+        with service.store.transaction(sid):
+            skew_run = runs.create(service, sid, role="progress", owner_id="skew-page", messages=[])
+            service.db.execute("""INSERT INTO research_progress_jobs
+                (id,session_id,base_revision,run_id,from_event,through_event,request,state,created_at)
+                VALUES('skew-page',:sid,0,:run,1,1,:req,'failed','2020-01-01T00:00:00+00:00')""",
+                {"sid": sid, "run": skew_run, "req": encode({"explanations_only": True})})
+            service.store.event(sid, "progress_requested", {"job_id": "skew-page", "run_id": skew_run})
+        self.assertTrue(progress._name_session(service, sid, []))
+
+        with service.store.transaction(sid):
+            cursor = service.store.event_cursor(sid)
+            service.db.execute("""UPDATE research_progress_state
+                SET active_job_id=NULL,scanned_event=:cursor,pending_sources=:sources,pending_since=NULL
+                WHERE session_id=:sid""",
+                {"sid": sid, "cursor": cursor, "sources": encode([{"id": "deferred-1", "attempted": True, "event_seq": cursor}])})
+            for noisy in ("trace_exported", "run_observed", "run_prepared", "run_statistics_updated", "progress_updated"):
+                service.store.event(sid, noisy, {})
+        self.assertNotIn(("progress_admit", sid), progress.pending(service))
+        with service.store.transaction(sid):
+            service.store.event(sid, "models_updated", {"actor": "Progress", "revision": 2})
+        self.assertIn(("progress_admit", sid), progress.pending(service))
