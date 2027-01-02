@@ -45,6 +45,24 @@ use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+fn storage_from_value(value: Option<&str>) -> Result<StoreConfig> {
+    let invalid = || Error::Invalid("invalid AROS_RESEARCH_STORAGE_JSON".into());
+    match value {
+        Some(value) => serde_json::from_str(value).map_err(|_| invalid()),
+        None => Ok(StoreConfig::default()),
+    }
+}
+
+/// The local Host and the Universe command open the same research catalog.
+pub fn storage_from_environment() -> Result<StoreConfig> {
+    let value = match std::env::var("AROS_RESEARCH_STORAGE_JSON") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => return Err(Error::Invalid("invalid AROS_RESEARCH_STORAGE_JSON".into())),
+    };
+    storage_from_value(value.as_deref())
+}
+
 /// The local Host and the Universe command open the same research catalog.
 pub fn storage_from_environment() -> Result<StoreConfig> {
     let invalid = || Error::Invalid("invalid AROS_RESEARCH_STORAGE_JSON".into());
@@ -1515,5 +1533,29 @@ fn replay(connection: &Connection, command_id: &str, request: &str) -> Result<Op
             "command_id already belongs to a different publication".into(),
         )),
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod storage_config_tests {
+    use super::*;
+    use aros_storage::BackendConfig;
+
+    #[test]
+    fn absent_storage_configuration_uses_the_default_backend() {
+        assert_eq!(storage_from_value(None).unwrap(), StoreConfig::default());
+    }
+
+    #[test]
+    fn parses_the_same_postgres_configuration_used_by_both_entry_points() {
+        let config = storage_from_value(Some(r#"{"kind":"postgres","connection_ref":"AROS_DB","tls_mode":"verify_full","namespace":"research"}"#)).unwrap();
+        assert_eq!(config.namespace, "research");
+        assert!(matches!(config.backend, BackendConfig::Postgres(_)));
+    }
+
+    #[test]
+    fn malformed_storage_configuration_is_rejected_without_exposing_the_value() {
+        let error = storage_from_value(Some("{")).unwrap_err();
+        assert_eq!(error.to_string(), "invalid AROS_RESEARCH_STORAGE_JSON");
     }
 }
