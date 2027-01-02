@@ -1159,7 +1159,7 @@ fn schema_two_migration_preserves_refs_projection_relations_and_command_receipts
     );
     assert_eq!(find(&mut store, "legacy")["items"][0]["ref"], reference);
     assert_eq!(
-        store.publish(publication).unwrap(),
+        store.publish(publication.clone()).unwrap(),
         json!({"original_receipt":true})
     );
     assert_eq!(
@@ -1172,12 +1172,26 @@ fn schema_two_migration_preserves_refs_projection_relations_and_command_receipts
     );
     let next = execute(&mut store,json!({"op":"publish","command_id":"next","scope":scope(),"kind":"material","title":"next","text":"next","object_id":"object","expected_version":"version"})).unwrap();
     assert_eq!(next["revision"], 2);
+    drop(store);
+    let mut reopened = Store::open(temp.path(), Some("legacy")).unwrap();
+    assert_eq!(
+        reopened.publish(publication).unwrap(),
+        json!({"original_receipt":true})
+    );
+    assert_eq!(
+        execute(
+            &mut reopened,
+            json!({"op":"read","scope":scope(),"ref":reference})
+        )
+        .unwrap()["text"],
+        "legacy bytes"
+    );
     let connection = rusqlite::Connection::open(temp.path().join("universe.sqlite3")).unwrap();
     assert_eq!(
         connection
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        5
+        10
     );
     assert_eq!(
         connection
