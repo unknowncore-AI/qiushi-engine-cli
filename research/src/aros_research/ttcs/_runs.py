@@ -120,7 +120,7 @@ class RunBindings:
 
     def rows(self, owner: str) -> list[dict]:
         with transaction(self.path) as db:
-            rows = _control_run_rows(db, owner)
+            rows = db.execute("SELECT * FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid", {"owner": owner}).fetchall()
         return [dict(row) for row in rows]
 
     def input_delivery(self, owner, command_id):
@@ -487,7 +487,7 @@ class RunBindings:
     def command(self, owner: str, operation: str, payload: dict, command_id: str,
                 branch_id: str | None = None) -> None:
         with transaction(self.path, write=True, owner=("auxiliary-owner", owner)) as db:
-            rows = db.execute("SELECT * FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid", {"owner": owner}).fetchall()
+            rows = _control_run_rows(db, owner)
             selected = [row for row in rows if branch_id is None or row["branch_id"] == branch_id]
             if not selected:
                 raise KeyError(branch_id or owner)
