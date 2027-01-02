@@ -97,7 +97,7 @@ def _target(service, session_id, step_id, language, command_id):
     replay = service.store.replay(command_id, "spectrum.refresh", request)
     if replay is not None:
         return replay
-    session = service.store.require("research_sessions", session_id)
+    session = service.store.require("research_sessions", session_id, columns="id,paused,cancelled")
     from aros_research.purge import ensure_not_purging
     ensure_not_purging(service, "session", session_id)
     if step_id is not None:

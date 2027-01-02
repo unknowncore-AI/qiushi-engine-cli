@@ -152,11 +152,22 @@ def _scan_sources(service, session_id, state):
     return unattempted, failed, batch
 
 
+def _goals(service, session_id, revision):
+    """Read both texts only when composing a new overview or refreshing a saved one."""
+    row = service.store.one("""SELECT s.id,s.original_goal,g.goal,g.revision
+        FROM research_sessions s JOIN research_goals g ON g.session_id=s.id
+        WHERE s.id=:session AND g.revision=:revision""", {"session": session_id, "revision": revision})
+    if row is None:
+        raise KeyError((session_id, revision))
+    return ({"id": row["id"], "original_goal": row["original_goal"]},
+            {"goal": row["goal"], "revision": row["revision"]})
+
+
 def _prepare(service, session_id):
     """Read evidence without the writer. Advance only the queue we actually selected."""
     from aros_research.purge import session_selected
 
-    control = """SELECT s.id,s.paused,s.cancelled,s.original_goal,s.goal_revision,
+    control = """SELECT s.paused,s.cancelled,s.goal_revision,
             COALESCE(c.enabled,1) AS explanations_enabled,
             (SELECT MAX(e.seq) FROM research_events e WHERE e.session_id=s.id) AS last_event
         FROM research_sessions s LEFT JOIN research_step_explanation_config c ON c.session_id=s.id
@@ -257,9 +268,7 @@ def _prepare(service, session_id):
         previous = json.loads(published["landscape"]) if published else None
         if previous:
             previous["sources"] = [sources.event_reference(service, session_id, ref) for ref in previous["sources"]]
-        goal = service.store.one("""SELECT goal,revision FROM research_goals
-            WHERE session_id=:session AND revision=:revision""",
-            {"session": session_id, "revision": session["goal_revision"]})
+        session, goal = _goals(service, session_id, session["goal_revision"])
         return {"state": state, "session": session, "goal": goal, "previous": previous,
                 "queue": ready, "pending": queued, "deferred": deferred,
                 "previews": {item["id"] for item in previews},
@@ -296,7 +305,7 @@ def admit(service, session_id, *, new_only=False):
         messages = context.messages_for(request)
         with service.store.transaction(session_id):
             state = _state(service, session_id)
-            session = service.store.require("research_sessions", session_id)
+            session = service.store.require("research_sessions", session_id, columns="paused,cancelled")
             if (state != prepared["state"] or session["paused"] or session["cancelled"]
                     or prepared["configuration"] != selection["configuration"]
                     or models.configuration_key(service, session_id) != selection["configuration"]
@@ -333,7 +342,7 @@ def admit(service, session_id, *, new_only=False):
         state = _state(service, session_id)
         if state["active_job_id"]:
             return None if new_only else state["active_job_id"]
-        session = service.store.require("research_sessions", session_id)
+        session = service.store.require("research_sessions", session_id, columns="paused,cancelled,goal_revision")
         config = step_explanations.settings(service, session_id)
         if (session["paused"] or session["cancelled"] or session["goal_revision"] != request["goal"]["revision"]
                 or state["revision"] != prepared["state"]["revision"]
@@ -399,28 +408,28 @@ def _refresh_target(service, session_id, command_id):
     replay = service.store.replay(command_id, "progress.refresh", {"session_id": session_id})
     if replay is not None:
         return replay
-    session = service.store.require("research_sessions", session_id)
+    session = service.store.require("research_sessions", session_id, columns="paused,cancelled")
     from aros_research.purge import ensure_not_purging
     ensure_not_purging(service, "session", session_id)
     state = _state(service, session_id)
-    published = _published(service, state)
     if state and state["active_job_id"]:
-        active = service.store.require("research_progress_jobs", state["active_job_id"])
+        active = service.store.require("research_progress_jobs", state["active_job_id"], columns="id,request")
         request = json.loads(active["request"])
         if not request.get("overview_only") and not request.get("retry_of"):
             raise NotReady("Progress is incorporating new research; retry the refresh after it finishes")
         service.store.remember(command_id, "progress.refresh", {"session_id": session_id}, active["id"])
         return active["id"]
-    failed = service.store.one("""SELECT * FROM research_progress_jobs
+    latest = service.store.one("""SELECT * FROM research_progress_jobs
         WHERE session_id=:session AND id=:job""",
         {"session": session_id, "job": state["finished_job_id"] if state else None})
-    if failed and failed["state"] == "failed":
+    if latest and latest["state"] == "failed":
         if session["paused"] or session["cancelled"]:
             raise NotReady("Resume the Session before retrying its failed Progress update")
-        return session, state, failed
-    if failed and failed["state"] == "published" and not session["paused"] and not session["cancelled"]:
+        return session, state, latest
+    if latest and latest["state"] == "published" and not session["paused"] and not session["cancelled"]:
         if repair := spectrum.pending_repair(service, session_id, json.loads(state["pending_sources"])):
             return session, state, repair
+    published = latest if latest and latest["id"] == state["published_job_id"] else _published(service, state)
     if published is None:
         raise NotReady("There is no published Progress overview to refresh")
     return session, state, published
@@ -485,7 +494,7 @@ def refresh(service, session_id, *, command_id):
     replay = service.store.replay(command_id, "progress.refresh", {"session_id": session_id})
     if replay is not None:
         return replay
-    service.store.require("research_sessions", session_id)
+    service.store.require("research_sessions", session_id, columns="id")
     from aros_research.purge import ensure_not_purging
     ensure_not_purging(service, "session", session_id)
     owner = _state(service, session_id)
@@ -520,9 +529,7 @@ def refresh(service, session_id, *, command_id):
                 request["retry_of"] = published["id"]
         else:
             previous = json.loads(published["landscape"])
-            goal = service.store.one("""SELECT goal,revision FROM research_goals
-                WHERE session_id=:session AND revision=:revision""",
-                {"session": session_id, "revision": json.loads(published["request"])["goal"]["revision"]})
+            session, goal = _goals(service, session_id, json.loads(published["request"])["goal"]["revision"])
     native_tools = runs.read_tools(service)
     if retry:
         messages = context.messages_for(request)

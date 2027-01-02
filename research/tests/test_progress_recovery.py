@@ -109,6 +109,23 @@ class ProgressRecovery(TestCase):
         progress._join_previews(queue, targets)
         self.assertEqual([item["event_seq"] for item in queue], [5, 2, 6, 8, 1, 3])
 
+    def test_progress_poll_skips_goal_text_while_an_update_is_active_or_paused(self):
+        service, sid = self.service, self.sid
+        job, _, _ = self._progress_admission()
+        read = service.store.one
+
+        def control_only(*args, **kwargs):
+            row = read(*args, **kwargs)
+            self.assertFalse({"original_goal", "goal"}.intersection(row or {}))
+            return row
+
+        with patch.object(service.store, "one", control_only):
+            self.assertEqual(progress.admit(service, sid), job)
+            self.assertIsNone(progress.admit(service, sid, new_only=True))
+        service.pause(sid, include_snapshot=False)
+        with patch.object(service.store, "one", control_only):
+            self.assertIsNone(progress.admit(service, sid))
+
     def test_progress_admission_honors_pause_and_defers_live_runs(self):
         service = self.service
         job, run, gateway = self._progress_admission()
@@ -145,6 +162,14 @@ class ProgressRecovery(TestCase):
         gateway.create.assert_called_once()
         gateway.get.assert_called_once_with(run)
         gateway.usage.assert_called_once_with(run)
+
+        # Refresh describes the published result even if the next study has a new goal.
+        service.gateway = None
+        service.revise_goal(sid, "Check the noise floor.", reason="New data", expected_revision=1)
+        refreshed = progress.refresh(service, sid, command_id="refresh")
+        self.assertEqual(progress.refresh(service, sid, command_id="again"), refreshed)
+        saved = service.store.require("research_progress_jobs", refreshed)
+        self.assertEqual(json.loads(saved["request"])["goal"]["revision"], 1)
 
     def test_progress_keeps_the_publication_and_shows_a_live_wait_after_clock_rollback(self):
         service, sid = self.service, self.sid
