@@ -56,7 +56,7 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         if plan.get("revision_pending"):
             return None
         if plan["status"] in {"active", "blocked"}:
-            if parent is not None and self._job(plan["job_id"])["request"]["plan"].get("parent") != parent:
+            if parent is not None and self._job(plan["job_id"], fields="request")["request"]["plan"].get("parent") != parent:
                 raise Conflict("The active Memory task already has a different parent")
             return self.get(plan["job_id"])
         if plan["status"] != "ready":

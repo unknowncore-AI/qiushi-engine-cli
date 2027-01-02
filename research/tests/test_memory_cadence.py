@@ -85,6 +85,18 @@ class MemoryCadence(TestCase):
                             "Research-Relay": {"tx_task": "Measure", "rx_task": "Interpret"}}}
             for n in numbers])
 
+
+    def test_memory_tick_parent_check_does_not_copy_job_outputs(self):
+        from unittest.mock import patch
+
+        parent = {"run_id": "parent-run", "domain": {"kind": "research_step", "id": "step", "session_id": "lab"}}
+        with (patch.object(self.memory, "plan", return_value={"status": "active", "job_id": "active-job"}),
+              patch.object(self.memory, "_job", return_value={"request": {"plan": {"parent": parent}}}) as read,
+              patch.object(self.memory, "get", return_value={}),
+              patch("aros_research.long_memory.children.freeze_parent", return_value=parent)):
+            self.assertEqual(self.memory.tick("lab", parent=parent), {})
+        read.assert_called_once_with("active-job", fields="request")
+
     def publish_dense(self, plan):
         self.assertEqual(plan["kind"], "dense")
         with transaction(self.memory.path, write=True, owner=("long-memory-session", "lab")) as db:
