@@ -161,15 +161,14 @@ pub(crate) fn open(root: &Path, origin: Option<&str>, config: StoreConfig) -> Re
                 }
                 transaction.commit()?;
             }
-            let stored: String = connection.query_row(Q::Origin.sql(), [], |r| r.get(0))?;
-            check_pg_catalog(&connection, root, origin)?;
-            let schema: String = connection.query_row(SETTING, [SCHEMA_VERSION], |r| r.get(0))?;
-            if schema != POSTGRES_SCHEMA_VERSION || !crate::search::phrase_matcher_current(&connection)? {
+            let catalog = checked_pg_catalog(&connection, root, origin)?;
+            if catalog.schema != POSTGRES_SCHEMA_VERSION
+                || !crate::search::phrase_matcher_current(&connection)?
+            {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 transaction.query_row(Q::WriterLock.sql(), [], |_| Ok(()))?;
                 upgrade_pg_catalog(&transaction, root)?;
-                crate::search::install_phrase_matcher(&transaction)?;
                 transaction.commit()?;
             }
             activate(
@@ -178,12 +177,12 @@ pub(crate) fn open(root: &Path, origin: Option<&str>, config: StoreConfig) -> Re
                     format_version: 1,
                     kind: "postgres".into(),
                     namespace: config.domain("universe").namespace,
-                    origin: stored.clone(),
+                    origin: catalog.origin.clone(),
                 },
             )?;
             Ok(Store {
                 connection,
-                origin: stored,
+                origin: catalog.origin,
                 content: ContentStore::open(root),
                 root: root.to_owned(),
                 storage: config,
@@ -192,28 +191,53 @@ pub(crate) fn open(root: &Path, origin: Option<&str>, config: StoreConfig) -> Re
     }
 }
 
-pub(crate) fn check_pg_catalog(
+pub(crate) struct PgCatalog {
+    origin: String,
+    schema: String,
+    pub(crate) content_root: String,
+}
+
+pub(crate) fn checked_pg_catalog(
     connection: &Connection,
     root: &Path,
     origin: Option<&str>,
-) -> Result<()> {
-    let stored: String = connection.query_row(Q::Origin.sql(), [], |r| r.get(0))?;
-    if origin.is_some_and(|value| value != stored) {
+) -> Result<PgCatalog> {
+    let catalog = connection.query_row(
+        Sql::new(
+            "Universe catalog identity",
+            "",
+            "SELECT o.value, s.value, c.value FROM settings o, settings s, settings c
+             WHERE o.key='origin' AND s.key=$1 AND c.key=$2",
+        ),
+        [SCHEMA_VERSION, CONTENT_ROOT],
+        |row| {
+            Ok(PgCatalog {
+                origin: row.get(0)?,
+                schema: row.get(1)?,
+                content_root: row.get(2)?,
+            })
+        },
+    )?;
+    if origin.is_some_and(|value| value != catalog.origin) {
         return Err(Error::Conflict("store origin cannot change".into()));
     }
-    let schema: String = connection.query_row(SETTING, [SCHEMA_VERSION], |r| r.get(0))?;
-    if !matches!(schema.as_str(), "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11") {
+    if !matches!(catalog.schema.as_str(), "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11") {
         return Err(Error::Invalid(
             "unsupported PostgreSQL Universe schema".into(),
         ));
     }
-    let content: String = connection.query_row(SETTING, [CONTENT_ROOT], |r| r.get(0))?;
-    if content != root_key(root)? || !root.join("content").is_dir() {
+    // relocate-state keeps the original path as an alias. Only follow it
+    // to the activated catalog, never to a fresh directory at its destination.
+    let current = root_key(root)?;
+    let same_root = catalog.content_root == current
+        || (root_key(Path::new(&catalog.content_root)).is_ok_and(|resolved| resolved == current)
+            && marker(root)?.is_some_and(|saved| saved.origin == catalog.origin));
+    if !same_root || !root.join("content").is_dir() {
         return Err(Error::Conflict(
             "PostgreSQL catalog requires its recorded immutable content directory".into(),
         ));
     }
-    Ok(())
+    Ok(catalog)
 }
 
 /// Called under the catalog writer transaction; a concurrent opener may already
@@ -234,6 +258,8 @@ pub(crate) fn upgrade_pg_catalog(connection: &Connection, root: &Path) -> Result
         if schema != "3" { crate::search::install_postgres(connection)?; }
         crate::search_fields::rebuild(connection, &ContentStore::open(root))?;
         crate::search::complete_bodies(connection, &ContentStore::open(root))?;
+    } else {
+        crate::search::install_phrase_matcher(connection)?;
     }
     if !matches!(schema.as_str(), "9" | "10" | "11") {
         crate::library::install(connection)?;

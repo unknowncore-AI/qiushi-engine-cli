@@ -208,7 +208,7 @@ pub(crate) fn migrate(root: &Path, config: &StoreConfig) -> Result<MigrationRece
         })?;
         counts.insert(table.name.to_string(), count);
     }
-    let receipt = MigrationReceipt {
+    let mut receipt = MigrationReceipt {
         format_version: 1,
         catalog_schema: schema as u32,
         origin: origin.clone(),
@@ -232,13 +232,15 @@ pub(crate) fn migrate(root: &Path, config: &StoreConfig) -> Result<MigrationRece
         .query_row(catalog::SETTING, [catalog::MIGRATION], |r| r.get(0))
         .optional()?;
     if let Some(saved) = saved {
+        // A retry returns the exact receipt committed before a directory move.
+        // Reuse the catalog's spelling only after checking the current root.
+        receipt.content_root = catalog::checked_pg_catalog(&transaction, root, Some(&origin))?.content_root;
         if serde_json::from_str::<MigrationReceipt>(&saved)? != receipt {
             return Err(Error::Conflict(
                 "migration source or destination identity differs from its committed receipt"
                     .into(),
             ));
         }
-        catalog::check_pg_catalog(&transaction, root, Some(&origin))?;
         catalog::upgrade_pg_catalog(&transaction, root)?;
     } else {
         let empty: bool = transaction.query_row(Sql::new("empty migration target", "",

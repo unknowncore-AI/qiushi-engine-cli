@@ -199,7 +199,11 @@ fn absolute_destination(path: &Path) -> Result<PathBuf> {
 
 fn validate_trees(record: &StateRelocation) -> Result<()> {
     for name in CONTROL_DIRECTORIES {
-        tree_locations(record, name)?;
+        // A retry can find a tree split between both roots. Find conflicts before
+        // moving even the first sibling, regardless of directory iteration order.
+        if let [source, destination] = tree_locations(record, name)?.as_slice() {
+            check_overlap(source, destination)?;
+        }
     }
     if record.destination.exists() {
         match read_relocation(&record.destination)? {
@@ -299,26 +303,46 @@ fn move_tree(record: &StateRelocation, name: &str, locked_paths: &[PathBuf]) -> 
     Ok(())
 }
 
-fn move_entry(source: &Path, destination: &Path, locked_paths: &[PathBuf]) -> Result<()> {
-    let source_info = fs::symlink_metadata(source)?;
-    let destination_info = match fs::symlink_metadata(destination) {
-        Ok(info) => Some(info),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+fn real_directory(path: &Path) -> Result<bool> {
+    let info = fs::symlink_metadata(path)?;
+    Ok(info.is_dir() && !workspace::is_alias(&info))
+}
+
+fn needs_merge(source: &Path, destination: &Path) -> Result<bool> {
+    let target = match fs::symlink_metadata(destination) {
+        Ok(info) => info,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    let directory = source_info.is_dir() && !workspace::is_alias(&source_info);
-    if let Some(info) = &destination_info {
-        if !directory || !info.is_dir() || workspace::is_alias(info) {
-            return Err(format!(
-                "Both control locations contain {}; neither was overwritten",
-                source.display()
-            )
-            .into());
+    if target.is_dir() && !workspace::is_alias(&target) && real_directory(source)? {
+        return Ok(true);
+    }
+    Err(format!(
+        "Both control locations contain {}; neither was overwritten",
+        source.display()
+    )
+    .into())
+}
+
+fn check_overlap(source: &Path, destination: &Path) -> Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        if needs_merge(&from, &to)? {
+            check_overlap(&from, &to)?;
         }
     }
-    let opened_children = cfg!(windows) && locked_paths.iter().any(|path| path.starts_with(source));
-    if directory && (destination_info.is_some() || opened_children) {
-        if destination_info.is_none() {
+    Ok(())
+}
+
+fn move_entry(source: &Path, destination: &Path, locked_paths: &[PathBuf]) -> Result<()> {
+    let merge = needs_merge(source, destination)?;
+    let opened_children = cfg!(windows)
+        && locked_paths.iter().any(|path| path.starts_with(source))
+        && real_directory(source)?;
+    if merge || opened_children {
+        if !merge {
             fs::create_dir(destination)?;
         }
         for entry in fs::read_dir(source)? {
@@ -498,6 +522,12 @@ mod tests {
                     )
                     .unwrap();
                     assert!(relocate(&source, &destination).is_err());
+                    assert!(!destination.join("host/harness.owner.lock").exists());
+                    assert!(!destination.join("service/receipt.json").exists());
+                    assert_eq!(
+                        fs::read(source.join("service/receipt.json")).unwrap(),
+                        original_receipt
+                    );
                     assert_eq!(
                         fs::read(source.join("service/retained.json")).unwrap(),
                         br#"{"identity":"unchanged"}"#
@@ -507,6 +537,14 @@ mod tests {
                         b"conflicting record"
                     );
                     fs::remove_file(destination.join("service/retained.json")).unwrap();
+                    let nested = "host/execution/pending.json";
+                    fs::write(source.join(nested), b"original").unwrap();
+                    fs::write(destination.join(nested), b"conflict").unwrap();
+                    assert!(relocate(&source, &destination).is_err());
+                    assert!(!destination.join("host/harness.owner.lock").exists());
+                    assert_eq!(fs::read(source.join(nested)).unwrap(), b"original");
+                    assert_eq!(fs::read(destination.join(nested)).unwrap(), b"conflict");
+                    fs::remove_file(destination.join(nested)).unwrap();
                     let mut other: ServiceReceipt =
                         serde_json::from_slice(&original_receipt).unwrap();
                     other.instance_id = Some("different-instance".into());
@@ -532,6 +570,12 @@ mod tests {
             }
             let moved = relocate(&source, &destination).unwrap();
             assert_eq!(moved.state, "stopped");
+            if mode == "split" {
+                assert_eq!(
+                    fs::read(destination.join("host/execution/pending.json")).unwrap(),
+                    b"original"
+                );
+            }
             let saved = Store::open(&destination)
                 .unwrap()
                 .config()

@@ -527,10 +527,24 @@ fn legacy_search_upgrade_preserves_source_three_receipts_and_is_atomic() {
     for thread in threads {
         thread.join().unwrap();
     }
+    // A receipt retry must also repair a missing matcher on a current schema,
+    // before a subsequent normal open has a chance to repair it.
+    sql(&db, "DROP FUNCTION universe_search_phrase(TEXT[], JSONB)");
     assert_eq!(
         Store::migrate_sqlite_to_postgres(root.path(), &config).unwrap(),
         receipt
     );
+    assert!(db
+        .query_row(
+            Sql::new(
+                "restored phrase matcher",
+                "",
+                "SELECT to_regprocedure('universe_search_phrase(text[],jsonb)') IS NOT NULL",
+            ),
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap());
     let mut store = Store::open_with_storage(root.path(), None, &config).unwrap();
     assert_eq!(execute(&mut store, command).unwrap(), first);
     assert_eq!(execute(&mut store, continuation).unwrap(), expected_page);
@@ -1196,6 +1210,56 @@ fn postgres_transactions_scope_watermarks_and_import_use_one_owner() {
         execute(&mut store, read(&record["ref"])).unwrap()["object"],
         record
     );
+}
+
+#[test]
+#[ignore = "requires isolated local PostgreSQL binaries, TLS and loopback sockets"]
+fn migration_reopens_the_relocated_catalog_only_through_its_retained_identity() {
+    let pg = Pg::launch();
+    let config = make_config(&pg);
+    let temp = tempfile::tempdir().unwrap();
+    let old = temp.path().join("research");
+    let new = temp.path().join("moved");
+    let root = old.join("universe");
+    let moved = new.join("universe");
+    let mut local = Store::open(&root, Some("original")).unwrap();
+    let item = execute(&mut local, publication("sample", "retained text")).unwrap();
+    drop(local);
+    let receipt = Store::migrate_sqlite_to_postgres(&root, &config).unwrap();
+
+    fs::rename(&old, &new).unwrap();
+    // Even an intact marker at a different location cannot rebind the catalog.
+    assert!(matches!(
+        Store::open_with_storage(&moved, None, &config),
+        Err(Error::Conflict(_))
+    ));
+    // service relocate-state leaves this alias for the original research tree.
+    std::os::unix::fs::symlink(&new, &old).unwrap();
+    for path in [&root, &moved] {
+        let mut store = Store::open_with_storage(path, None, &config).unwrap();
+        assert_eq!(
+            execute(&mut store, read(&item["ref"])).unwrap()["text"],
+            "retained text"
+        );
+        drop(store);
+        assert_eq!(
+            Store::migrate_sqlite_to_postgres(path, &config).unwrap(),
+            receipt
+        );
+    }
+    fs::remove_file(&old).unwrap();
+    // A stale alias to a fresh, empty tree must not activate it as this catalog.
+    let empty = temp.path().join("empty");
+    fs::create_dir_all(empty.join("universe/content")).unwrap();
+    std::os::unix::fs::symlink(&empty, &old).unwrap();
+    assert!(matches!(
+        Store::open_with_storage(&root, None, &config),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        Store::open_with_storage(&moved, None, &config),
+        Err(Error::Conflict(_))
+    ));
 }
 
 #[test]
