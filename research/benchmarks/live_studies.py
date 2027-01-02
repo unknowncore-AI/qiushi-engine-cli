@@ -2,6 +2,7 @@
 
     python3 research/benchmarks/live_studies.py --sessions 1
     python3 research/benchmarks/live_studies.py --sessions 12 --clients 4 --max-steps 16 > studies.jsonl
+    python3 research/benchmarks/live_studies.py --sessions 8 --require-files
 
 Each invocation starts new research loops, using the saved model and real quota.
 No step or token limits are added unless requested. Provider charges may vary.
@@ -17,6 +18,9 @@ can include useful work. Only last_step_queue_ms measures reported model queuing
 An output is closing text or a file binding. Neither verifies the science or the
 download. Missing files and unresolved publications fail the batch even if some
 other output arrives. Earlier publications are reported separately.
+Use --require-files to ask for attachments and require a file binding on each
+closing publication. A mention in the answer or a file on an older step does
+not count. The benchmark does not download files.
 """
 import argparse
 from collections import Counter
@@ -86,6 +90,8 @@ def study(index, args, stream, scripts):
         connection = topic
     else:
         topic, goal = objective(index)
+        if args.require_files:
+            goal += " Attach the data and code as files to the final reply."
         connection = args.connection
     command_id = str(uuid4())
     command = [args.cli, "run", goal, "--command-id", command_id, "--jsonl"]
@@ -165,9 +171,11 @@ def arguments(description, scripted=False):
     parser.add_argument("--sessions", type=int, default=1)
     parser.add_argument("--clients", type=int, help="Maximum concurrent CLI readers (default: one per session)")
     if scripted:
-        parser.set_defaults(max_steps=4, max_total_tokens=None)
+        parser.set_defaults(max_steps=4, max_total_tokens=None, require_files=False)
     else:
         parser.add_argument("--connection", help="Saved model connection")
+        parser.add_argument("--require-files", action="store_true",
+                            help="Request attachments and require a file binding on every final reply")
         parser.add_argument("--max-steps", type=int, help="Optional step budget per study")
         parser.add_argument("--max-total-tokens", type=int, help="Per-study token budget")
     args = parser.parse_args()
@@ -223,7 +231,9 @@ def summarize(rows, args, elapsed, interrupted, scripts):
     duplicates = sum(n - 1 for n in ids.values())
     completed = [r for r in rows if r["outcome"] == "completed" and r["exit_code"] == 0
                  and "reader_error" not in r and ids[r.get("id")] == 1]
-    delivered = sum(bool(r["answer"] or r["files"]) for r in completed)
+    with_files = sum(bool(r["files"]) for r in completed)
+    text_only = sum(r["answer"] and not r["files"] for r in completed)
+    delivered = with_files + text_only
     missing = sum(r["file_errors"] for r in rows)
     unresolved = sum(r["unresolved_publication"] is not None for r in rows)
     durations = sorted(r["elapsed_s"] for r in completed)
@@ -232,6 +242,7 @@ def summarize(rows, args, elapsed, interrupted, scripts):
                      for r in completed if scripts)
     emit("summary", sessions=len(rows), clients=args.clients, outcomes=Counter(r["outcome"] for r in rows),
          elapsed_s=round(elapsed, 3), completed_with_output=delivered, first_messages=len(messages),
+         completed_with_files=with_files, answers_without_files=text_only, files_required=args.require_files,
          duplicate_sessions=duplicates, file_errors=missing, unresolved_publications=unresolved,
          reader_errors=errors, completed_with_output_per_min=round(60 * delivered / elapsed, 3),
          completion_median_s=median(durations) if durations else None,
@@ -241,7 +252,8 @@ def summarize(rows, args, elapsed, interrupted, scripts):
          first_message_p95_s=messages[ceil(.95 * len(messages)) - 1] if messages else None,
          max_gap_s=max(r["max_gap_s"] for r in rows),
          **({"script_mismatches": mismatches} if scripts else {}))
-    failed = delivered != args.sessions or errors or mismatches or missing or unresolved or duplicates
+    expected = with_files if args.require_files else delivered
+    failed = expected != args.sessions or errors or mismatches or missing or unresolved or duplicates
     return 130 if interrupted else int(bool(failed))
 
 
