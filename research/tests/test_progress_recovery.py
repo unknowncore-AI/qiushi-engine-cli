@@ -362,6 +362,23 @@ class ProgressRecovery(TestCase):
                       ('b',:session,'de','original',1,'overview',:de,'','t')""", params)
         return run, request, target
 
+    def test_page_and_retry_selection_leave_the_frozen_source_for_explicit_reads(self):
+        service, sid = self.service, self.sid
+        self.pages()
+        read = service.store.one
+
+        def summary(*args, **kwargs):
+            row = read(*args, **kwargs)
+            self.assertFalse({"original_goal", "payload", "checkpoint"}.intersection(row or {}))
+            return row
+
+        with patch.object(service.store, "one", summary):
+            self.assertEqual(step_explanations.read(service, sid, "initial", language="en")["items"][0]["text"],
+                             "Residual")
+            self.assertEqual(spectrum._missing(service, sid, [None], explicit=True),
+                             {"overview": {(None, "de"): "original"}})
+        self.assertEqual(step_explanations.read_source(service, sid, "initial", "original"), {})
+
     def test_page_retry_and_last_good_text_use_request_order_after_clock_rollback(self):
         service, sid = self.service, self.sid
         first, _, target = self.pages()

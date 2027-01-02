@@ -99,7 +99,7 @@ def pending(service, session_id=None, *, limit=100):
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("Explanation pending limit must be in 1..1000")
     if session_id is not None:
-        service.store.require("research_sessions", session_id)
+        service.store.require("research_sessions", session_id, columns="id")
     params = {"session": session_id, "limit": limit}
     job_filter = " AND j.session_id=:session" if session_id is not None else ""
     return service.store.all(f"""SELECT j.session_id,j.step_id,j.language,j.id AS job_id
@@ -218,8 +218,8 @@ def finish_progress(service, job, texts, error=None, *, errors=None):
     return failed
 
 
-def _step(service, session_id, step_id):
-    step = service.store.require("research_steps", step_id)
+def _step(service, session_id, step_id, *, columns="*"):
+    step = service.store.require("research_steps", step_id, columns=columns)
     if step["session_id"] != session_id:
         raise KeyError(step_id)
     return step
@@ -448,10 +448,10 @@ def _finish(service, job, state, text, error):
 
 def read(service, session_id, step_id, *, language=None, source_version=None):
     """Latest attempt and last available text per language; exact history on request."""
-    service.store.require("research_sessions", session_id)
-    step = None if step_id == "initial" else _step(service, session_id, step_id)
+    service.store.require("research_sessions", session_id, columns="id")
+    step = None if step_id == "initial" else _step(service, session_id, step_id, columns="id,session_id")
     step_id = step["id"] if step else None
-    source = spectrum_sources.latest(service, session_id, step_id)
+    source = spectrum_sources.latest(service, session_id, step_id, columns="version")
     current_version = source["version"] if source else None
     historical = source_version is not None
     language = _language(language) if language is not None else None
@@ -459,13 +459,19 @@ def read(service, session_id, step_id, *, language=None, source_version=None):
     version_filter = " AND j.source_version=:version" if historical else ""
     latest_filter = "" if historical else "WHERE position=1 OR (state='available' AND state_position=1)"
     order = spectrum_sources.narrative_order(service.db.dialect)
-    rows = service.store.all(f"""SELECT id FROM (
+    # The saved sources can contain full checkpoints. Rank the requested
+    # Step by the source index without visiting the tail of each payload.
+    match = "step_id IS NULL" if step_id is None else "step_id=:step"
+    rows = service.store.all(f"""WITH versions AS MATERIALIZED (
+        SELECT version,source_event,created_at FROM research_step_explanation_sources
+        WHERE session_id=:session AND {match}
+    ) SELECT id FROM (
         SELECT j.id,j.language,j.state,
             ROW_NUMBER() OVER(PARTITION BY j.language ORDER BY {order}) AS position,
             ROW_NUMBER() OVER(PARTITION BY j.language,j.state ORDER BY {order}) AS state_position
         FROM research_step_explanation_jobs j
-        JOIN research_step_explanation_sources s ON s.version=j.source_version
-        WHERE j.session_id=:session AND {spectrum_sources.OWNER.replace('step_id', 'j.step_id')}
+        JOIN versions s ON s.version=j.source_version
+        WHERE j.session_id=:session AND j.{match}
         {version_filter}{language_filter}) AS narratives
         {latest_filter} ORDER BY language,position""",
         {"session": session_id, "step": step_id, "version": source_version,
@@ -479,7 +485,7 @@ def read(service, session_id, step_id, *, language=None, source_version=None):
 
 def read_source(service, session_id, step_id, source_version):
     """Exact frozen source, with references to retained full native snapshots."""
-    service.store.require("research_sessions", session_id)
+    service.store.require("research_sessions", session_id, columns="id")
     row = service.store.one(f"""SELECT a.payload,a.source_run_id,
         {json_text(service.db.dialect, 's.checkpoint', 'workspace_capture', 'command_id')} AS capture_command
         FROM research_step_explanation_sources a LEFT JOIN research_steps s

@@ -12,7 +12,7 @@ def _missing(service, session_id, steps, *, explicit=False):
     config = step_explanations.configuration(service, session_id)
     pages = {}
     for step in steps:
-        source = spectrum_sources.latest(service, session_id, step)
+        source = spectrum_sources.latest(service, session_id, step, columns="version")
         if not source:
             continue
         latest = spectrum_sources.latest_attempts(service, source["version"])
@@ -90,7 +90,7 @@ def settle_pages(service, state, request, failed):
                 "sources": encode(remaining), "since": state["pending_since"] if remaining else None})
 
 
-def _target(service, session_id, step_id, language, command_id):
+def _target(service, session_id, step_id, language, command_id, *, columns="*"):
     request = {"session_id": session_id, "step_id": step_id, "language": language}
     replay = service.store.replay(command_id, "spectrum.refresh", request)
     if replay is not None:
@@ -99,8 +99,8 @@ def _target(service, session_id, step_id, language, command_id):
     from aros_research.purge import ensure_not_purging
     ensure_not_purging(service, "session", session_id)
     if step_id is not None:
-        step_explanations._step(service, session_id, step_id)
-    source = spectrum_sources.latest(service, session_id, step_id)
+        step_explanations._step(service, session_id, step_id, columns="session_id")
+    source = spectrum_sources.latest(service, session_id, step_id, columns=columns)
     if source is None:
         raise NotReady("This Step has no saved explanation source yet")
     active = service.store.one(f"""SELECT id,progress_job_id FROM research_step_explanation_jobs j
@@ -187,7 +187,7 @@ def refresh(service, session_id, step_id, *, language="auto", command_id):
     request, messages = _input(service, source, language, tools=[*native_tools, RESEARCH_READ],
                                trace_capacity=models.trace_capacity(model, *fallbacks, selection=selection))
     with service.store.transaction(session_id, command_id=command_id):
-        current = _target(service, session_id, step_id, language, command_id)
+        current = _target(service, session_id, step_id, language, command_id, columns="version")
         if isinstance(current, str):
             return step_explanations.get(service, current)
         current_source, current_state = current

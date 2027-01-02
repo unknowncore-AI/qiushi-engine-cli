@@ -14,9 +14,10 @@ from . import trace_views
 OWNER = "(step_id=:step OR (step_id IS NULL AND :step IS NULL))"
 
 
-def latest(service, sid, step_id):
-    return service.store.one(f"""SELECT * FROM research_step_explanation_sources
-        WHERE session_id=:session AND {OWNER}
+def latest(service, sid, step_id, *, columns="*"):
+    match = "step_id IS NULL" if step_id is None else "step_id=:step"
+    return service.store.one(f"""SELECT {columns} FROM research_step_explanation_sources
+        WHERE session_id=:session AND {match}
         ORDER BY source_event DESC,created_at DESC,version DESC LIMIT 1""",
         {"session": sid, "step": step_id})
 
@@ -140,7 +141,7 @@ class Ownership:
                 AND kind IN ('loop_started','cycle_started') ORDER BY seq LIMIT 1""", {"session": self.sid})
             if first and ref.get("event_seq") == first["seq"]:
                 purpose = json_text(self.service.db.dialect, "c.checkpoint", "purpose")
-                if latest(self.service, self.sid, None) or self.service.store.one(f"""SELECT r.id
+                if latest(self.service, self.sid, None, columns="version") or self.service.store.one(f"""SELECT r.id
                     FROM research_runs r JOIN research_run_contexts c ON c.run_id=r.id
                     WHERE r.session_id=:session AND r.kind='spirit' AND {purpose}='initial_dialogue'
                     LIMIT 1""", {"session": self.sid}):
