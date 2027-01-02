@@ -211,8 +211,12 @@ def skill_context(workspace_root: str | Path, *, query: str | None = None,
         package = item["ref"]
         method = item.get("capability_name", package["name"])
         name = f"{package['name']}:{method}" if package["kind"] == "plugin" else package["name"]
-        entry = {"name": name, "description": item.get("description") or "",
-                 "content_status": item["content_status"]}
+        entry = {"name": name, "description": item.get("description") or ""}
+        # A readable entrypoint already has a usable `read` descriptor below.
+        # Keep the field for unavailable or otherwise exceptional entries so
+        # the model can distinguish a missing guide from an ordinary one.
+        if item.get("content_status") != "readable":
+            entry["content_status"] = item["content_status"]
         if item.get("display_name") and item["display_name"] != name:
             entry["display_name"] = item["display_name"]
         if item.get("description_truncated"):
