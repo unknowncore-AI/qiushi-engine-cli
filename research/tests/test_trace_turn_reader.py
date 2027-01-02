@@ -35,6 +35,26 @@ class SourcePageTests(TestCase):
                 with self.assertRaises(ValueError):
                     client.read_input_page("a/b", offset=offset)
 
+    def test_interrupted_legacy_input_cannot_look_like_the_last_page(self):
+        from http.client import HTTPResponse
+
+        source = '[{"role":"user","text":"λ🔬 Spectra"}]'.encode()
+
+        def response(path):
+            header = f"HTTP/1.1 200 OK\r\nContent-Length: {len(source)}\r\n\r\n".encode()
+            stream = HTTPResponse(SimpleNamespace(makefile=lambda *args: BytesIO(header + source[:-5])))
+            stream.begin()
+            return stream
+
+        client = HttpHarnessClient()
+        with patch.object(client, "_json", side_effect=HarnessError(404, {"code": "http_error"})), \
+                patch.object(client, "_open", side_effect=response):
+            self.assertIsNotNone(client.read_input_page("a", limit=1)["next_offset"])
+            for offset in (0, len(source) - 1):
+                with self.assertRaises(HarnessError) as raised:
+                    client.read_input_page("a", offset=offset)
+                self.assertEqual(raised.exception.error["code"], "input_interrupted")
+
     def test_legacy_initial_messages_never_replace_event_or_denied_input(self):
         client = HttpHarnessClient()
         for event, status, code in ((7, 404, "http_error"), (None, 404, "not_found"), (None, 403, "http_error")):

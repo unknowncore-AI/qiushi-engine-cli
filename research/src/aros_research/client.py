@@ -527,13 +527,21 @@ class HttpHarnessClient:
             raise ValueError("Invalid input offset or page size")
         size = 4 * limit + 1
         with self._open(path + "/initial-messages") as stream:
+            def read(count):
+                block = stream.read(count)
+                # Bounded HTTPResponse reads can end short without IncompleteRead.
+                if len(block) < count and getattr(stream, "length", None):
+                    raise HarnessError(502, {"code": "input_interrupted", "retryable": True,
+                                             "message": "The original input download was interrupted"})
+                return block
+
             remaining = offset
             while remaining:
-                block = stream.read(min(remaining, 65536))
+                block = read(min(remaining, 65536))
                 if not block:
                     raise ValueError("Use the offset from the previous input page")
                 remaining -= len(block)
-            raw = stream.read(size)
+            raw = read(size)
         if not raw:
             raise ValueError("Use the offset from the previous input page")
         text = codecs.utf_8_decode(raw, "strict", len(raw) < size)[0][:limit]
