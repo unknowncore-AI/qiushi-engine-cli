@@ -280,6 +280,8 @@ def session_view(service, session_id, *, view="full", include_work=True, panel=F
         # Resolve reply work outside this read transaction. Host may be busy.
         page = (_panel_messages(service, session_id) if panel
                 else conversation(service, session_id, defer_work=True))
+        from .core.status import update_activity
+        update_activity(service, [session], include_session=True, runs=runs)
         usage = service._usage(session_id, runs=runs)
         if view == "workspace":
             from .trace_history import activity as active_runs, summary
@@ -289,10 +291,7 @@ def session_view(service, session_id, *, view="full", include_work=True, panel=F
         session.update(goal=goals[-1]["goal"], goal_versions=goals, loops=loops, steps=steps, runs=runs,
                        conversation=page["items"], conversation_has_more=page["has_more"],
                        conversation_before=page["next_before"], decisions=decisions,
-                       status=service._status(session_id),
                        last_event_seq=watermark, usage=usage)
-        from .core.status import update_activity
-        update_activity(service, [session])
         session["budget"] = service._budget(session)
         if panel:
             session["projection"] = "panel"

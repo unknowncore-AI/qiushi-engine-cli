@@ -158,9 +158,9 @@ def select(service, session_id):
     key = {"configuration": configuration, "selected_at": at.isoformat()}
     if explicit:
         return base, fallbacks, key
-    saved = service.store.one("""SELECT j.request,r.spec,r.checkpoint FROM research_progress_jobs j
-        JOIN research_observer_runs r ON r.run_id=j.run_id WHERE j.session_id=:session
-        ORDER BY j.created_at DESC,j.id DESC LIMIT 1""", {"session": session_id})
+    saved = service.store.one("""SELECT j.request,r.spec,r.checkpoint FROM research_progress_state p
+        JOIN research_progress_jobs j ON j.session_id=p.session_id AND j.id=COALESCE(p.active_job_id,p.finished_job_id)
+        JOIN research_observer_runs r ON r.run_id=j.run_id WHERE p.session_id=:session""", {"session": session_id})
     adopted = json.loads(saved["checkpoint"]).get("progress_model_selection") if saved else None
     old = applied_selection(json.loads(saved["request"]), json.loads(saved["checkpoint"])) if saved else None
     if old and _saved_configuration(old) == configuration and at - datetime.fromisoformat(old["selected_at"]) < timedelta(days=1):

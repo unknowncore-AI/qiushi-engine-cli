@@ -65,7 +65,7 @@ class LongMemoryState:
         # Session identity is immutable. Admission, controls and coverage share
         # this short lock; unrelated Sessions never wait for this owner.
         return transaction(self.path, write=True,
-                           owner=("long-memory-session", self._job(job_id)["session_id"]))
+                           owner=("long-memory-session", self._job(job_id, fields="session_id")["session_id"]))
 
     def configure(self, session_id, *, scope, goal, model, budget_group_id, budget=None,
                   workspace_root, expected_revision=0, enabled=True, working_directory=".",

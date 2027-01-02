@@ -11,6 +11,7 @@ from aros_research.core.service import ResearchService
 from aros_research.core.store import encode
 from aros_research.database import connect
 from aros_research.observers import copilot, runs
+from aros_research.observers.recovery import _progress_reader_job
 from aros_research.observers.lineage import lineage
 from aros_research.progress import context, service as progress, sources, spectrum
 
@@ -34,6 +35,66 @@ class ProgressRecovery(TestCase):
         gateway.create.side_effect = lambda spec, command: {
             "spec": spec, "status": "ready", "revision": 1, "last_event_seq": 1, "messages": []}
         return job, run, gateway
+
+    def test_observer_progress_reader_does_not_load_the_landscape_receipt(self):
+        service, sid = self.service, self.sid
+        job, _run, _gateway = self._progress_admission()
+        request = {"session_id": sid, "source_refs": {"observation": {"event_seq": 1}}}
+        with service.store.transaction(sid):
+            service.db.execute("""UPDATE research_progress_jobs
+                SET request=:request,landscape=:landscape,error=:error WHERE id=:id""",
+                {"id": job, "request": encode(request), "landscape": encode({"summary": "x" * 200000}),
+                 "error": encode({"message": "old"})})
+        row = _progress_reader_job(service, {"id": job, "session_id": sid})
+        self.assertEqual(row["id"], job)
+        self.assertEqual(json.loads(row["request"]), request)
+        self.assertNotIn("landscape", row)
+        self.assertNotIn("error", row)
+
+    def test_review_enters_the_background_queue_while_an_older_page_drains(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from aros_research.worker import ResearchWorker
+
+        service, sid = self.service, self.sid
+        service.start_loop(sid, include_snapshot=False)
+        core = admit_step(service, sid, execution_allowed=True)
+        step = service.store.require("research_steps", service.store.require("research_runs", core)["step_id"])
+        with service.store.transaction(sid):
+            run = prepare_run(service, service.context_state(sid), actor="SessionSpirit",
+                              kind="spirit", step=step, messages=[])
+
+        worker = ResearchWorker(SimpleNamespace(service=lambda **_: nullcontext(service)))
+        self.addCleanup(worker.close)
+        worker.discovered["progress"] = {("progress_admit", "other")}
+        worker.paged_sources.add("progress")
+        key = ("progress_admit", sid)
+
+        def consume(service, run_id):
+            service.db.execute("UPDATE research_runs SET consumed=1 WHERE id=:id", {"id": run_id})
+
+        with patch("aros_research.core.execution_control.interrupted", return_value=False), \
+                patch("aros_research.core.dispatch.collect_run", side_effect=consume):
+            self.assertTrue(worker._advance_tools(run["id"]))
+        self.assertIn(key, worker.requested)
+        self.assertEqual(worker.discovery.requests().scopes[key]["user_id"], "u")
+
+        # Re-enter through discovery during the first submission, then let
+        # another review arrive while this observer is still running.
+        calls = []
+
+        def submit(service, job):
+            calls.append(job)
+            if len(calls) == 1:
+                self.assertIn(("progress_job", job), progress.pending(service))
+                worker._advance_progress("progress_job", job)
+
+        with patch("aros_research.progress.advance", side_effect=submit):
+            worker._advance_progress(*key)
+            worker._advance_progress(*key)
+            self.assertEqual(len(calls), 1)
+            worker._advance_progress("progress_job", calls[0])
+            self.assertEqual(calls, [calls[0], calls[0]])
 
     def test_first_explanation_rejoins_a_preview_without_promoting_failed_work(self):
         def item(seq, kind, attempted=False):
@@ -84,6 +145,40 @@ class ProgressRecovery(TestCase):
         gateway.create.assert_called_once()
         gateway.get.assert_called_once_with(run)
         gateway.usage.assert_called_once_with(run)
+
+    def test_progress_keeps_the_publication_and_shows_a_live_wait_after_clock_rollback(self):
+        service, sid = self.service, self.sid
+        active = progress.admit(service, sid)
+        run = service.store.require("research_progress_jobs", active)["run_id"]
+        with service.store.transaction(sid):
+            service.db.execute("""INSERT INTO research_observer_runs
+                (run_id,session_id,role,owner_id,spec,status,created_at)
+                VALUES('previous-run',:sid,'progress','previous','{}','completed','2099-01-01')""", {"sid": sid})
+            service.db.execute("""INSERT INTO research_progress_jobs
+                (id,session_id,base_revision,run_id,from_event,through_event,request,state,landscape,created_at)
+                VALUES('previous',:sid,0,'previous-run',0,1,'{}','published',:landscape,'2099-01-01')""",
+                {"sid": sid, "landscape": encode({"summary": "Earlier result", "phases": [], "sources": []})})
+            service.db.execute("""UPDATE research_progress_state SET published_job_id='previous',revision=1
+                WHERE session_id=:sid""", {"sid": sid})
+            service.db.execute("""UPDATE research_observer_runs SET status='waiting',snapshot=:snapshot
+                WHERE run_id=:run""", {"run": run, "snapshot": encode({"waiting_reason": "model_recovery"})})
+            service.store.event(sid, "progress_updated", {"job_id": active})
+
+        panel = progress.view(service, sid)
+        self.assertEqual(panel["record"]["landscape"]["summary"], "Earlier result")
+        self.assertEqual(panel["update"], {"run_id": run, "state": "waiting",
+                                          "waiting_reason": "model_recovery", "error": None})
+        self.assertEqual(panel["cursor"], str(service.store.event_cursor(sid)))
+
+        failure = {"status": "failed", "error": {"code": "failed", "message": "Retry failed"}}
+        with patch.object(runs, "advance", return_value=failure):
+            self.assertEqual(progress.advance(service, active)["state"], "failed")
+        after = progress.view(service, sid)
+        self.assertEqual(after["record"], panel["record"])
+        self.assertEqual(after["update"]["run_id"], run)
+        self.assertEqual(after["update"]["state"], "failed")
+        with service.store.transaction(sid):
+            self.assertEqual(progress._refresh_target(service, sid, "retry")[2]["id"], active)
 
     def test_running_observer_advances_the_trace_only_when_new_events_arrive(self):
         service = self.service

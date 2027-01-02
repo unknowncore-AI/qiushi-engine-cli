@@ -66,9 +66,42 @@ def _event_record(service, session_id, source):
     raise ValueError("This source has no retained exact research record")
 
 
+def _goal_page(service, session, goal, short, offset, limit, query):
+    from aros_research.context.native_source import text_page
+
+    params = {"session": session}
+    if short == "original_goal":
+        column, source = "original_goal", "research_sessions WHERE id=:session"
+        excerpt = goal.get("original", {})
+    else:
+        column, source = "goal", "research_goals WHERE session_id=:session AND revision=:revision"
+        params["revision"] = goal["revision"]
+        excerpt = goal.get("current", {})
+        if excerpt.get("same_as") == "original_goal":
+            excerpt = goal.get("original", {})
+
+    def read(selection, **bounds):
+        row = service.store.one(f"SELECT {selection} AS goal FROM {source}", {**params, **bounds})
+        if row is None:
+            raise KeyError("The requested goal is unavailable")
+        return row["goal"]
+
+    # Frozen excerpts already carry the character count. Send only the requested
+    # characters across the database connection, including for multibyte text.
+    total = excerpt.get("source_characters")
+    if query is None and total is not None:
+        end = min(total, offset + limit)
+        text = read(f"substr({column},:start,:size)", start=min(offset, total) + 1, size=limit)
+        if len(text) == max(0, end - offset):
+            return {"total_characters": total, "text": text, "offset": offset,
+                    "next_offset": end if end < total else None}
+        # SQLite substr stops at embedded NUL. Keep such records lossless.
+    return text_page(read(column), offset, limit, query)
+
+
 def research_read(service, job):
     if isinstance(job, str):
-        job = service.store.require("research_progress_jobs", job)
+        job = service.store.require("research_progress_jobs", job, columns="session_id,request")
     original = base_read(service)
 
     @cache
@@ -100,7 +133,8 @@ def research_read(service, job):
         short = arguments["source_id"]
         source = request.get("source_refs", {}).get(short)
         previous = short == "previous" and request.get("previous") is not None
-        if source is None and not previous:
+        goal = short in ("original_goal", "current_goal") and request.get("goal")
+        if source is None and not previous and not goal:
             raise ValueError(f"Unknown Progress source ID: {short}")
         if source and source.get("native_source"):
             return original(run, {**call, "arguments": {
@@ -110,6 +144,12 @@ def research_read(service, job):
         if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
             raise ValueError("Use a nonnegative character offset and positive read size")
         limit = min(limit, MAX_SOURCE_PAGE)
+        if goal:
+            session = job["session_id"]
+            if session != request["session_id"] or session != run["spec"]["domain"]["session_id"]:
+                raise ValueError("Goal belongs to another research session")
+            page = _goal_page(service, session, goal, short, offset, limit, arguments.get("query"))
+            return source_result(run, call, {"source_id": short, **page})
         if previous:
             content = previous_view(request["previous"], source_names())
         elif source.get("explanation_source"):

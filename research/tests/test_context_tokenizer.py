@@ -1,8 +1,12 @@
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha1
 import os
 from pathlib import Path
 import sys
 import tempfile
+from threading import Barrier
+from time import sleep
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -14,6 +18,42 @@ class ContextTokenizerTests(unittest.TestCase):
     def setUp(self):
         measurement._encoding.cache_clear()
         self.addCleanup(measurement._encoding.cache_clear)
+
+    def test_simultaneous_sessions_share_one_vocabulary_load(self):
+        start = Barrier(8)
+        encoder = object()
+
+        def load(module):
+            sleep(0.03)  # Let the other readers enter during a cold load.
+            return encoder
+
+        def read(_):
+            start.wait(timeout=10)
+            return measurement._encoding()
+
+        with patch.object(measurement, "_load_vocabulary", side_effect=load) as build, \
+                ThreadPoolExecutor(max_workers=8) as pool:
+            self.assertEqual(list(pool.map(read, range(8))), [encoder] * 8)
+            build.assert_called_once()
+
+    def test_ordinary_counts_match_without_registering_a_second_owner(self):
+        import tiktoken
+        config = dict(name="fixture", pat_str=r"(?s).+",
+                      mergeable_ranks={bytes([i]): i for i in range(256)} | {b"aa": 256},
+                      special_tokens={"<|endoftext|>": 257})
+        public = tiktoken.Encoding(**config)
+        registry = SimpleNamespace(ENCODINGS={}, ENCODING_CONSTRUCTORS={"o200k_base": lambda: config})
+        module = SimpleNamespace(registry=registry, Encoding=tiktoken.Encoding,
+                                 list_encoding_names=lambda: ["o200k_base"], get_encoding=Mock(return_value=public))
+        private = measurement._planning_encoding(module)
+        module.get_encoding.assert_not_called()
+        self.assertEqual(registry.ENCODINGS, {})
+        with patch.object(measurement, "_encoding", return_value=private):
+            for text in ("", "aaa", "光路 λ 🔬", "<|endoftext|>", "\ud83d\ude03", "\ud800!"):
+                self.assertEqual(measurement.text_size(text), len(public.encode_ordinary(text)))
+        registry.ENCODINGS["o200k_base"] = public
+        self.assertIs(measurement._planning_encoding(module), public)
+        self.assertIs(registry.ENCODINGS["o200k_base"], public)
 
     def test_offline_history_estimate_does_not_relax_other_limits(self):
         tokenizer = Mock()

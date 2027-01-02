@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from aros_research.context.compiler import text_message
-from aros_research.context.measurement import text_size
+from aros_research.context.measurement import history_exceeds, text_size
 from aros_research.core.store import encode
 from .document import system_prompt
 from .references import model_view
@@ -26,17 +26,39 @@ def automatic(request):
     return request.get("follow_session_control", False) or not (request.get("overview_only") or request.get("explanations_only"))
 
 
-def _excerpt(text, budget):
-    if text_size(text) <= budget:
-        return {"text": text}
+def _excerpt(text, budget, *, goal_id=None):
+    def preview(length):
+        return _clip(text, length, marker="…") if goal_id else text[:length]
+
     lower, upper = 0, len(text)
+    if len(text) > 4 * budget and history_exceeds(text, budget):
+        # Grow from the budget instead of encoding half a long attachment.
+        upper = max(1, budget)
+        while upper < len(text) and text_size(preview(upper)) <= budget:
+            lower, upper = upper, min(2 * upper, len(text))
+        upper -= 1
+    elif text_size(text) <= budget:
+        return {"text": text}
     while lower < upper:
         middle = (lower + upper + 1) // 2
-        if text_size(text[:middle]) <= budget:
+        if text_size(preview(middle)) <= budget:
             lower = middle
         else:
             upper = middle - 1
-    return {"text": text[:lower], "excerpt": True, "source_characters": len(text)}
+    result = {"text": preview(lower), "excerpt": True, "source_characters": len(text)}
+    if goal_id:
+        result["read"] = {"action": "source", "source_id": goal_id}
+    return result
+
+
+def goal_view(original, goal):
+    first = _excerpt(original, 3_000, goal_id="original_goal")
+    # Compare the complete records. Two different goals can have identical ends.
+    if goal["revision"] == 1 and goal["goal"] == original:
+        current = {"same_as": "original_goal"} if first.get("excerpt") else first
+    else:
+        current = _excerpt(goal["goal"], 3_000, goal_id="current_goal")
+    return {"original": first, "current": current, "revision": goal["revision"]}
 
 
 def _evidence(item):
@@ -300,8 +322,7 @@ def prepare(session, goal, previous, items, *, tools=(), name_session=False, ste
     summarized. Its exact reference remains available to the read tools.
     """
     prompt = system_prompt(include_step_guidance=bool(step_explanations) and not overview_only)
-    goals = {"original": _excerpt(session["original_goal"], 3_000),
-             "current": _excerpt(goal["goal"], 3_000), "revision": goal["revision"]}
+    goals = goal_view(session["original_goal"], goal)
     brief = {"session_id": session["id"], "goal": goals, "previous": previous}
     if overview_only:
         brief["overview_only"] = True

@@ -62,12 +62,19 @@ def alignment_pending_sql(dialect):
     # than the goal at Loop admission. Retained Loops may have no review receipt.
     # Ask for one owner's unique review. An EXISTS here can make PostgreSQL
     # join all Sessions to every review with the same goal revision.
+    # A Loop starts at the then-current revision. Reviews can only advance
+    # it, so a goal unchanged since admission needs no history scan.
+    # Decode status inside the aggregate. A WHERE predicate can be pushed
+    # down into a scan of other Sessions' command bodies before the join.
     return f"""(({_completed_research(dialect, columns='r.id')} AND owner.id=s.id) IS NOT NULL
         OR EXISTS(SELECT 1 FROM research_loops c WHERE c.id=s.current_loop AND c.status='completed'
-            AND s.goal_revision>COALESCE((SELECT MAX({json_int(dialect, 'review.result', 'goal_revision')})
+            AND s.goal_revision>c.goal_revision
+            AND s.goal_revision>COALESCE((SELECT MAX(CASE
+                    WHEN {json_text(dialect, 'review.result', 'status')} IN ('complete','stop')
+                    THEN {json_int(dialect, 'review.result', 'goal_revision')} END)
                 FROM research_steps t JOIN research_runs r ON r.step_id=t.id AND r.kind='spirit'
                 JOIN research_commands review ON review.id={outcome_id_sql('r.id')}
-                WHERE t.session_id=s.id AND t.loop_id=c.id AND {json_text(dialect, 'review.result', 'status')} IN ('complete','stop')),
+                WHERE t.session_id=s.id AND t.loop_id=c.id),
                 c.goal_revision)))"""
 
 
