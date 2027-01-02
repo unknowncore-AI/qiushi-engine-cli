@@ -1,3 +1,19 @@
+#[test]
+fn stat_selects_the_current_directory_in_each_workspace() {
+    use super::*;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(temporary.path()).unwrap();
+    workspace.ensure_directory("observations").unwrap();
+    let scoped = workspace.scope_directory("observations").unwrap();
+    for view in [&workspace, &scoped] {
+        let entry = view.stat(".").unwrap();
+        assert_eq!(entry.path, ".");
+        assert_eq!(entry.kind, EntryKind::Directory);
+        assert_eq!(entry.size_bytes, fs::metadata(view.root()).unwrap().len());
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn ordinary_and_verbatim_paths_select_the_same_workspace() {
