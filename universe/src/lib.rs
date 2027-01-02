@@ -63,16 +63,6 @@ pub fn storage_from_environment() -> Result<StoreConfig> {
     storage_from_value(value.as_deref())
 }
 
-/// The local Host and the Universe command open the same research catalog.
-pub fn storage_from_environment() -> Result<StoreConfig> {
-    let invalid = || Error::Invalid("invalid AROS_RESEARCH_STORAGE_JSON".into());
-    match std::env::var("AROS_RESEARCH_STORAGE_JSON") {
-        Ok(value) => serde_json::from_str(&value).map_err(|_| invalid()),
-        Err(std::env::VarError::NotPresent) => Ok(StoreConfig::default()),
-        Err(_) => Err(invalid()),
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0}")]
@@ -1548,7 +1538,10 @@ mod storage_config_tests {
 
     #[test]
     fn parses_the_same_postgres_configuration_used_by_both_entry_points() {
-        let config = storage_from_value(Some(r#"{"kind":"postgres","connection_ref":"AROS_DB","tls_mode":"verify_full","namespace":"research"}"#)).unwrap();
+        let config = storage_from_value(Some(
+            r#"{"kind":"postgres","connection_ref":"AROS_DB","tls_mode":"verify_full","namespace":"research"}"#,
+        ))
+        .unwrap();
         assert_eq!(config.namespace, "research");
         assert!(matches!(config.backend, BackendConfig::Postgres(_)));
     }
