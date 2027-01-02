@@ -82,10 +82,33 @@ fn listing(postgres: bool, named: bool, exclude_observers: bool, count: u32) -> 
     let observers = if exclude_observers {
         format!(" AND COALESCE({},'standalone')<>'observer'", field("domain.kind"))
     } else { String::new() };
-    let candidates = format!("SELECT {sequence} AS sequence,t.tool_call_id FROM tool_calls t JOIN runs r ON r.run_id=t.run_id \
-        WHERE {}={} AND {}={} AND {}={} AND {sequence}<{}{filter}{observers} ORDER BY {sequence} DESC LIMIT {count}",
+    let scope = format!("{}={} AND {}={} AND {}={}",
         field("scope.user_id"), parameter(1), field("scope.workspace_id"), parameter(2),
-        field("domain.session_id"), parameter(3), parameter(4));
+        field("domain.session_id"), parameter(3));
+    if !postgres {
+        // Read the newest calls in sequence order, but bound the work spent on
+        // other sessions. Below the cutoff, start from this session's Runs.
+        // Both halves share one SQLite snapshot and disjoint cursor ranges.
+        let scope = format!("{scope}{observers}");
+        let recent = if named { "INDEXED BY tools_by_name" } else { "" };
+        let older = if named { "tools_statistics" } else { "tools_by_run" };
+        return format!("WITH edge AS MATERIALIZED (
+            SELECT t.rowid AS low FROM tool_calls t {recent} WHERE t.rowid<?4{filter}
+            ORDER BY t.rowid DESC LIMIT 1 OFFSET {probe}),
+          hits AS MATERIALIZED (
+            SELECT t.rowid AS sequence FROM tool_calls t {recent} CROSS JOIN runs r ON r.run_id=t.run_id
+            WHERE t.rowid<?4 AND t.rowid>COALESCE((SELECT low FROM edge),0){filter} AND {scope}
+            ORDER BY t.rowid DESC LIMIT {count}),
+          page AS (
+            SELECT sequence FROM hits UNION ALL
+            SELECT t.rowid AS sequence FROM runs r CROSS JOIN tool_calls t INDEXED BY {older} ON t.run_id=r.run_id
+            WHERE (SELECT count(*) FROM hits)<{count} AND t.rowid<=(SELECT low FROM edge) AND {scope}{filter}
+            ORDER BY sequence DESC LIMIT {count})
+          SELECT {fields} FROM page JOIN tool_calls t ON t.rowid=page.sequence ORDER BY page.sequence DESC",
+            probe=count * 8, fields=projection(false, "page.sequence"));
+    }
+    let candidates = format!("SELECT {sequence} AS sequence,t.tool_call_id FROM tool_calls t JOIN runs r ON r.run_id=t.run_id \
+        WHERE {scope} AND {sequence}<{}{filter}{observers} ORDER BY {sequence} DESC LIMIT {count}", parameter(4));
     format!("SELECT {} \
         FROM ({candidates}) page JOIN tool_calls t ON t.tool_call_id=page.tool_call_id ORDER BY page.sequence DESC",
         projection(postgres, "page.sequence"))
@@ -252,6 +275,41 @@ impl Harness {
         tx.commit()?;
         Ok(out)
     }
+}
+
+#[test]
+fn sqlite_tool_pages_cross_busy_sessions_without_skipping_the_cutoff() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(crate::store::queries::BASE_SCHEMA).unwrap();
+    db.execute_batch(Sql::new("interleaved histories", r#"
+        INSERT INTO runs(run_id,snapshot) VALUES
+          ('main','{"spec":{"scope":{"user_id":"u","workspace_id":"w"},"domain":{"session_id":"s"}}}'),
+          ('busy','{"spec":{"scope":{"user_id":"u","workspace_id":"w"},"domain":{"session_id":"other"}}}'),
+          ('peer','{"spec":{"scope":{"user_id":"u","workspace_id":"w"},"domain":{"session_id":"s","kind":"observer"}}}');
+        INSERT INTO turns(turn_id,run_id,ordinal,status,request)
+            SELECT run_id,run_id,1,'tools','{}' FROM runs;
+        WITH RECURSIVE numbers(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM numbers WHERE i<18),
+          calls AS (SELECT i,CASE WHEN i IN (1,2,18) THEN 'main' WHEN i=17 THEN 'peer' ELSE 'busy' END AS owner
+                    FROM numbers)
+        INSERT INTO tool_calls(rowid,tool_call_id,run_id,turn_id,position,call,status)
+            SELECT i,'call-'||i,owner,owner,i,'{"name":"knowledge"}','completed' FROM calls;
+        INSERT INTO tool_calls(tool_call_id,run_id,turn_id,position,call,status)
+            VALUES ('latest','main','main',19,'{"name":"read"}','pending');
+    "#, "")).unwrap();
+    let page = |before, named, exclude| {
+        let sql = listing(false, named, exclude, 2);
+        let mut args = vec![Cell::Text("u".into()), Cell::Text("w".into()), Cell::Text("s".into()),
+                            Cell::Integer(before)];
+        if named { args.push(Cell::Text("knowledge".into())); }
+        db.query(Sql::new("history", &sql, ""), args).unwrap().into_iter()
+            .map(|row| row.get::<_, u64>(0).unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(page(20, true, true), [18, 2]);
+    assert_eq!(page(18, true, true), [2, 1]);
+    assert_eq!(page(2, true, true), [1]);
+    assert_eq!(page(20, false, true), [19, 18]);
+    assert_eq!(page(19, false, true), [18, 2]);
+    assert_eq!(page(20, true, false), [18, 17]);
 }
 
 #[test]
