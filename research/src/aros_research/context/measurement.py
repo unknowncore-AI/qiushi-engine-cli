@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from threading import Lock
 import warnings
 
 
@@ -33,7 +34,21 @@ def _use_runtime_vocabulary():
         os.environ["TIKTOKEN_CACHE_DIR"] = str(cache)
 
 
-@lru_cache(maxsize=1)
+def _shared_load(load):
+    # lru_cache alone allows simultaneous misses. Building several copies
+    # of the vocabulary can exhaust memory before the first Run starts.
+    lock = Lock()
+    cached = lru_cache(maxsize=1)(load)
+
+    def read(*args):
+        with lock:
+            return cached(*args)
+
+    read.cache_clear = cached.cache_clear
+    return read
+
+
+@_shared_load
 def _encoding():
     try:
         import tiktoken
@@ -51,15 +66,35 @@ def _encoding():
         return None
 
 
+def _planning_encoding(tiktoken):
+    """Keep only the native encoder when we own the vocabulary load."""
+    name = "o200k_base"
+    registry = getattr(tiktoken, "registry", None)
+    loaded = getattr(registry, "ENCODINGS", None)
+    if not isinstance(loaded, dict) or name in loaded:
+        return tiktoken.get_encoding(name)
+    # Ask tiktoken to discover the installed vocabulary as usual. Do not
+    # modify its process-wide registry or another caller's encoding.
+    tiktoken.list_encoding_names()
+    constructors = getattr(registry, "ENCODING_CONSTRUCTORS", None)
+    if not isinstance(constructors, dict) or name not in constructors:
+        return tiktoken.get_encoding(name)
+    encoding = tiktoken.Encoding(**constructors[name]())
+    core = getattr(encoding, "_core_bpe", None)
+    if hasattr(core, "encode_to_tiktoken_buffer") and hasattr(core, "token_byte_values"):
+        return core
+    return encoding
+
+
 def _load_vocabulary(tiktoken):
     prefix = Path(sys.prefix)
     if prefix.name == "environment":
         _use_runtime_vocabulary()
-        return tiktoken.get_encoding("o200k_base")
+        return _planning_encoding(tiktoken)
     cache = prefix.parent / "python" / "tokenizer-cache"
     if prefix.name != "venv" or not cache.is_dir() or not any(
             (prefix.parent / "bin" / name).is_file() for name in ("origo", "origo.exe")):
-        return tiktoken.get_encoding("o200k_base")
+        return _planning_encoding(tiktoken)
     configured = os.environ.get("TIKTOKEN_CACHE_DIR")
     legacy = os.environ.get("DATA_GYM_CACHE_DIR")
     selected = configured or legacy
@@ -76,9 +111,23 @@ def _load_vocabulary(tiktoken):
         else:
             os.environ["TIKTOKEN_CACHE_DIR"] = configured
 
+
 def text_size(text):
     encoding = _encoding()
-    return len(encoding.encode_ordinary(text)) if encoding else len(text.encode("utf-8"))
+    if encoding is None:
+        return len(text.encode("utf-8"))
+    buffer = getattr(encoding, "encode_to_tiktoken_buffer", None)
+    if buffer is None:
+        return len(encoding.encode_ordinary(text))
+    # Empty allowed_special keeps literal markers ordinary. Use the native
+    # byte length, since some tiktoken builds report the shape in bytes.
+    try:
+        tokens = buffer(text, set())
+    except UnicodeEncodeError:
+        # Match Encoding.encode_ordinary for surrogate pairs in old JSON.
+        tokens = buffer(text.encode("utf-16", "surrogatepass").decode("utf-16", "replace"), set())
+    with memoryview(tokens) as view:
+        return view.nbytes // view.itemsize
 
 
 def summary_counter():
@@ -88,7 +137,7 @@ def summary_counter():
 _PROSE_GROUP, _DIGIT_GROUP = 4, 3
 
 
-@lru_cache(maxsize=1)
+@_shared_load
 def _token_widths(encoding):
     if encoding is None:
         return _PROSE_GROUP, _DIGIT_GROUP

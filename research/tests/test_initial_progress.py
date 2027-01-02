@@ -10,6 +10,55 @@ from aros_research.progress import service as progress
 
 
 class InitialProgressTests(TestCase):
+    def test_long_goal_keeps_the_last_instruction_and_reads_the_frozen_revision(self):
+        from aros_research.progress import context
+        from aros_research.progress.tools import research_read
+
+        root = self.enterContext(TemporaryDirectory())
+        db = connect(Path(root) / "research.sqlite")
+        self.addCleanup(db.close)
+        service = ResearchService(db, None)
+        samples = "0.482,11,19,28\n" * 1400
+        end = "仅使用校准通道。"
+        original = "Measure gain.\n" + samples + "original 🔬" + samples + end
+        revised = original.replace("original", "adjusted")
+        sid = service.create_session(original, scope={"user_id": "u", "workspace_id": "team"},
+            model={"model": "fixture"}, workspace_root=root, sync_instruction_files=False)["id"]
+        _, messages, _ = context.prepare({"id": sid, "original_goal": original},
+            {"goal": original, "revision": 1}, None, [])
+        self.assertEqual(json.loads(messages[2]["content"][0]["text"])["goal"]["current"],
+                         {"same_as": "original_goal"})
+        self.assertEqual(sum(message["content"][0]["text"].count(end) for message in messages), 1)
+
+        service.revise_goal(sid, revised, reason="Recalibration", expected_revision=1)
+        job_id = progress.admit(service, sid)
+        goals = json.loads(service.store.require("research_progress_jobs", job_id)["request"])["goal"]
+        service.revise_goal(sid, "Use a different sample.", reason="Repeat", expected_revision=2)
+        read = research_read(service, job_id)
+        self.assertEqual(goals["original"]["text"], goals["current"]["text"])
+        for key, full, needle in [("original", original, "original 🔬"), ("current", revised, "adjusted 🔬")]:
+            excerpt = goals[key]
+            self.assertTrue(excerpt["text"].startswith("Measure gain."))
+            self.assertTrue(excerpt["text"].endswith(end))
+            self.assertNotIn(needle, excerpt["text"])
+            self.assertLessEqual(context.text_size(excerpt["text"]), 3000)
+            call = {"name": "research_read", "tool_call_id": key,
+                    "arguments": {**excerpt["read"], "query": needle, "limit": 64}}
+            with self.assertRaisesRegex(ValueError, "another research session"):
+                read({"spec": {"domain": {"session_id": "different"}}}, call)
+            reply = read({"spec": {"domain": {"session_id": sid}}}, call)
+            page = json.loads(reply["content"][0]["text"])
+            self.assertEqual(page["match_offset"], full.index(needle))
+            self.assertEqual(page["text"], full[page["offset"]:page["next_offset"]])
+            self.assertEqual(len(page["text"]), 64)
+            for offset in (0, full.index("🔬"), len(full) - 2, len(full) + 10):
+                call["arguments"] = {**excerpt["read"], "offset": offset, "limit": 4}
+                reply = read({"spec": {"domain": {"session_id": sid}}}, call)
+                page = json.loads(reply["content"][0]["text"])
+                self.assertEqual(page["total_characters"], len(full))
+                self.assertEqual(page["text"], full[offset:offset + 4])
+                self.assertEqual(page["next_offset"], offset + 4 if offset + 4 < len(full) else None)
+
     def test_background_work_waits_for_activity_and_retains_the_original_goal(self):
         root = self.enterContext(TemporaryDirectory())
         db = connect(Path(root) / "research.sqlite")

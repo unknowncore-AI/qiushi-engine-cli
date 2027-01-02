@@ -12,12 +12,10 @@ def _missing(service, session_id, steps, *, explicit=False):
     config = step_explanations.configuration(service, session_id)
     pages = {}
     for step in steps:
-        source = spectrum_sources.latest(service, session_id, step)
+        source = spectrum_sources.latest(service, session_id, step, columns="version")
         if not source:
             continue
-        latest = {row["language"]: row for row in service.store.all("""SELECT language,state,progress_job_id
-            FROM research_step_explanation_jobs WHERE source_version=:source ORDER BY created_at,id""",
-            {"source": source["version"]})}
+        latest = spectrum_sources.latest_attempts(service, source["version"])
         for language, page in latest.items():
             if not explicit and (not config["enabled"] or language not in config["languages"]):
                 continue
@@ -92,22 +90,22 @@ def settle_pages(service, state, request, failed):
                 "sources": encode(remaining), "since": state["pending_since"] if remaining else None})
 
 
-def _target(service, session_id, step_id, language, command_id):
+def _target(service, session_id, step_id, language, command_id, *, columns="*"):
     request = {"session_id": session_id, "step_id": step_id, "language": language}
     replay = service.store.replay(command_id, "spectrum.refresh", request)
     if replay is not None:
         return replay
-    session = service.store.require("research_sessions", session_id)
+    session = service.store.require("research_sessions", session_id, columns="id,paused,cancelled")
     from aros_research.purge import ensure_not_purging
     ensure_not_purging(service, "session", session_id)
     if step_id is not None:
-        step_explanations._step(service, session_id, step_id)
-    source = spectrum_sources.latest(service, session_id, step_id)
+        step_explanations._step(service, session_id, step_id, columns="session_id")
+    source = spectrum_sources.latest(service, session_id, step_id, columns=columns)
     if source is None:
         raise NotReady("This Step has no saved explanation source yet")
-    active = service.store.one("""SELECT id,progress_job_id FROM research_step_explanation_jobs
+    active = service.store.one(f"""SELECT id,progress_job_id FROM research_step_explanation_jobs j
         WHERE session_id=:session AND source_version=:source AND language=:language AND state='running'
-        ORDER BY created_at DESC,id DESC LIMIT 1""",
+        ORDER BY {spectrum_sources.attempt_order(service.db.dialect)} LIMIT 1""",
         {"session": session_id, "source": source["version"], "language": language})
     if active:
         models.retry_page(service, session, active["progress_job_id"],
@@ -135,9 +133,7 @@ def _source_input(service, source, previews):
         fresh = [item]
     target = {"source_id": fresh[0]["id"], "source_ids": [item["id"] for item in fresh], "step_id": step_id,
               "ordinal": payload["step"]["ordinal"] if payload["step"] else 0, "evidence_refs": refs}
-    goal = payload["goal"]
-    request = {"session_id": sid, "goal": {"original": context._excerpt(payload["original_goal"], 3_000),
-                "current": context._excerpt(goal["goal"], 3_000), "revision": goal["revision"]},
+    request = {"session_id": sid, "goal": context.goal_view(payload["original_goal"], payload["goal"]),
                "previous": None, "fresh": fresh}
     return request, target, payload.get("previous_source_version")
 
@@ -191,7 +187,7 @@ def refresh(service, session_id, step_id, *, language="auto", command_id):
     request, messages = _input(service, source, language, tools=[*native_tools, RESEARCH_READ],
                                trace_capacity=models.trace_capacity(model, *fallbacks, selection=selection))
     with service.store.transaction(session_id, command_id=command_id):
-        current = _target(service, session_id, step_id, language, command_id)
+        current = _target(service, session_id, step_id, language, command_id, columns="version")
         if isinstance(current, str):
             return step_explanations.get(service, current)
         current_source, current_state = current

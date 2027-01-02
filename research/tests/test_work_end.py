@@ -65,6 +65,40 @@ class WorkEndTests(unittest.TestCase):
             self.assertTrue(boundary.consume_review(self.service, run, record))
         return boundary._outcome(self.service, run["id"])["status"]
 
+    def test_restored_wait_belongs_only_to_the_latest_step_and_review(self):
+        from aros_research.views import progress, session_view, watch
+
+        service, sid = self.service, self.sid
+        previous = self.review()
+        latest = self.review(parent=previous["id"])
+        with service.store.transaction(sid):
+            for run, status in ((previous, "waiting_for_work"), (latest, "continue")):
+                service.store.remember("spirit-completion:" + run["id"], "spirit_completion", {}, {"status": status})
+            service.store.remember("spirit-completion:unrelated", "spirit_completion", {},
+                                   {"status": "complete", "completion_reason": "sample\x00text"})
+
+        def check(expected):
+            for page in (progress(service, sid), watch(service, sid), service.snapshot(sid),
+                         session_view(service, sid, view="workspace", panel=True), service.list_sessions()[0]):
+                self.assertIsNone(page["main_run"])
+                self.assertEqual(page["status"], "waiting_for_condition" if expected else "running")
+                if expected:
+                    self.assertEqual(page["pending_work"]["review_run_id"], latest["id"])
+                else:
+                    self.assertIsNone(page["pending_work"])
+
+        check(False)
+        with service.store.transaction(sid):
+            service.store.remember("spirit-completion-replay:" + latest["id"], "spirit_completion", {},
+                                   {"status": "waiting_for_work"})
+        check(True)
+        with service.store.transaction(sid):
+            service.db.execute("""INSERT INTO research_steps
+                (id,session_id,loop_id,ordinal,role,phase,status,checkpoint,created_at)
+                SELECT 'later',session_id,loop_id,ordinal+1,role,phase,'prepared',checkpoint,created_at
+                FROM research_steps WHERE id=:step""", {"step": self.step["id"]})
+        check(False)
+
     def test_end_reads_an_authored_reason_inside_the_route_without_replacing_a_top_level_one(self):
         route = {"state": "End", "delivery": "fulfilled", "understanding": "The measurements agree."}
         response = {"Method": "Spirit-Response", "handoff": route}

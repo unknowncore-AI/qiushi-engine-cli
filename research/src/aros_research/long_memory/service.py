@@ -13,6 +13,23 @@ from .prompts import MODULES, SOURCE, system_prompt
 from .state import LongMemoryState, initialize
 from .agent import TASK_GUIDANCE, finalization, memory_tools, work_directory
 
+VIEW_JOB_FIELDS = "job_id,session_id,kind,status,source_revision,request,outputs,errors,publication_ref"
+
+
+def _control_records(db, job_id, owner):
+    """Read only the control fields; model inputs stay in durable storage."""
+    job = db.execute("SELECT status,kind,outputs FROM long_memory_jobs WHERE job_id=:job",
+                     {"job": job_id}).fetchone()
+    rows = db.execute("SELECT branch_id FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid",
+                      {"owner": owner}).fetchall()
+    return job, rows
+
+
+def _view_run_rows(db, owner):
+    """Project durable Run observations needed by the published job view."""
+    return db.execute("""SELECT run_id,branch_id,cursor,snapshot,observations
+        FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid""", {"owner": owner}).fetchall()
+
 
 class AdmissionChanged(Conflict):
     """The saved plan changed before any job or Run was reserved."""
@@ -56,7 +73,7 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         if plan.get("revision_pending"):
             return None
         if plan["status"] in {"active", "blocked"}:
-            if parent is not None and self._job(plan["job_id"])["request"]["plan"].get("parent") != parent:
+            if parent is not None and self._job(plan["job_id"], fields="request")["request"]["plan"].get("parent") != parent:
                 raise Conflict("The active Memory task already has a different parent")
             return self.get(plan["job_id"])
         if plan["status"] != "ready":
@@ -202,7 +219,7 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
                 raise KeyError(run_id)
             attempts = db.execute("SELECT run_id,branch_id FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid",
                                   {"owner": run["owner"]}).fetchall()
-        job = self._job(job_id)
+        job = self._job(job_id, fields="session_id,request")
         run_ids = [item["run_id"] for item in attempts if batch_for(item["branch_id"], batches) == batch]
         current = next(item["run_id"] for item in attempts if item["branch_id"] == batch["branch_id"])
         return {"owner": "long_memory", "job_id": job_id, "session_id": job["session_id"],
@@ -216,9 +233,11 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         return inspect_children(self.child_work, self.task_binding(snapshot["spec"]["run_id"]), snapshot,
                                 required=job["request"].get("child_work_required", False))
 
-    def get(self, job_id, *, child_after=None, child_limit=100):
-        job = self._job(job_id)
-        return self._view(job, self.runs.rows("long-memory:" + job_id), complete=True,
+    def get(self, job_id, *, session_id=None, child_after=None, child_limit=100):
+        with transaction(self.path) as db:
+            job = self._job(job_id, fields=VIEW_JOB_FIELDS, db=db, session_id=session_id)
+            rows = _view_run_rows(db, "long-memory:" + job_id)
+        return self._view(job, rows, complete=True,
                           child_after=child_after, child_limit=child_limit)
 
     def run_snapshot(self, job_id, run_id, *, db=None):
@@ -267,15 +286,8 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         return attach(view, self.child_work_view(binding))
 
     def _poll_view(self, job_id, observed=()):
-        owner = "long-memory:" + job_id
-        rows = {row["branch_id"]: row for row in self.pending_runs.rows(owner)}
-        with transaction(self.path) as db:
-            for branch in set(observed) - rows.keys():
-                row = db.execute("SELECT * FROM auxiliary_runs WHERE owner=:owner AND branch_id=:branch",
-                                 {"owner": owner, "branch": branch}).fetchone()
-                if row is not None:
-                    rows[branch] = dict(row)
-        return self._view(self._job(job_id), list(rows.values()), complete=False)
+        rows = self.pending_runs.rows("long-memory:" + job_id, observed=observed)
+        return self._view(self._job(job_id, fields=VIEW_JOB_FIELDS), rows, complete=False)
 
     def _validate_output(self, job, run):
         text = "\n".join(block["text"] for block in run["content"] if block.get("type") == "text").strip()
@@ -288,10 +300,10 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
 
     def sync(self, job_id):
         self.runs.flush("long-memory:" + job_id)
-        job = self._job(job_id)
+        job = self._job(job_id, fields="status")
         if job["status"] != "running":
             return self._poll_view(job_id)
-        self._ensure_batches(job)
+        self._ensure_batches(job_id)
         return self._sync_batches(job_id)
 
     def _bundle(self, job):
@@ -327,7 +339,7 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
                 waiting = self._admit_publication(job_id, check=check)
             if waiting is not None:
                 return waiting
-        publication = self._job(job_id)["publication_request"]
+        publication = self._job(job_id, fields="publication_request")["publication_request"]
         if publication is None:
             raise NotReady("The memory job was controlled before publication admission")
         try:
@@ -451,7 +463,7 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         """
         if not command_id.strip():
             raise ValueError("An explicit retry command identity is required")
-        self._ensure_batches(self._job(job_id))
+        self._ensure_batches(job_id)
         return self._retry_batches(job_id, command_id)
 
     def control(self, job_id, operation, command_id):
@@ -459,14 +471,13 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
             raise ValueError("Use pause, resume or cancel")
         owner = "long-memory:" + job_id
         with self._write_job(job_id) as db:
-            job = db.execute("SELECT * FROM long_memory_jobs WHERE job_id=:job", {"job": job_id}).fetchone()
+            job, rows = _control_records(db, job_id, owner)
             if job is None:
                 raise KeyError(job_id)
             if job["status"] == "publishing":
                 raise Conflict("Recover the publication receipt before changing control")
             if job["status"] == "published":
                 return self.get(job_id)
-            rows = db.execute("SELECT * FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid", {"owner": owner}).fetchall()
             repeated = db.execute("SELECT operation FROM auxiliary_commands WHERE command_id=:command",
                                   {"command": "aux-" + digest([owner, rows[0]["branch_id"], command_id])}).fetchone()
             if repeated and repeated["operation"] != operation:
@@ -481,5 +492,5 @@ class LongMemoryService(BatchedMemory, LongMemoryState):
         return self.sync(job_id)
 
     def recover(self):
-        return [self.publish(job_id) if self._job(job_id)["status"] == "publishing" else self.sync(job_id)
+        return [self.publish(job_id) if self._job(job_id, fields="status")["status"] == "publishing" else self.sync(job_id)
                 for job_id in self.pending_ids()]

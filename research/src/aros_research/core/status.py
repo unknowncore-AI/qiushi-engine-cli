@@ -15,41 +15,46 @@ BUDGET_WAIT = f"(reason='budget' OR (reason='budget_group' AND COALESCE(code,'')
 
 
 def waiting_review_sql(dialect):
-    from aros_research.spirit.boundary import latest_review_sql, outcome_id_sql
+    from aros_research.spirit.boundary import current_step_sql, latest_review_sql, outcome_id_sql
+
+    # Resolve the last Step before checking its status. A later uncommitted
+    # Step supersedes the old wait too. Only decode this review's own receipt.
     outcome = json_text(dialect, "completion.result", "status")
-    return f"""SELECT review.id FROM research_steps step
-        JOIN research_runs review ON review.id=({latest_review_sql('step.id')})
-        JOIN research_loops loop ON loop.id=step.loop_id AND loop.status='active'
-        JOIN research_commands completion ON completion.id={outcome_id_sql('review.id')}
-            AND completion.operation='spirit_completion'
-        WHERE step.session_id=s.id AND step.loop_id=s.current_loop AND review.consumed=1
-            AND step.status='committed' AND {outcome}='waiting_for_work'
-            AND NOT EXISTS(SELECT 1 FROM research_steps newer
-                WHERE newer.session_id=s.id AND newer.loop_id=step.loop_id AND newer.ordinal>step.ordinal)"""
+    return f"""SELECT review.id FROM research_runs review
+        WHERE review.id=(SELECT ({latest_review_sql('t.id')}) FROM research_steps t
+            WHERE {current_step_sql('s')} AND t.status='committed')
+        AND review.consumed=1
+        AND EXISTS(SELECT 1 FROM research_loops loop WHERE loop.id=s.current_loop AND loop.status='active')
+        AND (SELECT {outcome} FROM research_commands completion
+            WHERE completion.id={outcome_id_sql('review.id')}
+            AND completion.operation='spirit_completion')='waiting_for_work'"""
 
 
 def session_status_sql(service, *, batch=False):
     return _session_status(service.db.dialect, batch)
 
 
-@lru_cache(maxsize=4)
-def _session_status(dialect, batch):
+@lru_cache(maxsize=8)
+def _session_status(dialect, batch, live=True):
     from aros_research.spirit.boundary import UNPREPARED, attention_sql
     from .decisions import pending_sql
     from .loops import alignment_pending_sql
 
     working = """EXISTS(SELECT 1 FROM research_runs r WHERE r.session_id=s.id
         AND r.kind!='auxiliary' AND r.consumed=0 AND r.status IN ('ready','running','pending_create'))"""
+    run_status = f"""
+        WHEN {model_attention_sql(dialect, 's.id')} THEN 'needs_attention'
+        WHEN {working} THEN 'running'
+        WHEN EXISTS(SELECT 1 FROM research_runs r WHERE r.session_id=s.id
+            AND r.kind!='auxiliary' AND r.consumed=0 AND r.status='waiting') THEN ({waiting_status_sql(dialect)})""" if live else ""
+    waiting = f"EXISTS({waiting_review_sql(dialect)})" if live else "review.id IS NOT NULL"
     return f"""CASE WHEN s.cancelled=1 THEN 'cancelled' WHEN s.paused=1 THEN 'paused'
         WHEN {pending_sql('s.id', batch=batch)} THEN 'waiting_for_human'
         WHEN EXISTS(SELECT 1 FROM research_steps t WHERE t.session_id=s.id AND t.status='needs_attention') THEN 'needs_attention'
         WHEN EXISTS(SELECT 1 FROM research_replies q WHERE q.session_id=s.id AND q.state='needs_attention') THEN 'needs_attention'
         WHEN {attention_sql(dialect)} THEN 'needs_attention'
-        WHEN {model_attention_sql(dialect, 's.id')} THEN 'needs_attention'
-        WHEN {working} THEN 'running'
-        WHEN EXISTS(SELECT 1 FROM research_runs r WHERE r.session_id=s.id
-            AND r.kind!='auxiliary' AND r.consumed=0 AND r.status='waiting') THEN ({waiting_status_sql(dialect)})
-        WHEN EXISTS({waiting_review_sql(dialect)}) THEN 'waiting_for_condition'
+        {run_status}
+        WHEN {waiting} THEN 'waiting_for_condition'
         WHEN EXISTS(SELECT 1 FROM research_loops c WHERE c.session_id=s.id AND c.status='active')
             OR EXISTS(SELECT 1 FROM research_runs r WHERE r.session_id=s.id AND r.consumed=0 AND r.kind!='auxiliary')
             OR {UNPREPARED} THEN 'running'
@@ -144,10 +149,13 @@ def _run_error(row):
         return json.loads(row["run_error"])
 
 
-def update_activity(service, sessions, *, include_session=False):
+def update_activity(service, sessions, *, include_session=False, runs=None):
     from aros_research.spirit.boundary import current_step_sql, latest_review_sql, retry_condition_sql
 
-    current = activity(service, [item["id"] for item in sessions], include_session=include_session)
+    # A workspace or snapshot already has the complete Run directory from
+    # this transaction. Once consumed, no Run can be a live Main or own a wait.
+    live = runs is None or any(not run["consumed"] and run["kind"] != "auxiliary" for run in runs)
+    current = activity(service, [item["id"] for item in sessions], include_session=include_session, live=live)
     blocked = {}
     for item in sessions:
         item.update(current[item["id"]])
@@ -169,39 +177,22 @@ def update_activity(service, sessions, *, include_session=False):
             blocked[row.pop("session_id")]["handoff_error"] = row
 
 
-@lru_cache(maxsize=4)
-def _activity_sql(dialect, placeholders, include_session, batch):
+@lru_cache(maxsize=8)
+def _activity_sql(dialect, placeholders, include_session, batch, live=True):
     from .loops import handoff_status_sql
-    extra = (f"s.scope,s.goal_revision,s.max_steps,{_session_status(dialect, batch)} AS session_status,"
+    extra = (f"s.scope,s.goal_revision,s.max_steps,{_session_status(dialect, batch, live)} AS session_status,"
              if include_session else "")
-    return f"""SELECT s.id,s.current_loop,{extra}
-        active_loop.status AS loop_status,active_loop.stage AS loop_stage,
-        COALESCE({json_int(dialect, 'ending.data', 'goal_revision')},active_loop.goal_revision) AS loop_goal_revision,
-        CASE WHEN {json_text(dialect, 'ending.data', 'status')}='stop'
-                 AND {json_int(dialect, 'ending.data', 'goal_revision')}=s.goal_revision
-            THEN {json_text(dialect, 'ending.data', 'source_message_id')} END AS stopped_by_message_id,
-        CASE WHEN active_loop.status='completed' THEN {handoff_status_sql(dialect, batch=batch)} END AS handoff_status,
+    run_fields = f"""
         step.ordinal AS step_number,step.phase AS step_phase,
-        c.command_id,{json_text(dialect, 'c.payload', 'action')} AS action,
-        c.state AS control_state,c.created_at AS requested_at,c.error AS control_error,
         r.id AS run_id,r.actor,r.kind,r.status,r.revision,
         r.reason AS waiting_reason,
         {json_text(dialect, 'r.control_data', 'model_queue')} AS model_queue,
         {json_text(dialect, 'r.control_data', 'snapshot', 'error')} AS run_error,
         r.capacity_request,r.context_error,r.delegated_error,r.child_id,r.child_reason,
-        review.id AS waiting_review_id,review.step_id AS waiting_step_id,
         (SELECT o.error FROM research_outbox o
             WHERE o.session_id=r.session_id AND o.run_id=r.id AND o.state='pending'
-                AND o.error IS NOT NULL ORDER BY o.seq LIMIT 1) AS delivery_error
-        FROM research_sessions s
-        LEFT JOIN research_loops active_loop ON active_loop.id=s.current_loop
-        LEFT JOIN research_events ending ON ending.seq=CASE WHEN active_loop.status='completed' THEN (
-            SELECT e.seq FROM research_events e WHERE e.session_id=s.id AND e.kind='spirit_completion_reviewed'
-                AND {json_text(dialect, 'e.data', 'loop_id')}=active_loop.id
-                AND {json_text(dialect, 'e.data', 'status')} IN ('complete','stop')
-            ORDER BY e.seq DESC LIMIT 1) END
-        LEFT JOIN research_outbox c ON c.command_id=(SELECT command_id FROM research_outbox
-            WHERE session_id=s.id AND operation='domain_control' ORDER BY seq DESC LIMIT 1)
+                AND o.error IS NOT NULL ORDER BY o.seq LIMIT 1) AS delivery_error""" if live else "NULL AS run_id"
+    run_joins = f"""
         LEFT JOIN (SELECT live.*,ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY CASE
                 WHEN status='waiting' AND {STOPPED_MODEL} THEN 0
                 WHEN status IN ('ready','running','pending_create') THEN 1
@@ -223,18 +214,40 @@ def _activity_sql(dialect, placeholders, include_session, batch):
                 WHERE r.session_id IN ({placeholders}) AND r.consumed=0
                     AND r.kind IN ('core','spirit','dialogue','branch')) live
             ) r ON r.session_id=s.id AND r.position=1
-        LEFT JOIN research_steps step ON step.id=r.step_id AND step.loop_id=s.current_loop
-        LEFT JOIN research_runs review ON r.id IS NULL AND review.id=({waiting_review_sql(dialect)})
+        LEFT JOIN research_steps step ON step.id=r.step_id AND step.loop_id=s.current_loop""" if live else ""
+    review_condition = "r.id IS NULL AND " if live else ""
+    return f"""SELECT s.id,s.current_loop,{extra}
+        active_loop.status AS loop_status,active_loop.stage AS loop_stage,
+        COALESCE({json_int(dialect, 'ending.data', 'goal_revision')},active_loop.goal_revision) AS loop_goal_revision,
+        CASE WHEN {json_text(dialect, 'ending.data', 'status')}='stop'
+                 AND {json_int(dialect, 'ending.data', 'goal_revision')}=s.goal_revision
+            THEN {json_text(dialect, 'ending.data', 'source_message_id')} END AS stopped_by_message_id,
+        CASE WHEN active_loop.status='completed' THEN {handoff_status_sql(dialect, batch=batch)} END AS handoff_status,
+        c.command_id,{json_text(dialect, 'c.payload', 'action')} AS action,
+        c.state AS control_state,c.created_at AS requested_at,c.error AS control_error,
+        review.id AS waiting_review_id,review.step_id AS waiting_step_id,
+        {run_fields}
+        FROM research_sessions s
+        LEFT JOIN research_loops active_loop ON active_loop.id=s.current_loop
+        LEFT JOIN research_events ending ON ending.seq=CASE WHEN active_loop.status='completed' THEN (
+            SELECT e.seq FROM research_events e WHERE e.session_id=s.id AND e.kind='spirit_completion_reviewed'
+                AND {json_text(dialect, 'e.data', 'loop_id')}=active_loop.id
+                AND {json_text(dialect, 'e.data', 'status')} IN ('complete','stop')
+            ORDER BY e.seq DESC LIMIT 1) END
+        LEFT JOIN research_outbox c ON c.command_id=(SELECT command_id FROM research_outbox
+            WHERE session_id=s.id AND operation='domain_control' ORDER BY seq DESC LIMIT 1)
+        {run_joins}
+        LEFT JOIN research_runs review ON {review_condition}review.id=({waiting_review_sql(dialect)})
         WHERE s.id IN ({placeholders})"""
 
 
-def activity(service, session_ids, *, include_session=False):
+def activity(service, session_ids, *, include_session=False, live=True):
     if not session_ids:
         return {}
     values = {f"session_{index}": ident for index, ident in enumerate(session_ids)}
     placeholders = ",".join(f":{name}" for name in values)
     dialect = service.db.dialect
-    rows = service.store.all(_activity_sql(dialect, placeholders, include_session, len(values) > 1), values)
+    rows = service.store.all(_activity_sql(dialect, placeholders, include_session, len(values) > 1, live), values)
     result = {row["id"]: {
         **({"stopped_by_message_id": row["stopped_by_message_id"]} if row["stopped_by_message_id"] else {}),
         "loop_status": row["loop_status"], "loop_stage": row["loop_stage"],

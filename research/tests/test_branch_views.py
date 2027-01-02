@@ -94,6 +94,11 @@ class BranchViewsTests(TestCase):
         self.assertNotIn("file_errors", files("&step=5")[0]["outputs"])
         self.assertNotIn("file_errors", files("&step=2")[0]["outputs"])
         self.assertEqual((latest["ordinal"], latest["trace"]["previous_files_step"]), (6, 5))
+        self.assertEqual(files("&step=4")[0]["trace"]["previous_files_step"], 1)
+        self.assertEqual(files("&step=4&previous_files=1")[0]["trace"]["previous_files_step"], 1)
+        for suffix in ("", "&step=4"):
+            current, = files(suffix + "&previous_files=0")
+            self.assertNotIn("previous_files_step", current["trace"])
         for number in (1, 2, 4, 5):
             step, = files(f"&step={number}")
             self.assertEqual(step["outputs"]["files"], previous(number)["outputs"]["files"])

@@ -39,7 +39,8 @@ class _MockHostHandler(BaseHTTPRequestHandler):
                 }],
                 "has_more": False,
             })
-        elif self.path == "/v1/research/sessions/S1?view=workspace":
+        elif self.path in ("/v1/research/sessions/S1?view=workspace&projection=outputs",
+                           "/v1/research/sessions/S1?view=workspace&projection=outputs&step=3&previous_files=0"):
             self._send_json({"id": "S1", "steps": [
                 {"id": "step3", "ordinal": 3, "run_id": "r3", "status": "committed"}
             ]})
@@ -175,6 +176,39 @@ class ArosSdkTests(unittest.TestCase):
                     self.assertFalse(dest.exists())
                     self.assertEqual(read.call_count, 2)
                     self.assertEqual(read.call_args.args[0], path + ("&previous_files=1" if number is None else ""))
+
+    def test_download_uses_only_the_selected_publication_and_preserves_old_filenames(self):
+        client = ArosClient(bearer_token="")
+        files = [{"mode": "snapshot", "path": "first/报告.csv", "snapshot_id": "saved", "snapshot_path": "报告.csv"},
+                 {"mode": "current", "path": "later/报告.csv"},
+                 {"mode": "current", "path": "third/报告.csv", "artifact_index": 1}]
+        row = {"session_id": "S1", "id": "st3", "ordinal": 3, "status": "committed", "run_id": "r3",
+               "outputs": {"files": files}, "trace": {}}
+        page = {"id": "S1", "steps": [row]}
+
+        def content(file):
+            stream = BytesIO(file["path"].encode())
+            stream.status, stream.headers = 200, {}
+            return stream
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(client.results, "open_file", side_effect=content):
+            for step, suffix in ((3, "&step=3&previous_files=0"), (None, "")):
+                with patch.object(client.host, "_json", return_value=page) as read:
+                    dest = Path(tmp) / str(step)
+                    self.assertEqual(client.download_step("S1", dest, step=step), 0)
+                    read.assert_called_once_with("/v1/research/sessions/S1?view=workspace&projection=outputs" + suffix)
+                    for name, file in zip(["file-1", "file-2", "1"], files, strict=True):
+                        self.assertEqual((dest / (name + "-报告.csv")).read_bytes(), file["path"].encode())
+
+    def test_download_rejects_a_projected_step_from_another_session(self):
+        client = ArosClient(bearer_token="")
+        row = {"session_id": "other", "id": "st3", "ordinal": 3, "status": "committed", "run_id": "r3",
+               "outputs": {"files": [{"mode": "current", "path": "table.csv"}]}, "trace": {}}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                client.host, "_json", return_value={"id": "S1", "steps": [row]}) as read:
+            with self.assertRaisesRegex(ValueError, "different session"):
+                client.download_step("S1", Path(tmp) / "files")
+            self.assertEqual(read.call_count, 1)
 
     def test_download_counts_snapshot_and_transfer_failures_without_retrying_missing_paths(self):
         client = ArosClient(bearer_token="")

@@ -123,9 +123,10 @@ def pending_capture(research):
 
     def read(payload):
         steps = json_array_length(research.db.dialect, payload, "steps")
-        return [row[0] for row in research.db.execute(f"""SELECT DISTINCT s.session_id FROM research_steps s
-            LEFT JOIN research_history_cursors c ON c.session_id=s.session_id
-            WHERE s.status='committed' AND s.ordinal>COALESCE(c.ordinal,0)
+        return [row[0] for row in research.db.execute(f"""SELECT owner.id FROM research_sessions owner
+            LEFT JOIN research_history_cursors c ON c.session_id=owner.id
+            WHERE EXISTS(SELECT 1 FROM research_steps s WHERE s.session_id=owner.id
+                AND s.ordinal>COALESCE(c.ordinal,0) AND s.status='committed')
             UNION SELECT i.session_id FROM research_inherited_context i
             LEFT JOIN research_inherited_history_cursors c ON c.session_id=i.session_id
             WHERE {steps}>COALESCE(c.position,0)
@@ -177,8 +178,8 @@ def _capture(application, research, session_id):
         if position < len(sources):
             return
     rows = research.store.all("""SELECT s.id,s.ordinal,s.role,s.phase,s.meta_trace,s.artifacts,s.loop_id,s.run_id,s.status
-        FROM research_steps s LEFT JOIN research_history_cursors c ON c.session_id=s.session_id
-        WHERE s.session_id=:session AND s.status='committed' AND s.ordinal>COALESCE(c.ordinal,0)
+        FROM research_steps s WHERE s.session_id=:session AND s.status='committed'
+        AND s.ordinal>COALESCE((SELECT ordinal FROM research_history_cursors WHERE session_id=:session),0)
         ORDER BY s.ordinal LIMIT 32""", {"session": session_id})
     if not rows:
         return
@@ -338,7 +339,7 @@ def sync_files(application, research, session_id, *, memory=None):
 def task_input(application, research, session_id, job_id, *, text, command_id):
     research.store.require("research_sessions", session_id)
     memory = owner(application)
-    if memory.get(job_id)["session_id"] != session_id:
+    if memory.session_for_job(job_id) != session_id:
         raise KeyError(job_id)
     memory.input(job_id, text, command_id, source=_author())
     application.wake(session_id)
@@ -361,15 +362,14 @@ def job_action(application, research, session_id, job_id, action=None, *, comman
                child_after=None, child_limit=100):
     research.store.require("research_sessions", session_id)
     memory = owner(application)
-    job = memory.get(job_id, child_after=child_after, child_limit=child_limit)
-    if job["session_id"] != session_id:
+    if action is None:
+        return memory.get(job_id, session_id=session_id, child_after=child_after, child_limit=child_limit)
+    if memory.session_for_job(job_id) != session_id:
         raise KeyError(job_id)
     if action == "retry":
         result = memory.retry(job_id, command_id)
     elif action in {"pause", "resume", "cancel"}:
         result = memory.control(job_id, action, command_id)
-    elif action is None:
-        return job
     else:
         raise ValueError("Choose pause, resume, cancel or retry")
     observe(application, research, result)

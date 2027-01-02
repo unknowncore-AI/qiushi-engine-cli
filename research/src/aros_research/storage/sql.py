@@ -17,9 +17,16 @@ def read_json_metadata(db, read, *columns):
         except DataError as error:
             if getattr(error.orig, "sqlstate", None) != "22P05":
                 raise
+    return read(*(metadata_json(db.dialect, column) for column in columns))
+
+
+def metadata_json(dialect, column):
+    """SQL for metadata only, including writes that cannot retry after a cast error."""
+    if dialect != "postgresql":
+        return column
     # jsonb rejects NUL even in unrelated fields. Preserve literal backslashes
     # before masking NUL in this projection. Never use this to read source text.
-    return read(*(rf"replace(replace({column},'\\','\u005c'),'\u0000','\ufffd')" for column in columns))
+    return rf"replace(replace({column},'\\','\u005c'),'\u0000','\ufffd')"
 
 
 def legacy_json_field(dialect, name, original, projection, *, when):

@@ -735,10 +735,9 @@ class ResearchService:
             usage = self._usage(session_id, runs=runs)
             session.update(goal=goals[-1]["goal"], goal_versions=goals, loops=loops, steps=steps, runs=runs,
                            conversation=conversation, decisions=decisions, spirit_memory=memory, usage=usage,
-                           status=self._status(session_id),
                            last_event_seq=self.db.execute("SELECT COALESCE(MAX(seq),0) FROM research_events WHERE session_id=:session", {"session": session_id}).fetchone()[0])
             from .status import update_activity
-            update_activity(self, [session])
+            update_activity(self, [session], include_session=True, runs=runs)
             session["budget"] = self._budget(session)
             session.update(self.metadata.get(session_id))
             session["lifecycle"] = self.lifecycle.get("session", session_id)

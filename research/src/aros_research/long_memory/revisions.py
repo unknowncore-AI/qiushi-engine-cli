@@ -89,6 +89,13 @@ def view(record):
             "ref": record["ref"], "coverage": record["bundle"]["coverage"]}
 
 
+def _command_revision(db, session_id, command_id):
+    """Read the idempotency receipt without copying unpublished payloads."""
+    return db.execute("""SELECT session_id,revision,status,request,bundle,ref
+        FROM long_memory_revisions WHERE session_id=:session AND command_id=:command""",
+        {"session": session_id, "command": command_id}).fetchone()
+
+
 def context(memory, session_id, *, for_main=False, inherited=False):
     # A Dense anchor has its own publication lifecycle. It does not advance
     # the interpretation or the source coverage used to start a new Main.
@@ -187,8 +194,7 @@ def revise(memory, session_id, *, expected_ref, modules, command_id, source, sco
         raise ValueError("The current exact publication ref and command_id are required")
     request = dict(expected_ref=expected_ref, modules=modules, source=source)
     with transaction(memory.path, write=True, owner=("long-memory-session", session_id)) as db:
-        existing = decode(db.execute("SELECT * FROM long_memory_revisions WHERE session_id=:session AND command_id=:command",
-                                     {"session": session_id, "command": command_id}).fetchone())
+        existing = decode(_command_revision(db, session_id, command_id))
         if existing:
             if existing["request"] != request:
                 raise Conflict("Memory revision command already names different content or author")

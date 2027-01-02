@@ -1,4 +1,5 @@
 import json
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -8,13 +9,62 @@ from urllib.parse import urlencode
 
 from aros_research import session_projects, shared, support_results, trace_files, trace_native, trace_tools
 from aros_research.api import ApiError, ResearchApplication
-from aros_research.client import HarnessError
+from aros_research.client import HarnessError, HttpHarnessClient
 from aros_research.core.dispatch import admit_step, register_related_run
 from aros_research.tools import ResearchTools
 from aros_research.workspace_layout import model_location, tool_location
 
 
 class SourcePageTests(TestCase):
+    def test_legacy_initial_pages_keep_original_json_bytes(self):
+        client = HttpHarnessClient()
+        source = '[ "🔬λ原始", "\\u03bb" ]'.encode()
+        with patch.object(client, "_json", side_effect=HarnessError(404, {"code": "http_error"})), \
+                patch.object(client, "_open", side_effect=lambda path: BytesIO(source)) as request:
+            output = bytearray()
+            while True:
+                page = client.read_input_page("a/b", offset=len(output), limit=1)
+                self.assertEqual((page["offset"], page["offset_unit"], len(page["text"])), (len(output), "bytes", 1))
+                output.extend(page["text"].encode())
+                if page["next_offset"] is None:
+                    break
+                self.assertEqual(page["next_offset"], len(output))
+            self.assertEqual(output, source)
+            request.assert_called_with("/v1/runs/a%2Fb/initial-messages")
+            for offset in (4, len(source), len(source) + 1):
+                with self.assertRaises(ValueError):
+                    client.read_input_page("a/b", offset=offset)
+
+    def test_interrupted_legacy_input_cannot_look_like_the_last_page(self):
+        from http.client import HTTPResponse
+
+        source = '[{"role":"user","text":"λ🔬 Spectra"}]'.encode()
+
+        def response(path):
+            header = f"HTTP/1.1 200 OK\r\nContent-Length: {len(source)}\r\n\r\n".encode()
+            stream = HTTPResponse(SimpleNamespace(makefile=lambda *args: BytesIO(header + source[:-5])))
+            stream.begin()
+            return stream
+
+        client = HttpHarnessClient()
+        with patch.object(client, "_json", side_effect=HarnessError(404, {"code": "http_error"})), \
+                patch.object(client, "_open", side_effect=response):
+            self.assertIsNotNone(client.read_input_page("a", limit=1)["next_offset"])
+            for offset in (0, len(source) - 1):
+                with self.assertRaises(HarnessError) as raised:
+                    client.read_input_page("a", offset=offset)
+                self.assertEqual(raised.exception.error["code"], "input_interrupted")
+
+    def test_legacy_initial_messages_never_replace_event_or_denied_input(self):
+        client = HttpHarnessClient()
+        for event, status, code in ((7, 404, "http_error"), (None, 404, "not_found"), (None, 403, "http_error")):
+            error = HarnessError(status, {"code": code})
+            with patch.object(client, "_json", side_effect=error), patch.object(client, "_open") as request:
+                with self.assertRaises(HarnessError) as raised:
+                    client.read_input_page("a", event=event)
+                self.assertIs(raised.exception, error)
+                request.assert_not_called()
+
     def test_agent_pages_match_complete_json_across_escape_and_search_boundaries(self):
         from aros_research.context.native_source import json_page, text_page
         from aros_research.core.store import encode
@@ -258,6 +308,70 @@ class TurnReaderTests(TestCase):
                 self.assertLess(max(len(args[0]) for args, _ in decode.call_args_list), 4096)
             with self.assertRaises(KeyError):
                 trace_tools.read_input(self.service, self.sid, path.replace("Turn_1", "Turn_2"))
+
+    def test_late_input_reads_only_its_event_and_rejects_ambiguous_paths(self):
+        path = self.export(self.run, [("measure", "read")])
+        command = {"cmd": f"trace-native:{self.sid}:{self.run}"}
+        saved = json.loads(self.service.store.one(
+            "SELECT payload FROM research_outbox WHERE command_id=:cmd", command)["payload"])
+        index = saved["projection"]
+        index["inputs"] = [{"path": f"Inputs/{i:08d}-user.md", "event": i} for i in range(1, 1001)]
+        index["contexts"] = {str(i): {"path": f"Inputs/Context-{i:06d}.md", "event": i + 1000} for i in range(501)}
+        index["created_event"] = 1
+        index.pop("initial_turn")
+        index["turns"]["last"] = {"directory": "Turn_2", "ordinal": 2, "page_available": True,
+                                  "tool_ids": ["unrelated"] * 1000}
+        self.gateway.read_input_page = Mock(side_effect=lambda run, **args: args["event"])
+
+        def save():
+            self.service.db.execute("UPDATE research_outbox SET payload=:payload WHERE command_id=:cmd",
+                                    {**command, "payload": json.dumps(saved)})
+
+        save()
+        root = path.rsplit("/", 1)[0]
+        for page, event in (("Turn_1.md", None), ("Inputs/Context-000000.md", None),
+                            ("Inputs/Context-000500.md", 1500), ("Inputs/00001000-user.md", 1000)):
+            with self.subTest(page=page), patch.object(json, "loads", wraps=json.loads) as decode:
+                self.assertEqual(trace_tools.read_input(self.service, self.sid, root + "/" + page), event)
+                self.assertLess(max(len(args[0]) for args, _ in decode.call_args_list), 4096)
+        index["inputs"].append({"path": "Inputs/Context-000500.md", "event": 1501})
+        index["inputs"][0]["event"] = 0
+        index["turns"]["measurement"]["page_available"] = False
+        save()
+        for page in ("Inputs/Context-000500.md", "Inputs/00000001-user.md", "Turn_1.md", "Turn_2.md"):
+            with self.assertRaises(KeyError):
+                trace_tools.read_input(self.service, self.sid, root + "/" + page)
+        self.assertEqual(self.gateway.read_input_page.call_count, 4)
+
+    def test_pending_capture_blocks_only_its_own_native_export_after_reopen(self):
+        service = self.service
+        events = self.events[self.run] = []
+        for kind, data in (("created", {}), ("turn_started", {"turn_id": "scan", "turn_count": 1}),
+                           ("model_delta", {"text_delta": "λ\x00β"}), ("model_delta", {"text_delta": " recovered"}),
+                           ("completed", {})):
+            events.append({"run_id": self.run, "seq": len(events) + 1, "kind": kind, "data": data})
+        first = trace_files.enqueue_native(service, run_id=self.run, through_event=3)
+        trace_files.advance(service, first)
+        trace_files.enqueue_native(service, run_id=self.run, through_event=5)
+        other = self.session()
+        service.start_loop(other, include_snapshot=False)
+        second = admit_step(service, other, execution_allowed=True)
+        self.events[second] = [{**e, "run_id": second} for e in events]
+        parallel = trace_files.enqueue_native(service, run_id=second, through_event=5)
+        with self.app.service() as reopened:
+            reopened.db.execute("UPDATE research_runs SET status='completed',consumed=0 WHERE id=:id", {"id": self.run})
+            ready = trace_files.pending(reopened, ready_only=True)
+            self.assertIn(parallel, ready)
+            self.assertNotIn(first, ready)
+            self.assertIsNone(trace_files.advance(reopened, first))
+            self.assertEqual(trace_files.advance(reopened, parallel)["state"], "done")
+            reopened.db.execute("UPDATE research_runs SET consumed=1 WHERE id=:id", {"id": self.run})
+            self.assertIn(first, trace_files.pending(reopened, ready_only=True))
+            self.assertEqual(trace_files.advance(reopened, first)["state"], "done")
+        turns = [body for path, body in self.files.items() if path.endswith("/Turn_1.md")]
+        self.assertEqual(len(turns), 2)
+        for body in turns:
+            self.assertIn("λ\x00β recovered", body)
 
     def test_tool_page_resolves_one_published_owner_without_copying_active_output(self):
         call = 'scan."颜色"/blue'

@@ -11,7 +11,7 @@ from typing import Any, Iterator
 
 from aros_research.database import connect, local_path, migrate, transaction as database_transaction
 from aros_research.harness import RunGateway
-from aros_research.client import HarnessError
+from aros_research.client import HarnessError, HttpHarnessClient
 from aros_research.storage.locks import operation_lock
 from aros_research.storage.sql import json_text
 from aros_research.trace_content import observed_tool_result
@@ -354,17 +354,18 @@ class RunBindings:
                 ORDER BY ordinal LIMIT 1""", values).fetchone()
             if cancel is None:
                 return False
-            binding = db.execute("SELECT * FROM auxiliary_runs WHERE owner=:owner AND branch_id=:branch", values).fetchone()
+            binding = db.execute("""SELECT run_id,snapshot IS NULL AS uncreated,observations
+                FROM auxiliary_runs WHERE owner=:owner AND branch_id=:branch""", values).fetchone()
             creating = db.execute("""SELECT 1 FROM auxiliary_commands WHERE owner=:owner AND branch_id=:branch
                 AND operation='create' AND delivered=0""", values).fetchone()
         observations = json.loads(binding["observations"])
         snapshot = None
-        if not (binding["snapshot"] is None and observations.get("cancelled_before_create")):
+        if not (binding["uncreated"] and observations.get("cancelled_before_create")):
             try:
                 snapshot = self.gateway.get(binding["run_id"])
             except Exception as error:
                 missing = isinstance(error, KeyError) or getattr(error, "status", None) == 404
-                if not missing or not creating or binding["snapshot"] is not None:
+                if not missing or not creating or not binding["uncreated"]:
                     raise
             if snapshot is not None and snapshot["status"] not in TERMINAL:
                 check()
@@ -409,6 +410,11 @@ class RunBindings:
         return through, receipts
 
     def unchanged(self, row, observer, *, active=False):
+        state, _ = self._poll(row, observer, active=active, fetch=False)
+        return state
+
+    def _poll(self, row, observer, *, active, fetch):
+        """Return a confirmed state or a replacement snapshot, if available."""
         control = json.loads(row["control_data"])
         observed = control.get("observed")
         saved = control.get("snapshot") or {}
@@ -420,13 +426,16 @@ class RunBindings:
                 and observed.get("observer") == observer
                 and row["cursor"] >= observed["last_event_seq"]
                 and all(saved.get(key) == observed[key] for key in fields)):
+            if (fetch and observed["status"] in {"ready", "running"} and observed["waiting_reason"] is None
+                    and isinstance(self.gateway, HttpHarnessClient)):
+                return self.gateway.poll_snapshot(row["run_id"], observed)
             state = self.gateway.state(row["run_id"])
             if state["run_id"] != row["run_id"]:
                 raise ValueError("Harness returned state for a different Run")
             if (all(state.get(key) == observed[key] for key in fields)
                     and not self.gateway.pending_tools(row["run_id"])):
-                return state
-        return None
+                return state, None
+        return None, None
 
     def refresh(self, owner: str, *, on_snapshot=None, observation_key=None, skip_unchanged_active=False) -> dict[str, dict]:
         self.flush(owner)
@@ -437,11 +446,12 @@ class RunBindings:
                 WHERE owner=:owner AND snapshot IS NOT NULL AND {pending_binding(db.dialect)} ORDER BY rowid""",
                 {"owner": owner}).fetchall()
         for row in rows:
-            state = self.unchanged(row, observer, active=skip_unchanged_active)
+            state, snapshot = self._poll(row, observer, active=skip_unchanged_active, fetch=True)
             if state is not None:
                 unchanged[row["run_id"]] = state
                 continue
-            snapshot = self.gateway.get(row["run_id"])
+            if snapshot is None:
+                snapshot = self.gateway.get(row["run_id"])
             if on_snapshot is not None:
                 # A final cursor acknowledges the owner's delivery as well as
                 # its native events. Failed delivery remains ordinary pending work.
@@ -486,7 +496,7 @@ class RunBindings:
     def command(self, owner: str, operation: str, payload: dict, command_id: str,
                 branch_id: str | None = None) -> None:
         with transaction(self.path, write=True, owner=("auxiliary-owner", owner)) as db:
-            rows = db.execute("SELECT * FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid", {"owner": owner}).fetchall()
+            rows = control_run_rows(db, owner)
             selected = [row for row in rows if branch_id is None or row["branch_id"] == branch_id]
             if not selected:
                 raise KeyError(branch_id or owner)
@@ -497,10 +507,7 @@ class RunBindings:
                     self.enqueue(db, owner, row["branch_id"], operation, payload, command_id)
                     recipients += 1
                     continue
-                snapshot = metadata(json.loads(row["snapshot"])) if row["snapshot"] else {}
-                observations = json.loads(row["observations"])
-                uncreated = not snapshot and (observations.get("cancelled_before_create") or observations.get("rejected_before_create"))
-                if snapshot.get("status") in TERMINAL or uncreated:
+                if row["status"] in TERMINAL:
                     if operation in {"pause", "resume", "cancel"} or branch_id is None:
                         continue
                     raise Conflict("a terminal Run cannot receive new input or tool results")
@@ -517,6 +524,12 @@ def usage_sum(values: list[dict]) -> dict:
     return {key: sum(item[key] for item in values)
             for key in ("input_tokens", "output_tokens", "total_tokens")
             if all(isinstance(item.get(key), int) and not isinstance(item[key], bool) for item in values)}
+
+
+def control_run_rows(db, owner):
+    """Route controls and input using the same state, including cancelled reservations."""
+    return db.execute(f"""SELECT run_id,branch_id,{binding_status(db.dialect)} AS status
+        FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid""", {"owner": owner}).fetchall()
 
 
 def project_run(row: dict) -> dict:

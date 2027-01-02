@@ -2,6 +2,7 @@
 from .core.store import now
 from .outputs import capture_matches
 from .session_metadata import LIST_JOIN, TITLE_SQL
+from .spectrum_sources import narrative_order
 from .step_explanations import _language
 from .storage.sql import json_text
 
@@ -26,7 +27,7 @@ def read(service, session_id, *, language="auto"):
                      WHEN j.language=:primary_language OR j.language LIKE :family THEN 1
                      WHEN j.language='auto' THEN 2 ELSE 3 END,
                 CASE WHEN j.language LIKE :family THEN j.language ELSE '' END,
-                s.source_event DESC,s.created_at DESC,j.created_at DESC,j.id DESC) AS position
+                {narrative_order(service.db.dialect)}) AS position
         FROM research_step_explanation_jobs j JOIN sources s ON s.version=j.source_version
         WHERE j.session_id=:session AND j.state='available'
     ) SELECT {TITLE_SQL} AS title,g.goal,s.original_goal,owners.*,

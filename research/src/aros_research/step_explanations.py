@@ -99,7 +99,7 @@ def pending(service, session_id=None, *, limit=100):
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("Explanation pending limit must be in 1..1000")
     if session_id is not None:
-        service.store.require("research_sessions", session_id)
+        service.store.require("research_sessions", session_id, columns="id")
     params = {"session": session_id, "limit": limit}
     job_filter = " AND j.session_id=:session" if session_id is not None else ""
     return service.store.all(f"""SELECT j.session_id,j.step_id,j.language,j.id AS job_id
@@ -163,8 +163,9 @@ def attach_progress(service, job):
                     WHERE progress_job_id=:job AND source_version=:source AND language=:language""",
                     {"job": job["id"], "source": source["version"], "language": language}):
                 continue
-            previous = service.store.one("""SELECT id,state,progress_job_id FROM research_step_explanation_jobs
-                WHERE language=:language AND source_version=:source ORDER BY created_at DESC,id DESC LIMIT 1""",
+            previous = service.store.one(f"""SELECT id,state,progress_job_id FROM research_step_explanation_jobs j
+                WHERE language=:language AND source_version=:source
+                ORDER BY {spectrum_sources.attempt_order(service.db.dialect)} LIMIT 1""",
                 {"language": language, "source": source["version"]})
             if previous and not request.get("explanations_only"):
                 if (previous["progress_job_id"] is None or previous["state"] != "failed"
@@ -189,7 +190,7 @@ def finish_progress(service, job, texts, error=None, *, errors=None):
     """Publish once using the Progress owner's settled outcome, not its native stop."""
     sources = {target["step_id"]: target.get("source_ids", [target["source_id"]]) for target in _progress_targets(job)}
     cancelled = job["state"] == "cancelled"
-    failed = []
+    incomplete = {}
     for row in service.store.all("""SELECT * FROM research_step_explanation_jobs
             WHERE progress_job_id=:job AND session_id=:session ORDER BY created_at,id""",
             {"job": job["id"], "session": job["session_id"]}):
@@ -205,21 +206,20 @@ def finish_progress(service, job, texts, error=None, *, errors=None):
                             else "Progress response omitted the requested Step explanation"),
                 "step_id": row["step_id"], "language": row["language"]}
             _finish(service, {**row, "run_id": job["run_id"]}, state, text, failure if state != "available" else None)
-        # Finish unattempted languages before retrying earlier omissions. Retain
-        # those omissions after the final language batch until new evidence arrives.
-        earlier_failure = service.store.one("""SELECT j.id FROM research_step_explanation_jobs j
-            WHERE j.source_version=:source AND j.state='failed' AND j.progress_job_id IS NOT NULL
-              AND NOT EXISTS(SELECT 1 FROM research_step_explanation_jobs newer
-                WHERE newer.source_version=j.source_version AND newer.language=j.language
-                  AND (newer.created_at>j.created_at OR (newer.created_at=j.created_at AND newer.id>j.id))) LIMIT 1""",
-            {"source": row["source_version"]})
-        if state in {"failed", "cancelled"} or earlier_failure:
-            failed.extend(ident for ident in sources[row["step_id"]] if ident not in failed)
+        source = row["step_id"], row["source_version"]
+        incomplete[source] = incomplete.get(source, False) or state in {"failed", "cancelled"}
+
+    # Settle the batch before checking failures from other language batches.
+    failed = []
+    for (step, version), missing in incomplete.items():
+        if missing or any(page["state"] == "failed" and page["progress_job_id"] is not None
+                          for page in spectrum_sources.latest_attempts(service, version).values()):
+            failed.extend(ident for ident in sources[step] if ident not in failed)
     return failed
 
 
-def _step(service, session_id, step_id):
-    step = service.store.require("research_steps", step_id)
+def _step(service, session_id, step_id, *, columns="*"):
+    step = service.store.require("research_steps", step_id, columns=columns)
     if step["session_id"] != session_id:
         raise KeyError(step_id)
     return step
@@ -323,9 +323,9 @@ def admit(service, session_id, step_id, language):
         step = _step(service, session_id, step_id)
         source = _source_row(service, step)
         if source:
-            previous = service.store.one("""SELECT id FROM research_step_explanation_jobs
+            previous = service.store.one(f"""SELECT id FROM research_step_explanation_jobs j
                 WHERE step_id=:step AND language=:language AND source_version=:version
-                ORDER BY created_at DESC,id DESC LIMIT 1""",
+                ORDER BY {spectrum_sources.attempt_order(service.db.dialect)} LIMIT 1""",
                 {"step": step_id, "language": language, "version": source["version"]})
             if previous:
                 return get(service, previous["id"])
@@ -448,24 +448,30 @@ def _finish(service, job, state, text, error):
 
 def read(service, session_id, step_id, *, language=None, source_version=None):
     """Latest attempt and last available text per language; exact history on request."""
-    service.store.require("research_sessions", session_id)
-    step = None if step_id == "initial" else _step(service, session_id, step_id)
+    service.store.require("research_sessions", session_id, columns="id")
+    step = None if step_id == "initial" else _step(service, session_id, step_id, columns="id,session_id")
     step_id = step["id"] if step else None
-    source = spectrum_sources.latest(service, session_id, step_id)
+    source = spectrum_sources.latest(service, session_id, step_id, columns="version")
     current_version = source["version"] if source else None
     historical = source_version is not None
     language = _language(language) if language is not None else None
     language_filter = " AND j.language=:language" if language is not None else ""
     version_filter = " AND j.source_version=:version" if historical else ""
     latest_filter = "" if historical else "WHERE position=1 OR (state='available' AND state_position=1)"
-    order = "s.source_event DESC,s.created_at DESC,j.created_at DESC,j.id DESC"
-    rows = service.store.all(f"""SELECT id FROM (
+    order = spectrum_sources.narrative_order(service.db.dialect)
+    # The saved sources can contain full checkpoints. Rank the requested
+    # Step by the source index without visiting the tail of each payload.
+    match = "step_id IS NULL" if step_id is None else "step_id=:step"
+    rows = service.store.all(f"""WITH versions AS MATERIALIZED (
+        SELECT version,source_event,created_at FROM research_step_explanation_sources
+        WHERE session_id=:session AND {match}
+    ) SELECT id FROM (
         SELECT j.id,j.language,j.state,
             ROW_NUMBER() OVER(PARTITION BY j.language ORDER BY {order}) AS position,
             ROW_NUMBER() OVER(PARTITION BY j.language,j.state ORDER BY {order}) AS state_position
         FROM research_step_explanation_jobs j
-        JOIN research_step_explanation_sources s ON s.version=j.source_version
-        WHERE j.session_id=:session AND {spectrum_sources.OWNER.replace('step_id', 'j.step_id')}
+        JOIN versions s ON s.version=j.source_version
+        WHERE j.session_id=:session AND j.{match}
         {version_filter}{language_filter}) AS narratives
         {latest_filter} ORDER BY language,position""",
         {"session": session_id, "step": step_id, "version": source_version,
@@ -479,7 +485,7 @@ def read(service, session_id, step_id, *, language=None, source_version=None):
 
 def read_source(service, session_id, step_id, source_version):
     """Exact frozen source, with references to retained full native snapshots."""
-    service.store.require("research_sessions", session_id)
+    service.store.require("research_sessions", session_id, columns="id")
     row = service.store.one(f"""SELECT a.payload,a.source_run_id,
         {json_text(service.db.dialect, 's.checkpoint', 'workspace_capture', 'command_id')} AS capture_command
         FROM research_step_explanation_sources a LEFT JOIN research_steps s

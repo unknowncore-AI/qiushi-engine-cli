@@ -212,7 +212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(root) = args.universe_root {
         tracing::info!(phase = "universe", elapsed_ms = started.elapsed().as_millis(), "Preparing local Host");
         host = host
-            .with_universe(root, scope.clone())
+            .with_universe_storage(root, scope.clone(), aros_universe::storage_from_environment()?)
             .map_err(std::io::Error::other)?;
     }
     tracing::info!(phase = "controls", elapsed_ms = started.elapsed().as_millis(), "Preparing local Host");

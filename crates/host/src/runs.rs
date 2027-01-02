@@ -337,8 +337,42 @@ async fn initial_messages(State(host): State<Host>, Path(id): Path<String>) -> R
     Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
-async fn snapshot(State(host): State<Host>, Path(id): Path<String>) -> Result<Response, ApiError> {
-    blocking_json(move || host.harness.get_run(&id)).await
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservedRun {
+    observed_revision: u64,
+    observed_event: u64,
+    observed_status: RunStatus,
+    observed_stream: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+struct Unchanged {
+    unchanged: RunControlState,
+}
+
+async fn snapshot(
+    State(host): State<Host>, Path(id): Path<String>, uri: axum::http::Uri,
+) -> Result<Response, ApiError> {
+    // Only a complete observation opts in. Older and partial requests still
+    // receive a full snapshot, as does any Run with work for the caller.
+    let observed = uri.query().and_then(|_| Query::<ObservedRun>::try_from_uri(&uri).ok());
+    blocking(move || {
+        if let Some(Query(previous)) = observed {
+            let state = host.harness.run_control_state(&id)?;
+            if matches!(state.status, RunStatus::Ready | RunStatus::Running)
+                && state.waiting_reason.is_none()
+                && state.revision == previous.observed_revision
+                && state.last_event_seq == Some(previous.observed_event)
+                && state.status == previous.observed_status
+                && state.stream_after_seq == previous.observed_stream
+                && host.harness.pending_tools(&id)?.is_empty()
+            {
+                return Ok(Json(Unchanged { unchanged: state }).into_response());
+            }
+        }
+        Ok(Json(host.harness.get_run(&id)?).into_response())
+    }).await
 }
 
 async fn observation(State(host): State<Host>, Path(id): Path<String>) -> Result<Response, ApiError> {

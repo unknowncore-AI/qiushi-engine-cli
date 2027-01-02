@@ -68,7 +68,15 @@ def pending(service, *, limit=100, positions=None):
             WHERE d.kind='session' AND d.id=s.id AND d.deleted_at IS NOT NULL)
           AND (EXISTS(SELECT 1 FROM research_events e WHERE e.session_id=s.id
                 AND e.seq>COALESCE(p.scanned_event,0)
-                AND (p.pending_sources<>'[]' OR e.kind IN (
+                AND ((p.pending_sources<>'[]' AND e.kind NOT IN (
+                    'trace_exported','run_observed','run_prepared','step_prepared',
+                    'outbox_delivery_changed','run_statistics_updated',
+                    'progress_requested','progress_updated',
+                    'copilot_requested','copilot_updated','copilot_finished',
+                    'spirit_memory_requested','spirit_memory_child_results',
+                    'spirit_memory_revised','spirit_memory_published',
+                    'context_requested','context_recovery_changed'))
+                  OR e.kind IN (
                     'message','goal_revised','loop_started','cycle_started','step_committed',
                     'run_consumed','spirit_completion_reviewed','support_result_available')))
             OR (p.pending_since IS NOT NULL AND (p.revision=0
@@ -95,17 +103,24 @@ def adopt_history(service, session_id):
         {"session": session_id, "cursor": service.store.event_cursor(session_id)})
 
 
-def _published(service, state):
+def _published(service, state, *, columns="*"):
     if not state or not state["published_job_id"]:
         return None
-    return service.store.require("research_progress_jobs", state["published_job_id"])
+    return service.store.require("research_progress_jobs", state["published_job_id"], columns=columns)
 
 
 def _name_session(service, session_id, queued):
     if service.metadata.get(session_id)["metadata_revision"]:
         return False
-    first = service.store.one("""SELECT request FROM research_progress_jobs
-        WHERE session_id=:session ORDER BY created_at,id LIMIT 1""", {"session": session_id})
+    job_id = json_text(service.db.dialect, "e.data", "job_id")
+    first = service.store.one(f"""SELECT j.request FROM research_events e
+        JOIN research_progress_jobs j ON j.session_id=e.session_id AND j.id={job_id}
+        WHERE e.session_id=:session AND e.kind='progress_requested'
+        ORDER BY e.seq LIMIT 1""", {"session": session_id})
+    if first is None:
+        # Imported jobs may predate request events.
+        first = service.store.one("""SELECT request FROM research_progress_jobs
+            WHERE session_id=:session ORDER BY created_at,id LIMIT 1""", {"session": session_id})
     if first:
         return json.loads(first["request"]).get("name_session", False)
     original = service.store.one("""SELECT id FROM research_messages
@@ -152,11 +167,22 @@ def _scan_sources(service, session_id, state):
     return unattempted, failed, batch
 
 
+def _goals(service, session_id, revision):
+    """Read both texts only when composing a new overview or refreshing a saved one."""
+    row = service.store.one("""SELECT s.id,s.original_goal,g.goal,g.revision
+        FROM research_sessions s JOIN research_goals g ON g.session_id=s.id
+        WHERE s.id=:session AND g.revision=:revision""", {"session": session_id, "revision": revision})
+    if row is None:
+        raise KeyError((session_id, revision))
+    return ({"id": row["id"], "original_goal": row["original_goal"]},
+            {"goal": row["goal"], "revision": row["revision"]})
+
+
 def _prepare(service, session_id):
     """Read evidence without the writer. Advance only the queue we actually selected."""
     from aros_research.purge import session_selected
 
-    control = """SELECT s.id,s.paused,s.cancelled,s.original_goal,s.goal_revision,
+    control = """SELECT s.paused,s.cancelled,s.goal_revision,
             COALESCE(c.enabled,1) AS explanations_enabled,
             (SELECT MAX(e.seq) FROM research_events e WHERE e.session_id=s.id) AS last_event
         FROM research_sessions s LEFT JOIN research_step_explanation_config c ON c.session_id=s.id
@@ -219,8 +245,9 @@ def _prepare(service, session_id):
         repair = None
         if any(item.get("attempted") for item in ready):
             latest = service.store.one("""SELECT j.state,j.request,r.checkpoint FROM research_progress_jobs j
-                JOIN research_observer_runs r ON r.run_id=j.run_id WHERE j.session_id=:session
-                ORDER BY j.created_at DESC,j.id DESC LIMIT 1""", {"session": session_id})
+                JOIN research_observer_runs r ON r.run_id=j.run_id
+                WHERE j.session_id=:session AND j.id=:job""",
+                {"session": session_id, "job": state["finished_job_id"]})
             if latest and models.changed(service, session_id, models.applied_selection(
                     json.loads(latest["request"]), json.loads(latest["checkpoint"]))):
                 if not unattempted and (latest["state"] == "published" or json.loads(latest["request"]).get("explanations_only")):
@@ -252,13 +279,11 @@ def _prepare(service, session_id):
         if repair:
             return {"repair": repair, "state": _state(service, session_id),
                     "configuration": models.configuration_key(service, session_id)}
-        published = _published(service, state)
+        published = _published(service, state, columns="landscape,through_event")
         previous = json.loads(published["landscape"]) if published else None
         if previous:
             previous["sources"] = [sources.event_reference(service, session_id, ref) for ref in previous["sources"]]
-        goal = service.store.one("""SELECT goal,revision FROM research_goals
-            WHERE session_id=:session AND revision=:revision""",
-            {"session": session_id, "revision": session["goal_revision"]})
+        session, goal = _goals(service, session_id, session["goal_revision"])
         return {"state": state, "session": session, "goal": goal, "previous": previous,
                 "queue": ready, "pending": queued, "deferred": deferred,
                 "previews": {item["id"] for item in previews},
@@ -281,11 +306,13 @@ def _join_previews(queued, targets):
     queued.sort(key=lambda item: (order[item["id"]], item["event_seq"]))
 
 
-def admit(service, session_id):
+def admit(service, session_id, *, new_only=False):
     """Freeze one update; discover model metadata outside the writer lock."""
     prepared = _prepare(service, session_id)
     if prepared is None or isinstance(prepared, str):
-        return prepared
+        # The worker polls existing jobs by job ID. A concurrent Session
+        # wake must not advance the same observer under a second queue key.
+        return None if new_only else prepared
     native_tools = runs.read_tools(service)
     model, fallbacks, selection = models.select(service, session_id)
     if repair := prepared.get("repair"):
@@ -293,7 +320,7 @@ def admit(service, session_id):
         messages = context.messages_for(request)
         with service.store.transaction(session_id):
             state = _state(service, session_id)
-            session = service.store.require("research_sessions", session_id)
+            session = service.store.require("research_sessions", session_id, columns="paused,cancelled")
             if (state != prepared["state"] or session["paused"] or session["cancelled"]
                     or prepared["configuration"] != selection["configuration"]
                     or models.configuration_key(service, session_id) != selection["configuration"]
@@ -329,8 +356,8 @@ def admit(service, session_id):
     with service.store.transaction(session_id):
         state = _state(service, session_id)
         if state["active_job_id"]:
-            return state["active_job_id"]
-        session = service.store.require("research_sessions", session_id)
+            return None if new_only else state["active_job_id"]
+        session = service.store.require("research_sessions", session_id, columns="paused,cancelled,goal_revision")
         config = step_explanations.settings(service, session_id)
         if (session["paused"] or session["cancelled"] or session["goal_revision"] != request["goal"]["revision"]
                 or state["revision"] != prepared["state"]["revision"]
@@ -396,27 +423,28 @@ def _refresh_target(service, session_id, command_id):
     replay = service.store.replay(command_id, "progress.refresh", {"session_id": session_id})
     if replay is not None:
         return replay
-    session = service.store.require("research_sessions", session_id)
+    session = service.store.require("research_sessions", session_id, columns="paused,cancelled")
     from aros_research.purge import ensure_not_purging
     ensure_not_purging(service, "session", session_id)
     state = _state(service, session_id)
-    published = _published(service, state)
     if state and state["active_job_id"]:
-        active = service.store.require("research_progress_jobs", state["active_job_id"])
+        active = service.store.require("research_progress_jobs", state["active_job_id"], columns="id,request")
         request = json.loads(active["request"])
         if not request.get("overview_only") and not request.get("retry_of"):
             raise NotReady("Progress is incorporating new research; retry the refresh after it finishes")
         service.store.remember(command_id, "progress.refresh", {"session_id": session_id}, active["id"])
         return active["id"]
-    failed = service.store.one("""SELECT * FROM research_progress_jobs WHERE session_id=:session
-        ORDER BY created_at DESC,id DESC LIMIT 1""", {"session": session_id})
-    if failed and failed["state"] == "failed":
+    latest = service.store.one("""SELECT * FROM research_progress_jobs
+        WHERE session_id=:session AND id=:job""",
+        {"session": session_id, "job": state["finished_job_id"] if state else None})
+    if latest and latest["state"] == "failed":
         if session["paused"] or session["cancelled"]:
             raise NotReady("Resume the Session before retrying its failed Progress update")
-        return session, state, failed
-    if failed and failed["state"] == "published" and not session["paused"] and not session["cancelled"]:
+        return session, state, latest
+    if latest and latest["state"] == "published" and not session["paused"] and not session["cancelled"]:
         if repair := spectrum.pending_repair(service, session_id, json.loads(state["pending_sources"])):
             return session, state, repair
+    published = latest if latest and latest["id"] == state["published_job_id"] else _published(service, state)
     if published is None:
         raise NotReady("There is no published Progress overview to refresh")
     return session, state, published
@@ -481,7 +509,7 @@ def refresh(service, session_id, *, command_id):
     replay = service.store.replay(command_id, "progress.refresh", {"session_id": session_id})
     if replay is not None:
         return replay
-    service.store.require("research_sessions", session_id)
+    service.store.require("research_sessions", session_id, columns="id")
     from aros_research.purge import ensure_not_purging
     ensure_not_purging(service, "session", session_id)
     owner = _state(service, session_id)
@@ -516,9 +544,7 @@ def refresh(service, session_id, *, command_id):
                 request["retry_of"] = published["id"]
         else:
             previous = json.loads(published["landscape"])
-            goal = service.store.one("""SELECT goal,revision FROM research_goals
-                WHERE session_id=:session AND revision=:revision""",
-                {"session": session_id, "revision": json.loads(published["request"])["goal"]["revision"]})
+            session, goal = _goals(service, session_id, json.loads(published["request"])["goal"]["revision"])
     native_tools = runs.read_tools(service)
     if retry:
         messages = context.messages_for(request)
@@ -689,9 +715,9 @@ def advance(service, job_id):
             error=:error,finished_at=:finished WHERE id=:id""",
             {"state": state, "landscape": encode(landscape) if landscape is not None else None,
              "error": encode(error) if error else None, "finished": now(), "id": job_id})
-        service.db.execute("""UPDATE research_progress_state SET active_job_id=NULL,
+        service.db.execute("""UPDATE research_progress_state SET active_job_id=NULL,finished_job_id=:job,
             revision=:revision,published_job_id=:published WHERE session_id=:session""",
-            {"revision": revision, "published": job_id if changed else owner["published_job_id"],
+            {"job": job_id, "revision": revision, "published": job_id if changed else owner["published_job_id"],
              "session": job["session_id"]})
         failed_sources = step_explanations.finish_progress(service, {**job, "state": state}, narratives,
                                                           explanation_error, errors=summary_errors)
@@ -727,7 +753,7 @@ def _notify_state(service, job, outcome, prior):
                                      for key in ("status", "waiting_reason")):
         return
     with service.store.transaction(job["session_id"]):
-        live = service.store.require("research_progress_jobs", job["id"])
+        live = service.store.require("research_progress_jobs", job["id"], columns="state,run_id")
         if live["state"] != "running" or live["run_id"] != job["run_id"]:
             return
         service.db.execute("UPDATE research_progress_jobs SET error=:error WHERE id=:job AND state='running'",
@@ -736,22 +762,33 @@ def _notify_state(service, job, outcome, prior):
 
 
 def view(service, session_id):
-    """A product read uses persisted state only; it never schedules a model."""
-    service.store.require("research_sessions", session_id)
-    owner = _state(service, session_id)
-    published = _published(service, owner)
-    landscape = json.loads(published["landscape"]) if published else None
-    record = None if published is None else {"revision": landscape.get("display_revision", owner["revision"]),
-        "through_event": published["through_event"], "updated_at": published["finished_at"],
-        "landscape": document.public(landscape)}
-    job = service.store.one("""SELECT j.*,r.status AS run_status,r.snapshot FROM research_progress_jobs j
-        JOIN research_observer_runs r ON r.run_id=j.run_id WHERE j.session_id=:session
-        ORDER BY j.created_at DESC,j.id DESC LIMIT 1""", {"session": session_id})
+    """Read the publication, live observer and event cursor from one snapshot."""
+    # The latest attempt can fail while the previous publication remains readable.
+    # Neither identity depends on the wall clock.
+    row = service.store.one("""SELECT p.revision,p.published_job_id,
+            published.landscape,published.through_event,published.finished_at,
+            j.run_id,j.state,j.error,r.status AS run_status,r.snapshot,
+            (SELECT COALESCE(MAX(seq),0) FROM research_events WHERE session_id=s.id) AS cursor
+        FROM research_sessions s
+        LEFT JOIN research_progress_state p ON p.session_id=s.id
+        LEFT JOIN research_progress_jobs published ON published.id=p.published_job_id AND published.session_id=s.id
+        LEFT JOIN research_progress_jobs j ON j.session_id=s.id AND j.id=COALESCE(p.active_job_id,p.finished_job_id)
+        LEFT JOIN research_observer_runs r ON r.run_id=j.run_id AND r.session_id=s.id
+        WHERE s.id=:session""", {"session": session_id})
+    if row is None:
+        raise KeyError(session_id)
+    record = None
+    if row["published_job_id"]:
+        if row["landscape"] is None:
+            raise KeyError(row["published_job_id"])
+        landscape = json.loads(row["landscape"])
+        record = {"revision": landscape.get("display_revision", row["revision"]),
+                  "through_event": row["through_event"], "updated_at": row["finished_at"],
+                  "landscape": document.public(landscape)}
     update = None
-    if job:
-        snapshot = json.loads(job["snapshot"]) if job["snapshot"] else {}
-        error = (json.loads(job["error"]) if job["error"] else None) or snapshot.get("error")
-        update = {"run_id": job["run_id"], "state": job["run_status"] if job["state"] == "running" else job["state"],
+    if row["run_status"] is not None:
+        snapshot = json.loads(row["snapshot"]) if row["snapshot"] else {}
+        error = (json.loads(row["error"]) if row["error"] else None) or snapshot.get("error")
+        update = {"run_id": row["run_id"], "state": row["run_status"] if row["state"] == "running" else row["state"],
                   "waiting_reason": snapshot.get("waiting_reason"), "error": runs.error_view(error)}
-    return {"session_id": session_id, "cursor": str(service.store.event_cursor(session_id)),
-            "record": record, "update": update}
+    return {"session_id": session_id, "cursor": str(row["cursor"]), "record": record, "update": update}

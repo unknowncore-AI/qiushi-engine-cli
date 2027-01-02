@@ -280,6 +280,8 @@ def session_view(service, session_id, *, view="full", include_work=True, panel=F
         # Resolve reply work outside this read transaction. Host may be busy.
         page = (_panel_messages(service, session_id) if panel
                 else conversation(service, session_id, defer_work=True))
+        from .core.status import update_activity
+        update_activity(service, [session], include_session=True, runs=runs)
         usage = service._usage(session_id, runs=runs)
         if view == "workspace":
             from .trace_history import activity as active_runs, summary
@@ -289,10 +291,7 @@ def session_view(service, session_id, *, view="full", include_work=True, panel=F
         session.update(goal=goals[-1]["goal"], goal_versions=goals, loops=loops, steps=steps, runs=runs,
                        conversation=page["items"], conversation_has_more=page["has_more"],
                        conversation_before=page["next_before"], decisions=decisions,
-                       status=service._status(session_id),
                        last_event_seq=watermark, usage=usage)
-        from .core.status import update_activity
-        update_activity(service, [session])
         session["budget"] = service._budget(session)
         if panel:
             session["projection"] = "panel"
@@ -317,9 +316,11 @@ def _step_record(service, session_id, *, step_id=None, before=None, files_only=F
             params = {"session": session_id}
             if ordinal is not None:
                 params["ordinal"] = ordinal
+            # Limit the row set before PostgreSQL projects JSON for a possible sort.
             return service.store.one(f"""SELECT id,session_id,ordinal,status,run_id,{fields}
-                FROM research_steps WHERE session_id=:session AND {where}
-                ORDER BY ordinal DESC LIMIT 1""", params)
+                FROM (SELECT id,session_id,ordinal,status,run_id,checkpoint,trace_record
+                      FROM research_steps WHERE session_id=:session AND {where}
+                      ORDER BY ordinal DESC LIMIT 1) AS selected""", params)
         if before is None:
             return service.store.one(f"""SELECT id,session_id,loop_id,ordinal,role,phase,status,run_id,
                     meta_trace,artifacts,error,created_at,committed_at,{fields}
@@ -367,7 +368,7 @@ def _step_record(service, session_id, *, step_id=None, before=None, files_only=F
     return row
 
 
-def published_files(service, session_id, ordinal):
+def published_files(service, session_id, ordinal, *, previous_files=True):
     """Resolve one publication without reading the conversation or the Run directory."""
     session = service.store.one("""SELECT id,session_directory,working_directory
         FROM research_sessions WHERE id=:session""", {"session": session_id})
@@ -380,8 +381,9 @@ def published_files(service, session_id, ordinal):
         step.pop("outputs")
     elif step:
         step["trace"] = {}
-        if not step["outputs"]["files"] and (previous := _previous_files_step(service, session_id, step["ordinal"])):
-            step["trace"]["previous_files_step"] = previous
+        if previous_files and not step["outputs"]["files"]:
+            if previous := _previous_files_step(service, session_id, step["ordinal"]):
+                step["trace"]["previous_files_step"] = previous
     return {**session, "steps": [step] if step else []}
 
 

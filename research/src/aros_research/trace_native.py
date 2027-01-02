@@ -129,6 +129,19 @@ def _delta(data):
     return delta.get("text", "") if isinstance(delta, dict) and delta.get("type") in (None, "text_delta") else ""
 
 
+def _input_label(item):
+    return "Background result" if item.get("job_delivery_id") else item["role"].title() + " input"
+
+
+def _apply_input(state, message_id, seq):
+    position = state.get("queued_inputs", {}).pop(message_id, None)
+    if position is not None:
+        item = state["inputs"][position]
+        item.pop("pending")
+        item["applied_event"] = seq
+        return item
+
+
 def _readme(state):
     if state.get("layout") in {"turns", "compact"}:
         lines = [f"# {state['actor']}", "", f"Status: {state['status']}", ""]
@@ -138,7 +151,7 @@ def _readme(state):
         for item in state.get("inputs", []):
             if item.get("path"):
                 status = " · queued" if item.get("pending") else ""
-                inputs.append(f"- [{item['role'].title()} input]({item['path']}){status}")
+                inputs.append(f"- [{_input_label(item)}]({item['path']}){status}")
         # Compact tools live in the Run ledger, without per-tool folders.
         # Only input links belong in this index. Status lives on the Turn.
         if state.get("layout") == "compact":
@@ -425,8 +438,11 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
             if message.get("role") == "user" and message.get("message_id"):
                 path = f"Inputs/{seq:08d}-user.md"
                 state.setdefault("queued_inputs", {})[message["message_id"]] = len(state["inputs"])
-                state["inputs"].append({"path": path, "role": "user", "event": seq, "pending": True})
-                files[path] = f"# User input\n\n{_input_link(state, path, seq)}\n"
+                item = {"path": path, "role": "user", "event": seq, "pending": True}
+                if data.get("job_delivery_id"):
+                    item["job_delivery_id"] = data["job_delivery_id"]
+                state["inputs"].append(item)
+                files[path] = f"# {_input_label(item)}\n\n{_input_link(state, path, seq)}\n"
         elif kind == "message_added":
             message = data.get("message") or {}
             if message.get("role") == "assistant":
@@ -448,19 +464,19 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                 # A user-role message can itself contain an assembled context.
                 # Compact traces still need a durable, discoverable copy of
                 # later inputs. Keep it separate from the one-page Turn file.
-                pending = state.get("queued_inputs", {}).pop(message.get("message_id"), None)
-                if pending is not None:
-                    item = state["inputs"][pending]
-                    item.pop("pending")
-                    item["applied_event"] = seq
+                item = _apply_input(state, message.get("message_id"), seq)
+                if item is not None:
                     path, original = item["path"], item["event"]
                 else:
                     path = ("Input-" if state.get("layout") == "turns" else "Inputs/") + f"{seq:08d}-{name(message['role'])}.md"
-                    state["inputs"].append({"path": path, "role": message["role"], "event": seq})
+                    item = {"path": path, "role": message["role"], "event": seq}
+                    if data.get("job_delivery_id"):
+                        item["job_delivery_id"] = data["job_delivery_id"]
+                    state["inputs"].append(item)
                     original = seq
                 body = _blocks(message.get("content"))
                 if compact and (not body or len(body) > COMPACT_INLINE_BYTES or len(body.encode()) > COMPACT_INLINE_BYTES):
-                    body = f"# {message['role'].title()} input\n\n{_input_link(state, path, original)}\n"
+                    body = f"# {_input_label(item)}\n\n{_input_link(state, path, original)}\n"
                     if not state.get("source_session"):
                         body += f"- [Input event {original}]({state['events_ref']}?after={original-1}&follow=false)\n"
                 files[path] = body
@@ -492,6 +508,8 @@ def render(previous, events, *, run_id, actor, layout="turns", in_place=False):
                             attempt["status"] = "interrupted"
         elif kind == "context_changed":
             state["context_event"] = seq
+            for message_id in data.get("applied_input_ids", []):
+                _apply_input(state, message_id, seq)
             version = data["context_version"]
             entry = state["contexts"][str(version)] = {"message_count": data["message_count"]}
             if data.get("command_id"):

@@ -3,7 +3,9 @@ import json
 
 from aros_research.context.compiler import text_message
 from aros_research.client import HarnessError
-from aros_research.ttcs._runs import Conflict, NotReady, RunBindings, digest, encode, project_run, transaction
+from aros_research.ttcs._runs import (
+    TERMINAL, Conflict, NotReady, RunBindings, control_run_rows, digest, encode, transaction,
+)
 
 
 class MemoryBindings(RunBindings):
@@ -56,10 +58,9 @@ def submit(memory, job_id, message, command_id, *, source):
             job = db.execute("SELECT status,outputs FROM long_memory_jobs WHERE job_id=:job", {"job": job_id}).fetchone()
             if job["status"] not in {"running", "ready", "paused", "failed", "invalid_output", "cancelled"}:
                 raise NotReady("The Memory task has settled; revise its published memory or start an explicit new task")
-            rows = db.execute("SELECT * FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid", {"owner": owner}).fetchall()
             recipients = []
-            for row in rows:
-                if project_run(row)["status"] not in {"completed", "failed", "cancelled"}:
+            for row in control_run_rows(db, owner):
+                if row["status"] not in TERMINAL:
                     native = text_message("memory-input:" + digest([job_id, command_id]) + ":" + row["run_id"], "user", message)
                     RunBindings.enqueue(db, owner, row["branch_id"], "input", native, command_id)
                     recipients.append(row["run_id"])

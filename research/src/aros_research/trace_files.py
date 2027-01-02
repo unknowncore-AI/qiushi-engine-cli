@@ -20,7 +20,7 @@ from urllib.parse import quote
 from .core.store import encode
 from .support_parent import memory_run
 from .outputs import capture_matches
-from .storage.sql import json_int, json_text
+from .storage.sql import json_int, json_text, legacy_json_field, metadata_json
 
 
 def _stage(service, step_id):
@@ -247,7 +247,7 @@ def enqueue_native(service, snapshot=None, *, run_id=None, through_event=None, a
         raise ValueError("Native trace snapshot belongs to another Session")
     if step_id is None:
         step_id = (row["step_id"] if row else None) or domain.get("step_id")
-    checkpoint = "COALESCE(trace_checkpoint,checkpoint)"
+    checkpoint = metadata_json(service.db.dialect, "COALESCE(trace_checkpoint,checkpoint)")
     context = service.store.one(f"""SELECT
         {json_text(service.db.dialect, checkpoint, 'after_step_id')} AS after_step_id,
         {json_text(service.db.dialect, checkpoint, 'purpose')} AS purpose
@@ -317,9 +317,10 @@ def enqueue_native(service, snapshot=None, *, run_id=None, through_event=None, a
             # Number runs within this stage, not across the service's
             # unrelated outbox traffic. The Session transaction owns allocation.
             dialect = service.db.dialect
-            ordinal = json_int(dialect, "payload", "run_ordinal")
-            step_ref = json_text(dialect, "payload", "step_id")
-            source_ref = json_text(dialect, "payload", "source_session_id")
+            metadata = metadata_json(dialect, "payload")
+            ordinal = json_int(dialect, metadata, "run_ordinal")
+            step_ref = json_text(dialect, metadata, "step_id")
+            source_ref = json_text(dialect, metadata, "source_session_id")
             previous_ordinal = service.store.one(f"""SELECT MAX({ordinal}) AS ordinal
                 FROM research_outbox WHERE session_id=:session AND operation='trace_export'
                 AND {source_ref}=:source
@@ -351,13 +352,13 @@ def _native_history(service, target_session_id, native_history):
         FROM research_runs WHERE session_id=:session AND snapshot IS NOT NULL
         UNION ALL SELECT run_id,CASE role WHEN 'progress' THEN 'Memory/Progress'
         WHEN 'copilot' THEN 'Copilot' ELSE role END AS actor,NULL AS step_id,created_at,
-        {json_int(dialect, 'snapshot', 'last_event_seq')} AS through_event
+        {json_int(dialect, metadata_json(dialect, 'snapshot'), 'last_event_seq')} AS through_event
         FROM research_observer_runs WHERE session_id=:session AND snapshot IS NOT NULL AND status!='pending_create'
         ORDER BY created_at,run_id""", {"session": target_session_id})
     # Forks already admitted source Step projections. Expand exactly those
     # recorded relationships once; do not copy an inherited context snapshot or
     # inspect unrelated history to infer ownership.
-    step_ref = json_text(dialect, 'o.payload', 'step_id')
+    step_ref = json_text(dialect, metadata_json(dialect, 'o.payload'), 'step_id')
     rows.extend(service.store.all(f"""SELECT DISTINCT r.id AS run_id,r.actor,r.step_id,r.created_at,
         {json_int(dialect, 'r.control_data', 'snapshot', 'last_event_seq')} AS through_event
         FROM research_outbox o JOIN research_steps s ON s.id={step_ref}
@@ -374,12 +375,13 @@ def _native_history(service, target_session_id, native_history):
                        rebuild_id=native_history)
     # Existing completed transports are migrated once by this same explicit
     # history request. New exports already keep their source metadata in owner.
-    fields = [json_text(dialect, 'payload', key) for key in ("step_id", "run_id", "memory_revision", "explanation_id")]
+    metadata = metadata_json(dialect, "payload")
+    fields = [json_text(dialect, metadata, key) for key in ("step_id", "run_id", "memory_revision", "explanation_id")]
     with service.store.transaction(target_session_id):
         service.db.execute(f"""UPDATE research_outbox SET state='pending',error=NULL
             WHERE session_id=:session AND operation='trace_export' AND state='done'
-            AND {json_text(dialect, 'payload', 'projection')} IS NULL
-            AND {json_text(dialect, 'payload', 'native_run_id')} IS NULL
+            AND {json_text(dialect, metadata, 'projection')} IS NULL
+            AND {json_text(dialect, metadata, 'native_run_id')} IS NULL
             AND ({' OR '.join(field + ' IS NOT NULL' for field in fields)})""", {"session": target_session_id})
     return {"source_ref": None, "runs": len(seen)}
 
@@ -461,16 +463,18 @@ def _ack_native(service, command, result, check, *, cleaned=False):
     return state
 
 
-def _awaiting_capture(dialect):
-    run = json_text(dialect, "o.payload", "native_run_id")
-    return f"""EXISTS (SELECT 1 FROM research_runs r WHERE r.id={run} AND r.session_id=o.session_id
-        AND r.kind='core' AND r.status='completed' AND r.consumed=0)"""
+# Match the native export key used by enqueue_native. A pending page can
+# contain arbitrary stream text. Scheduling needs only its owning Run.
+_AWAITING_CAPTURE = """EXISTS (SELECT 1 FROM research_runs r
+    WHERE r.id=substr(o.command_id,length('trace-native:' || o.session_id || ':')+1)
+      AND o.command_id='trace-native:' || o.session_id || ':' || r.id
+      AND r.session_id=o.session_id AND r.kind='core' AND r.status='completed' AND r.consumed=0)"""
 
 
 def pending(service, *, limit=100, ready_only=False, positions=None):
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("Trace export limit must be in 1..1000")
-    ready = f" AND NOT {_awaiting_capture(service.db.dialect)}" if ready_only else ""
+    ready = f" AND NOT {_AWAITING_CAPTURE}" if ready_only else ""
     params = {"limit": limit if positions is None else limit + 1}
     window = ""
     if positions is not None and service.db.target in positions:
@@ -495,11 +499,12 @@ def _files(service, step_id, target_session_id, *, compact=False):
     step = _identity(service, step_id)
     directory = _directory(service, step, target_session_id)
     dialect = service.db.dialect
+    checkpoint = metadata_json(dialect, "checkpoint")
     step = service.store.one(f"""SELECT id,session_id,ordinal,loop_id,role,phase,run_id,committed_at,meta_trace,
-        {json_text(dialect, 'checkpoint', 'completed_run_snapshot')} AS native_ref,
-        {json_text(dialect, 'checkpoint', 'workspace_snapshot')} AS workspace_ref,
-        {json_text(dialect, 'checkpoint', 'workspace_capture', 'command_id')} AS capture_command,
-        {json_int(dialect, 'checkpoint', 'goal_revision')} AS goal_revision
+        {json_text(dialect, checkpoint, 'completed_run_snapshot')} AS native_ref,
+        {json_text(dialect, checkpoint, 'workspace_snapshot')} AS workspace_ref,
+        {json_text(dialect, checkpoint, 'workspace_capture', 'command_id')} AS capture_command,
+        {json_int(dialect, checkpoint, 'goal_revision')} AS goal_revision
         FROM research_steps WHERE id=:id""", {"id": step_id})
     record = json.loads(step["meta_trace"])
     step_ref = f"/v1/research/sessions/{quote(step['session_id'], safe='')}/steps/{quote(step_id, safe='')}"
@@ -521,6 +526,8 @@ def _files(service, step_id, target_session_id, *, compact=False):
 
 
 def _explanation_files(service, source_session_id, step_id, target_session_id, directory):
+    from .spectrum_sources import narrative_order
+
     step_ref = (f"/v1/research/sessions/{quote(source_session_id, safe='')}/steps/"
                 + (quote(step_id, safe="") if step_id is not None else "initial"))
     step_filter = "j.step_id IS NULL" if step_id is None else "j.step_id=:step"
@@ -529,7 +536,7 @@ def _explanation_files(service, source_session_id, step_id, target_session_id, d
     for job in service.store.all(f"""SELECT * FROM (
             SELECT j.id,j.language,j.source_version,COALESCE(j.run_id,p.run_id) AS run_id,
             j.text,j.finished_at,s.source_event,ROW_NUMBER() OVER(PARTITION BY j.language
-                ORDER BY s.source_event DESC,s.created_at DESC,j.created_at DESC,j.id DESC) AS position
+                ORDER BY {narrative_order(service.db.dialect)}) AS position
             FROM research_step_explanation_jobs j
             JOIN research_step_explanation_sources s ON s.version=j.source_version
             LEFT JOIN research_progress_jobs p ON p.id=j.progress_job_id
@@ -558,8 +565,10 @@ def _run_files(service, run_id, target_session_id, revision, seq):
     # Harness writes result once at completion. Later budget/receipt revisions
     # do not change it; retain the first completed observation as provenance.
     dialect = service.db.dialect
+    result_field = legacy_json_field(dialect, "result", "snapshot", json_text(dialect, "snapshot", "result"),
+                                     when="snapshot IS NOT NULL")
     run = service.store.one(f"""SELECT id,session_id,step_id,actor,kind,parent_run_id,status,
-        {json_text(dialect, 'snapshot', 'result')} AS result,
+        {result_field},
         {json_text(dialect, 'control_data', 'spec', 'domain')} AS domain
         FROM research_runs WHERE id=:id""", {"id": run_id})
     if run is None:
@@ -572,7 +581,8 @@ def _run_files(service, run_id, target_session_id, revision, seq):
                                 {"id": f"trace-run:{run_id}"})
     projection = (json.loads(command["payload"]).get("projection") or {}) if command else {}
     directory = projection.get("directory") or f"{root}/{owner}/run-{seq:06d}"
-    result = json.loads(run.pop("result"))
+    original = run.pop("original_result", None)
+    result = json.loads(original)["result"] if original else json.loads(run.pop("result"))
     body = _result_body(service, run, result)
     if body.strip():
         yield directory + "/Response.md", body
@@ -875,7 +885,7 @@ def _save_projection(service, command, sources, legacy, receipt, check, *, done=
 
 def _advance(service, command_id, check):
     command = service.store.one(f"""SELECT command_id,seq,session_id,state,error,payload,
-        {_awaiting_capture(service.db.dialect)} AS awaiting_capture FROM research_outbox o
+        {_AWAITING_CAPTURE} AS awaiting_capture FROM research_outbox o
         WHERE command_id=:id AND operation='trace_export'""", {"id": command_id})
     if command is None:
         raise KeyError(command_id)

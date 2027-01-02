@@ -126,7 +126,12 @@ impl Workspace {
     /// Like file reads, this follows links inside the selected workspace.
     pub fn stat(&self, path: &str) -> Result<DirectoryEntry> {
         let resolved = self.resolve_existing(path)?;
-        let metadata = self.root_directory.metadata(self.root_relative(&resolved)?)?;
+        let relative = self.root_relative(&resolved)?;
+        let metadata = if relative.as_os_str().is_empty() {
+            self.root_directory.dir_metadata()?
+        } else {
+            self.root_directory.metadata(relative)?
+        };
         let relative = checked_relative(path)?.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
         Ok(DirectoryEntry {
             path: if relative.is_empty() {

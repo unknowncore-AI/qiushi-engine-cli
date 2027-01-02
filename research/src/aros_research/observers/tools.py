@@ -203,11 +203,13 @@ class MissingReference(ValueError):
 
 
 def _step_explanation(service, session_id, step_id):
+    from ..spectrum_sources import narrative_order
+
     owner = "j.step_id IS NULL" if step_id is None else "j.step_id=:step"
     return service.store.one(f"""SELECT j.language,j.text FROM research_step_explanation_jobs j
         JOIN research_step_explanation_sources s ON s.version=j.source_version
         WHERE j.session_id=:session AND {owner} AND j.state='available'
-        ORDER BY s.source_event DESC,s.created_at DESC,j.created_at DESC,j.id DESC LIMIT 1""",
+        ORDER BY {narrative_order(service.db.dialect)} LIMIT 1""",
         {"session": session_id, "step": step_id})
 
 

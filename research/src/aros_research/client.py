@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 from email.message import Message as HeaderMessage
 from http.client import IncompleteRead
 import json
@@ -390,6 +391,23 @@ class HttpHarnessClient:
     def get(self, run_id: str) -> RunSnapshot:
         return self._json(self._run_path(run_id))
 
+    def poll_snapshot(self, run_id: str, observed: dict):
+        """Fetch a changed Run or confirm the delivered observation in one request.
+
+        Hosts predating conditional reads ignore the query and send the full snapshot.
+        """
+        query = {"observed_revision": observed["revision"], "observed_event": observed["last_event_seq"],
+                 "observed_status": observed["status"]}
+        if observed.get("stream_after_seq") is not None:
+            query["observed_stream"] = observed["stream_after_seq"]
+        result = self._json(self._run_path(run_id) + "?" + urlencode(query))
+        if "unchanged" in result:
+            state = result["unchanged"]
+            if state["run_id"] != run_id:
+                raise ValueError("Harness returned state for a different Run")
+            return state, None
+        return None, result
+
     def state(self, run_id: str) -> RunControlState:
         return self._json(self._run_path(run_id) + "/state")
 
@@ -513,7 +531,40 @@ class HttpHarnessClient:
         query = {"offset": offset, "limit": limit}
         if event is not None:
             query["event"] = event
-        return self._json(self._run_path(run_id) + "/input-page?" + urlencode(query))
+        path = self._run_path(run_id)
+        try:
+            return self._json(path + "/input-page?" + urlencode(query))
+        except HarnessError as exc:
+            if event is not None or exc.status != 404 or exc.error.get("code") != "http_error":
+                raise
+
+        # Older Hosts expose only the initial JSON. Preserve its original
+        # byte offsets without re-encoding the messages or loading every page.
+        if not 1 <= limit <= 32768 or not 0 <= offset < 2**31 - 1 - 4 * limit:
+            raise ValueError("Invalid input offset or page size")
+        size = 4 * limit + 1
+        with self._open(path + "/initial-messages") as stream:
+            def read(count):
+                block = stream.read(count)
+                # Bounded HTTPResponse reads can end short without IncompleteRead.
+                if len(block) < count and getattr(stream, "length", None):
+                    raise HarnessError(502, {"code": "input_interrupted", "retryable": True,
+                                             "message": "The original input download was interrupted"})
+                return block
+
+            remaining = offset
+            while remaining:
+                block = read(min(remaining, 65536))
+                if not block:
+                    raise ValueError("Use the offset from the previous input page")
+                remaining -= len(block)
+            raw = read(size)
+        if not raw:
+            raise ValueError("Use the offset from the previous input page")
+        text = codecs.utf_8_decode(raw, "strict", len(raw) < size)[0][:limit]
+        used = len(text.encode())
+        return {"text": text, "offset": offset, "next_offset": offset + used if used < len(raw) else None,
+                "offset_unit": "bytes", "media_type": "application/json"}
 
     def read_tool_call(self, run_id, tool_call_id):
         return self._json(self._run_path(run_id) + "/tools/" + quote(tool_call_id, safe=""))

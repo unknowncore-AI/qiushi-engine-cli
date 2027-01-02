@@ -343,12 +343,16 @@ def _inherited_delivery(service, session_id, review):
                 and (prior.get("delivery") == "pending" or (prior.get("next_loop") or {}).get("stage") == "delivery"))
 
 
+def _delivery_due(service, run, review, delivery):
+    return delivery == "fulfilled" or (
+        delivery != "withdrawn" and _inherited_delivery(service, run["session_id"], review))
+
+
 def check_delivery_files(service, run, review, record):
-    """Observe only a final handoff's declared files, outside the Session write transaction."""
-    from .publication import delivery_file_error
+    """Observe files needed for a final handoff outside the Session write transaction."""
+    from .publication import _has_content, core_delivery_error, delivery_file_error
 
     if (run["status"] != "completed" or not review.get("routing")
-            or (not record.get("artifacts") and record.get("published_message_id") is None)
             or completion_decision(review, record) != "complete"):
         return
     handoff = record["handoff"]
@@ -357,8 +361,12 @@ def check_delivery_files(service, run, review, record):
             or (delivery is None and "delivery_goal_revision" in review)):
         return
     record = handoff_response(record)
-    if not _handoff_error(review, record):
+    if _handoff_error(review, record):
+        return
+    if _has_content(record.get("artifacts")) or record.get("published_message_id") not in (None, ""):
         return delivery_file_error(service, run, record)
+    if not (record.get("message") or "").strip() and _delivery_due(service, run, review, delivery):
+        return core_delivery_error(service, run, review, observe=True)
 
 
 def consume_review(service, run, record, *, command_id=None, response_error=None, previous_error=None,
@@ -452,7 +460,7 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
     result = {"completion_reason": reason} if reason else {}
     if review.get("routing"):
         from aros_research.core.loops import agreed_delivery_of_active_research
-        from .publication import core_delivered, publish_handoff
+        from .publication import core_delivery_error, publish_handoff
         if decision == "complete" and "delivery_goal_revision" in review:
             result["delivery"] = handoff.get("delivery") or "pending"
         if next_loop is not None:
@@ -475,12 +483,10 @@ def consume_review(service, run, record, *, command_id=None, response_error=None
             if record.get("published_message_id") not in (None, ""):
                 return reject("The published_message_id does not identify an available answer from this Step. "
                               "Use its active communication receipt or put the intended reply in message.")
-            due = delivery == "fulfilled" or (
-                delivery != "withdrawn" and _inherited_delivery(service, run["session_id"], review))
-            if due and not core_delivered(service, run, review):
-                return reject("There is no user-facing publication for this Step's delivery. "
-                              "Use top-level message, published_message_id or artifacts. For an earlier or external "
-                              "delivery, tell the person where to find it in message. If work remains, use Continue.")
+            if _delivery_due(service, run, review, delivery):
+                error = core_delivery_error(service, run, review, observe=False)
+                if error:
+                    return reject(error)
         if final and publication:
             message_id, created = publication
             if message_id and not created:

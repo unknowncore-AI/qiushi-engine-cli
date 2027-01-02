@@ -162,9 +162,9 @@ def delivery_file_error(service, run, record):
                 "the unfinished work. Retain all intended files in the corrected reply.")
 
 
-def core_delivered(service, run, review):
+def core_delivery_error(service, run, review, *, observe):
     """An answer or file already published by this Step needs no second publication."""
-    from aros_research.outputs import visible_files, workspace_reference
+    from aros_research.outputs import external_references, unavailable_paths, visible_files
     from aros_research.storage.sql import json_text, read_json_metadata
 
     def select(checkpoint):
@@ -180,22 +180,32 @@ def core_delivered(service, run, review):
             {"session": run["session_id"], "step": run["step_id"], "loop": review["loop_id"],
              "revision": str(review["goal_revision"])})
 
+    missing = ("There is no user-facing publication for this Step's delivery. "
+               "Use top-level message, published_message_id or artifacts. For an earlier or external "
+               "delivery, tell the person where to find it in message. If work remains, use Continue.")
     row = read_json_metadata(service.db, select, "s.checkpoint")
     if not row:
-        return False
+        return missing
     if row["content"] and any(isinstance(block.get("text"), str) and block["text"].strip()
                               for block in json.loads(row["content"])):
-        return True
+        return
     outputs = json.loads(row["record"]).get("outputs")
     if not outputs or outputs.get("source_run_id") != row["run_id"]:
-        return False
-    if visible_files(outputs, row["capture"], row["run_id"]).get("files"):
-        return True
-    # External references can stand alone. Do not count a missing or hidden
-    # file again as an external reference via its original declaration.
-    local = {item.get("artifact_index") for key in ("files", "file_errors") for item in outputs.get(key, [])}
-    return any(index not in local and not workspace_reference(item) and _has_content(item)
-               for index, item in enumerate(outputs.get("artifacts", [])))
+        return missing
+    files = visible_files(outputs, row["capture"], row["run_id"]).get("files", [])
+    if any(file.get("mode") != "current" for file in files):
+        return
+    if any(_has_content(item) for item in external_references(outputs)):
+        return
+    if not files:
+        return missing
+    # A single independent answer suffices. Only the pre-transaction read
+    # may ask the Host about working copies. Recheck ownership at commit.
+    if observe:
+        paths = [file["path"] for file in files]
+        if unavailable_paths(service, paths).issuperset(paths):
+            return (f"No current file from this Step is available, including {paths[0]}. "
+                    "Restore the files, provide the result in message or artifacts, or use Continue.")
 
 
 def _has_content(value):
