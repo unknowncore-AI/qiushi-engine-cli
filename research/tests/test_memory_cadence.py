@@ -85,6 +85,170 @@ class MemoryCadence(TestCase):
                             "Research-Relay": {"tx_task": "Measure", "rx_task": "Interpret"}}}
             for n in numbers])
 
+    def test_pending_poll_does_not_copy_the_model_spec(self):
+        from aros_research.long_memory.observations import PendingRuns
+
+        owner = "long-memory:poll"
+        spec = json.dumps({"messages": [{"role": "user", "content": "x" * 200000}]})
+        snapshot = json.dumps({"status": "running", "last_event_seq": 1, "revision": 2})
+        observations = json.dumps({"tools": {}, "usage": {}})
+        control = json.dumps({"snapshot": {"status": "running", "last_event_seq": 1},
+                              "observations": {"cancelled_before_create": False,
+                                                "rejected_before_create": False}})
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO auxiliary_runs
+                (owner,branch_id,run_id,spec,snapshot,cursor,observations,control_data)
+                VALUES(:owner,'dense:0','run-0',:spec,:snapshot,0,:observations,:control)""",
+                       {"owner": owner, "spec": spec, "snapshot": snapshot,
+                        "observations": observations, "control": control})
+
+        pending = PendingRuns(self.memory.runs)
+        self.assertEqual(pending.rows(owner, branches_only=True), [{"branch_id": "dense:0"}])
+        row, = pending.rows(owner)
+        self.assertEqual(row["run_id"], "run-0")
+        self.assertEqual(json.loads(row["snapshot"])["revision"], 2)
+        self.assertNotIn("spec", row)
+
+    def test_replayed_published_revision_does_not_load_its_private_payloads(self):
+        from aros_research.long_memory.revisions import _command_revision
+
+        request = {"expected_ref": {"object_id": "o", "version_id": "v"},
+                   "modules": {"history": "new"}, "source": {"kind": "file"}}
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO long_memory_revisions
+                (session_id,revision,command_id,request,base_job,modules,bundle,publication,status,created_at,ref)
+                VALUES('lab',1,'replay',:request,'job',:modules,:bundle,:publication,'published','now',:ref)""",
+                       {"request": json.dumps(request), "modules": json.dumps({"history": "x" * 200000}),
+                        "bundle": json.dumps({"coverage": ["source"]}),
+                        "publication": json.dumps({"text": "x" * 200000}),
+                        "ref": json.dumps({"object_id": "o", "version_id": "v"})})
+        with transaction(self.memory.path) as db:
+            row = _command_revision(db, "lab", "replay")
+            self.assertEqual(row["status"], "published")
+            self.assertNotIn("modules", row)
+            self.assertNotIn("publication", row)
+
+    def test_memory_control_reads_only_state_and_branch_names(self):
+        from aros_research.long_memory.service import _control_records
+
+        owner = "long-memory:control"
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO long_memory_jobs
+                (job_id,session_id,kind,source_revision,request,status,outputs,errors,publication_request)
+                VALUES('control','lab','dense',0,:request,'running',:outputs,:errors,:publication)""",
+                       {"request": json.dumps({"messages": [{"content": "x" * 200000}]}),
+                        "outputs": json.dumps({}), "errors": json.dumps({"message": "old"}),
+                        "publication": json.dumps({"text": "x" * 200000})})
+            db.execute("""INSERT INTO auxiliary_runs
+                (owner,branch_id,run_id,spec,snapshot,cursor,observations,control_data)
+                VALUES(:owner,'dense:0','control-run',:spec,:snapshot,0,'{}','{}')""",
+                       {"owner": owner, "spec": json.dumps({"messages": [{"content": "x" * 200000}]}),
+                        "snapshot": json.dumps({"status": "running"})})
+            job, rows = _control_records(db, "control", owner)
+            self.assertEqual((job["status"], job["kind"]), ("running", "dense"))
+            self.assertEqual([row["branch_id"] for row in rows], ["dense:0"])
+            self.assertNotIn("request", job)
+            self.assertNotIn("spec", rows[0])
+
+    def test_control_and_input_share_compact_status_including_uncreated_runs(self):
+        from aros_research.ttcs._runs import RunBindings, control_run_rows
+
+        owner = "long-memory:input"
+        with transaction(self.memory.path, write=True) as db:
+            for branch in ("reserved", "working", "done", "cancelled", "rejected"):
+                spec = {"run_id": "run-" + branch, "messages": [{"content": "x" * 200000}]}
+                RunBindings.attach(db, owner, branch, spec)
+                if branch in {"working", "done"}:
+                    RunBindings._snapshot(db, spec["run_id"], {"spec": spec, "revision": 1,
+                        "status": "running" if branch == "working" else "completed", "last_event_seq": 1})
+                if branch in {"cancelled", "rejected"}:
+                    RunBindings._observations(db, spec["run_id"], {"tools": {}, "usage": {},
+                        branch + "_before_create": {"reason": branch}})
+            rows = control_run_rows(db, owner)
+            self.assertEqual([row["status"] for row in rows], [None, "running", "completed", "cancelled", "failed"])
+            self.assertEqual(set(dict(rows[0])), {"run_id", "branch_id", "status"})
+
+    def test_memory_view_does_not_copy_run_specs(self):
+        from aros_research.long_memory.service import _view_run_rows
+
+        owner = "long-memory:view"
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO auxiliary_runs
+                (owner,branch_id,run_id,spec,snapshot,cursor,observations,control_data)
+                VALUES(:owner,'dense:0','view-run',:spec,:snapshot,0,:observations,'{}')""",
+                       {"owner": owner, "spec": json.dumps({"messages": [{"content": "x" * 200000}]}),
+                        "snapshot": json.dumps({"status": "completed", "revision": 5}),
+                        "observations": json.dumps({"tools": {}, "usage": {}})})
+            row, = _view_run_rows(db, owner)
+            self.assertEqual(row["run_id"], "view-run")
+            self.assertEqual(json.loads(row["snapshot"])["revision"], 5)
+            self.assertNotIn("spec", row)
+
+    def test_memory_recovery_status_does_not_copy_job_payloads(self):
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO long_memory_jobs
+                (job_id,session_id,kind,source_revision,request,status,outputs,errors,publication_request)
+                VALUES('status-only','lab','dense',0,:request,'running',:outputs,:errors,:publication)""",
+                       {"request": json.dumps({"messages": [{"content": "x" * 200000}]}),
+                        "outputs": json.dumps({"history": "x" * 200000}),
+                        "errors": json.dumps({"message": "x" * 200000}),
+                        "publication": json.dumps({"text": "x" * 200000})})
+        row = self.memory._job("status-only", fields="status")
+        self.assertEqual(row["status"], "running")
+        self.assertNotIn("request", row)
+        self.assertNotIn("outputs", row)
+
+    def test_memory_recover_checks_status_before_loading_the_job(self):
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO long_memory_jobs
+                (job_id,session_id,kind,source_revision,request,status,outputs,errors,publication_request)
+                VALUES('recover-status','lab','dense',0,'{}','running','{}','{}','{}')""")
+        original = self.memory._job
+
+        def checked(job_id, *, fields="*", db=None):
+            self.assertEqual(fields, "status")
+            return original(job_id, fields=fields, db=db)
+
+        with (patch.object(self.memory, "_job", side_effect=checked),
+              patch.object(self.memory, "pending_ids", return_value=["recover-status"]),
+              patch.object(self.memory, "sync", return_value="synced")):
+            self.assertEqual(self.memory.recover(), ["synced"])
+
+    def test_memory_history_view_omits_publication_payload(self):
+        from aros_research.long_memory.service import VIEW_JOB_FIELDS
+        job = {"job_id": "view-job", "session_id": "lab", "kind": "dense", "status": "paused",
+               "source_revision": 0, "request": {"plan": {}}, "outputs": {}, "errors": {},
+               "publication_ref": None}
+        with (patch.object(self.memory, "_job", return_value=job) as read,
+              patch.object(self.memory.pending_runs, "rows", return_value=[])):
+            self.memory._poll_view("view-job")
+        read.assert_called_once_with("view-job", fields=VIEW_JOB_FIELDS)
+
+    def test_memory_sync_reads_run_observations_without_copying_the_spec(self):
+        from aros_research.long_memory.batching import _sync_run_row
+
+        owner = "long-memory:sync"
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO auxiliary_runs
+                (owner,branch_id,run_id,spec,snapshot,cursor,observations,control_data)
+                VALUES(:owner,'dense:0','sync-run',:spec,:snapshot,2,:observations,'{}')""",
+                       {"owner": owner, "spec": json.dumps({"messages": [{"content": "x" * 200000}]}),
+                        "snapshot": json.dumps({"status": "completed", "last_event_seq": 2}),
+                        "observations": json.dumps({"tools": {}, "usage": {}})})
+            row = _sync_run_row(db, "lab", "job", owner, "dense:0")
+            self.assertEqual(row["run_id"], "sync-run")
+            self.assertEqual(row["latest_source"], None)
+            self.assertNotIn("spec", row)
+
+    def test_memory_tick_parent_check_does_not_copy_job_outputs(self):
+        parent = {"run_id": "parent-run", "domain": {"kind": "research_step", "id": "step", "session_id": "lab"}}
+        with (patch.object(self.memory, "plan", return_value={"status": "active", "job_id": "active-job"}),
+              patch.object(self.memory, "_job", return_value={"request": {"plan": {"parent": parent}}}) as read,
+              patch.object(self.memory, "get", return_value={}),
+              patch("aros_research.long_memory.children.freeze_parent", return_value=parent)):
+            self.assertEqual(self.memory.tick("lab", parent=parent), {})
+        read.assert_called_once_with("active-job", fields="request")
+
     def publish_dense(self, plan):
         self.assertEqual(plan["kind"], "dense")
         with transaction(self.memory.path, write=True, owner=("long-memory-session", "lab")) as db:

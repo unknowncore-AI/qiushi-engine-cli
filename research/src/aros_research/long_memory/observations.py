@@ -9,9 +9,11 @@ class PendingRuns(RunBindings):
     def __init__(self, bindings):
         self.path, self.gateway = bindings.path, bindings.gateway
 
-    def rows(self, owner):
+    def rows(self, owner, *, branches_only=False):
+        fields = "r.branch_id" if branches_only else "r.run_id,r.branch_id,r.cursor,r.snapshot,r.observations"
         with transaction(self.path) as db:
-            rows = db.execute(f"""SELECT r.* FROM auxiliary_runs r WHERE r.owner=:owner AND (
+            rows = db.execute(f"""SELECT {fields}
+                FROM auxiliary_runs r WHERE r.owner=:owner AND (
                 {pending_run(db.dialect, control='r.control_data', cursor='r.cursor')} OR EXISTS(
                     SELECT 1 FROM long_memory_batches b WHERE 'long-memory:'||b.job_id=r.owner
                     AND b.branch_id=r.branch_id AND b.split=0 AND b.output IS NULL AND b.error IS NULL))

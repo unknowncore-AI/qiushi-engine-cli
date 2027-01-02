@@ -23,6 +23,16 @@ def model_for(config, kind, module):
     return config["models"].get(f"{kind}.{module}", config["models"].get(kind, config["model"]))
 
 
+def _sync_run_row(db, session_id, job_id, owner, branch_id):
+    """Read the Run observation projection; model input is fetched only for repartition."""
+    return db.execute("""SELECT r.run_id,r.branch_id,r.cursor,r.snapshot,r.observations,
+        s.source_revision AS latest_source
+        FROM auxiliary_runs r
+        LEFT JOIN long_memory_sessions s ON s.session_id=:session AND s.active_job=:job AND s.enabled=1
+        WHERE r.owner=:owner AND r.branch_id=:branch""",
+        {"session": session_id, "job": job_id, "owner": owner, "branch": branch_id}).fetchone()
+
+
 def _fitting_end(low, high, fits):
     while low < high:
         middle = (low + high + 1) // 2
@@ -426,20 +436,23 @@ class BatchedMemory:
             {"source": source(row["source"]), "ordinal": row["ordinal"]} for row in request["plan"]["coverage"]]}
         anchors = candidate.pop("dense_anchors", [])
         if anchors:
-            anchor = self._job(request["plan"]["anchor_job"])
+            anchor = self._job(request["plan"]["anchor_job"], fields="request", db=db)
             candidate["dense_anchor"] = {**anchors[0], "covered_steps": [
                 {"source": source(row["source"]), "ordinal": row["ordinal"]} for row in anchor["request"]["plan"]["coverage"]]}
         return candidate if self._fits(request, batch["module"], candidate, batch["output_limit"],
                                        "direct", batch["input_limit"]) else body
 
-    def _ensure_batches(self, job):
+    def _ensure_batches(self, job_id):
         """Adopt saved pre-batching Runs without changing their frozen inputs."""
         with transaction(self.path) as db:
-            if db.execute("SELECT 1 FROM long_memory_batches WHERE job_id=:job LIMIT 1", {"job": job["job_id"]}).fetchone():
+            if db.execute("SELECT 1 FROM long_memory_batches WHERE job_id=:job LIMIT 1", {"job": job_id}).fetchone():
                 return
+            job = self._job(job_id, fields="job_id,request,kind,outputs", db=db)
+            rows = db.execute("SELECT branch_id FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid",
+                              {"owner": "long-memory:" + job_id}).fetchall()
         request, modules = job["request"], ("review",) if job["kind"] == "review" else MODULES
         request.setdefault("capacities", {module: capacity(request["config"], job["kind"], module) for module in modules})
-        latest = {row["branch_id"].split(":", 1)[0]: row for row in self.runs.rows("long-memory:" + job["job_id"])}
+        latest = {row["branch_id"].split(":", 1)[0]: row for row in rows}
         with self._write_job(job["job_id"]) as db:
             for module in modules:
                 inputs = [{"raw": ref["version_id"]} for ref in request["plan"]["raw_refs"]]
@@ -459,7 +472,7 @@ class BatchedMemory:
         if job["status"] != "running":
             return
         rows, selected = self._batch_rows(job_id, metadata_only=True), {}
-        busy = {row["branch_id"].split(":", 1)[0] for row in self.pending_runs.rows("long-memory:" + job_id)}
+        busy = {row["branch_id"].split(":", 1)[0] for row in self.pending_runs.rows("long-memory:" + job_id, branches_only=True)}
         for row in rows:
             if not row["split"] and row["output"] is None and row["module"] not in busy:
                 selected.setdefault(row["module"], row)
@@ -609,17 +622,14 @@ class BatchedMemory:
         job = self._job(job_id)
         # RunBindings owns durable observations. Only uncollected batch results
         # change this domain; repeated worker polls do not reread original Steps.
-        observed = {row["branch_id"] for row in self.pending_runs.rows(owner)}
+        observed = {row["branch_id"] for row in self.pending_runs.rows(owner, branches_only=True)}
         self.pending_runs.refresh(owner)
         child_waits = []
         for batch in self._batch_rows(job_id, metadata_only=True):
             if batch["split"] or batch["output"] is not None or batch["error"] or not batch["branch_id"]:
                 continue
             with transaction(self.path) as db:
-                row = dict(db.execute("""SELECT r.*,s.source_revision AS latest_source FROM auxiliary_runs r
-                    LEFT JOIN long_memory_sessions s ON s.session_id=:session AND s.active_job=:job AND s.enabled=1
-                    WHERE r.owner=:owner AND r.branch_id=:branch""",
-                    {"session": job["session_id"], "job": job_id, "owner": owner, "branch": batch["branch_id"]}).fetchone())
+                row = dict(_sync_run_row(db, job["session_id"], job_id, owner, batch["branch_id"]))
             run = project_run(row)
             observed.add(batch["branch_id"])
             snapshot = json.loads(row["snapshot"]) if row["snapshot"] else None
@@ -640,8 +650,11 @@ class BatchedMemory:
                 error = {"status": run["status"], "error": run["error"], "run_id": run["run_id"],
                          **{name: run[name] for name in ("planned_run_id", "native_created") if name in run}}
             elif run["status"] == "waiting" and run["waiting_reason"] in {"context_limit", "context_refresh"}:
-                if not has_work(json.loads(row["snapshot"])):
-                    self._repartition(job, batch, run, json.loads(row["spec"]))
+                if not has_work(snapshot):
+                    with transaction(self.path) as db:
+                        spec = db.execute("SELECT spec FROM auxiliary_runs WHERE run_id=:run",
+                                          {"run": row["run_id"]}).fetchone()
+                    self._repartition(job, batch, run, json.loads(spec["spec"]))
             elif (run["status"] in {"running", "ready"} and run["tool_results"] and not children["pending"]
                   and not snapshot.get("finalization") and row["latest_source"] is not None
                   and row["latest_source"] - job["source_revision"] >= job["request"]["config"]["sparse_interval"]):
