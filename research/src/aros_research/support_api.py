@@ -207,9 +207,11 @@ class SupportAPI:
                     return continue_task(self.app, service, parts[1], payload, command_id)
                 if parts[2] == "collect":
                     from .support_results import publish_ttcs
+                    from .ttcs.results import collection_ready
                     result = service.collect(parts[1], **payload)
-                    with self.app.service() as research:
-                        publish_ttcs(research, service.collect(parts[1], "research-support"))
+                    if collection_ready(result["result"]):
+                        with self.app.service() as research:
+                            publish_ttcs(research, service.collect(parts[1], "research-support"))
                     return result
                 if parts[2] == "input":
                     return service.input(parts[1], payload.pop("message"), command_id, **payload)
