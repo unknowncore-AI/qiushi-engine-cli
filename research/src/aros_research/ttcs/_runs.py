@@ -120,7 +120,7 @@ class RunBindings:
 
     def rows(self, owner: str) -> list[dict]:
         with transaction(self.path) as db:
-            rows = db.execute("SELECT * FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid", {"owner": owner}).fetchall()
+            rows = _control_run_rows(db, owner)
         return [dict(row) for row in rows]
 
     def input_delivery(self, owner, command_id):
@@ -354,7 +354,8 @@ class RunBindings:
                 ORDER BY ordinal LIMIT 1""", values).fetchone()
             if cancel is None:
                 return False
-            binding = db.execute("SELECT * FROM auxiliary_runs WHERE owner=:owner AND branch_id=:branch", values).fetchone()
+            binding = db.execute("""SELECT run_id,branch_id,snapshot,observations
+                FROM auxiliary_runs WHERE owner=:owner AND branch_id=:branch""", values).fetchone()
             creating = db.execute("""SELECT 1 FROM auxiliary_commands WHERE owner=:owner AND branch_id=:branch
                 AND operation='create' AND delivered=0""", values).fetchone()
         observations = json.loads(binding["observations"])
@@ -517,6 +518,12 @@ def usage_sum(values: list[dict]) -> dict:
     return {key: sum(item[key] for item in values)
             for key in ("input_tokens", "output_tokens", "total_tokens")
             if all(isinstance(item.get(key), int) and not isinstance(item[key], bool) for item in values)}
+
+
+def _control_run_rows(db, owner):
+    """Read only Run state needed to deliver control commands."""
+    return db.execute("""SELECT run_id,branch_id,snapshot,observations
+        FROM auxiliary_runs WHERE owner=:owner ORDER BY rowid""", {"owner": owner}).fetchall()
 
 
 def project_run(row: dict) -> dict:

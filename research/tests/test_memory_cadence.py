@@ -85,6 +85,22 @@ class MemoryCadence(TestCase):
                             "Research-Relay": {"tx_task": "Measure", "rx_task": "Interpret"}}}
             for n in numbers])
 
+
+    def test_run_control_projection_does_not_copy_run_specs(self):
+        from aros_research.ttcs._runs import _control_run_rows
+
+        owner = "control:run"
+        with transaction(self.memory.path, write=True) as db:
+            db.execute("""INSERT INTO auxiliary_runs
+                (owner,branch_id,run_id,spec,snapshot,cursor,observations,control_data)
+                VALUES(:owner,'main','control-run',:spec,:snapshot,0,:observations,'{}')""",
+                       {"owner": owner, "spec": json.dumps({"messages": [{"content": "x" * 200000}]}),
+                        "snapshot": json.dumps({"status": "running"}),
+                        "observations": json.dumps({"tools": {}, "usage": {}})})
+            row, = _control_run_rows(db, owner)
+            self.assertEqual(row["run_id"], "control-run")
+            self.assertNotIn("spec", row)
+
     def publish_dense(self, plan):
         self.assertEqual(plan["kind"], "dense")
         with transaction(self.memory.path, write=True, owner=("long-memory-session", "lab")) as db:
