@@ -1200,6 +1200,56 @@ fn postgres_transactions_scope_watermarks_and_import_use_one_owner() {
 
 #[test]
 #[ignore = "requires isolated local PostgreSQL binaries, TLS and loopback sockets"]
+fn migration_reopens_the_relocated_catalog_only_through_its_retained_identity() {
+    let pg = Pg::launch();
+    let config = make_config(&pg);
+    let temp = tempfile::tempdir().unwrap();
+    let old = temp.path().join("research");
+    let new = temp.path().join("moved");
+    let root = old.join("universe");
+    let moved = new.join("universe");
+    let mut local = Store::open(&root, Some("original")).unwrap();
+    let item = execute(&mut local, publication("sample", "retained text")).unwrap();
+    drop(local);
+    let receipt = Store::migrate_sqlite_to_postgres(&root, &config).unwrap();
+
+    fs::rename(&old, &new).unwrap();
+    // Even an intact marker at a different location cannot rebind the catalog.
+    assert!(matches!(
+        Store::open_with_storage(&moved, None, &config),
+        Err(Error::Conflict(_))
+    ));
+    // service relocate-state leaves this alias for the original research tree.
+    std::os::unix::fs::symlink(&new, &old).unwrap();
+    for path in [&root, &moved] {
+        let mut store = Store::open_with_storage(path, None, &config).unwrap();
+        assert_eq!(
+            execute(&mut store, read(&item["ref"])).unwrap()["text"],
+            "retained text"
+        );
+        drop(store);
+        assert_eq!(
+            Store::migrate_sqlite_to_postgres(path, &config).unwrap(),
+            receipt
+        );
+    }
+    fs::remove_file(&old).unwrap();
+    // A stale alias to a fresh, empty tree must not activate it as this catalog.
+    let empty = temp.path().join("empty");
+    fs::create_dir_all(empty.join("universe/content")).unwrap();
+    std::os::unix::fs::symlink(&empty, &old).unwrap();
+    assert!(matches!(
+        Store::open_with_storage(&root, None, &config),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        Store::open_with_storage(&moved, None, &config),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+#[ignore = "requires isolated local PostgreSQL binaries, TLS and loopback sockets"]
 fn migration_is_atomic_retryable_and_never_selects_an_empty_alternate() {
     let pg = Pg::launch();
     let config = make_config(&pg);

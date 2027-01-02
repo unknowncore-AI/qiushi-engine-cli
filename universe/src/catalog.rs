@@ -162,7 +162,7 @@ pub(crate) fn open(root: &Path, origin: Option<&str>, config: StoreConfig) -> Re
                 transaction.commit()?;
             }
             let stored: String = connection.query_row(Q::Origin.sql(), [], |r| r.get(0))?;
-            check_pg_catalog(&connection, root, origin)?;
+            checked_pg_content_root(&connection, root, origin)?;
             let schema: String = connection.query_row(SETTING, [SCHEMA_VERSION], |r| r.get(0))?;
             if schema != POSTGRES_SCHEMA_VERSION || !crate::search::phrase_matcher_current(&connection)? {
                 let transaction =
@@ -192,11 +192,11 @@ pub(crate) fn open(root: &Path, origin: Option<&str>, config: StoreConfig) -> Re
     }
 }
 
-pub(crate) fn check_pg_catalog(
+pub(crate) fn checked_pg_content_root(
     connection: &Connection,
     root: &Path,
     origin: Option<&str>,
-) -> Result<()> {
+) -> Result<String> {
     let stored: String = connection.query_row(Q::Origin.sql(), [], |r| r.get(0))?;
     if origin.is_some_and(|value| value != stored) {
         return Err(Error::Conflict("store origin cannot change".into()));
@@ -208,12 +208,18 @@ pub(crate) fn check_pg_catalog(
         ));
     }
     let content: String = connection.query_row(SETTING, [CONTENT_ROOT], |r| r.get(0))?;
-    if content != root_key(root)? || !root.join("content").is_dir() {
+    // relocate-state keeps the original path as an alias. Only follow it
+    // to the activated catalog, never to a fresh directory at its destination.
+    let current = root_key(root)?;
+    let same_root = content == current
+        || (root_key(Path::new(&content)).is_ok_and(|resolved| resolved == current)
+            && marker(root)?.is_some_and(|saved| saved.origin == stored));
+    if !same_root || !root.join("content").is_dir() {
         return Err(Error::Conflict(
             "PostgreSQL catalog requires its recorded immutable content directory".into(),
         ));
     }
-    Ok(())
+    Ok(content)
 }
 
 /// Called under the catalog writer transaction; a concurrent opener may already
