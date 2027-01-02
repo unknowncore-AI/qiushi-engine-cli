@@ -45,6 +45,16 @@ use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The local Host and the Universe command open the same research catalog.
+pub fn storage_from_environment() -> Result<StoreConfig> {
+    let invalid = || Error::Invalid("invalid AROS_RESEARCH_STORAGE_JSON".into());
+    match std::env::var("AROS_RESEARCH_STORAGE_JSON") {
+        Ok(value) => serde_json::from_str(&value).map_err(|_| invalid()),
+        Err(std::env::VarError::NotPresent) => Ok(StoreConfig::default()),
+        Err(_) => Err(invalid()),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0}")]

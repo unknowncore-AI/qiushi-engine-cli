@@ -1,4 +1,4 @@
-use aros_universe::{Error, Request, Store, StoreConfig};
+use aros_universe::{Error, Request, Store};
 use serde_json::json;
 use std::io::Read;
 
@@ -19,12 +19,7 @@ fn run() -> aros_universe::Result<serde_json::Value> {
         }
     }
     let root = root.ok_or_else(|| Error::Invalid("--data-dir is required".into()))?;
-    let config = match std::env::var("AROS_RESEARCH_STORAGE_JSON") {
-        Ok(value) => serde_json::from_str::<StoreConfig>(&value)
-            .map_err(|_| Error::Invalid("invalid AROS_RESEARCH_STORAGE_JSON".into()))?,
-        Err(std::env::VarError::NotPresent) => StoreConfig::default(),
-        Err(_) => return Err(Error::Invalid("invalid AROS_RESEARCH_STORAGE_JSON".into())),
-    };
+    let config = aros_universe::storage_from_environment()?;
     if migrate {
         if origin.is_some() {
             return Err(Error::Invalid(
