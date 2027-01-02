@@ -179,6 +179,64 @@ class StepResponseTests(unittest.TestCase):
                   if event["kind"] == "spirit_completion_reviewed"]
         self.assertEqual(events, ["complete", "protocol_correction", "complete"])
 
+    def test_delivery_rechecks_the_last_core_file_and_replays_when_it_returns(self):
+        from aros_research.spirit import boundary
+
+        service, sid = self.service, self.sid
+        review = self._delivery_after_research(scheduled=True)
+        core = service.store.require("research_runs", self.run)
+        saved = outputs.authored(core, {"artifacts": [{"path": "../deliverables/fit.csv"}]})
+        with service.store.transaction(sid):
+            service.db.execute("UPDATE research_steps SET trace_record=:record WHERE id=:step",
+                               {"record": json.dumps({"outputs": saved}), "step": self.step})
+        observed = []
+
+        class Host:
+            state = "missing"
+
+            def observe_files(self, paths):
+                observed.append((service.db.in_transaction, paths))
+                return {"items": [{"path": p, "state": self.state} for p in paths]}
+
+        service.gateway = Host()
+        self._consume_review(review, {"Method": "Spirit-Response", "understanding": "The fit was exported.",
+                                      "handoff": {"state": "End"}})
+        self.assertEqual(boundary._outcome(service, review["id"])["status"], "protocol_correction")
+        path = f"Sessions/{sid}/deliverables/fit.csv"
+        self.assertIn(path, boundary._outcome(service, review["id"])["error"])
+        self.assertEqual(observed, [(False, [path])])
+        service.gateway.state = "present"
+        self.assertIsNone(boundary.prepare(service, sid))
+        self.assertEqual(boundary._outcome(service, review["id"])["status"], "complete")
+        self.assertEqual(observed, [(False, [path])] * 2)
+        self.assertEqual(conversation(service, sid, response_step_id=self.step)["items"], [])
+
+    def test_legacy_files_are_not_external_answers_and_one_returning_copy_suffices(self):
+        from aros_research.spirit import boundary
+
+        service, sid = self.service, self.sid
+        saved = {"source_run_id": self.run, "artifacts": [{"path": name} for name in ("a.csv", "b.csv")],
+                 "files": [{"path": name, "mode": "current"} for name in ("a.csv", "b.csv")]}
+        checkpoint = json.loads(service.store.require("research_steps", self.step)["checkpoint"])
+        with service.store.transaction(sid):
+            service.db.execute("UPDATE research_steps SET checkpoint=:saved WHERE id=:step",
+                               {"saved": json.dumps({**checkpoint, "outputs": saved}), "step": self.step})
+        review = self._closing_run()
+
+        class Host:
+            present = set()
+
+            def observe_files(self, paths):
+                return {"items": [{"path": p, "state": "present" if p in self.present else "missing"} for p in paths]}
+
+        service.gateway = Host()
+        self._consume_review(review, {"Method": "Spirit-Response", "understanding": "The scan finished.",
+                                      "handoff": {"state": "End", "delivery": "fulfilled"}})
+        self.assertEqual(boundary._outcome(service, review["id"])["status"], "protocol_correction")
+        service.gateway.present.add("b.csv")
+        self.assertIsNone(boundary.prepare(service, sid))
+        self.assertEqual(boundary._outcome(service, review["id"])["status"], "complete")
+
     def test_missing_attachment_keeps_the_whole_reply_for_correction(self):
         from aros_research.spirit import boundary
 
@@ -241,6 +299,34 @@ class StepResponseTests(unittest.TestCase):
         retry = boundary.prepare(self.service, self.sid)
         self._consume_review(retry, {**response, "artifacts": [{"note": "Instrument archive, run 12."}]})
         self.assertEqual(self.service.snapshot(self.sid)["loop_status"], "completed")
+
+    def test_unbound_relative_files_cannot_fulfil_direct_or_inherited_delivery(self):
+        from aros_research.spirit import boundary
+
+        review = self._closing_run()
+        service, sid = self.service, self.sid
+        core = service.store.require("research_runs", self.run)
+        saved = outputs.authored(core, {"artifacts": [{"path": "..", "path_relative_to": "workspace"}]})
+        with service.store.transaction(sid):
+            service.db.execute("UPDATE research_steps SET trace_record=:record WHERE id=:step",
+                               {"record": json.dumps({"outputs": saved}), "step": self.step})
+        response = {"Method": "Spirit-Response", "understanding": "Exported.",
+                    "handoff": {"state": "End", "delivery": "fulfilled"}}
+        self._consume_review(review, response)
+        self.assertEqual(boundary._outcome(service, review["id"])["status"], "protocol_correction")
+        retry = boundary.prepare(service, sid)
+        broken = [{"path": "../outside", "relative_to": "workspace"},
+                  {"file": {"uri": "../../../../lost.csv", "relative_to": "working_directory"}},
+                  {"uri": "../lost.csv", "relative_to": "workspace"}]
+        self._consume_review(retry, {**response, "artifacts": broken})
+        outcome = boundary._outcome(service, retry["id"])
+        self.assertEqual(outcome["status"], "protocol_correction")
+        self.assertIn("artifacts[0], artifacts[1], artifacts[2]", outcome["error"])
+        self.assertEqual(conversation(service, sid, response_step_id=self.step)["items"], [])
+        retry = boundary.prepare(service, sid)
+        external = {"uri": "https://example.org/archive/12", "relative_to": "workspace"}
+        self._consume_review(retry, {**response, "artifacts": [external]})
+        self.assertEqual(boundary._outcome(service, retry["id"])["status"], "complete")
 
     def test_cited_answer_rechecks_its_current_files_before_closing(self):
         from aros_research.spirit import boundary

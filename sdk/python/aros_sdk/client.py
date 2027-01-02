@@ -319,7 +319,7 @@ class ArosClient:
         from .fetch import download_files
 
         latest = step is None
-        record = self.results.step(session_id, step, previous_files=latest)
+        record = self.results.step(session_id, step, previous_files=latest, files_only=True)
         return download_files(self.results, record, Path(destination), tree=tree, latest_step=latest)
 
     def download_publication(

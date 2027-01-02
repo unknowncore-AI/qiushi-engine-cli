@@ -24,16 +24,20 @@ class ResearchResults:
         query["file_errors"] = 1
         return self._host._json(self._session_path(session_id) + "/messages?" + urlencode(query))
 
-    def step(self, session_id: str, number: int | None = None, *, previous_files: bool = False) -> dict:
+    def step(self, session_id: str, number: int | None = None, *,
+             previous_files: bool = False, files_only: bool = False) -> dict:
         """Read a committed step, defaulting to the latest one.
 
         With previous_files, a step without files can include trace.previous_files_step.
-        The selected record never changes.
+        Use files_only for downloads that need file bindings and errors without the research history.
         """
         if number is not None and (type(number) is not int or number < 1):
             raise ValueError("Expected a positive step number. Use messages for preparation files.")
         path = self._session_path(session_id)
-        session = self._host._json(path + "?view=workspace")
+        query = "?view=workspace&projection=outputs"
+        if number is not None:
+            query += f"&step={number}"
+        session = self._host._json(path + query)
         if session["id"] != session_id:
             raise ValueError("The service returned a different session")
         step = next((s for s in reversed(session["steps"]) if s["status"] == "committed"
@@ -44,6 +48,11 @@ class ResearchResults:
         step_id = step["id"]
         if not step_id or step_id in (".", "..") or not step["run_id"]:
             raise ValueError("Missing step or run identity")
+        # Older services ignore the projection and return a workspace directory.
+        if files_only and "outputs" in step and "session_id" in step:
+            if step["session_id"] != session_id:
+                raise ValueError("The service returned a step from a different session")
+            return step
         query = "?view=record"
         if previous_files and step["ordinal"] > 1:
             query += "&previous_files=1"
