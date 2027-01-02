@@ -14,8 +14,7 @@ fn field<'a>(frame: &'a str, prefix: &str) -> Option<&'a str> {
         .map(str::trim_start)
 }
 
-#[tokio::test]
-async fn following_events_reads_a_commit_after_the_initial_history() {
+fn live_run() -> (tempfile::TempDir, Harness, Host) {
     let root = tempfile::tempdir().unwrap();
     let executor = Arc::new(
         LocalExecutor::open(root.path().join("workspace"), root.path().join("exec")).unwrap(),
@@ -45,6 +44,66 @@ async fn following_events_reads_a_commit_after_the_initial_history() {
         .unwrap();
 
     let host = Host::new(harness.clone(), executor);
+    (root, harness, host)
+}
+
+#[tokio::test]
+async fn snapshot_poll_requires_a_complete_current_observation_of_an_active_run() {
+    use serde_json::{json, Value};
+
+    async fn read(app: &axum::Router, query: &str) -> Value {
+        let request = Request::get(format!("/v1/runs/live{query}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert!(response.status().is_success());
+        let body = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    let (_root, harness, host) = live_run();
+    let app = host.router();
+    let condition = |state: &aros_protocol::RunControlState| {
+        format!(
+            "?observed_revision={}&observed_event={}&observed_status={}",
+            state.revision,
+            state.last_event_seq.unwrap(),
+            state.status.as_str()
+        )
+    };
+    let current = harness.run_control_state("live").unwrap();
+    let query = condition(&current);
+    assert_eq!(read(&app, &query).await, json!({"unchanged": current}));
+    let original = json!(harness.get_run("live").unwrap());
+    for fallback in [
+        "".to_owned(),
+        "?observed_status=ready".to_owned(),
+        format!("{query}&observed_stream=0"),
+        format!("{query}&observed_stream=bad"),
+        format!("{query}&observed_event=0"),
+        format!("?observed_revision={}&observed_event=0&observed_status=ready", current.revision),
+        query.replace("ready", "running"),
+    ] {
+        assert_eq!(read(&app, &fallback).await, original, "{fallback}");
+    }
+    harness
+        .send_input("live", Message::text("new", MessageRole::User, "Recheck"))
+        .unwrap();
+    assert_eq!(
+        read(&app, &query).await,
+        json!(harness.get_run("live").unwrap())
+    );
+    harness.pause("live").unwrap();
+    let paused = condition(&harness.run_control_state("live").unwrap());
+    assert_eq!(
+        read(&app, &paused).await,
+        json!(harness.get_run("live").unwrap())
+    );
+}
+
+#[tokio::test]
+async fn following_events_reads_a_commit_after_the_initial_history() {
+    let (_root, harness, host) = live_run();
     let response = host
         .clone()
         .router()

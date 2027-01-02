@@ -11,7 +11,7 @@ from typing import Any, Iterator
 
 from aros_research.database import connect, local_path, migrate, transaction as database_transaction
 from aros_research.harness import RunGateway
-from aros_research.client import HarnessError
+from aros_research.client import HarnessError, HttpHarnessClient
 from aros_research.storage.locks import operation_lock
 from aros_research.storage.sql import json_text
 from aros_research.trace_content import observed_tool_result
@@ -410,6 +410,11 @@ class RunBindings:
         return through, receipts
 
     def unchanged(self, row, observer, *, active=False):
+        state, _ = self._poll(row, observer, active=active, fetch=False)
+        return state
+
+    def _poll(self, row, observer, *, active, fetch):
+        """Return a confirmed state or a replacement snapshot, if available."""
         control = json.loads(row["control_data"])
         observed = control.get("observed")
         saved = control.get("snapshot") or {}
@@ -421,13 +426,16 @@ class RunBindings:
                 and observed.get("observer") == observer
                 and row["cursor"] >= observed["last_event_seq"]
                 and all(saved.get(key) == observed[key] for key in fields)):
+            if (fetch and observed["status"] in {"ready", "running"} and observed["waiting_reason"] is None
+                    and isinstance(self.gateway, HttpHarnessClient)):
+                return self.gateway.poll_snapshot(row["run_id"], observed)
             state = self.gateway.state(row["run_id"])
             if state["run_id"] != row["run_id"]:
                 raise ValueError("Harness returned state for a different Run")
             if (all(state.get(key) == observed[key] for key in fields)
                     and not self.gateway.pending_tools(row["run_id"])):
-                return state
-        return None
+                return state, None
+        return None, None
 
     def refresh(self, owner: str, *, on_snapshot=None, observation_key=None, skip_unchanged_active=False) -> dict[str, dict]:
         self.flush(owner)
@@ -438,11 +446,12 @@ class RunBindings:
                 WHERE owner=:owner AND snapshot IS NOT NULL AND {pending_binding(db.dialect)} ORDER BY rowid""",
                 {"owner": owner}).fetchall()
         for row in rows:
-            state = self.unchanged(row, observer, active=skip_unchanged_active)
+            state, snapshot = self._poll(row, observer, active=skip_unchanged_active, fetch=True)
             if state is not None:
                 unchanged[row["run_id"]] = state
                 continue
-            snapshot = self.gateway.get(row["run_id"])
+            if snapshot is None:
+                snapshot = self.gateway.get(row["run_id"])
             if on_snapshot is not None:
                 # A final cursor acknowledges the owner's delivery as well as
                 # its native events. Failed delivery remains ordinary pending work.

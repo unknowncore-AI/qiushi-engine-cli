@@ -345,6 +345,38 @@ class MemoryCadence(TestCase):
         rows = self.memory.pending_runs.rows("first", observed=["last", "running", "done", "done"])
         self.assertEqual([row["run_id"] for row in rows], ["first-done", "first-running", "first-last"])
 
+    def test_http_poll_accepts_a_full_reply_without_fetching_it_twice(self):
+        from urllib.parse import parse_qs, urlsplit
+        from aros_research.client import HttpHarnessClient
+        from aros_research.ttcs._runs import RunBindings
+
+        host = HttpHarnessClient()
+        bindings = RunBindings(self.memory.path, host)
+        spec = {"run_id": "optics"}
+        snapshot = {"spec": spec, "status": "running", "revision": 4, "last_event_seq": 8, "stream_after_seq": 0}
+        with transaction(self.memory.path, write=True) as db:
+            RunBindings.attach(db, "owner", "one", spec)
+            RunBindings._snapshot(db, "optics", snapshot)
+        state = {"run_id": "optics", "status": "running", "revision": 4, "last_event_seq": 8, "stream_after_seq": 0}
+        with (patch.object(host, "_json", side_effect=[snapshot, {"unchanged": state}, snapshot,
+                                                       {**snapshot, "status": "paused", "revision": 5}]) as request,
+              patch.object(host, "iter_receipt_events", side_effect=lambda run, after:
+                           [] if after else [{"seq": 8, "run_id": run, "kind": "status_changed"}]) as events):
+            self.assertEqual(bindings.refresh("owner", skip_unchanged_active=True), {})
+            self.assertEqual(bindings.refresh("owner", skip_unchanged_active=True), {"optics": state})
+            events.assert_called_once_with("optics", 0)
+            # An older Host ignores the query and returns a complete snapshot.
+            self.assertEqual(bindings.refresh("owner", skip_unchanged_active=True), {})
+            self.assertEqual(bindings.refresh("owner", skip_unchanged_active=True), {})
+            self.assertEqual(request.call_count, 4)
+            self.assertEqual(request.call_args_list[0].args[0], "/v1/runs/optics")
+            for call in request.call_args_list[1:]:
+                self.assertEqual(parse_qs(urlsplit(call.args[0]).query), {
+                    "observed_revision": ["4"], "observed_event": ["8"],
+                    "observed_stream": ["0"], "observed_status": ["running"]})
+            self.assertEqual(events.call_count, 3)
+        self.assertEqual(json.loads(bindings.rows("owner")[0]["snapshot"])["status"], "paused")
+
     def publish_dense(self, plan):
         self.assertEqual(plan["kind"], "dense")
         with transaction(self.memory.path, write=True, owner=("long-memory-session", "lab")) as db:

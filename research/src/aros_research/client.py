@@ -391,6 +391,23 @@ class HttpHarnessClient:
     def get(self, run_id: str) -> RunSnapshot:
         return self._json(self._run_path(run_id))
 
+    def poll_snapshot(self, run_id: str, observed: dict):
+        """Fetch a changed Run or confirm the delivered observation in one request.
+
+        Hosts predating conditional reads ignore the query and send the full snapshot.
+        """
+        query = {"observed_revision": observed["revision"], "observed_event": observed["last_event_seq"],
+                 "observed_status": observed["status"]}
+        if observed.get("stream_after_seq") is not None:
+            query["observed_stream"] = observed["stream_after_seq"]
+        result = self._json(self._run_path(run_id) + "?" + urlencode(query))
+        if "unchanged" in result:
+            state = result["unchanged"]
+            if state["run_id"] != run_id:
+                raise ValueError("Harness returned state for a different Run")
+            return state, None
+        return None, result
+
     def state(self, run_id: str) -> RunControlState:
         return self._json(self._run_path(run_id) + "/state")
 
