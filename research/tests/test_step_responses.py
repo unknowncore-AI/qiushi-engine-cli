@@ -306,7 +306,8 @@ class StepResponseTests(unittest.TestCase):
         review = self._closing_run()
         service, sid = self.service, self.sid
         core = service.store.require("research_runs", self.run)
-        saved = outputs.authored(core, {"artifacts": [{"path": "..", "path_relative_to": "workspace"}]})
+        saved = outputs.authored(core, {"artifacts": [{"path": "..", "path_relative_to": "workspace"},
+                                                       {"path": "../../../../report.pdf"}]})
         with service.store.transaction(sid):
             service.db.execute("UPDATE research_steps SET trace_record=:record WHERE id=:step",
                                {"record": json.dumps({"outputs": saved}), "step": self.step})
@@ -317,11 +318,13 @@ class StepResponseTests(unittest.TestCase):
         retry = boundary.prepare(service, sid)
         broken = [{"path": "../outside", "relative_to": "workspace"},
                   {"file": {"uri": "../../../../lost.csv", "relative_to": "working_directory"}},
-                  {"uri": "../lost.csv", "relative_to": "workspace"}]
+                  {"uri": "../lost.csv", "relative_to": "workspace"},
+                  {"file": {"path": "../broken.pdf"}}, {"uri": "../../../../lost.csv"},
+                  {"path": r"C:\Lab\report.pdf"}]
         self._consume_review(retry, {**response, "artifacts": broken})
         outcome = boundary._outcome(service, retry["id"])
         self.assertEqual(outcome["status"], "protocol_correction")
-        self.assertIn("artifacts[0], artifacts[1], artifacts[2]", outcome["error"])
+        self.assertIn(", ".join(f"artifacts[{i}]" for i in range(len(broken))), outcome["error"])
         self.assertEqual(conversation(service, sid, response_step_id=self.step)["items"], [])
         retry = boundary.prepare(service, sid)
         external = {"uri": "https://example.org/archive/12", "relative_to": "workspace"}

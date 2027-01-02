@@ -228,24 +228,24 @@ def _can_reuse(original, outputs):
 
 
 def workspace_reference(item):
+    """A failed file binding still denotes a file, even with the default base."""
     if not isinstance(item, dict):
         return False
     for ref in (item, item.get("file")):
         if not isinstance(ref, dict):
             continue
-        uri = ref.get("uri")
-        if any(isinstance(value, str) and value.startswith("workspace:") for value in (uri, ref.get("path"))):
-            return True
-        if ref.get("path_relative_to", ref.get("relative_to")) not in ("workspace", "working_directory"):
-            continue
-        # A relative URI can also name a local file. Keep external URIs independent.
-        if "path" in ref:
-            return True
-        if "uri" in ref:
+        for key in ("uri", "path"):
+            if key not in ref or ref[key] is None:
+                continue
+            value = ref[key]
+            if not isinstance(value, str):
+                return True
             try:
-                if not isinstance(uri, str) or not urlsplit(uri).scheme:
-                    return True
+                scheme = urlsplit(value).scheme
             except ValueError:
+                return True
+            # A Windows drive letter is parsed as a one-letter URI scheme.
+            if not scheme or scheme in ("workspace", "file") or (len(scheme) == 1 and value[2:3] in ("/", "\\")):
                 return True
     return False
 
