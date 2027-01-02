@@ -15,21 +15,24 @@ that command before retrying. Starting a new batch makes new identities.
 Per-study times start at launch. Batch time includes all waves of clients.
 Times measure when CLI events arrive. A gap between messages or committed steps
 can include useful work. Only last_step_queue_ms measures reported model queuing.
-An output is closing text or a file binding. Neither verifies the science or the
-download. Missing files and unresolved publications fail the batch even if some
-other output arrives. Earlier publications are reported separately.
-Use --require-files to ask for attachments and require a file binding on each
-closing publication. A mention in the answer or a file on an older step does
-not count. The benchmark does not download files.
+An output is closing text or a file binding. Missing files and unresolved
+publications fail the batch even if some other output arrives. Earlier
+publications are reported separately.
+With --require-files, every completed study must have a file on its closing
+publication. The same CLI streams each bound file in full to the null device.
+Batch time includes transfers. Study times stop at the end of the event stream.
+A current link is checked at read time. Only a snapshot identifies a saved
+version. Successful transfer says nothing about the scientific content.
 """
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 from math import ceil
 import signal
 from statistics import median
-from subprocess import PIPE, Popen
+from subprocess import DEVNULL, PIPE, Popen
 from threading import Lock
 from time import monotonic
 from uuid import uuid4
@@ -84,7 +87,39 @@ def publication(row):
     )
 
 
-def study(index, args, stream, scripts):
+def read_files(cli, files, download):
+    """Use the exact bindings on the selected reply. Never substitute a working copy."""
+    read = errors = 0
+    for file in files:
+        if download is None:
+            break
+        if not isinstance(file, dict):
+            continue
+        command = [cli, "files", "download"]
+        if file.get("mode") == "snapshot":
+            snapshot = file.get("snapshot_id")
+            if not isinstance(snapshot, str) or not snapshot:
+                continue
+            command.append(f"--snapshot-id={snapshot}")
+            path = file.get("snapshot_path")
+        elif file.get("mode") == "current":
+            path = file.get("path")
+        else:
+            continue
+        if not isinstance(path, str) or not path:
+            continue
+        try:
+            code = download([*command, "--", path, "-"])
+        except (OSError, ValueError):
+            continue
+        if code == 0:
+            read += 1
+        elif code is not None:
+            errors += 1
+    return dict(files_read=read, file_read_errors=errors, files_unverified=len(files) - read - errors)
+
+
+def study(index, args, stream, scripts, download=None):
     if scripts:
         topic, goal, replies = scripts[index % len(scripts)]
         connection = topic
@@ -110,6 +145,7 @@ def study(index, args, stream, scripts):
     reader = {"exit_code": None, "command_id": command_id, "after": 0}
     emit("launch", **session, command_id=command_id)
     result = None
+    files = []
     for line in stream(command, reader):
         try:
             row = json.loads(line)
@@ -147,6 +183,8 @@ def study(index, args, stream, scripts):
                 if not session.get("id"):
                     raise ValueError("missing study ID")
                 result = publication(row)
+                if args.require_files:
+                    files = (row.get("outputs") or {}).get("files") or []
                 if scripts:
                     result["answer_matches"] = row.get("answer") == replies[-1]
         except (ValueError, KeyError, TypeError, AttributeError) as error:
@@ -161,6 +199,11 @@ def study(index, args, stream, scripts):
         **session, **reader, **result, first_message_s=first, committed=steps,
         elapsed_s=round(end - start, 3), max_gap_s=round(max(gap, end - last), 3),
     )
+    if args.require_files:
+        if (report["outcome"] != "completed" or report["exit_code"] != 0
+                or "reader_error" in reader or report["unresolved_publication"] is not None):
+            download = None
+        report.update(read_files(args.cli, files, download))
     emit("result", **report)
     return report
 
@@ -175,7 +218,7 @@ def arguments(description, scripted=False):
     else:
         parser.add_argument("--connection", help="Saved model connection")
         parser.add_argument("--require-files", action="store_true",
-                            help="Request attachments and require a file binding on every final reply")
+                            help="Request attachments and stream every final file to verify it can be read")
         parser.add_argument("--max-steps", type=int, help="Optional step budget per study")
         parser.add_argument("--max-total-tokens", type=int, help="Per-study token budget")
     args = parser.parse_args()
@@ -195,30 +238,41 @@ def run(args, *, env=None, scripts=()):
         for cli in active.copy():
             cli.terminate()
 
+    @contextmanager
+    def launch(command, stdout):
+        cli = Popen(command, stdout=stdout, env=env)
+        active.add(cli)
+        try:
+            with cli:
+                if interrupted:  # SIGINT during process creation
+                    cli.terminate()
+                yield cli
+        finally:
+            active.discard(cli)
+
+    def download(command):
+        if not interrupted:
+            with launch(command, DEVNULL) as cli:
+                return cli.wait()
+
     def stream(command, reader):
         if interrupted:
             reader["fallback"] = "not_started"
             return
-        cli = None
         try:
-            with Popen(command, stdout=PIPE, env=env) as cli:
-                active.add(cli)
-                if interrupted:  # SIGINT during process creation
-                    cli.terminate()
+            with launch(command, PIPE) as cli:
                 yield from cli.stdout
             reader["exit_code"] = cli.returncode
             if interrupted or cli.returncode == -signal.SIGINT:
                 reader["fallback"] = "detached"
         except OSError as error:
             reader["reader_error"] = str(error)
-        finally:
-            active.discard(cli)
 
     start = monotonic()
     previous = signal.signal(signal.SIGINT, detach)
     try:
         with ThreadPoolExecutor(max_workers=args.clients) as pool:
-            rows = list(pool.map(lambda i: study(i, args, stream, scripts), range(args.sessions)))
+            rows = list(pool.map(lambda i: study(i, args, stream, scripts, download), range(args.sessions)))
     finally:
         signal.signal(signal.SIGINT, previous)
     elapsed = monotonic() - start
@@ -236,6 +290,10 @@ def summarize(rows, args, elapsed, interrupted, scripts):
     delivered = with_files + text_only
     missing = sum(r["file_errors"] for r in rows)
     unresolved = sum(r["unresolved_publication"] is not None for r in rows)
+    transfers = {}
+    if args.require_files:
+        transfers = {key: sum(r[key] for r in rows)
+                     for key in ("files_read", "file_read_errors", "files_unverified")}
     durations = sorted(r["elapsed_s"] for r in completed)
     errors = sum("reader_error" in r for r in rows)
     mismatches = sum(not r["answer_matches"] or r["committed"] != args.max_steps
@@ -251,9 +309,11 @@ def summarize(rows, args, elapsed, interrupted, scripts):
          first_message_median_s=median(messages) if messages else None,
          first_message_p95_s=messages[ceil(.95 * len(messages)) - 1] if messages else None,
          max_gap_s=max(r["max_gap_s"] for r in rows),
-         **({"script_mismatches": mismatches} if scripts else {}))
+         **transfers, **({"script_mismatches": mismatches} if scripts else {}))
     expected = with_files if args.require_files else delivered
     failed = expected != args.sessions or errors or mismatches or missing or unresolved or duplicates
+    if args.require_files and (transfers["file_read_errors"] or transfers["files_unverified"]):
+        failed = True
     return 130 if interrupted else int(bool(failed))
 
 
