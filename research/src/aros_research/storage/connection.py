@@ -16,7 +16,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.pool import NullPool, QueuePool
 
 from .config import DatabaseTarget, StorageConfigurationError
-from .source import initialize_wal
+from .source import initialize_wal, source_fence
 from .sqlite import connect_sqlite
 from .sqlite_pool import (RetainedSQLitePool, connection_lease, current_engine, leased_connect,
                           observe_identity, writer_turn)
@@ -190,17 +190,27 @@ class Connection:
             try:
                 if not migration and target.local_path.is_file() and target.local_path.stat().st_size:
                     with self.session():
-                        schema = self.engine.dialect.identifier_preparer.quote_schema(target.schema)
-                        imported = self.execute("SELECT to_regclass(:name)",
-                            {"name": schema + ".aros_storage_imports"}).fetchone()[0]
-                        if imported:
-                            imported = self.execute("SELECT 1 FROM aros_storage_imports WHERE source_path=:path",
-                                {"path": str(target.local_path.resolve())}).fetchone()
-                        if not imported:
+                        if not self._source_imported():
                             raise StorageConfigurationError("Existing SQLite state requires explicit storage migration before selecting PostgreSQL")
             except BaseException:
                 self.close()
                 raise
+
+    def _source_imported(self):
+        schema = self.engine.dialect.identifier_preparer.quote_schema(self.target.schema)
+        table = self.execute("SELECT to_regclass(:name)", {"name": schema + ".aros_storage_imports"}).fetchone()[0]
+        if not table:
+            return False
+        path = self.target.local_path.resolve()
+        if self.execute("SELECT 1 FROM aros_storage_imports WHERE source_path=:path", {"path": str(path)}).fetchone():
+            return True
+        # The receipt keeps its original path after a directory move. Only
+        # the corresponding frozen source can use that receipt via an alias.
+        fence = source_fence(path)
+        if not fence or fence.get("namespace") != self.target.storage.namespace:
+            return False
+        return self.execute("SELECT 1 FROM aros_storage_imports WHERE cut_id=:cut AND source_path=:path",
+                            {"cut": fence.get("cut_id"), "path": fence["source_path"]}).fetchone() is not None
 
     @property
     def in_transaction(self):

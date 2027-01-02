@@ -47,20 +47,33 @@ def fence_path(path):
     return Path(str(Path(path).resolve()) + ".storage-fence.json")
 
 
+def _same_source(saved, path):
+    if saved == str(path):
+        return True
+    if not isinstance(saved, str):
+        return False
+    # relocate-state leaves the old directory as an alias. The recorded
+    # file name and directory must still identify this exact source.
+    original = Path(saved)
+    return (original.is_absolute() and original.name == path.name
+            and original.parent.resolve() == path.parent)
+
+
 def source_fence(path):
     path = Path(path).resolve()
     sidecar = fence_path(path)
     if sidecar.is_file():
         value = json.loads(sidecar.read_text(encoding="utf-8"))
-        if value.get("source_path") == str(path):
+        if _same_source(value.get("source_path"), path):
             return value
         raise StorageConfigurationError("SQLite source fence belongs to another path")
     # Adopt a cut made by the earlier importer. Snapshot paths are not sources.
     marker = path.parent / "storage-migration" / "source.json"
     if marker.is_file():
         value = json.loads(marker.read_text(encoding="utf-8"))
-        if any(item.get("source_path") == str(path) for item in value.get("domains", [])):
-            return {"source_path": str(path), "cut_id": value["cut_id"], "namespace": value["namespace"]}
+        for item in value.get("domains", []):
+            if _same_source(item.get("source_path"), path):
+                return {"source_path": item["source_path"], "cut_id": value["cut_id"], "namespace": value["namespace"]}
     return None
 
 

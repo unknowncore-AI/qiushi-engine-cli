@@ -1,4 +1,4 @@
-"""Exercise lock lifetimes on a temporary PostgreSQL server over a local socket."""
+"""Exercise storage ownership on a temporary PostgreSQL server over a local socket."""
 from contextlib import ExitStack, closing
 import json
 import os
@@ -64,3 +64,42 @@ class ProjectLocks(unittest.TestCase):
             self.assertEqual(locks(), (10, 1))
         self.assertEqual(locks(), (0, 0))
         self.assertEqual(db.engine.pool.checkedout(), 0)
+
+    def test_postgres_after_relocating_the_frozen_sqlite_directory(self):
+        from aros_research.database import StorageConfigurationError, migrate
+        from aros_research.storage import transfer
+
+        old = self.root / "old" / "research"
+        moved = self.root / "new" / "research"
+        old.mkdir(parents=True)
+        moved.parent.mkdir()
+        with closing(connect(old / "research.sqlite")) as db:
+            migrate(db, "research_0003")
+            db.execute("INSERT INTO research_legacy_imports(command_id,request,session_id,state) "
+                       "VALUES ('kept','{}','original','pending')")
+        receipt = transfer.migrate_state(old, config=self.storage)
+        old.rename(moved)
+        old.symlink_to(moved, target_is_directory=True)
+        for root in (moved, old):
+            transfer.assert_import_complete(root, self.storage)
+            with closing(connect(self.storage.target(root / "research.sqlite"))) as db:
+                row = db.execute("SELECT session_id FROM research_legacy_imports WHERE command_id='kept'").fetchone()
+                self.assertEqual(row[0], "original")
+            with self.assertRaisesRegex(StorageConfigurationError, "frozen"):
+                connect(root / "research.sqlite")
+        self.assertEqual(transfer.migrate_state(moved, config=self.storage), receipt)
+        with self.assertRaisesRegex(StorageConfigurationError, "frozen"):
+            connect(moved / "ttcs.sqlite")
+        fence = moved / "research.sqlite.storage-fence.json"
+        original = json.loads(fence.read_text())
+        fence.write_text(json.dumps(dict(original, cut_id="other")))
+        with self.assertRaises(StorageConfigurationError):
+            connect(self.storage.target(moved / "research.sqlite"))
+        fence.unlink()
+        with closing(connect(self.storage.target(moved / "research.sqlite"))) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM research_legacy_imports").fetchone()[0], 1)
+        with self.assertRaisesRegex(StorageConfigurationError, "frozen"):
+            connect(moved / "research.sqlite")
+        old.unlink()
+        with self.assertRaises(StorageConfigurationError):
+            connect(self.storage.target(moved / "research.sqlite"))
