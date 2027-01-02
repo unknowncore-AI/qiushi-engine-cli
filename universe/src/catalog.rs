@@ -169,7 +169,6 @@ pub(crate) fn open(root: &Path, origin: Option<&str>, config: StoreConfig) -> Re
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 transaction.query_row(Q::WriterLock.sql(), [], |_| Ok(()))?;
                 upgrade_pg_catalog(&transaction, root)?;
-                crate::search::install_phrase_matcher(&transaction)?;
                 transaction.commit()?;
             }
             activate(
@@ -240,6 +239,8 @@ pub(crate) fn upgrade_pg_catalog(connection: &Connection, root: &Path) -> Result
         if schema != "3" { crate::search::install_postgres(connection)?; }
         crate::search_fields::rebuild(connection, &ContentStore::open(root))?;
         crate::search::complete_bodies(connection, &ContentStore::open(root))?;
+    } else {
+        crate::search::install_phrase_matcher(connection)?;
     }
     if !matches!(schema.as_str(), "9" | "10" | "11") {
         crate::library::install(connection)?;

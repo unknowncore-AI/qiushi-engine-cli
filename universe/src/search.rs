@@ -1,6 +1,6 @@
 //! Derived token boundaries and native full-text query compilation.
 use crate::{Error, Result};
-use aros_storage::{params, Cell, Connection, OptionalExtension, Sql};
+use aros_storage::{params, Cell, Connection, Sql};
 use serde::Serialize;
 use std::borrow::Cow;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
@@ -216,9 +216,18 @@ pub(crate) fn install_index_keys(connection: &Connection) -> Result<()> {
 }
 
 pub(crate) fn phrase_matcher_current(connection: &Connection) -> Result<bool> {
-    let value: Option<String> = connection.query_row(crate::catalog::SETTING,
-        ["aros.search_phrase_matcher"], |row| row.get(0)).optional()?;
-    Ok(value.as_deref() == Some("native_positions"))
+    // An older search schema can retain the setting after losing the function.
+    Ok(connection.query_row(
+        Sql::new(
+            "Universe phrase matcher",
+            "",
+            "SELECT EXISTS (SELECT 1 FROM settings
+                WHERE key='aros.search_phrase_matcher' AND value='native_positions')
+                AND to_regprocedure('universe_search_phrase(text[],jsonb)') IS NOT NULL",
+        ),
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn install_phrase_matcher(connection: &Connection) -> Result<()> {

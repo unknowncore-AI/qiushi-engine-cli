@@ -527,10 +527,24 @@ fn legacy_search_upgrade_preserves_source_three_receipts_and_is_atomic() {
     for thread in threads {
         thread.join().unwrap();
     }
+    // A receipt retry must also repair a missing matcher on a current schema,
+    // before a subsequent normal open has a chance to repair it.
+    sql(&db, "DROP FUNCTION universe_search_phrase(TEXT[], JSONB)");
     assert_eq!(
         Store::migrate_sqlite_to_postgres(root.path(), &config).unwrap(),
         receipt
     );
+    assert!(db
+        .query_row(
+            Sql::new(
+                "restored phrase matcher",
+                "",
+                "SELECT to_regprocedure('universe_search_phrase(text[],jsonb)') IS NOT NULL",
+            ),
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap());
     let mut store = Store::open_with_storage(root.path(), None, &config).unwrap();
     assert_eq!(execute(&mut store, command).unwrap(), first);
     assert_eq!(execute(&mut store, continuation).unwrap(), expected_page);
