@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -76,7 +76,7 @@ fn save_binding(path: &Path, binding: &Binding) -> Result<()> {
     #[cfg(not(windows))]
     std::fs::rename(&temporary, &target)?;
     #[cfg(unix)]
-    File::open(
+    std::fs::File::open(
         target
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
