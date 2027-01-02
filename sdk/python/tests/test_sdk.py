@@ -40,7 +40,7 @@ class _MockHostHandler(BaseHTTPRequestHandler):
                 "has_more": False,
             })
         elif self.path in ("/v1/research/sessions/S1?view=workspace&projection=outputs",
-                           "/v1/research/sessions/S1?view=workspace&projection=outputs&step=3"):
+                           "/v1/research/sessions/S1?view=workspace&projection=outputs&step=3&previous_files=0"):
             self._send_json({"id": "S1", "steps": [
                 {"id": "step3", "ordinal": 3, "run_id": "r3", "status": "committed"}
             ]})
@@ -192,7 +192,7 @@ class ArosSdkTests(unittest.TestCase):
             return stream
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(client.results, "open_file", side_effect=content):
-            for step, suffix in ((3, "&step=3"), (None, "")):
+            for step, suffix in ((3, "&step=3&previous_files=0"), (None, "")):
                 with patch.object(client.host, "_json", return_value=page) as read:
                     dest = Path(tmp) / str(step)
                     self.assertEqual(client.download_step("S1", dest, step=step), 0)

@@ -37,6 +37,9 @@ class ResearchResults:
         query = "?view=workspace&projection=outputs"
         if number is not None:
             query += f"&step={number}"
+        # A full record supplies its own hint. Do not search older Steps twice.
+        if not (files_only and previous_files):
+            query += "&previous_files=0"
         session = self._host._json(path + query)
         if session["id"] != session_id:
             raise ValueError("The service returned a different session")
